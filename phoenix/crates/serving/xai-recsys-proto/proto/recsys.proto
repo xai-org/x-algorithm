@@ -76,6 +76,12 @@ message ClientContext {
   string time_zone = 21;
   string device_network_type = 23;
   DeviceOrientation device_orientation = 24;
+  optional double battery_level = 25;
+  optional bool is_charging = 26;
+  optional double brightness_level = 27;
+  optional bool video_muted = 28;
+  optional double volume_level = 29;
+  optional string audio_route = 30;
 }
 
 enum DeviceOrientation {
@@ -106,6 +112,7 @@ message UserContext {
   bool is_nsfw_mode = 19;
   bytes id_list_features_ipc = 20;
   RecentSearchQueries recent_search_queries = 21;
+  optional int64 user_account_age_secs = 22;
 }
 
 message EngagementCountRow {
@@ -203,6 +210,8 @@ message PredictNextActionsRequest {
 
   VmRankSpec vmRank = 29;
   bool getScoreCacheLogits = 30;
+
+  RawHistoryInfo raw_history = 31;
 }
 
 message ScoreCacheInfo {
@@ -254,6 +263,8 @@ message PageDecodeParams {
   optional float notDwelledPowerOffset = 12;
   optional float engageBias = 13;
   optional float multiplicative = 14;
+  optional float expectedWatchWeight = 15;
+  optional float expectedWatchCapSecs = 16;
 }
 
 message RankingScoreWeights {
@@ -739,45 +750,14 @@ enum ActionName {
   ADS_SEARCH_CONVERSION_DELAYED = 211;
   ADS_SIGN_UP_CONVERSION_DELAYED = 212;
   ADS_CHECKOUT_INITIATED_CONVERSION_DELAYED = 213;
-  ADS_ATTRIBUTED_KEY_CLICK_CONVERSION_DELAYED_TIER_2 = 214;
-  ADS_ATTRIBUTED_CLICK_CONVERSION_DELAYED_TIER_2 = 215;
-  ADS_PURCHASE_CONVERSION_DELAYED_TIER_2 = 216;
-  ADS_MID_FUNNEL_CONVERSION_DELAYED_TIER_2 = 217;
-  ADS_ADD_TO_CART_CONVERSION_DELAYED_TIER_2 = 218;
-  ADS_UPPER_FUNNEL_CONVERSION_DELAYED_TIER_2 = 219;
-  ADS_WEB_CONVERSION_DELAYED_TIER_2 = 220;
-  ADS_SEARCH_CONVERSION_DELAYED_TIER_2 = 221;
-  ADS_SIGN_UP_CONVERSION_DELAYED_TIER_2 = 222;
-  ADS_CHECKOUT_INITIATED_CONVERSION_DELAYED_TIER_2 = 223;
-  ADS_ATTRIBUTED_KEY_CLICK_CONVERSION_DELAYED_TIER_3 = 224;
-  ADS_ATTRIBUTED_CLICK_CONVERSION_DELAYED_TIER_3 = 225;
-  ADS_PURCHASE_CONVERSION_DELAYED_TIER_3 = 226;
-  ADS_MID_FUNNEL_CONVERSION_DELAYED_TIER_3 = 227;
-  ADS_ADD_TO_CART_CONVERSION_DELAYED_TIER_3 = 228;
-  ADS_UPPER_FUNNEL_CONVERSION_DELAYED_TIER_3 = 229;
-  ADS_WEB_CONVERSION_DELAYED_TIER_3 = 230;
-  ADS_SEARCH_CONVERSION_DELAYED_TIER_3 = 231;
-  ADS_SIGN_UP_CONVERSION_DELAYED_TIER_3 = 232;
-  ADS_CHECKOUT_INITIATED_CONVERSION_DELAYED_TIER_3 = 233;
+  reserved 214 to 233;
   ADS_ATTRIBUTED_KEY_VIEW_CONVERSION_DELAYED = 234;
   ADS_ATTRIBUTED_VIEW_CONVERSION_DELAYED = 235;
   ADS_PURCHASE_CONVERSION_VIEW_THROUGH_DELAYED = 236;
   ADS_ADD_TO_CART_CONVERSION_VIEW_THROUGH_DELAYED = 237;
   ADS_CHECKOUT_INITIATED_CONVERSION_VIEW_THROUGH_DELAYED = 238;
   ADS_SIGN_UP_CONVERSION_VIEW_THROUGH_DELAYED = 239;
-  ADS_ATTRIBUTED_KEY_VIEW_CONVERSION_DELAYED_TIER_2 = 240;
-  ADS_ATTRIBUTED_VIEW_CONVERSION_DELAYED_TIER_2 = 241;
-  ADS_PURCHASE_CONVERSION_VIEW_THROUGH_DELAYED_TIER_2 = 242;
-  ADS_ADD_TO_CART_CONVERSION_VIEW_THROUGH_DELAYED_TIER_2 = 243;
-  ADS_CHECKOUT_INITIATED_CONVERSION_VIEW_THROUGH_DELAYED_TIER_2 = 244;
-  ADS_SIGN_UP_CONVERSION_VIEW_THROUGH_DELAYED_TIER_2 = 245;
-  ADS_ATTRIBUTED_KEY_VIEW_CONVERSION_DELAYED_TIER_3 = 246;
-  ADS_ATTRIBUTED_VIEW_CONVERSION_DELAYED_TIER_3 = 247;
-  ADS_PURCHASE_CONVERSION_VIEW_THROUGH_DELAYED_TIER_3 = 248;
-  ADS_ADD_TO_CART_CONVERSION_VIEW_THROUGH_DELAYED_TIER_3 = 249;
-  ADS_CHECKOUT_INITIATED_CONVERSION_VIEW_THROUGH_DELAYED_TIER_3 = 250;
-  ADS_SIGN_UP_CONVERSION_VIEW_THROUGH_DELAYED_TIER_3 = 251;
-  reserved 252;
+  reserved 240 to 252;
   P_OPEN_LINK_P90 = 253;
   ADS_MMP_CLICK = 254;
   PLACE_HOLDER_255 = 255;
@@ -1576,6 +1556,34 @@ message TweetInfo {
   bool hasVideo = 47;
   bool hasImage = 48;
   EngagementCounts authorEngagementCounts = 49;
+  uint64 video_playback_start_count = 50;
+  uint64 video_playback_50_count = 51;
+  uint64 video_playback_95_count = 52;
+  uint64 video_playback_complete_count = 53;
+  uint64 video_quality_view_count_on_immersive_surface = 54;
+  uint64 video_playback_start_count_on_immersive_surface = 55;
+  uint64 video_playback_50_count_on_immersive_surface = 56;
+  uint64 video_playback_95_count_on_immersive_surface = 57;
+  uint64 video_playback_complete_count_on_immersive_surface = 58;
+  uint64 linger_lt10s_count = 59;
+  uint64 linger_10_30s_count = 60;
+  uint64 linger_30_60s_count = 61;
+  uint64 linger_60_120s_count = 62;
+  uint64 linger_2_5min_count = 63;
+  uint64 linger_5min_plus_count = 64;
+  uint64 linger_lt3s_count_on_immersive_surface = 65;
+  uint64 linger_3_10s_count_on_immersive_surface = 66;
+  uint64 linger_10_30s_count_on_immersive_surface = 67;
+  uint64 linger_30_60s_count_on_immersive_surface = 68;
+  uint64 linger_60_120s_count_on_immersive_surface = 69;
+  uint64 linger_2_5min_count_on_immersive_surface = 70;
+  uint64 linger_5min_plus_count_on_immersive_surface = 71;
+  uint64 view_count_on_immersive_surface = 72;
+  uint64 video_quality_view_count = 73;
+  uint64 share_count = 74;
+  uint64 report_count = 75;
+  uint64 click_count = 76;
+  uint64 view_count_on_home = 77;
 }
 
 message SearchLexicalMatch {
@@ -2084,6 +2092,8 @@ enum UserActionAggregationType {
   IMMERSIVE_RECENT_IMPRESSIONS = 37;
   DENSE_WITH_LONG_DWELL_AUTHOR_PROFILE = 38;
   IMMERSIVE_LONG_DWELL_HOME_POSITIVES = 39;
+  IMMERSIVE_LONG_DWELL_GALLERY_3S_VIEWER_AUTHOR = 40;
+  DENSE_WITH_LONG_DWELL_HOME_EXCURSION_ALL_COVERED = 41;
   reserved 33, 35;
 }
 

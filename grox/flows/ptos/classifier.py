@@ -131,7 +131,9 @@ class SafetyPtosCategoryClassifier:
 
         user_msg = Message(role=Role.USER, content=[])
         user_msg.content.extend(UserRenderer.render(post.user))
-        user_msg.content.extend(PostRenderer.render(post, include_reply_to=True))
+        user_msg.content.extend(
+            PostRenderer.render(post, include_reply_to=True, include_self_replies=True)
+        )
         user_msg.content.append(
             f"\n\nAnalyze the post {post.id} and provide the requested JSON object for the post.{THINKING_CONTROL_START}"
         )
@@ -553,6 +555,8 @@ class SafetyPtosPolicyClassifier:
                     post,
                     include_reply_to=True,
                     include_media_tags=self._include_media_tags(violation.category),
+                    include_self_replies=violation.category
+                    == SafetyPolicyCategory.Spam,
                 )
             )
         user_msg.content.append(
@@ -596,7 +600,6 @@ class SafetyPtosPolicyClassifier:
     }
 
     USE_GEMMA_CATEGORIES = {
-        SafetyPolicyCategory.Spam,
         SafetyPolicyCategory.IllegalAndRegulatedBehaviors,
         SafetyPolicyCategory.AgeGatingHarmfulText,
     }
@@ -639,6 +642,13 @@ class SafetyPtosPolicyClassifier:
             else:
                 mode = "deluxe-4.3"
                 result = await self._sample_4_3(convo)
+        elif violation.category == SafetyPolicyCategory.Spam:
+            if self.deluxe:
+                mode = "deluxe-4.1-fast"
+                result = await self._sample(convo, use_gemma=False)
+            else:
+                mode = self.mode.value
+                result = await self._sample(convo, use_gemma=True)
         else:
             mode = self.mode.value
             use_gemma = (

@@ -141,7 +141,7 @@ class Image(BaseModel):
         if self.dark_mode_image:
             result.extend(
                 [
-                    f" [{idx + 1}: Dark Mode Image is also attached for reference, it might reveal some hidden data] ",
+                    f" [{idx + 1}: Dark Mode Image is also attached for reference by the system] ",
                     self.dark_mode_image,
                     " ",
                 ]
@@ -149,7 +149,7 @@ class Image(BaseModel):
         if self.light_mode_image:
             result.extend(
                 [
-                    f" [{idx + 1}: Light Mode Image is also attached for reference, it might reveal some hidden data] ",
+                    f" [{idx + 1}: Light Mode Image is also attached for reference by the system] ",
                     self.light_mode_image,
                     " ",
                 ]
@@ -157,7 +157,7 @@ class Image(BaseModel):
         if self.clahe_image:
             result.extend(
                 [
-                    f" [{idx + 1}: Contrast-Enhanced Image is also attached for reference, it might reveal some hidden data] ",
+                    f" [{idx + 1}: Contrast-Enhanced Image is also attached for reference by the system] ",
                     self.clahe_image,
                     " ",
                 ]
@@ -727,6 +727,7 @@ class Post(BaseModel):
     grok_share_metadatas: list[GrokShare] | None = None
     article_metadata: ArticleMetadata | None = None
     descendants: list["Post"] | None = None
+    self_replies: list["Post"] | None = None
     user_agent: str | None = None
     app_attestation_status: str | None = None
     is_pasted: bool | None = None

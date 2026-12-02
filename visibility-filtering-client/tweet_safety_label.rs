@@ -217,6 +217,7 @@ fn proto_to_safety_label(label: vf_pb::SafetyLabel) -> SafetyLabel {
         }),
         created_at_msec: label.created_at_msec,
         expires_at_msec: label.expires_at_msec,
+        label_metadata: None,
         applicable_countries: if label.applicable_countries.is_empty() {
             None
         } else {
@@ -640,6 +641,7 @@ mod tests {
                         ))),
                         created_at_msec: Some(100),
                         expires_at_msec: Some(200),
+                        label_metadata: None,
                         applicable_countries: Some(vec!["us".to_string(), "de".to_string()]),
                     }
                 ),

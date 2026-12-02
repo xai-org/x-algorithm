@@ -31,7 +31,7 @@ from xrex.models.page_decoder import (
     decoder_bc_loss,
     page_pg_loss,
 )
-from xrex.models.recsys_feature_prep import IMMERSIVE_NOT_DWELLED_SEC
+from xrex.models.recsys_feature_prep import DWELL_TIME_DEFAULT_SENTINEL_SEC
 
 PAGE_PARAM_REGEX = "page_critic|page_decoder|kl_beta_u"
 USER_DEBIAS_PARAM_REGEX = "page_user_debias"
@@ -89,7 +89,7 @@ def video_completion_labels(
     d = duration_ms / 1000.0
     p = cfg.floor + (cfg.top - cfg.floor) / (1.0 + (d / cfg.d0) ** cfg.k)
     cap = cfg.cap_factor * jnp.maximum(d, cfg.cap_floor_s)
-    trains = (duration_ms > 0.0) & (dwell_s >= IMMERSIVE_NOT_DWELLED_SEC)
+    trains = (duration_ms > 0.0) & (dwell_s != DWELL_TIME_DEFAULT_SENTINEL_SEC)
     return trains, (dwell_s >= p * d) & (dwell_s <= cap)
 
 
@@ -143,6 +143,8 @@ RANKING_SCORE_WEIGHT_FIELDS: tuple[str, ...] = (
     "share_via_copy_link_weight",
     "completion_weight",
 )
+
+COMPLETION_MIN_VIDEO_DURATION_MS = 30_000.0
 
 PAGE_SERVE_DECODE_MODES = ("actor", "critic")
 
@@ -379,6 +381,8 @@ class PageDecodeInputs(NamedTuple):
     engage_bias: jax.Array | None = None
     multiplicative: jax.Array | None = None
     user_debias_heads: jax.Array | None = None
+    expected_watch_weight: jax.Array | None = None
+    expected_watch_cap_secs: jax.Array | None = None
 
     @classmethod
     def no_decode(cls, n_users: int, n_candidates: int) -> PageDecodeInputs:
@@ -401,6 +405,8 @@ class PageDecodeInputs(NamedTuple):
             engage_bias=unset,
             multiplicative=unset,
             user_debias_heads=jnp.full((n_users, USER_DEBIAS_OUTPUTS), jnp.nan, dtype=jnp.float32),
+            expected_watch_weight=unset,
+            expected_watch_cap_secs=unset,
         )
 
 
@@ -446,6 +452,8 @@ def page_serve_weighted_score(
     power_offset: jax.Array | None = None,
     engage_bias: jax.Array | None = None,
     multiplicative: jax.Array | None = None,
+    expected_watch_weight: jax.Array | None = None,
+    expected_watch_cap_secs: jax.Array | None = None,
 ) -> jax.Array:
     an = recsys_pb2.ActionName
 
@@ -479,6 +487,10 @@ def page_serve_weighted_score(
         video_duration_ms.astype(jnp.float32) > weight("min_video_duration_ms"), vqv, 0.0
     )
     vqv_term = vqv_w * head(an.CLIENT_TWEET_VIDEO_QUALITY_VIEW)
+    completion_w = jnp.where(
+        video_duration_ms.astype(jnp.float32) > COMPLETION_MIN_VIDEO_DURATION_MS, completion, 0.0
+    )
+    completion_term = completion_w * head(VIDEO_COMPLETED_ACTION)
     engage = (
         favorite * head(an.SERVER_TWEET_FAV)
         + reply * head(an.SERVER_TWEET_REPLY)
@@ -489,7 +501,7 @@ def page_serve_weighted_score(
         + share_via_dm * head(an.CLIENT_TWEET_CLICK_SEND_VIA_DIRECT_MESSAGE)
         + share_via_copy_link * head(an.CLIENT_TWEET_SHARE_VIA_COPY_LINK)
         + quote * head(an.SERVER_TWEET_QUOTE)
-        + completion * head(VIDEO_COMPLETED_ACTION)
+        + completion_term
         + not_interested * head(an.CLIENT_TWEET_NOT_INTERESTED_IN)
         + report * head(an.CLIENT_TWEET_REPORT)
     )
@@ -508,7 +520,17 @@ def page_serve_weighted_score(
         jnp.power((not_dwelled_p + off).clip(min=1e-6), exp),
     )
     engage_b = engage + _row_or_default(engage_bias, 0.0)
-    time = 1.0 + jnp.maximum(dwell_term, 0.0) + jnp.maximum(vqv_term, 0.0)
+    exp_w = _row_or_default(expected_watch_weight, 0.0)
+    cap = _row_or_default(expected_watch_cap_secs, 60.0)
+    cap = jnp.where(cap > 0.0, cap, 60.0)
+    duration_secs = video_duration_ms.astype(jnp.float32) / 1000.0
+    eligible = video_duration_ms.astype(jnp.float32) > weight("min_video_duration_ms")
+    expected_term = (
+        exp_w * head(an.CLIENT_TWEET_VIDEO_QUALITY_VIEW) * jnp.minimum(duration_secs, cap)
+    )
+    expected_term = jnp.where(eligible, expected_term, 0.0)
+    vqv_or_expected = jnp.where(exp_w > 0.0, expected_term, vqv_term)
+    time = 1.0 + jnp.maximum(dwell_term, 0.0) + jnp.maximum(vqv_or_expected, 0.0)
     raw_mul = jnp.where(engage_b >= 0.0, skip * engage_b * time, engage_b)
     raw = jnp.where(use_mult, raw_mul, raw_add)
 
@@ -566,6 +588,8 @@ def run_page_decode(
         power_offset=request.not_dwelled_power_offset,
         engage_bias=request.engage_bias,
         multiplicative=request.multiplicative,
+        expected_watch_weight=request.expected_watch_weight,
+        expected_watch_cap_secs=request.expected_watch_cap_secs,
     )
     valid = jnp.arange(n_cand)[None, :] < request.n_candidates[:, None]
     pool_k = page_decode_pool_k(config, n_cand)

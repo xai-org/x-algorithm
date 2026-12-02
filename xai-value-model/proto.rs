@@ -30,6 +30,7 @@ impl From<&pb::PhoenixScores> for PhoenixScores {
             post_unexplored_score: s.post_unexplored_score,
             post_video_score: s.post_video_score,
             grok_analyze_score: s.grok_analyze_score,
+            completion_score: s.completion_score,
             dwell_time: s.dwell_time,
             click_dwell_time: s.click_dwell_time,
             home_video_continuation_secs: s.home_video_continuation_secs,
@@ -66,6 +67,7 @@ impl From<&PhoenixScores> for pb::PhoenixScores {
             post_unexplored_score: s.post_unexplored_score,
             post_video_score: s.post_video_score,
             grok_analyze_score: s.grok_analyze_score,
+            completion_score: s.completion_score,
             dwell_time: s.dwell_time,
             click_dwell_time: s.click_dwell_time,
             home_video_continuation_secs: s.home_video_continuation_secs,
@@ -91,6 +93,7 @@ impl CandidateScoringInputs {
                 .min_video_duration_ms
                 .is_some_and(|ms| ms > min_video_duration_ms),
             quoted_vqv_eligible: true,
+            min_video_duration_ms: c.min_video_duration_ms,
             cold_start_lift_to_rank: c.cold_start_lift_to_rank,
             weighted_score: c.weighted_score,
             author_exploration_bonus: 0.0,

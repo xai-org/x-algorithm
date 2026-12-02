@@ -37,7 +37,6 @@ pub(crate) enum RuleId {
     ProtectedQuotedAuthor,
     DeactivatedViewer,
     SuspendedViewer,
-    ViewerMutesAndDoesNotFollowAuthor,
     NoConfirmedEmail,
     NoConfirmedPhone,
     NoDefaultProfileImage,

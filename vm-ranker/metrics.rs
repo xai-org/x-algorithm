@@ -335,6 +335,44 @@ lazy_static! {
         &["head"]
     )
     .unwrap();
+    pub static ref NEGATIVITY_DEMOTED: IntCounterVec = register_int_counter_vec!(
+        Opts::new(
+            "vm_ranker_negativity_demoted_total",
+            "Out-of-network candidates demoted by the negativity demotion, by matched condition"
+        ),
+        &["condition"]
+    )
+    .unwrap();
+    pub static ref CONTENT_DEDUP_REQUESTS: IntCounterVec = register_int_counter_vec!(
+        Opts::new(
+            "vm_ranker_content_dedup_requests_total",
+            "Rank requests with content dedup enabled, by whether any duplicate was dropped"
+        ),
+        &["outcome"]
+    )
+    .unwrap();
+    pub static ref CONTENT_DEDUP_DROPPED: IntCounterVec = register_int_counter_vec!(
+        Opts::new(
+            "vm_ranker_content_dedup_dropped_total",
+            "Candidates dropped by within-request content dedup, by primary collision reason"
+        ),
+        &["reason"]
+    )
+    .unwrap();
+    pub static ref CONTENT_DEDUP_DROPPED_IN_TOP_K: HistogramVec = register_histogram_vec!(
+        HistogramOpts::new(
+            "vm_ranker_content_dedup_dropped_in_top_k",
+            "Per-request count of pre-dedup top-K candidates dropped by content dedup"
+        )
+        .buckets(vec![0.0, 1.0, 2.0, 3.0, 5.0, 10.0, 15.0, 20.0, 30.0, 50.0]),
+        &["k"]
+    )
+    .unwrap();
+    pub static ref CONTENT_DEDUP_CANDIDATES_WITH_MEDIA: IntCounter = register_int_counter!(
+        "vm_ranker_content_dedup_candidates_with_media_total",
+        "Candidates reaching content dedup with at least one content_media_id"
+    )
+    .unwrap();
     pub static ref SAMPLED_CANDIDATES: IntCounter = register_int_counter!(
         "vm_ranker_sampled_candidates_total",
         "Candidates with Phoenix heads in sampled value-model requests"

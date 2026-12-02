@@ -1,6 +1,7 @@
 use crate::candidate_hydrators::ads_brand_safety_vf_hydrator::AdsBrandSafetyVfHydrator;
 use crate::candidate_hydrators::ai_trend_feedback_context_hydrator::AiTrendFeedbackContextHydrator;
 use crate::candidate_hydrators::ancestor_video_hydrator::AncestorVideoHydrator;
+use crate::candidate_hydrators::author_engagement_counts_hydrator::AuthorEngagementCountsHydrator;
 use crate::candidate_hydrators::bidirectional_follow_hydrator::BidirectionalFollowHydrator;
 use crate::candidate_hydrators::blocked_by_hydrator::BlockedByHydrator;
 use crate::candidate_hydrators::core_data_candidate_hydrator::CoreDataCandidateHydrator;
@@ -25,6 +26,10 @@ use crate::candidate_hydrators::video_embedding_hydrator::VideoEmbeddingHydrator
 use crate::candidate_hydrators::video_media_hydrator::VideoMediaHydrator;
 use crate::clients::author_brand_safety_client::{
     AuthorBrandSafetyClient, MockAuthorBrandSafetyClient,
+};
+use crate::clients::author_engagement_counts_client::{
+    AuthorEngagementCountsClient, MockAuthorEngagementCountsClient,
+    ProdAuthorEngagementCountsClient,
 };
 use crate::clients::engagement_counts_client::{
     EngagementCountsClient, ProdEngagementCountsClient,
@@ -115,6 +120,7 @@ use crate::query_hydrators::user_demographics_query_hydrator::UserDemographicsQu
 use crate::query_hydrators::user_inferred_gender_query_hydrator::UserInferredGenderQueryHydrator;
 use crate::query_hydrators::user_installed_apps_query_hydrator::UserInstalledAppsQueryHydrator;
 use crate::query_hydrators::video_carousel_ctr_model_query_hydrator::VideoCarouselCtrModelQueryHydrator;
+use crate::query_hydrators::video_carousel_see_less_often_query_hydrator::VideoCarouselSeeLessOftenQueryHydrator;
 use crate::query_hydrators::video_carousel_seen_query_hydrator::VideoCarouselSeenQueryHydrator;
 use crate::scorers::immersive_video_scorer::ImmersiveVideoScorer;
 use crate::scorers::page_decode_rerank_scorer::PageDecodeRerankScorer;
@@ -270,6 +276,7 @@ impl PhoenixCandidatePipeline {
         user_inferred_gender_grpc_client: Arc<dyn GenderPredictionGrpcClient>,
         impressed_posts_client: Arc<dyn ImpressedPostsClient>,
         engagement_counts_client: Arc<dyn EngagementCountsClient>,
+        author_engagement_counts_client: Arc<dyn AuthorEngagementCountsClient>,
         post_engagers_client: Arc<dyn PostEngagersClient>,
         followed_grok_topics_client: Arc<dyn FollowedGrokTopicsStoreClient>,
         followed_starter_packs_client: Arc<dyn FollowedStarterPacksStoreClient>,
@@ -346,6 +353,9 @@ impl PhoenixCandidatePipeline {
                 client: impression_bloom_filter_client,
             }),
             Box::new(IpQueryHydrator { client: ip_client }),
+            Box::new(VideoCarouselSeeLessOftenQueryHydrator {
+                redis_client: video_carousel_seen_redis_client.clone(),
+            }),
             Box::new(VideoCarouselSeenQueryHydrator {
                 redis_client: video_carousel_seen_redis_client,
             }),
@@ -424,6 +434,9 @@ impl PhoenixCandidatePipeline {
             Box::new(GizmoduckCandidateHydrator::new(gizmoduck_client).await),
             Box::new(LanguageCodeHydrator::new(tes_client.clone()).await),
             Box::new(EngagementCountsHydrator::new(engagement_counts_client).await),
+            Box::new(AuthorEngagementCountsHydrator::new(
+                author_engagement_counts_client,
+            )),
             Box::new(SemanticIdHydrator::new(sid_client.clone())),
             Box::new(PostEngagersHydrator::new(post_engagers_client)),
             Box::new(NewUserSoftNsfwLabelHydrator {
@@ -613,6 +626,7 @@ impl PhoenixCandidatePipeline {
             recent_search_queries_client,
             engagement_signals_client,
             engagement_counts_client_impl,
+            author_engagement_counts_client,
             post_engagers_client,
             sid_client,
             thunder_capi_client,
@@ -886,6 +900,13 @@ impl PhoenixCandidatePipeline {
             },
             async {
                 Arc::new(
+                    ProdAuthorEngagementCountsClient::new(datacenter)
+                        .await
+                        .expect("Failed to create AuthorEngagementCounts client"),
+                ) as Arc<dyn AuthorEngagementCountsClient>
+            },
+            async {
+                Arc::new(
                     ProdPostEngagersClient::new(datacenter)
                         .await
                         .expect("Failed to create PostEngagers client"),
@@ -990,6 +1011,7 @@ impl PhoenixCandidatePipeline {
             user_inferred_gender_grpc_client,
             impressed_posts_client,
             engagement_counts_client,
+            author_engagement_counts_client,
             post_engagers_client,
             followed_grok_topics_client,
             followed_starter_packs_client,
@@ -1056,6 +1078,8 @@ impl PhoenixCandidatePipeline {
         let engagement_counts_client: Arc<dyn EngagementCountsClient> = Arc::new(
             crate::clients::engagement_counts_client::MockEngagementCountsClient::default(),
         );
+        let author_engagement_counts_client: Arc<dyn AuthorEngagementCountsClient> =
+            Arc::new(MockAuthorEngagementCountsClient);
         let post_engagers_client: Arc<dyn PostEngagersClient> =
             Arc::new(MockPostEngagersClient::default());
         let followed_grok_topics_client: Arc<dyn FollowedGrokTopicsStoreClient> =
@@ -1102,6 +1126,7 @@ impl PhoenixCandidatePipeline {
             user_inferred_gender_grpc_client,
             impressed_posts_client,
             engagement_counts_client,
+            author_engagement_counts_client,
             post_engagers_client,
             followed_grok_topics_client,
             followed_starter_packs_client,

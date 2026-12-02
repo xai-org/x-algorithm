@@ -32,6 +32,14 @@ class TaskSafetyPtosAdultContentLeadingFramesFilter(TaskFilterWithPost):
         media = [
             *(post.media or []),
             *(post.quoted_post.media or [] if post.quoted_post else []),
+            *(
+                uc.media
+                for p in (post, post.quoted_post)
+                if p is not None
+                for cv in p.cardsV2 or []
+                for uc in cv.unified_cards or []
+                if uc.media is not None
+            ),
         ]
         long_videos = [
             m
@@ -70,15 +78,8 @@ class TaskSafetyPtosAdultContentLeadingFramesFilter(TaskFilterWithPost):
             video.crop_seconds = ADULT_CONTENT_LEADING_FRAMES_CROP_SECONDS
         for broadcast in broadcasts:
             broadcast.crop_seconds = ADULT_CONTENT_LEADING_FRAMES_CROP_SECONDS
-        media_type = (
-            "both"
-            if long_videos and broadcasts
-            else "broadcast"
-            if broadcasts
-            else "video"
-        )
         Metrics.counter(f"{_METRIC_PREFIX}.eligible.count").add(
-            1, attributes={"media": media_type, "prior_adult": str(prior_adult).lower()}
+            1, attributes={"prior_adult": str(prior_adult).lower()}
         )
         return True
 

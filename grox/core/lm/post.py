@@ -43,6 +43,7 @@ class PostRenderer:
         include_follower_count: bool = False,
         include_bio: bool = False,
         include_media_tags: bool = False,
+        include_self_replies: bool = False,
     ) -> list[Content]:
         indent_str = ">" + (" " * indent) if indent > 0 else ""
         res = []
@@ -147,6 +148,18 @@ class PostRenderer:
                 f"\n\n{indent_str}Sometimes user present their content by combining multiple images to one view. So screenshot is attached for reference\n\n"
             )
             res.extend(post.screenshot.to_convo())
+        if include_self_replies and post.self_replies:
+            author_label = (
+                f" by @{post.user.handle}" if post.user and post.user.handle else ""
+            )
+            res.append(
+                f"\n\n{indent_str}Author Self-Reply{author_label}"
+                " (SEPARATE reply NOT shown in the original post — readers must click into the post to see this):\n\n"
+            )
+            for self_reply in post.self_replies:
+                res.extend(
+                    cls.render(self_reply, indent=indent + 4, max_media=max_media)
+                )
         return [m for m in res if m]
 
 

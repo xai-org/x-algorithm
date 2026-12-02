@@ -209,10 +209,13 @@ fn cases(
             recipient: clean(),
             non_follower: dropped(
                 FilteredReason::ViewerMutesAuthor,
-                "viewer_mutes_and_does_not_follow_author/drop/viewer_mutes_author",
+                "viewer_mutes_author/drop",
             ),
-            follower: allow(),
-            actor_self: Some(allow()),
+            follower: dropped(
+                FilteredReason::ViewerMutesAuthor,
+                "viewer_mutes_author/drop",
+            ),
+            actor_self: None,
         },
         non_follower_drop(
             "actor_without_confirmed_email",

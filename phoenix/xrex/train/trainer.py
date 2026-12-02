@@ -57,7 +57,7 @@ from xrex.train.misc import (
     TrainingStateProtocol,
 )
 from xrex.train.parallel_config import ParallelConfig
-from xrex.utils import checkpointing, metadata
+from xrex.utils import checkpoint_o2, checkpointing, metadata
 from xrex.utils import metrics as metrics_utils
 from xrex.utils.aot import JittedOrCompiled, TracedWithOptions, compile_or_load_all_traced
 from xrex.utils.metadata import CheckpointMeta
@@ -78,6 +78,8 @@ rank_logger = logging.getLogger("rank")
 tracer = trace.get_tracer(__name__)
 
 DEFAULT_COORDINATOR_PORT = 1234
+
+_O2_UPLOAD_HEARTBEAT_SECS = 60.0
 
 
 def default_name():
@@ -878,6 +880,10 @@ class Trainer(Config):
                     add_location_info=self.aot_dump_loc,
                 )
 
+        aot_summaries: dict[str, dict[str, Any]] | None = getattr(self, "_aot_summaries", None)
+        if aot_summaries is None:
+            aot_summaries = {}
+        self._aot_summaries = aot_summaries
         all_compiled, aot_metrics = compile_or_load_all_traced(
             traced,
             self.aot_cache_dir,
@@ -885,6 +891,7 @@ class Trainer(Config):
             str(self.ctx.run_dir),
             aot_dump=self.aot_dump,
             devices=self.mesh.devices,
+            summaries=aot_summaries,
         )
         self.aot_metrics = {**(self.aot_metrics or {}), **aot_metrics}
         for name, c in all_compiled.items():
@@ -912,6 +919,7 @@ class Trainer(Config):
             self.state = self.init_jit(rng)
 
         loaded, self.elapsed_samples, self.elapsed_tokens = self.maybe_load_checkpoint(ctx)
+        self._discard_o2_checkpoint_download(ctx)
 
         if loaded:
             if self.reinit_on_load and ctx.checkpoint.is_manual_load():
@@ -1157,6 +1165,18 @@ class Trainer(Config):
     def _uses_tensorstore_save(self) -> bool:
         return self.checkpoint_config.save_method == "tensorstore"
 
+    def _discard_o2_checkpoint_download(self, ctx: TrainerContext) -> None:
+        if (
+            self.checkpoint_config.from_checkpoint
+            and ctx.checkpoint
+            and checkpoint_o2.is_o2_path(ctx.checkpoint.source)
+        ):
+            checkpoint_o2.discard_download(
+                ctx.checkpoint.path,
+                process_index=jax.process_index(),
+                barrier=multihost_utils.sync_global_devices,
+            )
+
     def restore_checkpoint_arrays(self, path, arrays, load_mask, rename, tag, on_replaced):
         return {}
 
@@ -1166,6 +1186,15 @@ class Trainer(Config):
         if not self.checkpoint_config.from_checkpoint or not ctx.checkpoint:
             rank_logger.info("Not loading checkpoint; starting from scratch")
             return False, 0, 0
+
+        if checkpoint_o2.is_o2_path(ctx.checkpoint.source):
+            checkpoint_o2.download_checkpoint(
+                ctx.checkpoint.source,
+                ctx.checkpoint.path,
+                process_index=jax.process_index(),
+                process_count=jax.process_count(),
+                barrier=multihost_utils.sync_global_devices,
+            )
 
         _src = Path(ctx.checkpoint.path)
         self._restored_encrypted = any(
@@ -1608,7 +1637,51 @@ class Trainer(Config):
                 self.save_checkpoint()
 
         checkpointing.wait_until_finished()
+        self._wait_for_o2_checkpoint_uploads(ctx)
         ctx.on_step({}, metrics_utils.pop())
+
+    def _wait_for_o2_checkpoint_uploads(self, ctx: TrainerContext) -> None:
+        checkpoint_dir = self.checkpoint_config.checkpoint_dir
+        if checkpoint_o2.o2_root(checkpoint_dir) is None:
+            return
+        uploader = getattr(self, "_o2_checkpoint_uploader", None)
+        wait_secs = checkpoint_o2.end_of_run_wait_secs(checkpoint_dir)
+        rank_logger.info("Waiting up to %.0fs for checkpoint uploads to O2", wait_secs)
+        deadline = time.monotonic() + wait_secs
+        while True:
+            round_secs = min(_O2_UPLOAD_HEARTBEAT_SECS, max(0.0, deadline - time.monotonic()))
+            done = uploader is None or uploader.wait(round_secs)
+            flags = np.asarray(
+                multihost_utils.process_allgather(
+                    np.array([done, time.monotonic() > deadline], dtype=np.int32)
+                )
+            ).reshape(-1, 2)
+            if flags[:, 0].all():
+                return
+            if flags[:, 1].any():
+                unfinished = [] if uploader is None else uploader.unfinished()
+                for upload in unfinished:
+                    rank_logger.error(
+                        "Checkpoint %s was not uploaded to %s within %.0fs of the end of the "
+                        "run; it stays on the filesystem",
+                        upload.local_path,
+                        upload.url,
+                        wait_secs,
+                    )
+                if not unfinished:
+                    rank_logger.error(
+                        "Checkpoint uploads to O2 did not finish on every process within "
+                        "%.0fs of the end of the run; what was not uploaded stays on the "
+                        "filesystem",
+                        wait_secs,
+                    )
+                return
+            driver_cmd = ctx.on_step({}, {})
+            if driver_cmd == DriverMessage.SAVE_CHECKPOINT_ASAP:
+                ctx.on_completed("Emergency checkpoint saved")
+                raise RuntimeError("Exiting after emergency checkpoint saved")
+            if driver_cmd == DriverMessage.TERMINATE:
+                sys.exit(0)
 
     def stops_at_reader_end(self) -> bool:
         return False

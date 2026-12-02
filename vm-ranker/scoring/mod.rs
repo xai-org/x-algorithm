@@ -1,5 +1,7 @@
+mod content_dedup;
 mod debias;
 pub mod dpp_model;
+mod negativity_demotion;
 pub mod value_model;
 
 use std::collections::HashMap;
@@ -92,7 +94,9 @@ pub async fn rank(req: RankRequest, ctx: RankContext) -> Result<Vec<RankedCandid
                 compute_value_model,
                 &ctx.debias,
             );
-            let served_pre_dpp = served_pre_dpp_scores(&req, value_model.as_ref());
+            let mut served_pre_dpp = served_pre_dpp_scores(&req, value_model.as_ref());
+            negativity_demotion::apply(&req, params.as_ref(), &mut served_pre_dpp);
+            content_dedup::apply(&req, params.as_ref(), &mut served_pre_dpp);
             let mut memo = EmbeddingMemo::default();
             let served =
                 dpp_model::rank_with_memo(&req, &served_pre_dpp, &dpp, &history_l1, &mut memo);
@@ -109,10 +113,10 @@ pub async fn rank(req: RankRequest, ctx: RankContext) -> Result<Vec<RankedCandid
         compute_value_model,
         &ctx.debias,
     );
-    let served = served_pre_dpp_scores(&req, value_model.as_ref())
-        .iter()
-        .map(|s| s.unwrap_or(0.0))
-        .collect();
+    let mut served_pre_dpp = served_pre_dpp_scores(&req, value_model.as_ref());
+    negativity_demotion::apply(&req, params.as_ref(), &mut served_pre_dpp);
+    content_dedup::apply(&req, params.as_ref(), &mut served_pre_dpp);
+    let served = served_pre_dpp.iter().map(|s| s.unwrap_or(0.0)).collect();
     Ok(ranked_candidates(&req, served, value_model.as_ref()))
 }
 
@@ -494,6 +498,7 @@ rust_home_mixer_author_exploration:
                         share_via_dm_score: Some(0.05),
                         share_via_copy_link_score: Some(0.02),
                         click_score: Some(0.3),
+                        click_dwell_time: Some(0.04),
                         ..Default::default()
                     }),
                     experiment_payload: payload.encode_to_vec().into(),
@@ -514,6 +519,10 @@ rust_home_mixer_author_exploration:
                     "1.0".to_string(),
                 ),
                 ("rust_home_mixer_click_weight", "1.0".to_string()),
+                (
+                    "rust_home_mixer_cont_click_dwell_time_weight",
+                    "1.0".to_string(),
+                ),
             ] {
                 overrides.insert(key.to_string(), value);
             }
@@ -522,7 +531,7 @@ rust_home_mixer_author_exploration:
                 .unwrap()[0]
                 .score
         };
-        let (reply, share, click) = (4.0 * 0.2, 0.1 + 0.05 + 0.02, 0.3);
+        let (reply, share, click) = (4.0 * 0.2, 0.1 + 0.05 + 0.02, 0.3 + 0.04);
         let all_heads = 2.0 * 0.5 + reply + share + click + NEGATIVE_SCORES_OFFSET;
         let reply_ineligible = CandidatePayload {
             reply_ineligible: true,
@@ -549,6 +558,61 @@ rust_home_mixer_author_exploration:
                 (got - want).abs() < 1e-12,
                 "{payload:?} exclude={exclude}: got {got} want {want}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_weight_and_gate_come_from_the_request_params() {
+        let video = |tweet_id, min_video_duration_ms| RankCandidate {
+            min_video_duration_ms,
+            phoenix_scores: Some(PhoenixScores {
+                favorite_score: Some(0.5),
+                completion_score: Some(0.2),
+                ..Default::default()
+            }),
+            ..candidate(tweet_id, tweet_id, 0.5, None, true, 1.0)
+        };
+        let candidates = vec![
+            video(1, Some(10_000)),
+            video(2, Some(10_001)),
+            video(3, Some(30_001)),
+            video(4, None),
+        ];
+        let scores = |overrides: Vec<(&'static str, &'static str)>| {
+            let mut req = request(candidates.clone(), "US");
+            let fs_overrides = &mut req.viewer.as_mut().unwrap().fs_overrides;
+            for (key, value) in overrides {
+                fs_overrides.insert(key.to_string(), value.to_string());
+            }
+            async move {
+                rank(req, context(config(), DebiasModels::default()))
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.score)
+                    .collect::<Vec<f64>>()
+            }
+        };
+        let (base, term) = (2.0 * 0.5 + NEGATIVE_SCORES_OFFSET, 1.5 * 0.2);
+        let weight = ("rust_home_mixer_completion_weight", "1.5");
+        let gate_10s = ("rust_home_mixer_completion_min_video_duration_ms", "10000");
+
+        for (overrides, want) in [
+            (vec![], [base, base, base, base]),
+            (
+                vec![weight, gate_10s],
+                [base, base + term, base + term, base],
+            ),
+            (vec![weight], [base, base, base + term, base]),
+        ] {
+            let got = scores(overrides.clone()).await;
+            assert_eq!(got.len(), want.len());
+            for (got, want) in got.iter().zip(want) {
+                assert!(
+                    (got - want).abs() < 1e-12,
+                    "{overrides:?}: got {got} want {want}"
+                );
+            }
         }
     }
 

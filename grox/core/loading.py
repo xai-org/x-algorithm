@@ -4,6 +4,7 @@ from types import ModuleType
 
 import grox.flows
 from grox.config.config import grox_config
+from grox.core.flow_config import validate_flow_configs
 from grox.core.generators.registry import _REGISTRY
 from grox.core.plans.registry import registered_plans
 
@@ -63,4 +64,5 @@ def load_all() -> None:
     _import_recursively(grox.flows)
     _validate_plan_keys()
     _validate_generator_types()
+    validate_flow_configs()
     _loaded = True

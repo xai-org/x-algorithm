@@ -25,7 +25,7 @@ def qk_norm_rope_backward_supported(
     device: jax.Device,
 ) -> bool:
     return (
-        gpu.cuda_compute_capability(device) == (9, 0)
+        gpu.bf16_arithmetic_is_native(device)
         and dtype == jnp.bfloat16
         and _shape_fits_kernel(num_tokens, num_q_heads, num_kv_heads, head_dim)
     )

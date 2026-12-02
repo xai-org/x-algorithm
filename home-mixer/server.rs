@@ -127,6 +127,15 @@ impl QueryBuilder {
 
         let push_to_home_post_id = non_zero(proto_query.push_to_home_post_id);
         let device_status = proto_query.device_status.unwrap_or_default();
+        let time_zone_name = device_status.time_zone;
+        let device_state = crate::models::query::DeviceState {
+            battery_level: device_status.battery_level,
+            is_charging: device_status.is_charging,
+            brightness_level: device_status.brightness_level,
+            video_muted: device_status.video_muted,
+            volume_level: device_status.volume_level,
+            audio_route: device_status.audio_route.clone(),
+        };
         let prediction_id = generate_request_id();
         let request_id = resolve_request_id(proto_query.request_id);
         let is_shadow_traffic = crate::util::shadow::is_shadow_traffic(&params, prediction_id);
@@ -151,7 +160,7 @@ impl QueryBuilder {
             prediction_id,
             device_status.ip_address,
             device_status.user_agent,
-            timezone_string_to_enum(device_status.time_zone.as_ref()),
+            timezone_string_to_enum(time_zone_name.as_ref()),
             network_type_string_to_enum(device_status.device_network_type.as_ref()),
             device_status.client_version,
             device_status.device_id,
@@ -161,9 +170,12 @@ impl QueryBuilder {
             is_shadow_traffic,
             proto_query.is_preview,
             viewer_data.age_in_years,
+            viewer_data.created_at_msec,
             push_to_home_post_id,
         );
+        query.time_zone_name = time_zone_name;
         query.request_type = request_type;
+        query.device_state = device_state;
         query.resurrection_time_ms = resurrection_time_ms;
         query.fs_recipient_inputs = Some(fs_recipient_inputs);
         query.is_under_the_hood_request =

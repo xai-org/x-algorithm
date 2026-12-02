@@ -79,11 +79,29 @@ mod tests {
     use xai_x_thrift::tweet_media_info::TweetMediaInfo;
 
     fn video() -> Option<TweetMediaInfo> {
-        Some(TweetMediaInfo::new(true, false, true, 1, vec![5000]))
+        Some(TweetMediaInfo::new(
+            true,
+            false,
+            true,
+            1,
+            vec![5000],
+            None,
+            None,
+            None,
+        ))
     }
 
     fn photo() -> Option<TweetMediaInfo> {
-        Some(TweetMediaInfo::new(true, true, false, 1, vec![]))
+        Some(TweetMediaInfo::new(
+            true,
+            true,
+            false,
+            1,
+            vec![],
+            None,
+            None,
+            None,
+        ))
     }
 
     fn hydrator(media_info: HashMap<u64, Option<TweetMediaInfo>>) -> AncestorVideoHydrator {

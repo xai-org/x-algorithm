@@ -3,15 +3,17 @@
 import json
 import logging
 import os
+import secrets
 from collections import namedtuple
 from typing import Callable
 
 import jax
+import numpy as np
 from jax.experimental import multihost_utils
 from opentelemetry.trace import Tracer
 
 from xrex.models.model_utils import unwrap_tree
-from xrex.utils import checkpointing
+from xrex.utils import checkpoint_o2, checkpointing
 from xrex.utils import metrics as metrics_utils
 from xrex.utils.aot import JittedOrCompiled
 from xrex.utils.tracer import MockTracer
@@ -51,6 +53,18 @@ def get_checkpoint_path(self, ctx) -> str:
     return ctx.run.checkpoint_path(self.checkpoint_config.checkpoint_dir, self.elapsed_samples)
 
 
+def _o2_uploader(self) -> checkpoint_o2.Uploader:
+    uploader = getattr(self, "_o2_checkpoint_uploader", None)
+    if uploader is None:
+        uploader = checkpoint_o2.uploader(
+            self.checkpoint_config,
+            process_index=jax.process_index(),
+            process_count=jax.process_count(),
+        )
+        self._o2_checkpoint_uploader = uploader
+    return uploader
+
+
 def save_checkpoint(
     self,
     tag: str | None = None,
@@ -67,6 +81,9 @@ def save_checkpoint(
         jax._src.config.enable_memories = _FakeState(value=True)
 
     path = self.get_checkpoint_path(self.ctx)
+    o2_url = None
+    if checkpoint_o2.o2_root(self.checkpoint_config.checkpoint_dir) is not None:
+        o2_url = checkpoint_o2.checkpoint_url(self.checkpoint_config.checkpoint_dir, path)
 
     encrypt_checkpoint = self.checkpoint_config.encrypt
     if getattr(self, "_restored_encrypted", False) and not encrypt_checkpoint:
@@ -162,6 +179,12 @@ def save_checkpoint(
         kms_client=kms_client,
         encryption_chunk_size=self.checkpoint_config.encryption_chunk_size_bytes,
     )
+    if o2_url is not None and not blocking:
+        nonce = multihost_utils.broadcast_one_to_all(
+            np.frombuffer(secrets.token_bytes(8), dtype=np.int32)
+        )
+        attempt = np.asarray(nonce, dtype=np.int32).tobytes().hex()
+        _o2_uploader(self).submit(path, o2_url, tag or "orbax-ckpt", attempt)
 
 
 def install(trainer_cls) -> None:

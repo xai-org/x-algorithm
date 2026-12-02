@@ -61,6 +61,7 @@ from xrex.data.recsys.recsys_batch import (
     POST_INT64_FEATURE_SIZE,
     USER_INT64_FEATURE_SIZE,
     VALUE_LABEL_DTYPES,
+    CandidateDropCounts,
     CandidateNegativeFilter,
     CandidateNegativeMode,
     EmbeddingType,
@@ -2004,6 +2005,10 @@ class PhoenixDataset(Dataset):
     ads_pixel_head_masking: bool = False
     ads_late_window_heads: bool = False
     page_records: bool = False
+    drop_unimpressed_candidates: bool = False
+    unimpressed_drop_counts: CandidateDropCounts = dataclasses.field(
+        init=False, default_factory=CandidateDropCounts, repr=False, compare=False
+    )
     read_video_duration: bool = False
     read_ads_engagement_counts: bool = False
     read_ads_ctr_features: bool = False
@@ -2637,6 +2642,8 @@ class PhoenixDataset(Dataset):
                         distill_teacher=self.distill_teacher,
                         distill_actions=self.distill_actions,
                         distill_bad_spans_ms=self.distill_bad_spans_ms,
+                        drop_unimpressed_candidates=self.drop_unimpressed_candidates,
+                        drop_counts=self.unimpressed_drop_counts,
                     )
 
                     if self.use_conversion_labels and self.emit_conversion_label_keys:

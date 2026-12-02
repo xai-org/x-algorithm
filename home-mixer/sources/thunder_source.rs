@@ -101,12 +101,14 @@ impl Source<ScoredPostsQuery, PostCandidate> for ThunderSource {
                 };
 
                 let retweeted_tweet_id = post.source_post_id.and_then(|id| u64::try_from(id).ok());
+                let retweeted_user_id = post.source_user_id.and_then(|id| u64::try_from(id).ok());
 
                 PostCandidate {
                     tweet_id: post.post_id as u64,
                     author_id: post.author_id as u64,
                     in_reply_to_tweet_id,
                     retweeted_tweet_id,
+                    retweeted_user_id,
                     ancestors,
                     served_type: Some(served_type),
                     retrieval_sources: vec![RetrievalSource::from_served_type(served_type)],

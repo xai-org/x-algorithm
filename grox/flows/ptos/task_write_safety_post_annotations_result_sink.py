@@ -275,6 +275,10 @@ class TaskWriteSafetyPostAnnotationsResultSink(Task):
                             tweet_id, SafetyLabelType.PromotesReplies
                         )
                         applied.append(SafetyLabelType.PromotesReplies.value)
+                        await cls._strato_apply_label_from_ptos.apply(
+                            tweet_id, SafetyLabelType.PromotesClicks
+                        )
+                        applied.append(SafetyLabelType.PromotesClicks.value)
                     elif policy_type == SafetyPolicyType.SpamPromotesShares:
                         await cls._strato_apply_label_from_ptos.apply(
                             tweet_id, SafetyLabelType.PromotesShares

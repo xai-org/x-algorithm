@@ -24,8 +24,8 @@ from typing import Any, Mapping, Optional
 import numpy as np
 
 from xrex import settings
+from xrex.utils import checkpoint_o2, launch_env
 from xrex.utils import cluster as cluster_identity
-from xrex.utils import launch_env
 from xrex.utils.log_timer import Timer, log_elapsed_time
 from xrex.utils.metadata import (
     Jsonable,
@@ -63,6 +63,8 @@ def _write_filtered_wandb_metrics(metrics: Mapping[str, Any]) -> None:
 
 _CLICKHOUSE_HOST = settings.CLICKHOUSE_HOST
 _CLICKHOUSE_RUN_URL = settings.CLICKHOUSE_RUN_URL
+
+_CLICKHOUSE_STEP_WAIT_SECS = 1.0
 
 
 def _import_wandb():
@@ -476,6 +478,7 @@ class ClickhouseHook(DriverHook):
         self.ignored_keys = set(self.row)
 
         self._Error = RuntimeError
+        self._dropped = 0
 
     def _insert(self, metrics):
         m = self.row["metrics"]
@@ -515,7 +518,7 @@ class ClickhouseHook(DriverHook):
         secure = getattr(cfg, "clickhouse_secure", True)
         user = getattr(cfg, "clickhouse_user", "") or settings.CLICKHOUSE_USER
         password = getattr(cfg, "clickhouse_password", "") or os.environ.get(
-            "RL2_CLICKHOUSE_PASSWORD", ""
+            "RL2_CLICKHOUSE_PASSWORD_V2", ""
         )
         database = getattr(cfg, "clickhouse_database", "default")
 
@@ -539,7 +542,16 @@ class ClickhouseHook(DriverHook):
             "send_receive_timeout": 60,
         }
 
-        self.client = clickhouse_connect.get_client(**kwargs)
+        try:
+            self.client = clickhouse_connect.get_client(**kwargs)
+        except Exception:
+            logger.exception(
+                "ClickhouseHook: cannot connect to %s as %r; this run logs no metrics there",
+                host,
+                user,
+            )
+            self.client = None
+            return
 
         self.future = self.threadpool.submit(lambda: None)
         self._Error = clickhouse_connect.driver.exceptions.Error
@@ -557,7 +569,19 @@ class ClickhouseHook(DriverHook):
 
     @log_elapsed_time
     def on_step(self, metrics: Mapping[str, Any]):
-        if metrics.get("elapsed_samples") is None:
+        if self.client is None or metrics.get("elapsed_samples") is None:
+            return
+
+        written, _ = concurrent.futures.wait([self.future], timeout=_CLICKHOUSE_STEP_WAIT_SECS)
+        if not written:
+            self._dropped += 1
+            if self._dropped == 1 or self._dropped % 100 == 0:
+                logger.warning(
+                    "ClickhouseHook: the previous row is still being written after %.1f s; "
+                    "dropped %d rows so far",
+                    _CLICKHOUSE_STEP_WAIT_SECS,
+                    self._dropped,
+                )
             return
 
         try:
@@ -573,7 +597,10 @@ class ClickhouseHook(DriverHook):
     @log_elapsed_time
     def on_train_stop(self):
         if self.future is not None:
-            self.future.result()
+            try:
+                self.future.result()
+            except self._Error:
+                logger.exception("ClickhouseHook.on_train_stop: the last row was not written")
             self.future = None
 
 
@@ -736,13 +763,22 @@ class CheckpointMonitoringHook(DriverHook):
     def _checkpoint_monitoring(self, trainer_config: Jsonable, run_id: str):
         logger.info("Checkpoint monitoring started.")
         ckpt_config = trainer_config.checkpoint_config
-        ckpt_dir = os.path.join(
-            checkpoint_dir_or_default(ckpt_config.checkpoint_dir),
-            trainer_config.name,
-        )
+        run_name = trainer_config.name
+        ckpt_dir = os.path.join(checkpoint_dir_or_default(ckpt_config.checkpoint_dir), run_name)
         keep_last_n = ckpt_config.checkpoint_keep_last_n
         keep_every_n = ckpt_config.checkpoint_keep_every_nth
         checkpoint_every_n = ckpt_config.checkpoint_every_n
+        o2_cleaner = None
+        o2_root = checkpoint_o2.o2_root(ckpt_config.checkpoint_dir)
+        if o2_root is not None:
+            o2_cleaner = checkpoint_o2.Cleaner(
+                o2_root,
+                run_name,
+                run_id,
+                keep_last_n=keep_last_n,
+                keep_every_n=keep_every_n,
+                checkpoint_every_n=checkpoint_every_n,
+            )
 
         while True:
             try:
@@ -754,6 +790,8 @@ class CheckpointMonitoringHook(DriverHook):
 
             if signal == CheckpointMonitoringState.RUN_CLEANUP:
                 _checkpoint_cleaner(ckpt_dir, keep_last_n, keep_every_n, run_id, checkpoint_every_n)
+                if o2_cleaner is not None:
+                    o2_cleaner.maybe_clean()
             elif signal == CheckpointMonitoringState.SHUTDOWN:
                 logger.info("Checkpoint monitoring thread got shutdown signal. Shutting down.")
                 return

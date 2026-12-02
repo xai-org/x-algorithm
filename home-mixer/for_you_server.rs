@@ -101,6 +101,8 @@ impl ForYouFeedServer {
             .get(params::EnableEntryIdRandomHash)
             .then_some(query.request_id);
         let video_carousel_header_icon = query.params.get(params::EnableVideoCarouselHeaderIcon);
+        let video_carousel_see_less_often =
+            query.params.get(params::EnableVideoCarouselSeeLessOften);
 
         let output = self.get_for_you_feed(query).await?;
 
@@ -120,6 +122,7 @@ impl ForYouFeedServer {
             request_type,
             request_id,
             video_carousel_header_icon,
+            video_carousel_see_less_often,
         );
 
         xai_urt_thrift::serialize_binary(&timeline_response)

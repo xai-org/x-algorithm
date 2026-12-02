@@ -1,5 +1,6 @@
 pub mod ad_index_client;
 pub mod author_brand_safety_client;
+pub mod author_engagement_counts_client;
 pub mod engagement_counts_client;
 pub mod engagement_signals_client;
 pub mod gizmoduck_client;

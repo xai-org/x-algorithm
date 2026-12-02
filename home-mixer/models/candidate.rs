@@ -15,6 +15,22 @@ pub struct RankerVmRank {
     pub response: xai_vm_ranker_proto::RankResponse,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PostEngagementCounts {
+    pub not_interested_count: u64,
+    pub linger_lt10s_count: u64,
+    pub linger_10_30s_count: u64,
+    pub linger_30_60s_count: u64,
+    pub linger_60_120s_count: u64,
+    pub linger_2_5min_count: u64,
+    pub linger_5min_plus_count: u64,
+    pub video_quality_view_count: u64,
+    pub share_count: u64,
+    pub report_count: u64,
+    pub click_count: u64,
+    pub view_count_on_home: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PostCandidate {
     pub tweet_id: u64,
@@ -102,6 +118,8 @@ pub struct PostCandidate {
     pub carousel_only: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media_count: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_media: Option<ContentMedia>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quoted_video_duration_ms: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -114,6 +132,8 @@ pub struct PostCandidate {
     pub quoted_media_count: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quoted_max_video_duration_ms: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quoted_content_media: Option<ContentMedia>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub author_followers_count: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -160,6 +180,8 @@ pub struct PostCandidate {
     pub view_count_on_home: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bookmark_count: Option<i64>,
+    #[serde(skip)]
+    pub post_engagement_counts: Option<Arc<PostEngagementCounts>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mutual_follow_jaccard: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -178,6 +200,8 @@ pub struct PostCandidate {
     pub soft_nsfw: Option<bool>,
     #[serde(default)]
     pub safety_labels: Vec<SafetyLabelInfo>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub negative_sentiment: bool,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub semantic_ids: Option<Vec<i32>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -192,6 +216,18 @@ pub struct PostCandidate {
     pub ai_trend_id: Option<String>,
     #[serde(skip)]
     pub post_engagers: Option<Arc<PostEngagers>>,
+    #[serde(skip)]
+    pub author_engagement_counts: Option<Arc<xai_recsys_proto::EngagementCounts>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentMedia {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media_ids: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub md5_hashes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_post_ids: Vec<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -392,6 +428,7 @@ impl CandidateHelpers for PostCandidate {
     }
 
     fn as_tweet_info(&self, is_followed_by_viewer: bool) -> xai_recsys_proto::TweetInfo {
+        let counts = self.post_engagement_counts.as_deref();
         xai_recsys_proto::TweetInfo {
             tweet_id: self.get_original_tweet_id(),
             author_id: self.get_original_author_id(),
@@ -423,6 +460,19 @@ impl CandidateHelpers for PostCandidate {
             reply_count: self.reply_count.unwrap_or(0) as u64,
             view_count: self.view_count.unwrap_or(0),
             bookmark_count: self.bookmark_count.unwrap_or(0) as u64,
+            author_engagement_counts: self.author_engagement_counts.as_deref().cloned(),
+            not_interested_count: counts.map_or(0, |c| c.not_interested_count),
+            linger_lt10s_count: counts.map_or(0, |c| c.linger_lt10s_count),
+            linger_10_30s_count: counts.map_or(0, |c| c.linger_10_30s_count),
+            linger_30_60s_count: counts.map_or(0, |c| c.linger_30_60s_count),
+            linger_60_120s_count: counts.map_or(0, |c| c.linger_60_120s_count),
+            linger_2_5min_count: counts.map_or(0, |c| c.linger_2_5min_count),
+            linger_5min_plus_count: counts.map_or(0, |c| c.linger_5min_plus_count),
+            video_quality_view_count: counts.map_or(0, |c| c.video_quality_view_count),
+            share_count: counts.map_or(0, |c| c.share_count),
+            report_count: counts.map_or(0, |c| c.report_count),
+            click_count: counts.map_or(0, |c| c.click_count),
+            view_count_on_home: counts.map_or(0, |c| c.view_count_on_home),
             language_code: xai_recsys_proto::language_code_string_to_enum(
                 self.language_code.as_deref().unwrap_or(""),
             ) as i32,

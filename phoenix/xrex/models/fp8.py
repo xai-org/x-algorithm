@@ -94,7 +94,7 @@ def _use_transpose_kernels(
     )
     return (
         gemms == Fp8Gemms.ALL
-        and gpu.cuda_compute_capability(jax.devices()[0]) == (9, 0)
+        and (gpu.cuda_compute_capability(jax.devices()[0]) or (0, 0)) >= (9, 0)
         and dtype == jnp.bfloat16
         and fp8_transpose.transpose_supported(x_2d_shape)
         and fp8_transpose.quantize_transposed_supported(x_2d_shape)

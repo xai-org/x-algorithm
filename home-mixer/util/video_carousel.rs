@@ -4,15 +4,20 @@ use crate::params::{
     EnablePhoenixMOESource, EnableVideoCarousel, EnableVideoCarouselMoeOnly,
     EnableVideoCarouselMoeSource, EnableVideoCarouselPopularOnly, VIDEO_CAROUSEL_MAX_VIDEOS,
     VIDEO_CAROUSEL_MIN_VIDEOS, VideoCarouselImmersiveVqvWeight, VideoCarouselNotInterestedWeight,
-    VideoCarouselOpenTimesImmersiveDwellWeight, VideoCarouselVideoContinuationWeight,
+    VideoCarouselOpenTimesImmersiveDwellWeight, VideoCarouselValueModelDwellTimeWeight,
+    VideoCarouselValueModelEngageBias, VideoCarouselValueModelNotDwelledPowerExponent,
+    VideoCarouselValueModelNotDwelledPowerOffset, VideoCarouselValueModelVideoContinuationWeight,
+    VideoCarouselValueModelWeight, VideoCarouselVideoContinuationWeight,
     VideoCarouselVideoOpenWeight, VideoCarouselWeightedScoreWeight,
 };
+use crate::scorers::value_model;
 use crate::sources::sid_source::sid_source_enabled;
 use crate::util::video_carousel_ctr_model::CtrModel;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::Arc;
 use xai_home_mixer_proto as pb;
+use xai_value_model::{VALUE_MODEL_MULTIPLICATIVE, ValueModelWeights};
 
 const MAX_VERTICAL_ASPECT_RATIO: f32 = 1.0;
 
@@ -20,6 +25,7 @@ pub(crate) fn is_enabled(query: &ScoredPostsQuery) -> bool {
     query.request_type == RequestType::ForYou
         && query.params.get(EnableVideoCarousel)
         && query.video_carousel_eligible
+        && !query.video_carousel_hidden
         && !query.is_bottom_request
 }
 
@@ -80,7 +86,7 @@ pub(crate) fn ranks_by_immersive_scores(query: &ScoredPostsQuery) -> bool {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct CarouselScoring {
+pub(crate) struct CarouselScoring<'a> {
     video_open_weight: f64,
     immersive_vqv_weight: f64,
     open_times_immersive_dwell_weight: f64,
@@ -88,20 +94,46 @@ pub(crate) struct CarouselScoring {
     video_continuation_weight: f64,
     not_interested_weight: f64,
     ctr_model: Option<Arc<CtrModel>>,
+    value_model: Option<CarouselValueModel<'a>>,
 }
 
-impl CarouselScoring {
-    pub(crate) fn from_query(query: &ScoredPostsQuery) -> Self {
+#[derive(Clone, Debug)]
+struct CarouselValueModel<'a> {
+    query: &'a ScoredPostsQuery,
+    weights: ValueModelWeights,
+    weight: f64,
+}
+
+impl<'a> CarouselScoring<'a> {
+    pub(crate) fn from_query(query: &'a ScoredPostsQuery) -> Self {
+        let params = &query.params;
+        let value_model_weight = params.get(VideoCarouselValueModelWeight);
         Self {
-            video_open_weight: query.params.get(VideoCarouselVideoOpenWeight),
-            immersive_vqv_weight: query.params.get(VideoCarouselImmersiveVqvWeight),
-            open_times_immersive_dwell_weight: query
-                .params
+            video_open_weight: params.get(VideoCarouselVideoOpenWeight),
+            immersive_vqv_weight: params.get(VideoCarouselImmersiveVqvWeight),
+            open_times_immersive_dwell_weight: params
                 .get(VideoCarouselOpenTimesImmersiveDwellWeight),
-            weighted_score_weight: query.params.get(VideoCarouselWeightedScoreWeight),
-            video_continuation_weight: query.params.get(VideoCarouselVideoContinuationWeight),
-            not_interested_weight: query.params.get(VideoCarouselNotInterestedWeight),
+            weighted_score_weight: params.get(VideoCarouselWeightedScoreWeight),
+            video_continuation_weight: params.get(VideoCarouselVideoContinuationWeight),
+            not_interested_weight: params.get(VideoCarouselNotInterestedWeight),
             ctr_model: query.video_carousel_ctr_model.get().cloned(),
+            value_model: (value_model_weight != 0.0).then(|| {
+                let mut weights = value_model::weights_for(query);
+                weights.set_multiplicative(
+                    VALUE_MODEL_MULTIPLICATIVE,
+                    params.get(VideoCarouselValueModelNotDwelledPowerExponent),
+                    params.get(VideoCarouselValueModelNotDwelledPowerOffset),
+                    params.get(VideoCarouselValueModelEngageBias),
+                );
+                weights.cont_dwell_time = params.get(VideoCarouselValueModelDwellTimeWeight);
+                weights.video_continuation =
+                    params.get(VideoCarouselValueModelVideoContinuationWeight);
+                CarouselValueModel {
+                    query,
+                    weights,
+                    weight: value_model_weight,
+                }
+            }),
         }
     }
 
@@ -122,6 +154,9 @@ impl CarouselScoring {
                 * video_open_score(candidate)
                 * video_continuation_secs(candidate)
             + self.not_interested_weight * not_interested_score(candidate)
+            + self.value_model.as_ref().map_or(0.0, |model| {
+                model.weight * value_model::weighted_score(model.query, &model.weights, candidate)
+            })
     }
 
     pub(crate) fn needs_immersive_scores(&self) -> bool {
@@ -305,7 +340,7 @@ fn not_interested_score(candidate: &PostCandidate) -> f64 {
 mod tests {
     use super::*;
 
-    fn scoring(video_open_weight: f64, immersive_vqv_weight: f64) -> CarouselScoring {
+    fn scoring(video_open_weight: f64, immersive_vqv_weight: f64) -> CarouselScoring<'static> {
         CarouselScoring {
             video_open_weight,
             immersive_vqv_weight,
@@ -314,6 +349,7 @@ mod tests {
             video_continuation_weight: 0.0,
             not_interested_weight: 0.0,
             ctr_model: None,
+            value_model: None,
         }
     }
     use crate::models::candidate::PhoenixScores;
@@ -527,6 +563,36 @@ mod tests {
             )),
             vec![1, 3, 2, 4]
         );
+    }
+
+    #[test]
+    fn value_model_weight_ranks_by_skip_engage_time() {
+        let mut results = xai_feature_switches::FeatureSwitches::new(vec![])
+            .unwrap()
+            .match_recipient(&xai_feature_switches::RecipientBuilder::new().build());
+        results.override_fs(
+            "rust_home_mixer_video_carousel_value_model_weight".to_string(),
+            "1.0",
+        );
+        let query = ScoredPostsQuery {
+            params: results.into(),
+            ..Default::default()
+        };
+        let scored = |tweet_id, not_dwelled, dwell_time| {
+            let mut video = video(tweet_id, 0.5, 0.0);
+            video.phoenix_scores.not_dwelled_score = Some(not_dwelled);
+            video.phoenix_scores.dwell_time = Some(dwell_time);
+            video
+        };
+
+        let ranked = top_videos_by_carousel_score(
+            &[scored(1, 0.9, 1.0), scored(2, 0.1, 20.0)],
+            2,
+            &CarouselScoring::from_query(&query),
+            &HashSet::new(),
+        );
+
+        assert_eq!(tweet_ids(&ranked), [2, 1]);
     }
 
     fn with_embedding(mut candidate: PostCandidate, embedding: &[f32]) -> PostCandidate {

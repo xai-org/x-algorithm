@@ -35,6 +35,13 @@ lazy_static! {
         &["column"]
     )
     .unwrap();
+
+    static ref VIEWER_AUTHOR_COUNT_CANDIDATES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "recsys_viewer_author_count_candidates_total",
+        "Candidates of models that read viewer x author counts: whether the request's table has a row for their author (present/absent), or the request has no table (no_table).",
+        &["author"]
+    )
+    .unwrap();
 }
 
 pub const WEB_CONV_FAKE_TWEET_ID: i64 = 4;
@@ -383,6 +390,204 @@ pub mod ads_counts {
             assert_eq!(ctr_bucket(1, 10_000), 2);
             assert_eq!(ctr_bucket(1, 1), 15);
         }
+    }
+}
+
+pub mod viewer_author_counts {
+    use arrow::array::{Array, ArrowPrimitiveType, ListArray, PrimitiveArray};
+    use arrow::datatypes::{Int64Type, UInt8Type, UInt16Type};
+    use arrow::record_batch::RecordBatch;
+    use std::collections::HashMap;
+
+    pub const NUM_COUNTS: usize = 75;
+    pub const PRESENT_FEATURE: usize = NUM_COUNTS;
+    pub const NUM_REQUEST_FEATURES: usize = 2;
+    pub const NUM_FEATURES: usize = PRESENT_FEATURE + 1 + NUM_REQUEST_FEATURES;
+    pub const NUM_BUCKETS: usize = 15;
+    pub const TOP_REACH_LEVEL: u8 = 9;
+
+    pub const TABLE_AUTHOR_IDS_COLUMN: &str = "viewerAuthorCountTableAuthorIds";
+    pub const TABLE_ENTRY_COUNTS_COLUMN: &str = "viewerAuthorCountTableEntryCounts";
+    pub const TABLE_FEATURES_COLUMN: &str = "viewerAuthorCountTableFeatures";
+    pub const TABLE_VALUES_COLUMN: &str = "viewerAuthorCountTableValues";
+    pub const TABLE_REQUEST_VALUES_COLUMN: &str = "viewerAuthorCountTableRequestValues";
+
+    pub fn bucket(count: u16) -> u8 {
+        ((u16::BITS - count.leading_zeros()) as u8).min(NUM_BUCKETS as u8 - 1)
+    }
+
+    pub(super) fn first_row<T: ArrowPrimitiveType>(
+        batch: &RecordBatch,
+        name: &str,
+    ) -> Option<PrimitiveArray<T>> {
+        let list = super::typed_column::<ListArray>(batch, name)?;
+        if list.is_empty() || list.is_null(0) {
+            return None;
+        }
+        list.value(0)
+            .as_any()
+            .downcast_ref::<PrimitiveArray<T>>()
+            .cloned()
+    }
+
+    pub struct Table {
+        rows: HashMap<i64, (usize, usize)>,
+        features: PrimitiveArray<UInt8Type>,
+        values: PrimitiveArray<UInt16Type>,
+        request_buckets: [u8; NUM_REQUEST_FEATURES],
+    }
+
+    impl Table {
+        pub fn from_batch(batch: &RecordBatch) -> Option<Self> {
+            let author_ids = first_row::<Int64Type>(batch, TABLE_AUTHOR_IDS_COLUMN)?;
+            let entry_counts = first_row::<UInt8Type>(batch, TABLE_ENTRY_COUNTS_COLUMN)?;
+            let features = first_row::<UInt8Type>(batch, TABLE_FEATURES_COLUMN)?;
+            let values = first_row::<UInt16Type>(batch, TABLE_VALUES_COLUMN)?;
+            let request_values = first_row::<UInt16Type>(batch, TABLE_REQUEST_VALUES_COLUMN)?;
+            let entries: usize = entry_counts.values().iter().map(|&n| n as usize).sum();
+            if author_ids.len() != entry_counts.len()
+                || features.len() != entries
+                || values.len() != entries
+                || request_values.len() != NUM_REQUEST_FEATURES
+            {
+                return None;
+            }
+            let request_buckets = std::array::from_fn(|i| bucket(request_values.value(i)));
+            let mut rows = HashMap::with_capacity(author_ids.len());
+            let mut start = 0;
+            for (&author_id, &count) in author_ids.values().iter().zip(entry_counts.values()) {
+                rows.insert(author_id, (start, count as usize));
+                start += count as usize;
+            }
+            Some(Self {
+                rows,
+                features,
+                values,
+                request_buckets,
+            })
+        }
+
+        pub fn len(&self) -> usize {
+            self.rows.len()
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.rows.is_empty()
+        }
+
+        pub fn fill(&self, author_id: i64, out: &mut [u8]) {
+            out[PRESENT_FEATURE + 1..NUM_FEATURES].copy_from_slice(&self.request_buckets);
+            let Some(&(start, count)) = self.rows.get(&author_id) else {
+                return;
+            };
+            out[PRESENT_FEATURE] = bucket(1);
+            for entry in start..start + count {
+                let feature = self.features.value(entry) as usize;
+                if feature < NUM_COUNTS {
+                    out[feature] = bucket(self.values.value(entry));
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) mod testing {
+        use super::{
+            NUM_REQUEST_FEATURES, TABLE_AUTHOR_IDS_COLUMN, TABLE_ENTRY_COUNTS_COLUMN,
+            TABLE_FEATURES_COLUMN, TABLE_REQUEST_VALUES_COLUMN, TABLE_VALUES_COLUMN,
+        };
+        use arrow::array::{Array, ArrayRef, ListArray, PrimitiveArray};
+        use arrow::buffer::{NullBuffer, OffsetBuffer};
+        use arrow::datatypes::{Field, Int64Type, UInt8Type, UInt16Type};
+        use std::sync::Arc;
+
+        pub(crate) fn table_columns(
+            authors: &[(i64, &[(u8, u16)])],
+            request_values: [u16; NUM_REQUEST_FEATURES],
+            num_rows: usize,
+        ) -> Vec<(&'static str, ArrayRef)> {
+            let first_row = |values: ArrayRef| -> ArrayRef {
+                let offsets = std::iter::once(0)
+                    .chain(std::iter::repeat_n(values.len() as i32, num_rows))
+                    .collect::<Vec<i32>>();
+                Arc::new(ListArray::new(
+                    Arc::new(Field::new("item", values.data_type().clone(), true)),
+                    OffsetBuffer::new(offsets.into()),
+                    values,
+                    Some(NullBuffer::from_iter((0..num_rows).map(|row| row == 0))),
+                ))
+            };
+            let entries = || authors.iter().flat_map(|(_, entries)| entries.iter());
+            let author_ids: PrimitiveArray<Int64Type> = authors.iter().map(|a| Some(a.0)).collect();
+            let entry_counts: PrimitiveArray<UInt8Type> =
+                authors.iter().map(|a| Some(a.1.len() as u8)).collect();
+            let features: PrimitiveArray<UInt8Type> = entries().map(|e| Some(e.0)).collect();
+            let values: PrimitiveArray<UInt16Type> = entries().map(|e| Some(e.1)).collect();
+            let request_values: PrimitiveArray<UInt16Type> =
+                request_values.into_iter().map(Some).collect();
+            vec![
+                (TABLE_AUTHOR_IDS_COLUMN, first_row(Arc::new(author_ids))),
+                (TABLE_ENTRY_COUNTS_COLUMN, first_row(Arc::new(entry_counts))),
+                (TABLE_FEATURES_COLUMN, first_row(Arc::new(features))),
+                (TABLE_VALUES_COLUMN, first_row(Arc::new(values))),
+                (
+                    TABLE_REQUEST_VALUES_COLUMN,
+                    first_row(Arc::new(request_values)),
+                ),
+            ]
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::testing::table_columns;
+        use super::*;
+
+        #[test]
+        fn bucket_is_the_bit_length_capped() {
+            let buckets: Vec<u8> = [0, 1, 2, 3, 4, 7, 8, 8191, 8192, u16::MAX]
+                .into_iter()
+                .map(bucket)
+                .collect();
+            assert_eq!(buckets, [0, 1, 2, 2, 3, 3, 4, 13, 14, 14]);
+        }
+
+        #[test]
+        fn columns_that_do_not_fit_each_other_are_no_table() {
+            let authors: [(i64, &[(u8, u16)]); 2] = [(100, &[(0, 1), (3, 2)]), (200, &[(5, 1)])];
+            let whole = table_columns(&authors, [1, 1], 1);
+            assert!(
+                Table::from_batch(&RecordBatch::try_from_iter(whole.clone()).unwrap()).is_some()
+            );
+
+            for missing in 0..whole.len() {
+                let mut columns = whole.clone();
+                columns.remove(missing);
+                let batch = RecordBatch::try_from_iter(columns).unwrap();
+                assert!(Table::from_batch(&batch).is_none());
+            }
+            let mut columns = whole.clone();
+            columns[3] = table_columns(&[(100, &[(0, 1)])], [1, 1], 1).remove(3);
+            let batch = RecordBatch::try_from_iter(columns).unwrap();
+            assert!(Table::from_batch(&batch).is_none());
+            let empty = RecordBatch::try_from_iter(table_columns(&authors, [1, 1], 0)).unwrap();
+            assert!(Table::from_batch(&empty).is_none());
+        }
+    }
+}
+
+pub mod viewer_top_authors {
+    use super::viewer_author_counts::first_row;
+    use arrow::array::PrimitiveArray;
+    use arrow::datatypes::Int64Type;
+    use arrow::record_batch::RecordBatch;
+
+    pub const NUM_LISTS: usize = 30;
+    pub const LIST_LEN: usize = 25;
+    pub const IDS_COLUMN: &str = "viewerTopAuthorIds";
+
+    pub fn ids_from_batch(batch: &RecordBatch) -> Option<PrimitiveArray<Int64Type>> {
+        first_row::<Int64Type>(batch, IDS_COLUMN).filter(|ids| ids.len() == NUM_LISTS * LIST_LEN)
     }
 }
 
@@ -905,6 +1110,7 @@ pub struct InputBuffer {
     pub candidate_account_hashes: Vec<i32>,
     pub candidate_ads_count_buckets: Vec<u8>,
     pub candidate_ads_ctr_buckets: Vec<u8>,
+    pub candidate_viewer_author_count_buckets: Vec<u8>,
     pub candidate_ad_side_ids: Vec<i32>,
     pub history_ad_row_mask: Vec<bool>,
     pub history_post_ids: Vec<i64>,
@@ -1195,6 +1401,44 @@ struct CandidateData {
 }
 
 impl InputBuffer {
+    fn viewer_author_count_buckets(
+        model_config: &ModelConfig,
+        candidate_set: &pb::CandidateSet,
+        batch: Option<&arrow::record_batch::RecordBatch>,
+    ) -> Vec<u8> {
+        if !model_config.hash_table.viewer_author_count_features {
+            return Vec::new();
+        }
+        let width = viewer_author_counts::NUM_FEATURES;
+        let candidates = candidate_set
+            .candidates
+            .len()
+            .min(model_config.candidate_seq_len);
+        let mut out = vec![0u8; model_config.candidate_seq_len * width];
+        let Some(table) = batch.and_then(viewer_author_counts::Table::from_batch) else {
+            for row in out.chunks_exact_mut(width).take(candidates) {
+                row[viewer_author_counts::PRESENT_FEATURE + 1..]
+                    .fill(viewer_author_counts::TOP_REACH_LEVEL);
+            }
+            VIEWER_AUTHOR_COUNT_CANDIDATES_TOTAL
+                .with_label_values(&["no_table"])
+                .inc_by(candidates as u64);
+            return out;
+        };
+        let mut present = 0;
+        for (row, candidate) in out.chunks_exact_mut(width).zip(&candidate_set.candidates) {
+            table.fill(candidate.author_id as i64, row);
+            present += u64::from(row[viewer_author_counts::PRESENT_FEATURE] != 0);
+        }
+        VIEWER_AUTHOR_COUNT_CANDIDATES_TOTAL
+            .with_label_values(&["present"])
+            .inc_by(present);
+        VIEWER_AUTHOR_COUNT_CANDIDATES_TOTAL
+            .with_label_values(&["absent"])
+            .inc_by(candidates as u64 - present);
+        out
+    }
+
     fn new_with_candidates(
         model_config: &ModelConfig,
         candidate_set: &pb::CandidateSet,
@@ -1929,6 +2173,11 @@ impl InputBuffer {
             candidate_account_hashes,
             candidate_ads_count_buckets: Vec::new(),
             candidate_ads_ctr_buckets: Vec::new(),
+            candidate_viewer_author_count_buckets: Self::viewer_author_count_buckets(
+                model_config,
+                candidate_set,
+                None,
+            ),
             candidate_ad_side_ids: Vec::new(),
             history_ad_row_mask,
             history_post_ids,
@@ -2103,6 +2352,11 @@ impl InputBuffer {
                     candidate_account_hashes,
                     candidate_ads_count_buckets: Vec::new(),
                     candidate_ads_ctr_buckets: Vec::new(),
+                    candidate_viewer_author_count_buckets: Self::viewer_author_count_buckets(
+                        model_config,
+                        candidate_set,
+                        None,
+                    ),
                     candidate_ad_side_ids: Vec::new(),
                     history_ad_row_mask: if model_config.hash_table.history_display_location {
                         vec![false; history_seq_len]
@@ -2476,6 +2730,11 @@ impl InputBuffer {
             candidate_account_hashes,
             candidate_ads_count_buckets: Vec::new(),
             candidate_ads_ctr_buckets: Vec::new(),
+            candidate_viewer_author_count_buckets: Self::viewer_author_count_buckets(
+                model_config,
+                candidate_set,
+                Some(&batch),
+            ),
             candidate_ad_side_ids: Vec::new(),
             history_ad_row_mask,
             history_post_ids,
@@ -2679,6 +2938,7 @@ mod tests {
                 video_completion_history: false,
                 ads_count_features: false,
                 ads_ctr_features: false,
+                viewer_author_count_features: false,
                 ad_side_fields: Vec::new(),
                 history_display_location: false,
             },
@@ -4348,6 +4608,102 @@ mod tests {
                     .all(|&v| v == 0)
             );
         }
+    }
+
+    #[test]
+    fn viewer_author_count_buckets_are_the_candidates_authors_rows() {
+        let width = viewer_author_counts::NUM_FEATURES;
+        let present = viewer_author_counts::PRESENT_FEATURE;
+        let history: Vec<(&str, arrow::array::ArrayRef)> = vec![
+            (
+                "tweetId",
+                std::sync::Arc::new(arrow::array::Int64Array::from(vec![11i64, 12])),
+            ),
+            (
+                "authorId",
+                std::sync::Arc::new(arrow::array::Int64Array::from(vec![21i64, 22])),
+            ),
+        ];
+        let table = viewer_author_counts::testing::table_columns(
+            &[(100, &[(0, 1), (74, 9)]), (200, &[(7, 300)])],
+            [16, 2],
+            2,
+        );
+        let to_bytes = |columns: Vec<(&str, arrow::array::ArrayRef)>| {
+            let batch = arrow::record_batch::RecordBatch::try_from_iter(columns).unwrap();
+            let mut bytes = Vec::new();
+            let mut writer =
+                arrow::ipc::writer::StreamWriter::try_new(&mut bytes, batch.schema().as_ref())
+                    .unwrap();
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+            bytes
+        };
+        let with_table = to_bytes(history.iter().cloned().chain(table).collect());
+        let no_rows = to_bytes(
+            history
+                .iter()
+                .map(|(name, column)| (*name, column.slice(0, 0)))
+                .collect(),
+        );
+        let without_table = to_bytes(history);
+
+        let candidate_set = pb::CandidateSet {
+            candidates: [200u64, 999]
+                .into_iter()
+                .map(|author_id| pb::TweetInfo {
+                    tweet_id: 1,
+                    author_id,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut model_config = test_history_model_config();
+        model_config.candidate_seq_len = 3;
+        let columnar = |model_config: &ModelConfig, bytes: &[u8]| {
+            InputBuffer::compute_from_columnar_bytes(
+                model_config,
+                bytes,
+                &candidate_set,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .candidate_viewer_author_count_buckets
+        };
+        assert!(columnar(&model_config, &with_table).is_empty());
+
+        model_config.hash_table.viewer_author_count_features = true;
+        let mut expected = vec![0u8; 3 * width];
+        expected[7] = 9;
+        expected[present] = 1;
+        for candidate in 0..2 {
+            expected[candidate * width + present + 1] = 5;
+            expected[candidate * width + present + 2] = 2;
+        }
+        assert_eq!(columnar(&model_config, &with_table), expected);
+
+        let mut no_table = vec![0u8; 3 * width];
+        for candidate in 0..2 {
+            no_table[candidate * width + present + 1..(candidate + 1) * width]
+                .fill(viewer_author_counts::TOP_REACH_LEVEL);
+        }
+        assert_eq!(columnar(&model_config, &without_table), no_table);
+        assert_eq!(columnar(&model_config, &no_rows), no_table);
+
+        let proto = InputBuffer::compute_for_item(
+            &model_config,
+            &Some(test_user_action_sequence(&[(11, 21)])),
+            &candidate_set,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(proto.candidate_viewer_author_count_buckets, no_table);
     }
 
     type HistoryRow = (i64, i64, Option<i32>, Option<i16>);

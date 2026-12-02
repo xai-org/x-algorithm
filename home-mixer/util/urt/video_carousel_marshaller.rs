@@ -5,6 +5,7 @@ use super::post_marshaller::{make_tweet, make_tweet_item, ENTRY_NAMESPACE_TWEET}
 use xai_home_mixer_proto::{ScoredPost, VideoCarouselModule};
 use xai_urt_thrift::entry::{TimelineEntry, TimelineEntryContent};
 use xai_urt_thrift::icon::HorizonIcon;
+use xai_urt_thrift::metadata::FeedbackInfo;
 use xai_urt_thrift::timeline_module::{
     ModuleDisplayType, ModuleHeader, ModuleHeaderDisplayType, ModuleItem, TimelineModule,
 };
@@ -20,6 +21,7 @@ pub(super) fn marshal_video_carousel(
     language: &str,
     country: Option<&str>,
     header_icon: bool,
+    feedback_info: Option<FeedbackInfo>,
 ) -> Option<TimelineEntry> {
     if carousel.videos.is_empty() {
         return None;
@@ -60,7 +62,7 @@ pub(super) fn marshal_video_carousel(
             header: header(lookup(HEADER_KEY, language, country), header_icon),
             footer: None,
             client_event_info: Some(video_carousel_module_client_event_info()),
-            feedback_info: None,
+            feedback_info,
             metadata: None,
             show_more_behavior: None,
         }),
@@ -136,14 +138,29 @@ mod tests {
             ],
         };
 
-        let entry = marshal_video_carousel(&carousel, 3, 900, "en", None, false).unwrap();
+        let feedback_info = FeedbackInfo {
+            feedback_keys: vec!["see-less-often".to_string()],
+            feedback_metadata: None,
+            display_context: None,
+            client_event_info: None,
+        };
+        let entry = marshal_video_carousel(
+            &carousel,
+            3,
+            900,
+            "en",
+            None,
+            false,
+            Some(feedback_info.clone()),
+        )
+        .unwrap();
         let TimelineEntryContent::TimelineModule(module) = &entry.content else {
             panic!("expected a timeline module");
         };
 
         assert_eq!(entry.entry_id, "video-carousel-900");
         assert_eq!(module.display_type, ModuleDisplayType::COMPACT_CAROUSEL);
-        assert!(module.feedback_info.is_none());
+        assert_eq!(module.feedback_info, Some(feedback_info));
         let items: Vec<(&str, Option<&str>, Option<&str>)> = module
             .items
             .iter()

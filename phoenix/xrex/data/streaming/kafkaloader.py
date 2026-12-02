@@ -1353,6 +1353,8 @@ class PhoenixKafkaDataset(PhoenixDataset):
             alloc=self._alloc,
             read_ad_side_ids=self.read_ad_side_ids,
             ad_side_fields=self.ad_side_field_names,
+            drop_unimpressed_candidates=self.drop_unimpressed_candidates,
+            drop_counts=self.unimpressed_drop_counts,
         )
 
         cardinality = inspect_prepared_batch(

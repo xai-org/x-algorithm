@@ -185,11 +185,6 @@ const ACCEPTED_BEST_EFFORT_READS: &[(&str, Hydrator, &str)] = &[
         "only a subscriber the author blocked sees the exclusive post",
     ),
     (
-        "viewer_mutes_and_does_not_follow_author/drop/viewer_mutes_author",
-        Hydrator::Follows,
-        FAILS_THE_NOTIFICATION,
-    ),
-    (
         "no_confirmed_email/drop/unspecified",
         Hydrator::Follows,
         FAILS_THE_NOTIFICATION,

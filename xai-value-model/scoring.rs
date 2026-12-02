@@ -122,9 +122,18 @@ pub fn compute_weighted_score(
 pub fn weighted_terms(
     weights: &ValueModelWeights,
     candidate: &CandidateScoringInputs,
-) -> [(&'static str, f64); 30] {
+) -> [(&'static str, f64); 31] {
     let scores = &candidate.phoenix_scores;
 
+    let completion = if weights.completion != 0.0
+        && candidate
+            .min_video_duration_ms
+            .is_some_and(|ms| ms > weights.completion_min_video_duration_ms)
+    {
+        apply(scores.completion_score, weights.completion)
+    } else {
+        0.0
+    };
     let vqv_weight = if candidate.vqv_eligible {
         weights.vqv
     } else {
@@ -257,6 +266,7 @@ pub fn weighted_terms(
             "grok_analyze",
             apply(scores.grok_analyze_score, weights.grok_analyze),
         ),
+        ("completion", completion),
     ]
 }
 
@@ -507,6 +517,8 @@ mod tests {
             cont_click_dwell_time: 0.2,
             post_unexplored: 1.5,
             post_video: 2.5,
+            completion: 2.0,
+            completion_min_video_duration_ms: 30_000,
             report: -100.0,
             not_interested: -10.0,
             bidirectional_follow_reply_weight_boost: 1.0,
@@ -530,6 +542,7 @@ mod tests {
                 dwell_time: Some(10.0),
                 post_unexplored_score: Some(0.2),
                 post_video_score: Some(0.04),
+                completion_score: Some(0.4),
                 ..Default::default()
             },
             author_id: 1,
@@ -543,11 +556,13 @@ mod tests {
                 vqv_score: Some(0.9),
                 click_dwell_time: Some(5.0),
                 post_unexplored_score: Some(0.2),
+                completion_score: Some(0.3),
                 ..Default::default()
             },
             author_id: 2,
             in_network: Some(false),
             vqv_eligible: false,
+            min_video_duration_ms: Some(30_000),
             ..Default::default()
         };
         let eligible_video_same_author = CandidateScoringInputs {
@@ -555,11 +570,13 @@ mod tests {
                 favorite_score: Some(0.05),
                 vqv_score: Some(0.5),
                 click_dwell_time: Some(5.0),
+                completion_score: Some(0.1),
                 ..Default::default()
             },
             author_id: 1,
             in_network: Some(true),
             vqv_eligible: true,
+            min_video_duration_ms: Some(30_001),
             ..Default::default()
         };
         let reported_in_network_reply = CandidateScoringInputs {
@@ -582,7 +599,7 @@ mod tests {
         ];
 
         let offset = 0.001;
-        let positive_weight_sum = 2.0 + 4.0 + 1.0 + 0.5 + 3.0 + 1.5 + 2.5;
+        let positive_weight_sum = 2.0 + 4.0 + 1.0 + 0.5 + 3.0 + 1.5 + 2.5 + 2.0;
         let negative_weight_magnitude = 10.0 + 100.0;
         let total_weight_sum = positive_weight_sum + negative_weight_magnitude;
 
@@ -598,7 +615,8 @@ mod tests {
 
         let weighted_ineligible_video_oon = 2.0 * 0.2 + 0.2 * 5.0 + offset;
 
-        let weighted_eligible_video_same_author = 2.0 * 0.05 + 3.0 * 0.5 + 0.2 * 5.0 + offset;
+        let weighted_eligible_video_same_author =
+            2.0 * 0.05 + 3.0 * 0.5 + 0.2 * 5.0 + 2.0 * 0.1 + offset;
 
         let net_reported_reply = 2.0 * 0.01 - 100.0 * 0.05;
         let weighted_reported_reply =
@@ -633,6 +651,50 @@ mod tests {
             );
         }
         assert!((fuse_heads(&weights, &candidates[0]) - weighted_mutual_original).abs() < 1e-12);
+    }
+
+    #[test]
+    fn zero_completion_weight_leaves_scores_bit_for_bit_unchanged() {
+        let candidates = |completion_score, min_video_duration_ms| {
+            [(0.2, 0.0), (0.01, 0.05)].map(|(favorite, report)| CandidateScoringInputs {
+                phoenix_scores: PhoenixScores {
+                    favorite_score: Some(favorite),
+                    report_score: Some(report),
+                    dwell_time: Some(4.0),
+                    not_dwelled_score: Some(0.3),
+                    completion_score,
+                    ..Default::default()
+                },
+                in_network: Some(false),
+                min_video_duration_ms,
+                ..Default::default()
+            })
+        };
+        let bits = |s: ValueScores| {
+            [s.weighted, s.scores].map(|v| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>())
+        };
+        let ctx = QueryScoringContext {
+            effective_oon_weight: 0.75,
+            ..Default::default()
+        };
+        for multiplicative in [false, true] {
+            let weights = ValueModelWeights {
+                multiplicative,
+                not_dwelled_power_exponent: -0.5,
+                not_dwelled_power_offset: 0.11,
+                completion_min_video_duration_ms: 10_000,
+                ..class_factor_weights()
+            };
+            let want = bits(compute_value_scores(
+                &weights,
+                &ctx,
+                &candidates(None, None),
+            ));
+            for p in [0.9, f64::NAN] {
+                let got = compute_value_scores(&weights, &ctx, &candidates(Some(p), Some(60_000)));
+                assert_eq!(bits(got), want, "multiplicative={multiplicative} p={p}");
+            }
+        }
     }
 
     fn class_factor_weights() -> ValueModelWeights {

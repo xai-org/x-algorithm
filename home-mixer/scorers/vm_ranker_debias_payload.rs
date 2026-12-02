@@ -1,7 +1,7 @@
 use crate::models::candidate::PostCandidate;
 use crate::models::content_features;
 use crate::models::query::ScoredPostsQuery;
-use crate::scorers::vm_ranker_engagement_labels::EngagementIneligible;
+use crate::scorers::vm_ranker_engagement_labels::PostLabels;
 use prost::Message;
 use xai_recsys_proto::{ContentFeatures, ProductSurface};
 use xai_vm_ranker_proto as pb;
@@ -40,8 +40,9 @@ pub(crate) fn candidate_payload(
     candidate: &PostCandidate,
     debias: bool,
     pacing: bool,
+    content_dedup_inputs: bool,
     topics: Option<&PostTopics>,
-    ineligible: EngagementIneligible,
+    labels: PostLabels,
 ) -> Vec<u8> {
     let mut payload = CandidatePayload::default();
     if debias {
@@ -49,6 +50,8 @@ pub(crate) fn candidate_payload(
             Some(content_features_proto(&content_features::build(candidate)));
         payload.quoted_content_features =
             content_features::build_quoted(candidate).map(|f| content_features_proto(&f));
+    }
+    if debias || content_dedup_inputs {
         payload.quoted_tweet_id = candidate.quoted_tweet_id.unwrap_or(0);
     }
     if pacing {
@@ -58,9 +61,24 @@ pub(crate) fn candidate_payload(
             .and_then(|n| u64::try_from(n).ok());
     }
     payload.topics = topics.cloned();
-    payload.reply_ineligible = ineligible.reply;
-    payload.share_ineligible = ineligible.share;
-    payload.click_ineligible = ineligible.click;
+    payload.reply_ineligible = labels.ineligible.reply;
+    payload.share_ineligible = labels.ineligible.share;
+    payload.click_ineligible = labels.ineligible.click;
+    payload.negative_sentiment = labels.negative_sentiment;
+    if content_dedup_inputs {
+        for media in [&candidate.content_media, &candidate.quoted_content_media]
+            .into_iter()
+            .flatten()
+        {
+            payload.content_media_ids.extend(&media.media_ids);
+            payload
+                .content_media_md5s
+                .extend(media.md5_hashes.iter().cloned());
+            payload
+                .content_media_source_post_ids
+                .extend(&media.source_post_ids);
+        }
+    }
     payload.encode_to_vec()
 }
 

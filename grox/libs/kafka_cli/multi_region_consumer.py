@@ -150,7 +150,7 @@ class MultiRegionKafkaConsumer:
         max_records = max(1, num // len(consumers))
         results = await asyncio.gather(
             *[
-                consumer.getmany(timeout_ms=1000, max_records=max_records)
+                consumer.getmany(timeout_ms=250, max_records=max_records)
                 for _, consumer in consumers
             ],
             return_exceptions=True,

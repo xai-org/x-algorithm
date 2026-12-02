@@ -409,7 +409,7 @@ retrieval):
 | IP-address vocab | 10M | 10k | — | — |
 | Hashes per entity | 2 | 2 | 2 | 2 |
 | Semantic IDs | 6 × 256 (input feature) | 6 × 256 (input feature) | 6 × 256 (candidate identity) | 6 × 256 (candidate identity) |
-| Multimodal post embedding | off (`home_direct_packed` and `xrecsys_seqpack`) | — | — | — |
+| Multimodal post embedding | off (`home_direct_packed`) | — | — | — |
 | SID cross-attention | no | no | yes | yes |
 | Discrete action taxonomy | 64 | 64 | 64 (positives: favorite) | 64 (positives: favorite) |
 | Continuous-action heads (dwell) | 8 slots | 8 slots | — (dwell input on combined only) | — |

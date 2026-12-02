@@ -39,6 +39,8 @@ pub(crate) fn page_decode_params(query: &ScoredPostsQuery) -> PageDecodeParams {
             .then(|| query.params.get(NotDwelledPowerOffset).max(0.01) as f32),
         engage_bias: multiplicative.then(|| query.params.get(MultiplicativeVmEngageBias) as f32),
         multiplicative: multiplicative.then_some(1.0),
+        expected_watch_weight: None,
+        expected_watch_cap_secs: None,
     }
 }
 

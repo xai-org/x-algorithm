@@ -31,6 +31,8 @@ use xai_recsys_proto::{ContinuousActionName, ProductSurface};
 
 pub const PHOENIX_RANKER_KILL_SWITCH_DECIDER: &str = "disable_home_mixer_phoenix_ranker";
 
+const VIDEO_COMPLETED_COLUMN: usize = 58;
+
 pub struct PhoenixScorer {
     pub dispatch: PredictionDispatch,
 }
@@ -154,11 +156,18 @@ impl Scorer<ScoredPostsQuery, PostCandidate> for PhoenixScorer {
             .iter()
             .map(|c| {
                 let decode_slot = decode_slots.get(&c.get_original_tweet_id());
+                let scores = if home_excursion_scores {
+                    with_home_excursion_heads(&predictions, c.get_original_tweet_id())
+                } else {
+                    predictions.candidate_scores(&c.get_original_tweet_id())
+                };
                 PostCandidate {
-                    phoenix_scores: if home_excursion_scores {
-                        with_home_excursion_heads(&predictions, c.get_original_tweet_id())
-                    } else {
-                        predictions.candidate_scores(&c.get_original_tweet_id())
+                    phoenix_scores: PhoenixScores {
+                        completion_score: predictions.candidate_action_prob(
+                            &c.get_original_tweet_id(),
+                            VIDEO_COMPLETED_COLUMN,
+                        ),
+                        ..scores
                     },
                     backbone_scores: predictions
                         .candidate_backbone_scores(&c.get_original_tweet_id())

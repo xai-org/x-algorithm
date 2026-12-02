@@ -37,14 +37,11 @@ def candidate_attention_fwd_bwd(q_shape, k_shape, num_seqs, sm_scale):
         )
 
     qpk = num_q_heads // num_kv_heads
-    q_heads_per_bwd_head = qpk if arch == 90 else 1
-    bwd_qpk = qpk // q_heads_per_bwd_head
-    bwd_rows, bwd_num_heads = total_q * q_heads_per_bwd_head, num_q_heads // q_heads_per_bwd_head
+    bwd_rows = total_q * qpk
     tile_n = 128
     bwd_tile_m = 64 if arch == 90 else 128
     hdr = ((head_dim + 31) // 32) * 32
     bwd_rows_padded = (bwd_rows + num_seqs * bwd_tile_m + bwd_tile_m - 1) // bwd_tile_m * bwd_tile_m
-    total_k_padded = (total_k + num_seqs * tile_n + tile_n - 1) // tile_n * tile_n
 
     if arch == 90:
         from xrex.cutedsl.ranker_fa4.flash_fwd_sm90 import FlashAttentionForwardSm90
@@ -74,7 +71,7 @@ def candidate_attention_fwd_bwd(q_shape, k_shape, num_seqs, sm_scale):
             qhead_per_kvhead=qpk,
             is_causal=False,
             is_local=False,
-            pack_gqa=qpk > 1 and 128 % qpk == 0,
+            pack_gqa=qpk > 1,
             q_stage=1,
             is_persistent=False,
             is_varlen_q=True,
@@ -125,12 +122,11 @@ def candidate_attention_fwd_bwd(q_shape, k_shape, num_seqs, sm_scale):
     if arch == 90:
         from xrex.cutedsl.ranker_fa4.flash_bwd_sm90 import FlashAttentionBackwardSm90
 
-        bwd_atom_layout_dkv = 2
         fa_bwd = FlashAttentionBackwardSm90(
             cutlass.BFloat16,
             head_dim,
             head_dim,
-            bwd_qpk,
+            1,
             False,
             is_local=False,
             deterministic=False,
@@ -143,7 +139,7 @@ def candidate_attention_fwd_bwd(q_shape, k_shape, num_seqs, sm_scale):
             dKV_swapAB=False,
             dQ_swapAB=False,
             AtomLayoutMSdP=1,
-            AtomLayoutNdKV=bwd_atom_layout_dkv,
+            AtomLayoutNdKV=2,
             AtomLayoutMdQ=1,
             num_threads=384,
         )
@@ -151,23 +147,16 @@ def candidate_attention_fwd_bwd(q_shape, k_shape, num_seqs, sm_scale):
     else:
         from xrex.cutedsl.ranker_fa4.flash_bwd_sm100 import FlashAttentionBackwardSm100
 
-        bwd_atom_layout_dkv = 1
         fa_bwd = FlashAttentionBackwardSm100(
             head_dim=head_dim,
             head_dim_v=head_dim,
-            qhead_per_kvhead=qpk,
+            qhead_per_kvhead=1,
             is_causal=False,
             is_local=False,
         )
         post_threads = 128
-    dkv_postprocess = bwd_qpk > 1
-    dkv_out = jax.ShapeDtypeStruct(
-        (num_kv_heads, total_k_padded * hdr)
-        if dkv_postprocess
-        else (total_k, num_kv_heads, head_dim),
-        jnp.float32 if dkv_postprocess else jnp.bfloat16,
-    )
-    dq_accum_shape = (bwd_num_heads, bwd_rows_padded * hdr)
+    dkv_out = jax.ShapeDtypeStruct((total_k, num_kv_heads, head_dim), jnp.bfloat16)
+    dq_accum_shape = (num_kv_heads, bwd_rows_padded * hdr)
     bwd_accumulators = [jax.ShapeDtypeStruct(dq_accum_shape, jnp.float32), dkv_out, dkv_out]
 
     @cute.jit
@@ -215,54 +204,36 @@ def candidate_attention_fwd_bwd(q_shape, k_shape, num_seqs, sm_scale):
         softmax_scale=cutlass.Float32(sm_scale),
     )
 
-    def postprocess(tile_m, atom_layout, out_shape, scale, with_seqused):
-        fa_post = FlashAttentionBackwardPostprocess(
-            cutlass.BFloat16,
-            head_dim,
-            arch,
-            tile_m=tile_m,
-            num_threads=post_threads,
-            AtomLayoutMdQ=atom_layout,
-        )
+    fa_post_dq = FlashAttentionBackwardPostprocess(
+        cutlass.BFloat16,
+        head_dim,
+        arch,
+        tile_m=bwd_tile_m,
+        num_threads=post_threads,
+        AtomLayoutMdQ=1,
+    )
 
-        if with_seqused:
+    @cute.jit
+    def launch_post_dq(stream: cuda_driver.CUstream, mAccum, mCu, mOut, scale: cutlass.Float32):
+        fa_post_dq(mAccum, mOut, scale, mCu, None, stream)
 
-            @cute.jit
-            def launch(
-                stream: cuda_driver.CUstream, mAccum, mCu, mSeqUsed, mOut, scale: cutlass.Float32
-            ):
-                fa_post(mAccum, mOut, scale, mCu, mSeqUsed, stream)
-
-        else:
-
-            @cute.jit
-            def launch(stream: cuda_driver.CUstream, mAccum, mCu, mOut, scale: cutlass.Float32):
-                fa_post(mAccum, mOut, scale, mCu, None, stream)
-
-        return cutlass_call(
-            launch,
-            output_shape_dtype=[jax.ShapeDtypeStruct(out_shape, jnp.bfloat16)],
-            use_static_tensors=False,
-            scale=cutlass.Float32(scale),
-        )
-
-    kv_shape = (total_k, num_kv_heads, head_dim)
-    post_dq = postprocess(bwd_tile_m, 1, (bwd_rows, bwd_num_heads, head_dim), sm_scale, False)
-    post_dk = post_dv = None
-    if dkv_postprocess:
-        post_dk = postprocess(tile_n, bwd_atom_layout_dkv, kv_shape, sm_scale, True)
-        post_dv = postprocess(tile_n, bwd_atom_layout_dkv, kv_shape, 1.0, True)
+    post_dq = cutlass_call(
+        launch_post_dq,
+        output_shape_dtype=[jax.ShapeDtypeStruct((bwd_rows, num_kv_heads, head_dim), jnp.bfloat16)],
+        use_static_tensors=False,
+        scale=cutlass.Float32(sm_scale),
+    )
 
     def fold_q_heads(x):
-        if q_heads_per_bwd_head == 1:
+        if qpk == 1:
             return x
-        x = x.reshape(total_q, bwd_num_heads, q_heads_per_bwd_head, *x.shape[2:]).swapaxes(1, 2)
-        return x.reshape(bwd_rows, bwd_num_heads, *x.shape[3:])
+        x = x.reshape(total_q, num_kv_heads, qpk, *x.shape[2:]).swapaxes(1, 2)
+        return x.reshape(bwd_rows, num_kv_heads, *x.shape[3:])
 
     def unfold_q_heads(x):
-        if q_heads_per_bwd_head == 1:
+        if qpk == 1:
             return x
-        x = x.reshape(total_q, q_heads_per_bwd_head, bwd_num_heads, *x.shape[2:]).swapaxes(1, 2)
+        x = x.reshape(total_q, qpk, num_kv_heads, *x.shape[2:]).swapaxes(1, 2)
         return x.reshape(total_q, num_q_heads, *x.shape[3:])
 
     def self_scores(q, k_self, query_valid):
@@ -295,7 +266,7 @@ def candidate_attention_fwd_bwd(q_shape, k_shape, num_seqs, sm_scale):
     def backward(q, k_keys, v_keys, k_self, v_self, cu_q, cu_k, used_k, o, stats, do):
         query_valid = jnp.arange(total_q) < cu_q[-1]
         do = jnp.where(query_valid[:, None, None], do, 0).astype(jnp.bfloat16)
-        bwd_cu_rows = cu_q if q_heads_per_bwd_head == 1 else cu_q * q_heads_per_bwd_head
+        bwd_cu_rows = cu_q if qpk == 1 else cu_q * qpk
         bwd_do = fold_q_heads(do)
         padded_starts = (
             (bwd_cu_rows[:-1] + jnp.arange(num_seqs) * bwd_tile_m) // bwd_tile_m * bwd_tile_m
@@ -329,9 +300,6 @@ def candidate_attention_fwd_bwd(q_shape, k_shape, num_seqs, sm_scale):
             dv_init,
         )
         (dq,) = post_dq(dq_accum, bwd_cu_rows)
-        if post_dk is not None and post_dv is not None:
-            (dk_keys,) = post_dk(dk_keys, cu_k, used_k)
-            (dv_keys,) = post_dv(dv_keys, cu_k, used_k)
         marks = jnp.zeros(total_k + 1, jnp.int32).at[cu_k[:-1]].add(1)
         marks = marks.at[cu_k[:-1] + used_k].add(-1)
         key_valid = jnp.cumsum(marks[:-1]) > 0

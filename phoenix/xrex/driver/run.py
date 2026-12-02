@@ -61,7 +61,7 @@ def _build_trainer_context(run_config: Any) -> Any:
     run_name = getattr(run_config, "name", "phoenix")
     run, checkpoint = meta.init_run(run_name, run_config, load=getattr(run_config, "load", None))
 
-    run_dir = Path(ckpt_dir) / "run"
+    run_dir = Path(metadata.checkpoint_dir_or_default(ckpt_dir)) / "run"
     run_dir.mkdir(parents=True, exist_ok=True)
 
     ctx = TrainerContext(

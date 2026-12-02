@@ -1,7 +1,7 @@
 use crate::clients::engagement_counts_client::EngagementCountsClient;
-use crate::models::candidate::{CandidateHelpers, PostCandidate};
+use crate::models::candidate::{CandidateHelpers, PostCandidate, PostEngagementCounts};
 use crate::models::query::ScoredPostsQuery;
-use crate::params::EnableEngagementCountsHydration;
+use crate::params::{EnableEngagementCountsHydration, EnableExtendedPostEngagementCounts};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,10 +23,11 @@ pub struct CachedCounts {
     view_count: Option<u64>,
     view_count_on_home: Option<u64>,
     bookmark_count: Option<i64>,
+    extended: Option<Arc<PostEngagementCounts>>,
 }
 
 impl CachedCounts {
-    fn from_proto(c: &EngagementCounts) -> Self {
+    fn from_proto(c: &EngagementCounts, extended_counts: bool) -> Self {
         Self {
             fav_count: Some(c.fav_count as i64),
             reply_count: Some(c.reply_count as i64),
@@ -35,6 +36,22 @@ impl CachedCounts {
             view_count: Some(c.view_count),
             view_count_on_home: Some(c.view_count_on_home),
             bookmark_count: Some(c.bookmark_count as i64),
+            extended: extended_counts.then(|| {
+                Arc::new(PostEngagementCounts {
+                    not_interested_count: c.not_interested_count,
+                    linger_lt10s_count: c.linger_lt10s_count,
+                    linger_10_30s_count: c.linger_10_30s_count,
+                    linger_30_60s_count: c.linger_30_60s_count,
+                    linger_60_120s_count: c.linger_60_120s_count,
+                    linger_2_5min_count: c.linger_2_5min_count,
+                    linger_5min_plus_count: c.linger_5min_plus_count,
+                    video_quality_view_count: c.video_quality_view_count,
+                    share_count: c.share_count,
+                    report_count: c.report_count,
+                    click_count: c.click_count,
+                    view_count_on_home: c.view_count_on_home,
+                })
+            }),
         }
     }
 }
@@ -95,6 +112,7 @@ impl TwoPhaseHydrator<ScoredPostsQuery, PostCandidate> for EngagementCountsHydra
                 candidate.view_count = value.view_count;
                 candidate.view_count_on_home = value.view_count_on_home;
                 candidate.bookmark_count = value.bookmark_count;
+                candidate.post_engagement_counts = value.extended;
             }
         }
     }
@@ -107,6 +125,7 @@ impl TwoPhaseHydrator<ScoredPostsQuery, PostCandidate> for EngagementCountsHydra
         candidate.view_count = hydrated.view_count;
         candidate.view_count_on_home = hydrated.view_count_on_home;
         candidate.bookmark_count = hydrated.bookmark_count;
+        candidate.post_engagement_counts = hydrated.post_engagement_counts;
     }
 }
 
@@ -125,9 +144,10 @@ impl CachedFetch<ScoredPostsQuery, PostCandidate> for EngagementCountsHydrator {
 
     async fn fetch_values(
         &self,
-        _query: &ScoredPostsQuery,
+        query: &ScoredPostsQuery,
         misses: &[&PostCandidate],
     ) -> Vec<Option<CachedCounts>> {
+        let extended_counts = query.params.get(EnableExtendedPostEngagementCounts);
         let mut unique_ids: Vec<u64> = misses.iter().map(|c| c.get_original_tweet_id()).collect();
         unique_ids.sort_unstable();
         unique_ids.dedup();
@@ -150,7 +170,7 @@ impl CachedFetch<ScoredPostsQuery, PostCandidate> for EngagementCountsHydrator {
                 Some(
                     counts
                         .get(&c.get_original_tweet_id())
-                        .map(CachedCounts::from_proto)
+                        .map(|counts| CachedCounts::from_proto(counts, extended_counts))
                         .unwrap_or_default(),
                 )
             })
@@ -268,6 +288,65 @@ mod tests {
             .map(|r| r.as_ref().unwrap().view_count)
             .collect();
         assert_eq!(views, vec![Some(5), Some(6), Some(7)]);
+    }
+
+    #[tokio::test]
+    async fn extended_counts_reach_tweet_info_only_when_enabled() {
+        let h = hydrator(HashMap::from([(
+            10,
+            EngagementCounts {
+                not_interested_count: 101,
+                linger_lt10s_count: 102,
+                linger_10_30s_count: 103,
+                linger_30_60s_count: 104,
+                linger_60_120s_count: 105,
+                linger_2_5min_count: 106,
+                linger_5min_plus_count: 107,
+                video_quality_view_count: 108,
+                share_count: 109,
+                report_count: 110,
+                click_count: 111,
+                view_count_on_home: 112,
+                ..Default::default()
+            },
+        )]))
+        .await;
+        let candidate = PostCandidate {
+            tweet_id: 10,
+            ..Default::default()
+        };
+        let enabled: [u64; 12] = std::array::from_fn(|i| 101 + i as u64);
+        for (flag, expected) in [("true", enabled), ("false", [0; 12])] {
+            let q = query(
+                false,
+                &[
+                    (COUNTS, "true"),
+                    (
+                        "rust_home_mixer_enable_extended_post_engagement_counts",
+                        flag,
+                    ),
+                ],
+            );
+            let values = h.fetch_values(&q, &[&candidate]).await;
+            let mut hydrated = [candidate.clone()];
+            h.apply(&q, &mut hydrated, values);
+            let info = hydrated[0].as_tweet_info(false);
+            let sent = [
+                info.not_interested_count,
+                info.linger_lt10s_count,
+                info.linger_10_30s_count,
+                info.linger_30_60s_count,
+                info.linger_60_120s_count,
+                info.linger_2_5min_count,
+                info.linger_5min_plus_count,
+                info.video_quality_view_count,
+                info.share_count,
+                info.report_count,
+                info.click_count,
+                info.view_count_on_home,
+            ];
+            assert_eq!(sent, expected, "extended counts {flag}");
+        }
     }
 
     #[derive(Default)]

@@ -5,8 +5,9 @@ use xai_candidate_pipeline::candidate_pipeline::PipelineStage;
 use xai_candidate_pipeline::component_library::clients::media_info_cache_client::MediaInfoCacheClient;
 use xai_candidate_pipeline::component_library::utils::{default_quick_cache, QuickCache};
 use xai_candidate_pipeline::hydrator::{CacheStore, CachedFetch, TwoPhaseHydrator};
+use xai_x_thrift::tweet_media_info::TweetMediaInfo;
 
-use crate::models::candidate::{CandidateHelpers, PostCandidate};
+use crate::models::candidate::{CandidateHelpers, ContentMedia, PostCandidate};
 use crate::models::query::ScoredPostsQuery;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -17,6 +18,7 @@ pub struct MediaInfoCacheValue {
     media_count: Option<i32>,
     min_video_duration_ms: Option<i32>,
     max_video_duration_ms: Option<i32>,
+    content_media: Option<ContentMedia>,
 }
 
 impl MediaInfoCacheValue {
@@ -28,8 +30,32 @@ impl MediaInfoCacheValue {
             media_count: Some(0),
             min_video_duration_ms: None,
             max_video_duration_ms: None,
+            content_media: None,
         }
     }
+}
+
+pub(crate) fn content_media(info: &TweetMediaInfo) -> Option<ContentMedia> {
+    let media = ContentMedia {
+        media_ids: positive_ids(info.media_ids.as_deref()),
+        md5_hashes: info
+            .media_md5_hashes
+            .iter()
+            .flatten()
+            .filter(|hash| !hash.is_empty())
+            .cloned()
+            .collect(),
+        source_post_ids: positive_ids(info.media_source_status_ids.as_deref()),
+    };
+    (media != ContentMedia::default()).then_some(media)
+}
+
+fn positive_ids(ids: Option<&[i64]>) -> Vec<u64> {
+    ids.unwrap_or_default()
+        .iter()
+        .filter_map(|&id| u64::try_from(id).ok())
+        .filter(|&id| id > 0)
+        .collect()
 }
 
 pub struct MediaInfoHydrator {
@@ -95,6 +121,7 @@ impl TwoPhaseHydrator<ScoredPostsQuery, PostCandidate> for MediaInfoHydrator {
                 candidate.media_count = value.media_count;
                 candidate.min_video_duration_ms = value.min_video_duration_ms;
                 candidate.max_video_duration_ms = value.max_video_duration_ms;
+                candidate.content_media = value.content_media;
             }
         }
     }
@@ -106,6 +133,7 @@ impl TwoPhaseHydrator<ScoredPostsQuery, PostCandidate> for MediaInfoHydrator {
         candidate.media_count = hydrated.media_count;
         candidate.min_video_duration_ms = hydrated.min_video_duration_ms;
         candidate.max_video_duration_ms = hydrated.max_video_duration_ms;
+        candidate.content_media = hydrated.content_media;
     }
 }
 
@@ -144,6 +172,7 @@ impl CachedFetch<ScoredPostsQuery, PostCandidate> for MediaInfoHydrator {
                     media_count: Some(info.media_count.clamp(0, i32::MAX as i64) as i32),
                     min_video_duration_ms: min_video_duration_ms(&info.video_durations_ms),
                     max_video_duration_ms: max_video_duration_ms(&info.video_durations_ms),
+                    content_media: content_media(info),
                 }),
                 Some(Ok(None)) | None => Some(MediaInfoCacheValue::no_media()),
                 Some(Err(_)) => None,
@@ -173,6 +202,9 @@ mod tests {
             !video_durations_ms.is_empty(),
             if has_media { 1 } else { 0 },
             video_durations_ms,
+            None,
+            None,
+            None,
         )
     }
 

@@ -20,6 +20,16 @@ use xai_urt_thrift::cursor::UrtOrderedCursor;
 use xai_x_thrift::non_polling_timestamps::NonPollingTimestamps;
 use xai_x_thrift::served_history::ServedHistory;
 
+#[derive(Clone, Default, Debug, PartialEq, Serialize)]
+pub struct DeviceState {
+    pub battery_level: Option<f64>,
+    pub is_charging: Option<bool>,
+    pub brightness_level: Option<f64>,
+    pub video_muted: Option<bool>,
+    pub volume_level: Option<f64>,
+    pub audio_route: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ImpressionBloomFilterEntry {
     pub bloom_filter: Vec<u64>,
@@ -98,17 +108,20 @@ pub struct ScoredPostsQuery {
     pub user_agent: String,
     #[serde(serialize_with = "serialize_debug")]
     pub time_zone: Timezone,
+    pub time_zone_name: String,
     #[serde(serialize_with = "serialize_debug")]
     pub device_network_type: DeviceNetworkType,
     pub client_version: String,
     pub device_id: String,
     pub mobile_device_id: String,
     pub mobile_device_ad_id: String,
+    pub device_state: DeviceState,
     #[serde(skip)]
     pub dsp_client_context: Option<xai_recsys_proto::DspClientContext>,
     pub user_demographics: Option<UserDemographics>,
     pub ip_location: Option<xai_geo_ip::LocationInfo>,
     pub user_age_in_years: Option<i32>,
+    pub user_created_at_msec: Option<i64>,
     pub resurrection_time_ms: Option<i64>,
     #[serde(skip)]
     pub fs_recipient_inputs: Option<FsRecipientInputs>,
@@ -139,6 +152,7 @@ pub struct ScoredPostsQuery {
     pub who_to_follow_eligible: bool,
     pub feed_survey_eligible: bool,
     pub video_carousel_eligible: bool,
+    pub video_carousel_hidden: bool,
     pub seen_carousel_video_ids: HashSet<u64>,
     #[serde(serialize_with = "serialize_debug")]
     pub non_polling_timestamps: Option<NonPollingTimestamps>,
@@ -192,6 +206,7 @@ impl ScoredPostsQuery {
         is_shadow_traffic: bool,
         is_preview: bool,
         age_in_years: Option<i32>,
+        created_at_msec: Option<i64>,
         push_to_home_post_id: Option<u64>,
     ) -> Self {
         Self {
@@ -238,15 +253,18 @@ impl ScoredPostsQuery {
             ip_address,
             user_agent,
             time_zone,
+            time_zone_name: String::new(),
             device_network_type,
             client_version,
             device_id,
             mobile_device_id,
             mobile_device_ad_id,
+            device_state: DeviceState::default(),
             dsp_client_context: None,
             user_demographics: None,
             ip_location: None,
             user_age_in_years: age_in_years,
+            user_created_at_msec: created_at_msec,
             resurrection_time_ms: None,
             fs_recipient_inputs: None,
             user_inferred_gender: None,
@@ -271,6 +289,7 @@ impl ScoredPostsQuery {
             who_to_follow_eligible: false,
             feed_survey_eligible: false,
             video_carousel_eligible: false,
+            video_carousel_hidden: false,
             seen_carousel_video_ids: HashSet::new(),
             non_polling_timestamps: None,
             impressed_post_ids: Vec::new(),

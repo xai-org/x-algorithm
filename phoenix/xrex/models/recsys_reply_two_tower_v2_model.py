@@ -9,6 +9,7 @@ import haiku as hk
 import jax
 import jax.numpy as jnp
 import numpy as np
+import optax
 from jax.sharding import PartitionSpec as P
 
 from xai_configlib import configclass
@@ -38,7 +39,7 @@ from xrex.data.recsys.reply_features import (
 )
 from xrex.models.loss_recsys import multihot_loss_compute, tweedie_loss_compute
 from xrex.models.model_utils import get_parameter
-from xrex.models.normalization import RMSNorm
+from xrex.models.normalization import RMSNorm, rms_normalize
 from xrex.models.page_rl import PageDecodeInputs
 from xrex.models.recsys_embedding import (
     RecsysEmbeddings,
@@ -68,6 +69,76 @@ _SID_PREFIX_MAX_LEN = 4
 _SID_PREFIX_BUCKETS = 131072
 
 REPLY_NEGFB_HEAD_INDICES: tuple[int, ...] = tuple(engagement_to_ids("reply")["IsNegativeFeedback"])
+_PRIMARY_IDS = engagement_to_ids("default")
+_FAV_ID = _PRIMARY_IDS["IsFavorited"][0]
+_SHARE_ENGAGEMENTS = ("IsShared", "IsSharedViaCopyLink", "IsSharedViaDirectMessage")
+_LEVER_EXTRA_HEADS: dict[str, list[int]] = {
+    "IsRetweetedOrQuoted": [*_PRIMARY_IDS["IsRetweeted"], *_PRIMARY_IDS["IsQuoted"]],
+    "IsQuoted": _PRIMARY_IDS["IsQuoted"],
+    "IsSharedAny": [i for eng in _SHARE_ENGAGEMENTS for i in _PRIMARY_IDS[eng]],
+    "IsBookmarked": _PRIMARY_IDS["IsBookmarked"],
+}
+_LEVER_TARGETS: dict[str, list[int]] = {
+    "IsRetweeted": _PRIMARY_IDS["IsRetweeted"],
+    "IsReplied": _PRIMARY_IDS["IsReplied"],
+    **_LEVER_EXTRA_HEADS,
+}
+_POSBIAS_ENGAGEMENTS = (
+    "IsFavorited",
+    "IsClicked",
+    "IsRetweeted",
+    "IsReplied",
+    "IsQuoted",
+    *_SHARE_ENGAGEMENTS,
+    "IsBookmarked",
+)
+_POSBIAS_BUCKETS = (1, 5, 7, 9, len(_POSITION_EDGES))
+_PROPENSITY_GROUPS = (
+    ("IsFavorited",),
+    ("IsReplied",),
+    ("IsRetweeted",),
+    ("IsQuoted",),
+    _SHARE_ENGAGEMENTS,
+    ("IsBookmarked",),
+)
+_MODULE_NAME = "reply_two_tower_v2"
+_USER_DEBIAS_MODULE_NAME = f"{_MODULE_NAME}_user_debias"
+_USER_DEBIAS_SOURCES = ("stats", "emb", "both")
+_USER_DEBIAS_CAT_DIM = 8
+_USER_DEBIAS_WINDOWS = (16, 48, 126)
+_REPLY_SURFACE_ID = int(recsys_pb2.ProductSurface.PRODUCT_SURFACE_TWEET_DETAILS_PAGE)
+_USER_DEBIAS_STAT_ACTIONS: tuple[int, ...] = (
+    int(recsys_pb2.ActionName.SERVER_TWEET_FAV),
+    int(recsys_pb2.ActionName.SERVER_TWEET_REPLY),
+    int(recsys_pb2.ActionName.SERVER_TWEET_RETWEET),
+    int(recsys_pb2.ActionName.SERVER_TWEET_QUOTE),
+    int(recsys_pb2.ActionName.CLIENT_TWEET_CLICK),
+    int(recsys_pb2.ActionName.CLIENT_TWEET_CLICK_PROFILE),
+    int(recsys_pb2.ActionName.CLIENT_TWEET_SHARE),
+    int(recsys_pb2.ActionName.CLIENT_TWEET_SHARE_VIA_COPY_LINK),
+    int(recsys_pb2.ActionName.CLIENT_TWEET_CLICK_SEND_VIA_DIRECT_MESSAGE),
+    int(recsys_pb2.ActionName.CLIENT_TWEET_BOOKMARK),
+    int(recsys_pb2.ActionName.CLIENT_TWEET_RECAP_DWELLED),
+    int(recsys_pb2.ActionName.CLIENT_TWEET_RECAP_NOT_DWELLED),
+    int(recsys_pb2.ActionName.CLIENT_TWEET_BLOCK_AUTHOR),
+    int(recsys_pb2.ActionName.CLIENT_TWEET_MUTE_AUTHOR),
+    int(recsys_pb2.ActionName.CLIENT_TWEET_NOT_INTERESTED_IN),
+    int(recsys_pb2.ActionName.CLIENT_TWEET_REPORT),
+)
+_USER_DEBIAS_REPLY_ACTIONS: tuple[int, ...] = (
+    int(recsys_pb2.ActionName.SERVER_TWEET_FAV),
+    int(recsys_pb2.ActionName.CLIENT_TWEET_CLICK),
+    int(recsys_pb2.ActionName.SERVER_TWEET_REPLY),
+    int(recsys_pb2.ActionName.CLIENT_TWEET_RECAP_DWELLED),
+)
+_SERVED_METRIC_ENGAGEMENTS = (
+    "IsFavorited",
+    "IsClicked",
+    "IsVideoQualityViewed",
+    "IsReplied",
+    "IsRetweeted",
+    "IsNegativeFeedback",
+)
 
 
 def _log1p(x: jax.Array) -> jax.Array:
@@ -182,9 +253,9 @@ def placement_feature_buckets(int64_features: jax.Array) -> list[tuple[str, int,
     return out
 
 
-def within_record_auc(
+def _record_auc_terms(
     scores: jax.Array, labels: jax.Array, candidate_padding_mask: jax.Array
-) -> jax.Array:
+) -> tuple[jax.Array, jax.Array]:
     s = scores.astype(jnp.float32)
     valid = candidate_padding_mask.astype(jnp.bool_)
     pos = (labels > 0.5) & valid
@@ -194,9 +265,69 @@ def within_record_auc(
     pair = pos[:, :, None] & neg[:, None, :]
     n_pair = pair.sum(axis=(1, 2)).astype(jnp.float32)
     correct = ((gt + 0.5 * tie) * pair).sum(axis=(1, 2))
+    return correct, n_pair
+
+
+def _mean_record_auc(correct: jax.Array, n_pair: jax.Array) -> jax.Array:
     has = n_pair > 0.0
     auc = jnp.where(has, correct / jnp.maximum(n_pair, 1.0), 0.0)
     return auc.sum() / jnp.maximum(has.astype(jnp.float32).sum(), 1.0)
+
+
+def within_record_auc(
+    scores: jax.Array, labels: jax.Array, candidate_padding_mask: jax.Array
+) -> jax.Array:
+    return _mean_record_auc(*_record_auc_terms(scores, labels, candidate_padding_mask))
+
+
+def viewer_propensity(actions: jax.Array, valid: jax.Array) -> jax.Array:
+    valid_f = valid.astype(jnp.float32)
+    n = valid_f.sum(-1)
+    cols = []
+    for group in _PROPENSITY_GROUPS:
+        ids = [i for eng in group for i in _PRIMARY_IDS[eng] if i < actions.shape[-1]]
+        hit = (actions[..., jnp.array(ids, jnp.int32)] > 0).any(-1).astype(jnp.float32)
+        cols.append((hit * valid_f).sum(-1) / jnp.maximum(n, 1.0))
+    return jnp.stack([*cols, _log1p(n)], axis=-1)
+
+
+def lever_stats(
+    logits: jax.Array, actions: jax.Array, metric_mask: jax.Array
+) -> dict[str, jax.Array]:
+    logits = logits.astype(jnp.float32)
+    A = logits.shape[-1]
+    if A <= _FAV_ID:
+        return {}
+    fav = logits[..., _FAV_ID]
+    stats: dict[str, jax.Array] = {}
+    for name, ids in _LEVER_TARGETS.items():
+        ids = [i for i in ids if i < A]
+        if not ids:
+            continue
+        idx = jnp.array(ids, jnp.int32)
+        y = jnp.any(actions[..., idx] == 1, axis=-1).astype(jnp.float32)
+        own = logits[..., idx].max(axis=-1)
+        terms = {
+            kind: _record_auc_terms(score, y, metric_mask)
+            for kind, score in (("own", own), ("fav", fav), ("resid", own - fav))
+        }
+        for kind, (correct, n_pair) in terms.items():
+            stats[f"lever_{name}_auc_{kind}"] = _mean_record_auc(correct, n_pair)
+            stats[f"lever_{name}_correct_{kind}"] = correct.sum()
+        _, n_pair = terms["own"]
+        stats[f"lever_{name}_pairs"] = n_pair.sum()
+        stats[f"lever_{name}_records"] = (n_pair > 0.0).astype(jnp.float32).sum()
+    return stats
+
+
+def position_bias_stats(table: jax.Array) -> dict[str, jax.Array]:
+    stats: dict[str, jax.Array] = {}
+    for eng in _POSBIAS_ENGAGEMENTS:
+        i = _PRIMARY_IDS[eng][0]
+        if i < table.shape[1]:
+            for b in _POSBIAS_BUCKETS:
+                stats[f"posbias_{eng}_b{b}"] = table[b, i]
+    return stats
 
 
 def compute_reply_ranker_loss(
@@ -210,17 +341,20 @@ def compute_reply_ranker_loss(
     raw_weights: jax.Array | None,
     negfb_loss_weight: float,
     position_logit_bias: jax.Array | None,
+    lever_metrics: bool = False,
+    served_logits: jax.Array | None = None,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
     logits = logits.astype(jnp.float32)
     actions = actions.astype(jnp.float32)
     padding_mask = candidate_padding_mask.astype(jnp.int32)
 
-    head_weight = (
-        jnp.ones((logits.shape[-1],), dtype=jnp.float32)
-        .at[jnp.array(REPLY_NEGFB_HEAD_INDICES)]
-        .set(negfb_loss_weight)
-    )
-    loss_mask = loss_mask * head_weight
+    negfb_ids = [i for i in REPLY_NEGFB_HEAD_INDICES if i < logits.shape[-1]]
+    if negfb_ids:
+        loss_mask = loss_mask * (
+            jnp.ones((logits.shape[-1],), dtype=jnp.float32)
+            .at[jnp.array(negfb_ids, jnp.int32)]
+            .set(negfb_loss_weight)
+        )
 
     raw_logits = logits
     if position_logit_bias is not None:
@@ -235,8 +369,19 @@ def compute_reply_ranker_loss(
     )
     stats: dict[str, jax.Array] = {"ce_loss": cross_entropy_loss}
 
+    metric_ids = engagement_to_ids(metric_group)
+    extra_heads = (
+        {
+            k: v
+            for k, v in _LEVER_EXTRA_HEADS.items()
+            if k not in metric_ids and all(i < logits.shape[-1] for i in v)
+        }
+        if lever_metrics
+        else None
+    )
+
     valid = metric_mask.astype(jnp.float32)
-    prob_labels = get_probs_and_labels(logits, actions, metric_group)
+    prob_labels = get_probs_and_labels(logits, actions, metric_group, extra_heads=extra_heads)
     n_valid = jnp.maximum(valid.sum(), 1.0)
     for eng_name, (p, y) in prob_labels.items():
         stats[f"{eng_name}_RCE"] = metric_rce(p, y, valid)
@@ -250,16 +395,178 @@ def compute_reply_ranker_loss(
         stats[f"{eng_name}_calib"] = mean_pred / jnp.maximum(ratio_pos, 1e-9)
         stats[f"{eng_name}_within_record_auc"] = within_record_auc(p, y, metric_mask)
         stats[f"{eng_name}_n_valid"] = valid.sum()
+
+    served = raw_logits if served_logits is None else served_logits.astype(jnp.float32)
+    served_prob_labels = (
+        prob_labels
+        if served_logits is None and position_logit_bias is None
+        else get_probs_and_labels(served, actions, metric_group, extra_heads=extra_heads)
+    )
     if position_logit_bias is not None:
-        raw_prob_labels = get_probs_and_labels(raw_logits, actions, metric_group)
-        for eng_name, (p, y) in raw_prob_labels.items():
+        for eng_name, (p, _) in served_prob_labels.items():
             mean_pred_raw = (valid * p).sum() / n_valid
             stats[f"{eng_name}_mean_pred_raw"] = mean_pred_raw
             stats[f"{eng_name}_calib_raw"] = mean_pred_raw / jnp.maximum(
-                (valid * y).sum() / n_valid, 1e-9
+                stats[f"{eng_name}_ratio_pos"], 1e-9
             )
 
+    for eng_name in _SERVED_METRIC_ENGAGEMENTS:
+        if eng_name not in served_prob_labels:
+            continue
+        p_s, y_s = served_prob_labels[eng_name]
+        stats[f"served_{eng_name}_RCE"] = metric_rce(p_s, y_s, valid)
+        stats[f"served_{eng_name}_within_record_auc"] = within_record_auc(p_s, y_s, metric_mask)
+
+    if lever_metrics:
+        stats.update(lever_stats(served, actions, metric_mask))
+
     return cross_entropy_loss, stats
+
+
+def reply_user_debias_stats(batch: RecsysFeaturesBatch) -> jax.Array:
+    hs = batch["history_seq"]
+    post_hashes = jnp.asarray(hs["post_hashes"])[:, 1:]
+    valid = post_hashes[..., 0] != 0
+    B = post_hashes.shape[0]
+    actions = jnp.asarray(hs["actions"])[:, 1:].astype(jnp.float32)
+    max_act = max(_USER_DEBIAS_STAT_ACTIONS)
+    if actions.shape[-1] <= max_act:
+        actions = jnp.pad(actions, ((0, 0), (0, 0), (0, max_act + 1 - actions.shape[-1])))
+    act_cols = actions[..., jnp.array(_USER_DEBIAS_STAT_ACTIONS, jnp.int32)]
+    reply_act_cols = actions[..., jnp.array(_USER_DEBIAS_REPLY_ACTIONS, jnp.int32)]
+    surface = jnp.asarray(hs["product_surface"])[:, 1:].astype(jnp.int32)
+    dwell_raw = jnp.asarray(hs["continuous_actions"])[:, 1:, _DWELL_INDEX].astype(jnp.float32)
+    dwell_sec = jnp.clip(jnp.nan_to_num(dwell_raw, nan=0.0, posinf=3600.0, neginf=0.0), 0.0, 3600.0)
+    log_dwell = jnp.log1p(dwell_sec) / math.log1p(3600.0)
+
+    newer = jnp.cumsum(valid[:, ::-1].astype(jnp.int32), axis=1)[:, ::-1]
+    cols: list[jax.Array] = []
+    for window in _USER_DEBIAS_WINDOWS:
+        w_mask = (valid & (newer <= window)).astype(jnp.float32)
+        n = w_mask.sum(-1)
+        denom = jnp.maximum(n, 1.0)
+        is_reply = w_mask * (surface == _REPLY_SURFACE_ID).astype(jnp.float32)
+        n_reply = is_reply.sum(-1)
+        reply_denom = jnp.maximum(n_reply, 1.0)
+        cols.extend(
+            [
+                (jnp.log1p(n) / math.log1p(float(window)))[:, None],
+                (n / float(window))[:, None],
+                (act_cols * w_mask[..., None]).sum(1) / denom[:, None],
+                (n_reply / denom)[:, None],
+                (reply_act_cols * is_reply[..., None]).sum(1) / reply_denom[:, None],
+                ((log_dwell * w_mask).sum(-1) / denom)[:, None],
+                ((log_dwell * is_reply).sum(-1) / reply_denom)[:, None],
+            ]
+        )
+
+    hist_ts = jnp.asarray(hs["impr_ts"])[:, 1:]
+    page_ts = jnp.max(jnp.asarray(batch["candidate_seq"]["impr_ts"]), axis=1)
+    ts_known = valid & (hist_ts > 0) & (page_ts[:, None] > 0)
+    age_sec = jnp.maximum(page_ts[:, None] - hist_ts, 0).astype(jnp.float32)
+    denom_ts = jnp.maximum(ts_known.astype(jnp.float32).sum(-1), 1.0)
+    has_ts = jnp.any(ts_known, axis=-1) if valid.shape[1] > 0 else jnp.zeros((B,), jnp.bool_)
+    min_age_sec = (
+        jnp.min(jnp.where(ts_known, age_sec, 1e12), axis=-1)
+        if valid.shape[1] > 0
+        else jnp.zeros((B,), jnp.float32)
+    )
+    cols.extend(
+        [
+            ((ts_known & (age_sec <= 3600.0)).astype(jnp.float32).sum(-1) / denom_ts)[:, None],
+            ((ts_known & (age_sec <= 86400.0)).astype(jnp.float32).sum(-1) / denom_ts)[:, None],
+            ((ts_known & (age_sec <= 7.0 * 86400.0)).astype(jnp.float32).sum(-1) / denom_ts)[
+                :, None
+            ],
+            jnp.where(has_ts, jnp.log1p(min_age_sec / 3600.0) / 4.0, 0.0)[:, None],
+        ]
+    )
+    return jnp.concatenate(cols, axis=-1).astype(jnp.float32)
+
+
+class ReplyUserDebias(hk.Module):
+    config: RecsysReplyTwoTowerV2Config
+
+    def __init__(
+        self,
+        config: RecsysReplyTwoTowerV2Config,
+        name: str = _USER_DEBIAS_MODULE_NAME,
+    ):
+        super().__init__(name=name)
+        self.config = config
+
+    def __call__(
+        self,
+        stats: jax.Array,
+        cat_ids: list[jax.Array],
+        user_emb_flat: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        cfg = self.config
+        H = len(cfg.user_debias_heads)
+        hidden = cfg.user_debias_hidden_dim
+        scale_cfg = cfg.model_config.scale_config
+        parts: list[jax.Array] = []
+        if cfg.user_debias_source in ("stats", "both"):
+            parts.append(rms_normalize(stats.astype(jnp.float32), 1.0, 1e-5))
+            vocab = cfg.user_categorical_vocab_size
+            for cname, ids in zip(("country", "language", "gender", "age"), cat_ids, strict=True):
+                table = get_parameter(
+                    f"{cname}_table",
+                    [vocab, _USER_DEBIAS_CAT_DIM],
+                    dtype=jnp.float32,
+                    init=hk.initializers.TruncatedNormal(stddev=0.05),
+                    pspec=P(None, None),
+                    lr_multiplier=scale_cfg.emb_lr_multiplier(_USER_DEBIAS_CAT_DIM),
+                    dtype_unwrap=jnp.float32,
+                )
+                clipped = jnp.clip(jnp.asarray(ids, jnp.int32), 0, vocab - 1)
+                parts.append(_small_table_take(table, clipped).astype(jnp.float32))
+        if cfg.user_debias_source in ("emb", "both"):
+            parts.append(
+                rms_normalize(jax.lax.stop_gradient(user_emb_flat.astype(jnp.float32)), 1.0, 1e-5)
+            )
+        x = jnp.concatenate(parts, axis=-1)
+
+        def _layer(
+            name: str, inp: jax.Array, out_dim: int, *, bias_init: float = 0.0, zeros: bool = False
+        ) -> jax.Array:
+            fan_in = inp.shape[-1]
+            init = (
+                hk.initializers.Constant(0.0)
+                if zeros
+                else hk.initializers.TruncatedNormal(stddev=1.0 / math.sqrt(fan_in))
+            )
+            w = get_parameter(
+                name,
+                [fan_in, out_dim],
+                dtype=jnp.float32,
+                init=init,
+                pspec=P(None, None),
+                lr_multiplier=scale_cfg.hidden_lr_multiplier(fan_in),
+                dtype_unwrap=jnp.float32,
+            )
+            b = get_parameter(
+                f"{name}_b",
+                [out_dim],
+                dtype=jnp.float32,
+                init=hk.initializers.Constant(bias_init),
+                pspec=P(None),
+                dtype_unwrap=jnp.float32,
+            )
+            return jnp.dot(inp, w) + b
+
+        h1 = jax.nn.silu(_layer("mlp_0", x, hidden))
+        h2 = jax.nn.silu(_layer("mlp_1", h1, hidden))
+        user_logits = _layer("mlp_out", h2, H, bias_init=-4.0, zeros=True)
+        global_logits = get_parameter(
+            "global",
+            [H],
+            dtype=jnp.float32,
+            init=hk.initializers.Constant(-4.0),
+            pspec=P(None),
+            dtype_unwrap=jnp.float32,
+        )
+        return user_logits, global_logits
 
 
 @configclass
@@ -273,6 +580,7 @@ class RecsysReplyTwoTowerV2Config(RecsysAggregatedModelConfig):
     history_encoder_width: int = 2048
     history_encoder_layers: int = 0
     history_encoder_heads: int = 16
+    head_extra_layers: int = 0
     head_tower_rank: int = 32
     bilinear_rank: int = 16
     head_bias_init: float = -3.0
@@ -282,15 +590,128 @@ class RecsysReplyTwoTowerV2Config(RecsysAggregatedModelConfig):
     count_buckets_per_octave: int = 2
     language_vocab_size: int = 256
     user_categorical_vocab_size: int = 2048
+    use_view_known_rate_guard: bool = False
+    extra_live_engagements: tuple[str, ...] = ()
+    use_viewer_propensity: bool = False
 
     negfb_loss_weight: float = 1.0
+    user_debias_enabled: bool = False
+    user_debias_serve: bool = False
+    user_debias_alpha: float = 1.0
+    user_debias_clip_logit: float = 1.0
+    user_debias_source: str = "both"
+    user_debias_hidden_dim: int = 128
+    user_debias_loss_weight: float = 1.0
+    user_debias_negfb_scale: bool = False
+    user_debias_negfb_ref_rate: float = 0.005
+    user_debias_negfb_min_scale: float = 0.15
+    user_debias_heads: tuple[str, ...] = (
+        "IsFavorited",
+        "IsReplied",
+        "IsRetweeted",
+        "IsQuoted",
+        "IsClicked",
+        "IsProfileClicked",
+        "IsBookmarked",
+    )
+    lever_metrics: bool = True
 
     def make(self, sharding_context: ShardingContext) -> "RecsysReplyTwoTowerV2Model":
         for lc in self.continuous_action_losses:
             if lc.loss_type != "tweedie" or lc.action_index >= self.num_continuous_actions:
                 raise ValueError(f"only in-range tweedie continuous losses are supported: {lc}")
+        if (
+            self.history_encoder_layers < 0
+            or self.history_encoder_width <= 0
+            or self.history_encoder_heads <= 0
+            or self.history_encoder_width % self.history_encoder_heads != 0
+        ):
+            raise ValueError(
+                "history_encoder requires layers >= 0, positive width/heads, and width % heads == 0"
+            )
+        if self.head_extra_layers < 0 or self.head_hidden_dim < 2:
+            raise ValueError(
+                f"head_extra_layers >= 0 and head_hidden_dim >= 2 required, "
+                f"got ({self.head_extra_layers}, {self.head_hidden_dim})"
+            )
+        num_actions = self.model_config.output_vocab_size
+        for eng in self.extra_live_engagements:
+            if eng not in _PRIMARY_IDS:
+                raise ValueError(f"unknown extra_live_engagements entry: {eng!r}")
+            if not any(i < num_actions for i in _PRIMARY_IDS[eng]):
+                raise ValueError(
+                    f"extra_live_engagements: {eng} has no head below {num_actions} actions"
+                )
+        if self.user_debias_serve and not self.user_debias_enabled:
+            raise ValueError("user_debias_serve requires user_debias_enabled=True")
+        if self.user_debias_negfb_scale and (
+            not self.user_debias_serve or "IsFavorited" not in self.user_debias_heads
+        ):
+            raise ValueError(
+                "user_debias_negfb_scale requires user_debias_serve=True and 'IsFavorited'"
+            )
+        if self.user_debias_source not in _USER_DEBIAS_SOURCES:
+            raise ValueError(
+                f"user_debias_source must be one of {_USER_DEBIAS_SOURCES}, "
+                f"got {self.user_debias_source!r}"
+            )
+        if self.user_debias_hidden_dim < 16:
+            raise ValueError(
+                f"user_debias_hidden_dim must be >= 16, got {self.user_debias_hidden_dim!r}"
+            )
+        for name, val, ok, desc in (
+            (
+                "user_debias_alpha",
+                self.user_debias_alpha,
+                0.0 <= self.user_debias_alpha <= 2.0,
+                "[0, 2]",
+            ),
+            (
+                "user_debias_clip_logit",
+                self.user_debias_clip_logit,
+                self.user_debias_clip_logit >= 0.0,
+                ">= 0",
+            ),
+            (
+                "user_debias_loss_weight",
+                self.user_debias_loss_weight,
+                self.user_debias_loss_weight >= 0.0,
+                ">= 0",
+            ),
+            (
+                "user_debias_negfb_ref_rate",
+                self.user_debias_negfb_ref_rate,
+                self.user_debias_negfb_ref_rate > 0.0,
+                "> 0",
+            ),
+            (
+                "user_debias_negfb_min_scale",
+                self.user_debias_negfb_min_scale,
+                0.0 < self.user_debias_negfb_min_scale <= 1.0,
+                "(0, 1]",
+            ),
+        ):
+            if not math.isfinite(val) or not ok:
+                raise ValueError(f"{name} must be finite and in {desc}, got {val!r}")
+        if self.user_debias_enabled and not self.user_debias_heads:
+            raise ValueError("user_debias_heads cannot be empty when user_debias_enabled=True")
+        if len(set(self.user_debias_heads)) != len(self.user_debias_heads):
+            raise ValueError(f"user_debias_heads contains duplicates: {self.user_debias_heads!r}")
+        negfb_set = set(REPLY_NEGFB_HEAD_INDICES)
+        for head in self.user_debias_heads:
+            if head not in _PRIMARY_IDS:
+                raise ValueError(f"unknown user_debias_heads entry: {head!r}")
+            ids = _PRIMARY_IDS[head]
+            if len(ids) != 1:
+                raise ValueError(
+                    f"user_debias_heads: {head} must map to one action id, got {ids!r}"
+                )
+            if set(ids) & negfb_set:
+                raise ValueError(f"user_debias_heads: {head} is a negfb head")
+            if self.user_debias_enabled and ids[0] >= num_actions:
+                raise ValueError(f"user_debias_heads: {head} has no head below {num_actions}")
         cfg = self
-        if self.sid_decoder_path:
+        if self.use_post_sid and self.sid_decoder_path:
             stages, _ = _load_sid_decoder(self.sid_decoder_path)
             cfg = dataclasses.replace(cfg, sid_codebook_size=int(stages.shape[1]))
         return RecsysReplyTwoTowerV2Model(cfg, sharding_context)
@@ -305,7 +726,7 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
         config: RecsysReplyTwoTowerV2Config,
         sharding_context: ShardingContext,
     ):
-        super().__init__(name="reply_two_tower_v2")
+        super().__init__(name=_MODULE_NAME)
         self.config = config
         self.sharding_context = sharding_context
         self._norms: dict[str, RMSNorm] = {}
@@ -762,6 +1183,11 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
         age_known = (impr_ts > 0) & (created > 0)
         age_min = jnp.maximum(impr_ts - created, 0).astype(jnp.float32) / 60.0
         age_h = age_min / 60.0
+
+        def _view_rate(cnt: jax.Array) -> jax.Array:
+            r = _log_rate(cnt, view)
+            return jnp.where(view > 0, r, 0.0) if cfg.use_view_known_rate_guard else r
+
         numeric = jnp.stack(
             [
                 _log1p(fav),
@@ -777,9 +1203,9 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
                 _f32(has_media),
                 jnp.where(age_known, _log1p(age_min), 0.0),
                 _f32(age_known),
-                _log_rate(fav, view),
-                _log_rate(reply, view),
-                _log_rate(repost, view),
+                _view_rate(fav),
+                _view_rate(reply),
+                _view_rate(repost),
                 jnp.where(negfb_known, _log_rate(negfb, view), 0.0),
                 jnp.where(age_known, _log1p(_f32(fav) / (age_h + 2.0)), 0.0),
                 jnp.where(age_known, _log1p(_f32(reply) / (age_h + 2.0)), 0.0),
@@ -944,8 +1370,35 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
         ids = {i for v in engagement_to_ids(self.config.metric_group).values() for i in v}
         return sorted(i for i in ids if 0 <= i < V)
 
+    def _extra_live_ids(self) -> list[int]:
+        V = self.config.model_config.output_vocab_size
+        live = set(self._live_ids())
+        ids = {i for eng in self.config.extra_live_engagements for i in _PRIMARY_IDS[eng]}
+        return sorted(i for i in ids if 0 <= i < V and i not in live)
+
+    def _per_head_terms(
+        self, prefix: str, n: int, h2: jax.Array, c: jax.Array, u: jax.Array
+    ) -> jax.Array:
+        cfg = self.config
+        dt = self._dtype
+        r, r2 = cfg.head_tower_rank, cfg.bilinear_rank
+        w_t = self._weight(f"{prefix}_tower_w", [h2.shape[-1], n, r])
+        t = jnp.einsum("bch,hlr->bclr", h2, w_t.astype(dt))
+        t = jax.nn.silu(t + self._vector(f"{prefix}_tower_b", n * r).reshape(n, r).astype(dt))
+        v_t = self._weight(f"{prefix}_tower_v", [r, n], zeros=True)
+        tower = jnp.einsum("bclr,rl->bcl", t, v_t.astype(dt)).astype(jnp.float32)
+        pc = self._dense(f"{prefix}_bilinear_c", c, n * r2).reshape(*c.shape[:2], n, r2)
+        pu = self._dense(f"{prefix}_bilinear_u", u, n * r2, zeros=True).reshape(-1, n, r2)
+        bil = jnp.einsum("bclr,blr->bcl", pc, pu).astype(jnp.float32) / math.sqrt(r2)
+        return tower + bil
+
     def _head(
-        self, c: jax.Array, u: jax.Array, interests: jax.Array, pair: jax.Array
+        self,
+        c: jax.Array,
+        u: jax.Array,
+        interests: jax.Array,
+        pair: jax.Array,
+        prop: jax.Array | None = None,
     ) -> tuple[jax.Array, jax.Array]:
         cfg = self.config
         D, V = cfg.emb_table_width, cfg.model_config.output_vocab_size
@@ -960,7 +1413,16 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
         ub = u[:, None, :].astype(dt)
         x = jnp.concatenate([c, c * ub, u_att, c * u_att, sim.astype(dt), pair.astype(dt)], axis=-1)
         h = self._dense("head_in", x, H1) + self._dense("head_in_user", u, H1, bias=True)[:, None]
+        if prop is not None:
+            h = h + self._dense("head_in_prop", prop, H1, zeros=True)[:, None]
         h = jax.nn.silu(self._norm("head_in_norm", h))
+        for i in range(cfg.head_extra_layers):
+            r = jax.nn.silu(
+                self._dense(
+                    f"head_extra{i}_in", self._norm(f"head_extra{i}_norm", h), 2 * H1, bias=True
+                )
+            )
+            h = h + self._dense(f"head_extra{i}_out", r, H1, bias=True, zeros=True)
         h2 = jax.nn.silu(self._dense("head_hidden", h, H2, bias=True))
 
         head_bias = self._vector(
@@ -972,18 +1434,10 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
             + self._dense("head_user_bias", u, V, zeros=True).astype(jnp.float32)[:, None]
             + self._dense("head_cand_bias", c, V, zeros=True).astype(jnp.float32)
         )
-        live = self._live_ids()
-        if live:
-            nL, r, r2 = len(live), cfg.head_tower_rank, cfg.bilinear_rank
-            w_t = self._weight("head_tower_w", [H2, nL, r])
-            t = jnp.einsum("bch,hlr->bclr", h2, w_t.astype(dt))
-            t = jax.nn.silu(t + self._vector("head_tower_b", nL * r).reshape(nL, r).astype(dt))
-            v_t = self._weight("head_tower_v", [r, nL], zeros=True)
-            tower = jnp.einsum("bclr,rl->bcl", t, v_t.astype(dt)).astype(jnp.float32)
-            pc = self._dense("head_bilinear_c", c, nL * r2).reshape(*c.shape[:2], nL, r2)
-            pu = self._dense("head_bilinear_u", u, nL * r2, zeros=True).reshape(-1, nL, r2)
-            bil = jnp.einsum("bclr,blr->bcl", pc, pu).astype(jnp.float32) / math.sqrt(r2)
-            logits = logits.at[..., jnp.array(live, jnp.int32)].add(tower + bil)
+        for prefix, ids in (("head", self._live_ids()), ("head_x", self._extra_live_ids())):
+            if ids:
+                terms = self._per_head_terms(prefix, len(ids), h2, c, u)
+                logits = logits.at[..., jnp.array(ids, jnp.int32)].add(terms)
 
         preds = self._dense("continuous_out", h2, cfg.num_continuous_actions, bias=True)
         for lc in cfg.continuous_action_losses:
@@ -992,7 +1446,130 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
         return logits, preds
 
     @hk.transparent
-    def __call__(
+    def _eval_user_debias(
+        self, batch: RecsysFeaturesBatch, recsys_embeddings: RecsysEmbeddings
+    ) -> tuple[jax.Array, jax.Array]:
+        stats = reply_user_debias_stats(batch)
+        cat_ids = [
+            self._user_categorical(batch, UserCategoricalFeature.userCountryCode),
+            self._user_categorical(batch, UserCategoricalFeature.userLanguageCode),
+            self._user_categorical(batch, UserCategoricalFeature.userGender),
+            self._user_categorical(batch, UserCategoricalFeature.userAgeBracket),
+        ]
+        B = stats.shape[0]
+        assert recsys_embeddings.user_embeddings is not None
+        return ReplyUserDebias(self.config)(
+            stats, cat_ids, recsys_embeddings.user_embeddings.reshape((B, -1))
+        )
+
+    def _compute_user_debias_shift(
+        self, user_logits: jax.Array, global_logits: jax.Array
+    ) -> jax.Array:
+        cfg = self.config
+        return jnp.clip(
+            cfg.user_debias_alpha * (user_logits - global_logits[None, :]),
+            -cfg.user_debias_clip_logit,
+            cfg.user_debias_clip_logit,
+        )
+
+    def _negfb_viewer_scale(self, user_logits: jax.Array) -> jax.Array:
+        cfg = self.config
+        fav_pos = cfg.user_debias_heads.index("IsFavorited")
+        p_user_fav = jax.nn.sigmoid(user_logits[:, fav_pos])
+        return jnp.clip(
+            p_user_fav / cfg.user_debias_negfb_ref_rate,
+            cfg.user_debias_negfb_min_scale,
+            1.0,
+        )
+
+    @hk.transparent
+    def _apply_serve_adjustments(
+        self,
+        logits: jax.Array,
+        batch: RecsysFeaturesBatch,
+        recsys_embeddings: RecsysEmbeddings,
+        *,
+        user_debias_logits: tuple[jax.Array, jax.Array] | None = None,
+    ) -> jax.Array:
+        cfg = self.config
+        if not (
+            cfg.user_debias_enabled
+            and cfg.user_debias_serve
+            and (cfg.user_debias_alpha > 0.0 or cfg.user_debias_negfb_scale)
+        ):
+            return logits
+        logits = logits.astype(jnp.float32)
+        user_logits, global_logits = (
+            self._eval_user_debias(batch, recsys_embeddings)
+            if user_debias_logits is None
+            else user_debias_logits
+        )
+        if cfg.user_debias_alpha > 0.0:
+            shift = self._compute_user_debias_shift(user_logits, global_logits)
+            action_idx = jnp.array([_PRIMARY_IDS[h][0] for h in cfg.user_debias_heads], jnp.int32)
+            logits = logits.at[..., action_idx].add(-shift[:, None, :])
+        if cfg.user_debias_negfb_scale:
+            scale = self._negfb_viewer_scale(user_logits)
+            negfb_idx = jnp.array(
+                [i for i in REPLY_NEGFB_HEAD_INDICES if i < logits.shape[-1]], jnp.int32
+            )
+            if negfb_idx.size > 0:
+                neg_logits = logits[..., negfb_idx]
+                p_neg = jax.nn.sigmoid(neg_logits)
+                p_scaled = jnp.clip(p_neg * scale[:, None, None], 1e-12, 1.0 - 1e-7)
+                scaled_logits = jnp.log(p_scaled) - jnp.log1p(-p_scaled)
+                logits = logits.at[..., negfb_idx].set(
+                    jnp.where(scale[:, None, None] < 1.0, scaled_logits, neg_logits)
+                )
+        return logits
+
+    @hk.transparent
+    def _user_debias_loss_and_logits(
+        self,
+        batch: RecsysFeaturesBatch,
+        embeddings: RecsysEmbeddings,
+        candidate_mask: jax.Array,
+    ) -> tuple[jax.Array, dict[str, jax.Array], tuple[jax.Array, jax.Array]]:
+        cfg = self.config
+        user_logits, global_logits = self._eval_user_debias(batch, embeddings)
+        head_action_ids = jnp.array([_PRIMARY_IDS[h][0] for h in cfg.user_debias_heads], jnp.int32)
+        injected = self._injected_mask(batch)
+        valid = ((candidate_mask > 0) & (injected == 0.0)).astype(jnp.float32)
+        n_valid = jnp.maximum(valid.sum(), 1.0)
+        targets = (jnp.asarray(batch["candidate_seq"]["actions"])[..., head_action_ids] > 0).astype(
+            jnp.float32
+        )
+        user_bce = (
+            optax.sigmoid_binary_cross_entropy(user_logits[:, None, :], targets) * valid[..., None]
+        ).sum(axis=(0, 1)) / n_valid
+        global_bce = (
+            optax.sigmoid_binary_cross_entropy(global_logits[None, None, :], targets)
+            * valid[..., None]
+        ).sum(axis=(0, 1)) / n_valid
+        ud_loss = (user_bce + global_bce).sum()
+
+        shift = self._compute_user_debias_shift(user_logits, global_logits)
+        p_user = jax.nn.sigmoid(user_logits)
+        mean_pred = (p_user[:, None, :] * valid[..., None]).sum(axis=(0, 1)) / n_valid
+        pos_rate = (targets * valid[..., None]).sum(axis=(0, 1)) / n_valid
+        stats: dict[str, jax.Array] = {"user_debias/loss": ud_loss}
+        for i, head in enumerate(cfg.user_debias_heads):
+            stats[f"user_debias/{head}_rce"] = 100.0 * (
+                1.0 - user_bce[i] / jnp.maximum(global_bce[i], 1e-9)
+            )
+            stats[f"user_debias/{head}_calib"] = mean_pred[i] / jnp.maximum(pos_rate[i], 1e-9)
+            stats[f"user_debias/{head}_shift_std"] = jnp.std(shift[:, i])
+        if cfg.user_debias_negfb_scale:
+            scale = self._negfb_viewer_scale(user_logits)
+            stats["user_debias/negfb_scale_mean"] = scale.mean()
+            stats["user_debias/negfb_scale_min"] = scale.min()
+            stats["user_debias/negfb_scale_frac_clamped"] = (
+                (scale <= cfg.user_debias_negfb_min_scale + 1e-6).astype(jnp.float32).mean()
+            )
+        return ud_loss, stats, (user_logits, global_logits)
+
+    @hk.transparent
+    def _tower(
         self,
         batch: RecsysFeaturesBatch,
         recsys_embeddings: RecsysEmbeddings,
@@ -1009,7 +1586,20 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
         )
         focal_content = hist_content[:, 0] if hist_content is not None else None
         pair = self._pair_features(batch, hist, cand_content, focal_content)
-        logits, continuous = self._head(c, u, interests, pair)
+        prop = None
+        if self.config.use_viewer_propensity:
+            prop = viewer_propensity(hist["actions"], hist["valid"])
+        logits, continuous = self._head(c, u, interests, pair, prop=prop)
+        return logits, continuous, candidate_mask
+
+    @hk.transparent
+    def __call__(
+        self,
+        batch: RecsysFeaturesBatch,
+        recsys_embeddings: RecsysEmbeddings,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        logits, continuous, candidate_mask = self._tower(batch, recsys_embeddings)
+        logits = self._apply_serve_adjustments(logits, batch, recsys_embeddings)
         return logits, continuous, candidate_mask
 
     @hk.transparent
@@ -1056,7 +1646,7 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
 
     def _position_logit_bias(
         self, batch: RecsysFeaturesBatch, candidate_mask: jax.Array, num_actions: int
-    ) -> jax.Array | None:
+    ) -> tuple[jax.Array | None, jax.Array]:
         cfg = self.config
         table = get_parameter(
             "position_debias_bias",
@@ -1070,7 +1660,7 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
         table = table.at[0].set(0.0)
         positions = batch.get("candidate_positions")
         if positions is None:
-            return None
+            return None, table
         bucket = jnp.searchsorted(
             jnp.array(_POSITION_EDGES),
             jnp.asarray(positions).astype(jnp.int32),
@@ -1081,7 +1671,7 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
         mean = (bias * known).sum(axis=(0, 1), keepdims=True) / jnp.maximum(
             known.sum(axis=(0, 1), keepdims=True), 1.0
         )
-        return jnp.where(known > 0, bias - mean, 0.0)
+        return jnp.where(known > 0, bias - mean, 0.0), table
 
     @hk.transparent
     def loss(
@@ -1094,8 +1684,18 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
     ) -> tuple[jax.Array, dict[str, jax.Array]]:
         del inter, is_training, _metrics_state_kwargs
         cfg = self.config
-        logits, continuous, candidate_mask = self(
-            batch, get_recsys_embed_param_to_jax_array(recsys_embeddings)
+        embeddings = get_recsys_embed_param_to_jax_array(recsys_embeddings)
+        logits, continuous, candidate_mask = self._tower(batch, embeddings)
+        ud_res = (
+            self._user_debias_loss_and_logits(batch, embeddings, candidate_mask)
+            if cfg.user_debias_enabled
+            else None
+        )
+        served_logits = self._apply_serve_adjustments(
+            logits,
+            batch,
+            embeddings,
+            user_debias_logits=None if ud_res is None else ud_res[2],
         )
         V = logits.shape[-1]
         actions = jnp.asarray(batch["candidate_seq"]["actions"])
@@ -1107,6 +1707,7 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
             raw_weights = jnp.broadcast_to(
                 jnp.asarray(sample_weights).astype(jnp.float32).reshape(-1, 1), cmask.shape
             )
+        position_bias, position_table = self._position_logit_bias(batch, candidate_mask, V)
         loss, stats = compute_reply_ranker_loss(
             logits,
             actions,
@@ -1116,8 +1717,16 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
             metric_mask=candidate_mask.astype(jnp.bool_) & (injected * cmask == 0.0),
             raw_weights=raw_weights,
             negfb_loss_weight=cfg.negfb_loss_weight,
-            position_logit_bias=self._position_logit_bias(batch, candidate_mask, V),
+            position_logit_bias=position_bias,
+            lever_metrics=cfg.lever_metrics,
+            served_logits=None if served_logits is logits else served_logits,
         )
+        if ud_res is not None:
+            ud_loss, ud_stats, _ = ud_res
+            loss = loss + cfg.user_debias_loss_weight * ud_loss
+            stats.update(ud_stats)
+        if cfg.lever_metrics:
+            stats.update(position_bias_stats(position_table))
         cont_loss, cont_stats = self._continuous_action_loss(
             continuous, batch, candidate_mask, raw_weights
         )

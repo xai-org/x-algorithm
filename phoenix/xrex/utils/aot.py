@@ -10,6 +10,7 @@ import os
 import pickle
 import socket
 import struct
+import sys
 import time
 import uuid
 from contextlib import contextmanager
@@ -23,6 +24,7 @@ import filelock
 import jax
 import numpy as np
 from jax import numpy as jnp
+from jax._src import cache_key as jax_cache_key
 from jax._src.cache_key import IgnoreCallbacks, _hash_string, _hash_xla_flags, _remove_callbacks
 from jax._src.lib import version_str as jaxlib_version_str
 from jax._src.lib import xla_client as xc
@@ -303,6 +305,7 @@ class HashContext:
     args_info: str
     environment: str
     additional_content: str = None
+    xla_flags: str = ""
 
 
 def read_annotation_file(file_path: str) -> str:
@@ -389,6 +392,17 @@ def get_environment_info() -> str:
     )
 
 
+def hashed_xla_flags() -> list[str]:
+    flags: list[str] = []
+    for var in ("XLA_FLAGS", "LIBTPU_INIT_ARGS"):
+        value = os.getenv(var)
+        if value:
+            flags.extend(value.split())
+    flags.extend(arg for arg in sys.argv if arg.startswith("--xla"))
+    excluded = getattr(jax_cache_key, "xla_flags_to_exclude_from_cache_key", ())
+    return [flag for flag in sorted(flags) if flag.split("=")[0] not in excluded]
+
+
 def get_cache_key(lowered: Lowered, extra_info: list[str] = None, add_loc: bool = False):
     hash_obj = hashlib.sha256()
     _hash_string(hash_obj, AOT_CACHE_VERSION)
@@ -427,6 +441,7 @@ def get_cache_key(lowered: Lowered, extra_info: list[str] = None, add_loc: bool 
         args_info=str(lowered.args_info),
         environment=environment,
         additional_content=additional_content,
+        xla_flags="\n".join(hashed_xla_flags()),
     )
 
 
@@ -508,6 +523,7 @@ def compile_or_load_all_traced(
     run_dir: Optional[str] = None,
     aot_dump: bool = False,
     devices: Sequence[xc.Device] | None = None,
+    summaries: Dict[str, Dict[str, Any]] | None = None,
 ) -> tuple[Dict[str, Compiled], Dict[str, Dict[str, float]]]:
     if devices is None:
         devices = []
@@ -575,6 +591,8 @@ def compile_or_load_all_traced(
                     f.write(hash_context.environment)
                     f.write("\n==== Additional Content ====\n\n")
                     f.write(hash_context.additional_content or "")
+                    f.write("\n==== XLA Flags ====\n\n")
+                    f.write(hash_context.xla_flags)
                     f.write("\n==== END ====\n")
 
         aot_info: AOTInfo | None = None
@@ -593,6 +611,8 @@ def compile_or_load_all_traced(
                         compiled = None
                     else:
                         logger.info(f"Compiling executable {name} on {socket.gethostname()}.")
+                        if summaries is not None:
+                            summaries[name] = {"cache_key": cache_key, "compiling": True}
                         compiler_options = {
                             "fdo_profile": None if not profile else profile.encode("utf-8"),
                             "xla_dump_to": str(dump_hlo_dir),
@@ -692,6 +712,14 @@ def compile_or_load_all_traced(
             aot_summary["compile_time"] = (
                 None if not aot_info.elapsed_compile else format_secs(aot_info.elapsed_compile)
             )
+            if summaries is not None:
+                summaries[name] = {
+                    "cache_key": cache_key,
+                    "cache_hit": aot_info.cache_hit,
+                    "compile_seconds": aot_info.elapsed_compile,
+                    "load_seconds": aot_info.elapsed_load,
+                    "bytes": int(aot_info.buffer_size),
+                }
 
         rank_logger.info(
             f"Memory usage of executable {name}: {', '.join(f'{k}: {v}' for k, v in aot_summary.items())}"

@@ -95,6 +95,8 @@ pub fn weights_from_params(params: &Params, viewer_id: u64) -> ValueModelWeights
         post_unexplored_include_out_of_network: params.get(PostUnexploredIncludeOutOfNetwork),
         post_video: params.get(PostVideoWeight),
         grok_analyze: params.get(GrokAnalyzeWeight),
+        completion: params.get(CompletionWeight),
+        completion_min_video_duration_ms: params.get(CompletionMinVideoDurationMs),
         not_interested: params.get(NotInterestedWeight),
         block_author: params.get(BlockAuthorWeight),
         mute_author: params.get(MuteAuthorWeight),
@@ -228,6 +230,7 @@ fn exclude_ineligible_heads(candidate: &RankCandidate, scores: &mut PhoenixScore
     }
     if payload.click_ineligible {
         scores.click_score = None;
+        scores.click_dwell_time = None;
     }
     [
         payload.reply_ineligible,

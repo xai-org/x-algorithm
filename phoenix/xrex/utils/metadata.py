@@ -44,10 +44,37 @@ MetadataFromCheckpoint = namedtuple(
 )
 
 
+O2_SCHEME = "o2://"
+
+
+def is_o2_path(path: Optional[str]) -> bool:
+    return bool(path) and str(path).startswith(O2_SCHEME)
+
+
+def split_checkpoint_dir(checkpoint_dir: str | None) -> tuple[Optional[str], Optional[str]]:
+    if checkpoint_dir is None:
+        return None, None
+    parts = [part.strip() for part in str(checkpoint_dir).split(",")]
+    urls = [part for part in parts if is_o2_path(part)]
+    if not urls:
+        return checkpoint_dir, None
+    paths = [part for part in parts if not is_o2_path(part)]
+    if len(urls) > 1 or len(paths) > 1 or any(not path or "://" in path for path in paths):
+        raise ValueError(
+            f"checkpoint_dir={checkpoint_dir!r}: expected a filesystem path, an o2:// URL, or "
+            "one of each separated by a comma"
+        )
+    return (paths[0] if paths else None), urls[0]
+
+
 def checkpoint_dir_or_default(checkpoint_dir: str | None):
-    if checkpoint_dir is not None:
-        return checkpoint_dir
-    return os.getenv("CHECKPOINT_DIR", CHECKPOINT_DIR)
+    path, url = split_checkpoint_dir(checkpoint_dir)
+    if path is not None:
+        return path
+    default = os.getenv("CHECKPOINT_DIR", CHECKPOINT_DIR)
+    if url is not None:
+        return os.path.join(default, "o2", url.removeprefix(O2_SCHEME).strip("/"))
+    return default
 
 
 def metadata_file_exists(checkpoint_path: Path):
@@ -522,19 +549,32 @@ class MetadataManager:
             raise ValueError(
                 "Either `run_name` or `load` need to be specified to discover a checkpoint."
             )
+        latest = self._latest_checkpoint(run_name, load)
+        if latest is None and load is not None:
+            raise FileNotFoundError(f"User specified checkpoint load={load} not found!")
+        return latest
+
+    def _latest_checkpoint(
+        self, run_name: Optional[str], load: Optional[str]
+    ) -> Optional[tuple[CheckpointMeta, MetadataProvider]]:
+        found = self._discover(run_name, None)
+        if not found and load is not None:
+            found = self._discover(run_name, load)
+        if not found:
+            return None
+        return max(
+            found, key=lambda c: (c[0].load_type == LoadType.RESTART, int(c[0].elapsed_samples))
+        )
+
+    def _discover(
+        self, run_name: Optional[str], load: Optional[str]
+    ) -> list[tuple[CheckpointMeta, MetadataProvider]]:
         found = []
         for provider in self.providers:
             checkpoint = provider.discover_checkpoint(run_name=run_name, load=load)
             if checkpoint is not None:
                 found.append((checkpoint, provider))
-
-        if found:
-            latest = sorted(found, key=lambda c: c[0].elapsed_samples)[-1]
-            return latest
-
-        if load is not None:
-            raise FileNotFoundError(f"User specified checkpoint load={load} not found!")
-        return None
+        return found
 
     def restart_run(self) -> tuple[Run, Optional[CheckpointMeta]]:
         if self.__current_run is None:
@@ -545,22 +585,22 @@ class MetadataManager:
         run_name = self.__current_run.name
         load = self.__init_load
 
-        for provider in self.providers:
-            checkpoint = provider.discover_checkpoint(run_name=run_name, load=load)
-            if checkpoint is not None:
-                rank_logger.info(f"Discovered checkpoint to load: {checkpoint}")
-                if checkpoint.load_type == LoadType.RESTART:
-                    self.__current_run = self.__current_run.new_restart(
-                        reuse_run_id=getattr(self.__init_config, "reuse_run_id", False)
-                    )
-                else:
-                    parent_run = provider.get_run_info(checkpoint)
-                    self.__current_run = parent_run.new_child(
-                        run_name, reuse_run_id=getattr(self.__init_config, "reuse_run_id", False)
-                    )
-                self.__checkpoint = checkpoint
-                self._record_run(self.__current_run, self.__init_config)
-                return self.__current_run, checkpoint
+        latest = self._latest_checkpoint(run_name, load)
+        if latest is not None:
+            checkpoint, provider = latest
+            rank_logger.info(f"Discovered checkpoint to load: {checkpoint}")
+            if checkpoint.load_type == LoadType.RESTART:
+                self.__current_run = self.__current_run.new_restart(
+                    reuse_run_id=getattr(self.__init_config, "reuse_run_id", False)
+                )
+            else:
+                parent_run = provider.get_run_info(checkpoint)
+                self.__current_run = parent_run.new_child(
+                    run_name, reuse_run_id=getattr(self.__init_config, "reuse_run_id", False)
+                )
+            self.__checkpoint = checkpoint
+            self._record_run(self.__current_run, self.__init_config)
+            return self.__current_run, checkpoint
 
         rank_logger.info(f"No checkpoint found on restart for {run_name!r}, starting from scratch")
         self.__current_run = Run.new_from_scratch(
@@ -603,11 +643,19 @@ class MetadataManager:
 
 
 def build_metadata_manager(checkpoint_dir: str | None) -> MetadataManager:
-    checkpoint_dir = checkpoint_dir_or_default(checkpoint_dir)
-    providers: list[MetadataProvider] = [
-        FileSystemProvider(checkpoint_dir=checkpoint_dir),
-    ]
-    return MetadataManager(providers)
+    from xrex.utils import checkpoint_o2
+
+    local_dir = checkpoint_dir_or_default(checkpoint_dir)
+    return MetadataManager(
+        [
+            FileSystemProvider(checkpoint_dir=local_dir),
+            checkpoint_o2.ObjectStoreProvider(
+                checkpoint_o2.o2_root(checkpoint_dir),
+                local_dir,
+                required=checkpoint_o2.is_o2_only(checkpoint_dir),
+            ),
+        ]
+    )
 
 
 def _new_run_id() -> str:

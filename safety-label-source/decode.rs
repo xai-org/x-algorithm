@@ -6,7 +6,9 @@ use xai_safety_label_store::mval_safety_label_map::decode_mval;
 use xai_safety_label_store::types::{decode_lkey_bytes, SafetyLabelMap};
 use xai_visibility_filtering_proto as vf_pb;
 use xai_x_thrift::servo_repo::{CachedValue, CachedValueStatus};
-use xai_x_thrift::tweet_safety_label::{SafetyLabel, SafetyLabelSource};
+use xai_x_thrift::tweet_safety_label::{
+    SafetyLabel, SafetyLabelMetadata, SafetyLabelSource, SafetyLabelType,
+};
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum CachedLabels {
@@ -59,12 +61,12 @@ fn raw_labels_inner(items: &[RawSafetyLabel]) -> vf_pb::SafetyLabelMap {
                 SafetyLabel::default()
             }
         };
-        labels.insert(i32::from(label_type), label_to_proto(label));
+        labels.insert(i32::from(label_type), label_to_proto(label, label_type));
     }
     vf_pb::SafetyLabelMap { labels }
 }
 
-fn label_to_proto(label: SafetyLabel) -> vf_pb::SafetyLabel {
+fn label_to_proto(label: SafetyLabel, label_type: SafetyLabelType) -> vf_pb::SafetyLabel {
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "SafetyLabelSource is a generated Thrift union; vf_pb::SafetyLabel carries only the BotMaker, tool and Grok annotation sources, so it omits every other source, including any the IDL adds"
@@ -92,7 +94,11 @@ fn label_to_proto(label: SafetyLabel) -> vf_pb::SafetyLabel {
     });
 
     vf_pb::SafetyLabel {
-        score: label.score.map(|f| f.into_inner()),
+        score: if label_type == SafetyLabelType::IAS_REVIEWED {
+            worst_garm_category(label.label_metadata.as_ref()).map(f64::from)
+        } else {
+            label.score.map(|f| f.into_inner())
+        },
         applicable_users: label.applicable_users.map_or_else(Vec::new, |users| {
             users.into_iter().map(|u| u.user_id).collect()
         }),
@@ -105,11 +111,29 @@ fn label_to_proto(label: SafetyLabel) -> vf_pb::SafetyLabel {
     }
 }
 
+fn worst_garm_category(metadata: Option<&SafetyLabelMetadata>) -> Option<i32> {
+    metadata?
+        .attributes
+        .as_ref()?
+        .ias_score
+        .as_ref()?
+        .garm_scores
+        .as_ref()?
+        .iter()
+        .map(|score| {
+            score
+                .garm_category
+                .filter(|c| (0..=3).contains(&c.0))
+                .map_or(4, |c| c.0)
+        })
+        .max()
+}
+
 fn label_map_to_proto(labels: SafetyLabelMap) -> vf_pb::SafetyLabelMap {
     vf_pb::SafetyLabelMap {
         labels: labels
             .into_iter()
-            .map(|(lt, label)| (i32::from(lt), label_to_proto(label)))
+            .map(|(lt, label)| (i32::from(lt), label_to_proto(label, lt)))
             .collect(),
     }
 }
@@ -119,7 +143,9 @@ pub(crate) mod tests {
     use super::*;
     use thrift::protocol::{TBinaryOutputProtocol, TSerializable};
     use xai_safety_label_store::types::encode_lkey;
-    use xai_x_thrift::tweet_safety_label::SafetyLabelType;
+    use xai_x_thrift::tweet_safety_label::{
+        BrandSafetyAttributes, GarmCategory, GarmScore, IASPostScore, SafetyLabelType,
+    };
 
     fn cached_value_blob(status: CachedValueStatus, inner: Option<&[u8]>) -> Vec<u8> {
         let cv = CachedValue::new(
@@ -198,6 +224,63 @@ pub(crate) mod tests {
         ] {
             assert_eq!(cached_value(&blob), expected);
         }
+    }
+
+    #[test]
+    fn a_manhattan_ias_reviewed_label_carries_its_worst_garm_category() {
+        let ias_label = |categories: &[i32]| {
+            mval(&SafetyLabel {
+                label_metadata: Some(SafetyLabelMetadata {
+                    attributes: Some(BrandSafetyAttributes {
+                        ias_score: Some(IASPostScore {
+                            garm_scores: Some(
+                                categories
+                                    .iter()
+                                    .map(|&c| GarmScore {
+                                        garm_category: Some(GarmCategory(c)),
+                                    })
+                                    .collect(),
+                            ),
+                        }),
+                    }),
+                }),
+                ..Default::default()
+            })
+        };
+        let score = |mval| {
+            raw_labels(&[raw_label(SafetyLabelType::IAS_REVIEWED, mval)])
+                .unwrap()
+                .labels[&i32::from(SafetyLabelType::IAS_REVIEWED)]
+                .score
+        };
+        assert_eq!(score(ias_label(&[0, 2, 1])), Some(2.0));
+        assert_eq!(score(ias_label(&[0, 9])), Some(4.0));
+    }
+
+    #[test]
+    fn an_ias_reviewed_label_without_garm_scores_has_no_score() {
+        let manhattan = raw_labels(&[
+            raw_label(SafetyLabelType::IAS_REVIEWED, mval_with_score(0.0)),
+            raw_label(SafetyLabelType::SPAM, mval_with_score(0.0)),
+        ])
+        .unwrap();
+        let strato = label_map_to_proto(SafetyLabelMap::from([(
+            SafetyLabelType::IAS_REVIEWED,
+            SafetyLabel {
+                score: Some(0.0.into()),
+                ..Default::default()
+            },
+        )]));
+        for map in [&manhattan, &strato] {
+            assert_eq!(
+                map.labels[&i32::from(SafetyLabelType::IAS_REVIEWED)].score,
+                None
+            );
+        }
+        assert_eq!(
+            manhattan.labels[&i32::from(SafetyLabelType::SPAM)].score,
+            Some(0.0)
+        );
     }
 
     #[test]

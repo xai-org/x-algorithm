@@ -149,7 +149,7 @@ const NOTIFICATION_DROP_REASONS: [(RuleId, NotificationDropReason); 5] = [
         NotificationDropReason::RecipientBlocksActor,
     ),
     (
-        RuleId::ViewerMutesAndDoesNotFollowAuthor,
+        RuleId::ViewerMutesAuthor,
         NotificationDropReason::RecipientMutesActor,
     ),
     (RuleId::MutedKeyword, NotificationDropReason::MutedKeyword),

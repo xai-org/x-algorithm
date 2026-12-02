@@ -747,8 +747,9 @@ pub async fn enforce_actions(
         (true, true) => "partial",
         (false, _) => "all_failed",
     };
+    let dry_run_label = if dry_run { "true" } else { "false" };
     metrics::ACTION_DISPATCH_TOTAL
-        .with_label_values(&[kind_label.as_str(), outcome])
+        .with_label_values(&[kind_label.as_str(), outcome, dry_run_label])
         .inc();
 
     Ok(())

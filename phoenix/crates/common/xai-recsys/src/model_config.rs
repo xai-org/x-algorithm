@@ -110,6 +110,7 @@ pub struct HashTableConfig {
     pub video_completion_history: bool,
     pub ads_count_features: bool,
     pub ads_ctr_features: bool,
+    pub viewer_author_count_features: bool,
     pub ad_side_fields: Vec<crate::util::ad_side::Field>,
     pub history_display_location: bool,
 }
@@ -362,6 +363,7 @@ impl ModelConfig {
                 video_completion_history: false,
                 ads_count_features: false,
                 ads_ctr_features: false,
+                viewer_author_count_features: false,
                 ad_side_fields: Vec::new(),
                 history_display_location: false,
             },

@@ -43,6 +43,8 @@ mod confidence_adversarial_tests;
 #[cfg(test)]
 mod confidence_path_tests;
 #[cfg(test)]
+mod decision_counter_path_tests;
+#[cfg(test)]
 mod invited_reply_path_tests;
 #[cfg(test)]
 mod replay_tests;
@@ -1610,6 +1612,7 @@ fn spawn_send(producer: Arc<KafkaProducer>, sink: &'static str, key: Vec<u8>, by
 }
 
 fn publish_decision_outcome(ctx: &EnforcementCtx, outcome: &abuse_proto::DecisionOutcome) {
+    count_decision(outcome);
     #[cfg(test)]
     if let Some(log) = &ctx.outcome_log {
         log.lock().unwrap().push(outcome.clone());
@@ -1626,6 +1629,20 @@ fn publish_decision_outcome(ctx: &EnforcementCtx, outcome: &abuse_proto::Decisio
         || outcome.entity_id.to_string().into_bytes(),
         outcome,
     );
+}
+
+fn count_decision(outcome: &abuse_proto::DecisionOutcome) {
+    let flag = |b: bool| if b { "true" } else { "false" };
+    metrics::DECISIONS_TOTAL
+        .with_label_values(&[
+            outcome.source_topic.as_str(),
+            outcome.entity_type.as_str(),
+            outcome.status.as_str(),
+            flag(outcome.dry_run),
+            outcome.info.get("env").map_or("", String::as_str),
+            flag(outcome.info.contains_key("backfill_run_id")),
+        ])
+        .inc();
 }
 
 async fn run_enforcement(

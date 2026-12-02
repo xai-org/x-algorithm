@@ -1,5 +1,6 @@
+use crate::candidate_hydrators::media_info_hydrator::content_media;
 use crate::clients::tweet_entity_service_client::TESClient;
-use crate::models::candidate::PostCandidate;
+use crate::models::candidate::{CandidateHelpers, ContentMedia, PostCandidate};
 use crate::models::query::ScoredPostsQuery;
 use crate::params::EnableQuotedVqvDurationCheck;
 use std::collections::HashMap;
@@ -101,6 +102,7 @@ impl QuoteHydrator {
                         .copied()
                         .max()
                         .map(|v| v as i32),
+                    content_media: content_media(info),
                 }),
                 Some(Ok(None)) => Some(QuotedMedia::default()),
                 _ => None,
@@ -149,6 +151,7 @@ pub struct QuotedMedia {
     pub media_count: i32,
     pub min_video_duration_ms: Option<i32>,
     pub max_video_duration_ms: Option<i32>,
+    pub content_media: Option<ContentMedia>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -181,9 +184,12 @@ impl TwoPhaseHydrator<ScoredPostsQuery, PostCandidate> for QuoteHydrator {
         query: &ScoredPostsQuery,
         candidates: &[PostCandidate],
     ) -> Result<Quotes, String> {
-        let tweet_ids: Vec<u64> = candidates.iter().map(|c| c.tweet_id).collect();
+        let tweet_ids: Vec<u64> = candidates
+            .iter()
+            .map(|c| c.get_original_tweet_id())
+            .collect();
 
-        let mut cache_misses: Vec<u64> = Vec::new();
+        let mut cache_misses: HashSet<u64> = HashSet::new();
         let mut resolved: Vec<(u64, Option<u64>, Option<u64>)> =
             Vec::with_capacity(tweet_ids.len());
 
@@ -191,7 +197,7 @@ impl TwoPhaseHydrator<ScoredPostsQuery, PostCandidate> for QuoteHydrator {
             if let Some(cached) = self.cache.get(&tweet_id).await {
                 resolved.push((tweet_id, cached.quoted_tweet_id, cached.quoted_user_id));
             } else {
-                cache_misses.push(tweet_id);
+                cache_misses.insert(tweet_id);
                 resolved.push((tweet_id, None, None));
             }
         }
@@ -199,7 +205,7 @@ impl TwoPhaseHydrator<ScoredPostsQuery, PostCandidate> for QuoteHydrator {
         if !cache_misses.is_empty() {
             let quoted_tweets = self
                 .tes_client
-                .get_quoted_tweets(cache_misses.clone())
+                .get_quoted_tweets(cache_misses.iter().copied().collect())
                 .await;
 
             for entry in resolved.iter_mut() {
@@ -277,6 +283,7 @@ impl TwoPhaseHydrator<ScoredPostsQuery, PostCandidate> for QuoteHydrator {
             candidate.quoted_media_count = media.map(|media| media.media_count);
             candidate.quoted_max_video_duration_ms =
                 media.and_then(|media| media.max_video_duration_ms);
+            candidate.quoted_content_media = media.and_then(|media| media.content_media.clone());
         }
     }
 
@@ -291,5 +298,6 @@ impl TwoPhaseHydrator<ScoredPostsQuery, PostCandidate> for QuoteHydrator {
         candidate.quoted_has_video = hydrated.quoted_has_video;
         candidate.quoted_media_count = hydrated.quoted_media_count;
         candidate.quoted_max_video_duration_ms = hydrated.quoted_max_video_duration_ms;
+        candidate.quoted_content_media = hydrated.quoted_content_media;
     }
 }

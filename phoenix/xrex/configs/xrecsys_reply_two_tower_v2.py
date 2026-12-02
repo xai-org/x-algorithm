@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 X.AI Corp.
 import dataclasses
+from typing import Any
 
 from xai_proto import recsys_pb2
 from xrex import settings
@@ -9,7 +10,7 @@ from xrex.models.recsys_model import ContinuousActionLossConfig, NormConfig
 from xrex.models.recsys_reply_two_tower_v2_model import RecsysReplyTwoTowerV2Config
 from xrex.train.trainer_recsys import RecsysTrainer
 
-MODEL_CFGS = {
+MODEL_CFGS: dict[str, dict[str, Any]] = {
     "reply_two_tower_v2_main": xrecsys._make_cfg(
         {
             "history_seq_len": 127,
@@ -45,10 +46,23 @@ MODEL_CFGS = {
 }
 
 
+def _scaled_table(vocab: int, k: int) -> int:
+    return k * (vocab - 1) + 1
+
+
+_BASE_CFG = MODEL_CFGS["reply_two_tower_v2_main"]
+MODEL_CFGS["reply_two_tower_v2_main_emb16x"] = xrecsys._make_cfg(
+    dict(_BASE_CFG),
+    user_vocab_size=_scaled_table(_BASE_CFG["user_vocab_size"], 16),
+    item_vocab_size=_scaled_table(_BASE_CFG["item_vocab_size"], 16),
+    author_vocab_size=_scaled_table(_BASE_CFG["author_vocab_size"], 16),
+)
+
+
 def _build(
-    config_name: str, mparams: dict, dataset_type: str = "aggregated_kafka"
+    config_name: str, mparams: dict[str, Any], dataset_type: str = "aggregated_kafka"
 ) -> RecsysTrainer:
-    trainer = xrecsys.make_trainer(config_name, mparams, dataset_type)
+    trainer = xrecsys.make_trainer("reply_two_tower_v2_main", mparams, dataset_type)
     base = trainer.model_config
     model_config = RecsysReplyTwoTowerV2Config(
         **{
@@ -67,11 +81,20 @@ def _build(
             ],
         }
     )
+    dataset_updates: dict[str, object] = {"reply_parent_mode": True}
+    if dataset_type == "rust_kafka":
+        dataset_updates.update(
+            enable_drop_on_high_qps=True,
+            drop_catchup_window_secs=900.0,
+            drop_min_staleness_secs=60.0,
+            drop_min_keep_rate=0.1,
+        )
     return dataclasses.replace(
         trainer,
+        name=f"{config_name}_{dataset_type}",
         model_config=model_config,
         smoothing_windows=[],
-        dataset=dataclasses.replace(trainer.dataset, reply_parent_mode=True),
+        dataset=dataclasses.replace(trainer.dataset, **dataset_updates),
     )
 
 

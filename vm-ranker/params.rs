@@ -112,6 +112,18 @@ param!(
     0.0
 );
 param!(
+    CompletionWeight,
+    f64,
+    "rust_home_mixer_completion_weight",
+    0.0
+);
+param!(
+    CompletionMinVideoDurationMs,
+    i32,
+    "rust_home_mixer_completion_min_video_duration_ms",
+    30_000
+);
+param!(
     NotInterestedWeight,
     f64,
     "rust_home_mixer_not_interested_weight",
@@ -331,6 +343,18 @@ param!(
     false
 );
 param!(
+    ContentDedupEnabled,
+    bool,
+    "rust_home_mixer_vm_ranker_content_dedup_enabled",
+    false
+);
+param!(
+    ContentDedupUseMd5,
+    bool,
+    "rust_home_mixer_vm_ranker_content_dedup_use_md5",
+    true
+);
+param!(
     UserDebiasEnabled,
     bool,
     "rust_home_mixer_vm_ranker_user_debias_enabled",
@@ -371,4 +395,46 @@ param!(
     f64,
     "rust_home_mixer_vm_ranker_user_debias_max_artifact_age_secs",
     3600.0
+);
+param!(
+    NegativityDemotionEnabled,
+    bool,
+    "rust_home_mixer_vm_ranker_negativity_demotion_enabled",
+    false
+);
+param!(
+    NegativityDemotionMultiplier,
+    f64,
+    "rust_home_mixer_vm_ranker_negativity_demotion_multiplier",
+    0.3
+);
+param!(
+    NegativityDemotionRepostLikeRatio,
+    f64,
+    "rust_home_mixer_vm_ranker_negativity_demotion_repost_like_ratio",
+    0.07
+);
+param!(
+    NegativityDemotionMinLikes,
+    u32,
+    "rust_home_mixer_vm_ranker_negativity_demotion_min_likes",
+    50
+);
+param!(
+    NegativityDemotionRequireBoth,
+    bool,
+    "rust_home_mixer_vm_ranker_negativity_demotion_require_both",
+    false
+);
+param!(
+    NegativityDemotionOpenLinkRatio,
+    f64,
+    "rust_home_mixer_vm_ranker_negativity_demotion_open_link_ratio",
+    1.5
+);
+param!(
+    NegativityDemotionReferenceSize,
+    u32,
+    "rust_home_mixer_vm_ranker_negativity_demotion_reference_size",
+    35
 );

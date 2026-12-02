@@ -1,11 +1,12 @@
 use crate::models::candidate::PostCandidate;
 use crate::models::query::ScoredPostsQuery;
-use crate::params::EnableCachedPosts;
+use crate::params::{EnableCachedPosts, SkipCachedPostsOnExplicitRefresh};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tonic::async_trait;
 use tracing::warn;
 use xai_candidate_pipeline::component_library::clients::redis_client::{self, RedisClient};
+use xai_candidate_pipeline::component_library::utils::client_utils::RequestContext;
 use xai_candidate_pipeline::query_hydrator::QueryHydrator;
 
 const MIN_CACHED_POSTS_THRESHOLD: usize = 500;
@@ -19,6 +20,11 @@ pub struct CachedPostsQueryHydrator {
 impl QueryHydrator<ScoredPostsQuery> for CachedPostsQueryHydrator {
     fn enable(&self, query: &ScoredPostsQuery) -> bool {
         query.params.get(EnableCachedPosts)
+            && !(query.params.get(SkipCachedPostsOnExplicitRefresh)
+                && matches!(
+                    RequestContext::parse(&query.request_context),
+                    RequestContext::PullToRefresh | RequestContext::ManualRefresh
+                ))
     }
 
     async fn hydrate(&self, query: &ScoredPostsQuery) -> Result<ScoredPostsQuery, String> {

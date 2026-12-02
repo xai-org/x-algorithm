@@ -1,4 +1,4 @@
-// mirrored from config feature-switch defaults; last sync 2026-11-24T16:00:39Z
+// mirrored from config feature-switch defaults; last sync 2026-12-01T16:00:28Z
 use xai_feature_switches::param;
 
 param!(
@@ -99,17 +99,23 @@ param!(
     Vec<String>,
     "rust_home_mixer_shadow_traffic_phoenix_cluster_rates",
     vec![
-        "Experiment12Fou:0".to_string(),
+        "Experiment12Fou:0.3".to_string(),
         "Experiment18Fou:0.3".to_string(),
         "Experiment19Fou:0".to_string(),
         "Experiment22Fou:0.3".to_string(),
         "Experiment23Fou:0.3".to_string(),
         "Experiment24Fou:0.3".to_string(),
-        "Experiment25Fou:0.3".to_string(),
+        "Experiment25Fou:0".to_string(),
         "Experiment26Fou:0.3".to_string(),
-        "Experiment27Fou:0.3".to_string(),
+        "Experiment27Fou:0".to_string(),
         "Experiment28Fou:0.3".to_string(),
-        "Experiment29Fou:0.3".to_string()
+        "Experiment29Fou:0.3".to_string(),
+        "Experiment8Memy04:0.3".to_string(),
+        "Experiment9Memy04:0.3".to_string(),
+        "Experiment20Fou:0.3".to_string(),
+        "Experiment21Fou:0.3".to_string(),
+        "Experiment4Fou:0".to_string(),
+        "Experiment13Fou:0".to_string()
     ]
 );
 param!(
@@ -182,7 +188,7 @@ param!(
     PhoenixAggregationType,
     String,
     "rust_home_mixer_phoenix_aggregation_type",
-    "DENSE_WITH_LONG_DWELL_HOME_EXCURSION"
+    "DENSE_WITH_LONG_DWELL_HOME_EXCURSION_ALL_COVERED"
 );
 param!(
     PhoenixRetrievalAggregationType,
@@ -556,6 +562,12 @@ param!(
     0.0
 );
 param!(
+    CompletionWeight,
+    f64,
+    "rust_home_mixer_completion_weight",
+    0.0
+);
+param!(
     ContDwellTimeWeight,
     f64,
     "rust_home_mixer_cont_dwell_time_weight",
@@ -572,7 +584,7 @@ param!(
     NotInterestedWeight,
     f64,
     "rust_home_mixer_not_interested_weight",
-    -53.07
+    -55.72
 );
 param!(
     BlockAuthorWeight,
@@ -683,6 +695,12 @@ param!(
     VMRankerSendEngagementIneligible,
     bool,
     "rust_home_mixer_vm_ranker_send_engagement_ineligible",
+    true
+);
+param!(
+    VMRankerNegativityDemotionEnabled,
+    bool,
+    "rust_home_mixer_vm_ranker_negativity_demotion_enabled",
     false
 );
 param!(
@@ -690,6 +708,12 @@ param!(
     usize,
     "rust_home_mixer_engagement_labels_max_candidates",
     200
+);
+param!(
+    VMRankerSendContentDedupInputs,
+    bool,
+    "rust_home_mixer_vm_ranker_send_content_dedup_inputs",
+    false
 );
 param!(
     VMRankerDppHistoryMaxItems,
@@ -803,6 +827,12 @@ param!(
     true
 );
 param!(
+    SkipCachedPostsOnExplicitRefresh,
+    bool,
+    "rust_home_mixer_skip_cached_posts_on_explicit_refresh",
+    false
+);
+param!(
     EnableUnderTheHood,
     bool,
     "rust_home_mixer_enable_under_the_hood",
@@ -837,6 +867,12 @@ param!(
     i32,
     "rust_home_mixer_min_video_duration_ms",
     10_000
+);
+param!(
+    CompletionMinVideoDurationMs,
+    i32,
+    "rust_home_mixer_completion_min_video_duration_ms",
+    30_000
 );
 
 param!(
@@ -930,6 +966,13 @@ param!(
 );
 
 param!(
+    EnableUserSignupTime,
+    bool,
+    "rust_home_mixer_enable_user_signup_time",
+    true
+);
+
+param!(
     EnableUserInstalledAppsV2,
     bool,
     "rust_home_mixer_enable_user_installed_apps_v2",
@@ -1001,6 +1044,12 @@ param!(
     0.004
 );
 param!(
+    NewUserMinEngagementFilterConditions,
+    Vec<String>,
+    "rust_home_mixer_new_user_min_engagement_filter_conditions",
+    vec![]
+);
+param!(
     NewUserMinEngagementFilterMaxAccountAgeSecs,
     u64,
     "rust_home_mixer_new_user_min_engagement_filter_max_account_age_secs",
@@ -1037,10 +1086,22 @@ param!(
     true
 );
 param!(
+    EnableAuthorEngagementCountsHydration,
+    bool,
+    "rust_home_mixer_enable_author_engagement_counts_hydration",
+    true
+);
+param!(
     EnablePostEngagers,
     bool,
     "rust_home_mixer_enable_post_engagers",
     false
+);
+param!(
+    EnableExtendedPostEngagementCounts,
+    bool,
+    "rust_home_mixer_enable_extended_post_engagement_counts",
+    true
 );
 param!(
     EnableSemanticIdHydration,
@@ -1052,7 +1113,7 @@ param!(
     SidServerEndpoint,
     String,
     "rust_home_mixer_sid_server_endpoint",
-    "xds://xai-recsys-sid-v8-root.prod.recsys-infra:grpc"
+    "xds://xai-recsys-sid-v8-search-root.prod.recsys-infra:grpc"
 );
 param!(
     EnableAdsSource,
@@ -1482,6 +1543,18 @@ param!(
     false
 );
 param!(
+    EnableVideoCarouselSeeLessOften,
+    bool,
+    "rust_home_mixer_enable_video_carousel_see_less_often",
+    false
+);
+param!(
+    VideoCarouselSeeLessOftenHideHours,
+    u32,
+    "rust_home_mixer_video_carousel_see_less_often_hide_hours",
+    72
+);
+param!(
     EnableVideoCarouselAuthorDedupe,
     bool,
     "rust_home_mixer_enable_video_carousel_author_dedupe",
@@ -1624,6 +1697,42 @@ param!(
     f64,
     "rust_home_mixer_video_carousel_not_interested_weight",
     0.0
+);
+param!(
+    VideoCarouselValueModelWeight,
+    f64,
+    "rust_home_mixer_video_carousel_value_model_weight",
+    0.0
+);
+param!(
+    VideoCarouselValueModelNotDwelledPowerExponent,
+    f64,
+    "rust_home_mixer_video_carousel_value_model_not_dwelled_power_exponent",
+    -0.5
+);
+param!(
+    VideoCarouselValueModelNotDwelledPowerOffset,
+    f64,
+    "rust_home_mixer_video_carousel_value_model_not_dwelled_power_offset",
+    0.11
+);
+param!(
+    VideoCarouselValueModelEngageBias,
+    f64,
+    "rust_home_mixer_video_carousel_value_model_engage_bias",
+    0.1
+);
+param!(
+    VideoCarouselValueModelDwellTimeWeight,
+    f64,
+    "rust_home_mixer_video_carousel_value_model_dwell_time_weight",
+    0.03
+);
+param!(
+    VideoCarouselValueModelVideoContinuationWeight,
+    f64,
+    "rust_home_mixer_video_carousel_value_model_video_continuation_weight",
+    0.018
 );
 param!(
     VideoCarouselImmersiveClusterId,

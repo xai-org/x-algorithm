@@ -1487,6 +1487,7 @@ mod tests {
             safety_label_source: source,
             created_at_msec: label.created_at_msec,
             expires_at_msec: label.expires_at_msec,
+            label_metadata: None,
             applicable_countries: (!label.applicable_countries.is_empty())
                 .then(|| label.applicable_countries.clone()),
         }

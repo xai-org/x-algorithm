@@ -139,15 +139,46 @@ class MediaLoader:
                 )
 
     @classmethod
+    async def hydrate_self_replies(cls, post: Post, num_results: int = 3) -> None:
+        if (
+            not grox_config.media_hydration.enable_self_replies
+            or post.ancestors
+            or post.self_replies is not None
+            or not post.user
+            or post.user.id is None
+        ):
+            return
+        if cls.descendant_id_provider is None:
+            logger.warning("No descendant id provider available")
+            return
+        try:
+            self_reply_ids = await cls.descendant_id_provider.fetch_self_replies(
+                int(post.id), post.user.id
+            )
+            oldest_ids = sorted(self_reply_ids)[:num_results]
+            hydrated = await cls.descendant_hydrator.hydrate(oldest_ids)
+            post.self_replies = sorted(
+                hydrated, key=lambda p: int(p.id) if p.id.isdigit() else 0
+            )
+        except Exception:
+            Metrics.counter("media_loader.hydrate_self_replies.error").add(
+                1, attributes=cls._metrics_attributes()
+            )
+            logger.error(
+                f"Failed to fetch/hydrate self replies for post {post.id}, error: {traceback.format_exc()}"
+            )
+            post.self_replies = []
+
+    @classmethod
     async def hydrate_post(
         cls, post: Post, *, include_descendants: bool = True
     ) -> None:
         Metrics.counter("media_loader.hydrate_post.count").add(
             1, attributes=cls._metrics_attributes()
         )
+        fav_count = cls.get_fav_count(post)
         is_high_fav = (
-            cls.get_fav_count(post)
-            >= grox_config.media_hydration.deluxe_fav_count_threshold
+            fav_count >= grox_config.media_hydration.deluxe_fav_count_threshold
         )
 
         if include_descendants and is_high_fav and not post.ancestors:
@@ -168,6 +199,9 @@ class MediaLoader:
                         f"Failed to fetch/hydrate descendants, error: {traceback.format_exc()}"
                     )
                     post.descendants = []
+
+        if fav_count >= grox_config.media_hydration.deluxe_min_fav_count_threshold:
+            await cls.hydrate_self_replies(post)
 
         ranked_posts = cls.ranked_posts_associated(post)
         max_post_count = grox_config.media_hydration.max_post_count
@@ -261,7 +295,10 @@ class MediaLoader:
             key=lambda p: p.counts.likes if p.counts and p.counts.likes else 0,
         )
         posts.append(post)
-        return posts[::-1]
+        result = posts[::-1]
+        if post.self_replies:
+            result.extend(post.self_replies)
+        return result
 
     @classmethod
     async def _hydrate_url_video(

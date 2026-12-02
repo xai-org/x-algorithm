@@ -5,9 +5,7 @@ use crate::params::*;
 use crate::scorers::author_cold_start::{AuthorColdStart, ColdStartOutcome};
 use crate::scorers::phoenix_scorer::record_ranker_vm_rank;
 use crate::scorers::value_model;
-use crate::scorers::vm_ranker_engagement_labels::{
-    fetch_engagement_ineligible, EngagementIneligible,
-};
+use crate::scorers::vm_ranker_engagement_labels::{fetch_post_labels, PostLabels};
 use crate::scorers::vm_ranker_request::RequestShape;
 use crate::side_effects::redis_post_candidate_cache_side_effect::REDIS_TTL_SECONDS;
 use crate::util::post_annotations::fetch_post_topics;
@@ -112,17 +110,17 @@ impl VMRanker {
         topics
     }
 
-    async fn engagement_ineligible(
+    async fn post_labels(
         &self,
         query: &ScoredPostsQuery,
         candidates: &[PostCandidate],
         weighted: &[f64],
-    ) -> Vec<EngagementIneligible> {
+    ) -> Vec<PostLabels> {
         let ids = top_by_weighted(weighted, query.params.get(EngagementLabelsMaxCandidates))
             .into_iter()
             .map(|i| source_id(&candidates[i]))
             .collect();
-        let by_id = fetch_engagement_ineligible(self.safety_label_client.as_ref(), ids).await;
+        let by_id = fetch_post_labels(self.safety_label_client.as_ref(), ids).await;
         candidates
             .iter()
             .map(|c| by_id.get(&source_id(c)).copied().unwrap_or_default())
@@ -161,6 +159,7 @@ impl Scorer<ScoredPostsQuery, PostCandidate> for VMRanker {
                 weighted_score: Some(local.weighted[i]),
                 score: Some(local.cold_start.scores[i]),
                 cold_start_lift_to_rank: local.cold_start.lift_to_rank(i),
+                negative_sentiment: candidates[i].negative_sentiment,
                 slate_context: slate_contexts
                     .as_ref()
                     .map(|contexts| Box::new(contexts[i])),
@@ -182,17 +181,19 @@ impl Scorer<ScoredPostsQuery, PostCandidate> for VMRanker {
                         Vec::new()
                     }
                 };
-                let ineligible = async {
+                let labels = async {
                     if shape.sends_engagement_ineligible() {
-                        self.engagement_ineligible(query, candidates, &local.weighted)
-                            .await
+                        self.post_labels(query, candidates, &local.weighted).await
                     } else {
                         Vec::new()
                     }
                 };
-                let (topics, ineligible) = tokio::join!(topics, ineligible);
+                let (topics, labels) = tokio::join!(topics, labels);
+                for (out, labels) in scored.iter_mut().zip(&labels) {
+                    out.negative_sentiment |= labels.negative_sentiment;
+                }
                 let cluster = VMRankerCluster::parse(&query.params.get(VMRankerClusterId));
-                let request = shape.build(query, candidates, &scored, &topics, &ineligible);
+                let request = shape.build(query, candidates, &scored, &topics, &labels);
                 record_request(&cluster);
                 if shape.sends_dpp_history()
                     && query.has_cached_posts
@@ -242,6 +243,7 @@ impl Scorer<ScoredPostsQuery, PostCandidate> for VMRanker {
         candidate.weighted_score = scored.weighted_score;
         candidate.score = scored.score;
         candidate.cold_start_lift_to_rank = scored.cold_start_lift_to_rank;
+        candidate.negative_sentiment = scored.negative_sentiment;
         candidate.slate_context = scored.slate_context;
         candidate.top_heads = scored.top_heads;
     }
@@ -309,5 +311,126 @@ fn record_fallback(reason: &str, candidate_count: usize) {
             &[("reason", reason)],
             candidate_count as u64,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prost::Message;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use tonic::Status;
+    use xai_candidate_pipeline::component_library::clients::MockStratoClient;
+    use xai_feature_switches::{AuthorRulesEvaluator, FeatureSwitches, RecipientBuilder};
+    use xai_visibility_filtering::tweet_safety_label::SafetyLabelsBatch;
+    use xai_vm_ranker_proto::experiment::CandidatePayload;
+    use xai_x_thrift::tweet_safety_label::{SafetyLabel, SafetyLabelType};
+
+    #[derive(Default)]
+    struct Ranker {
+        requests: Mutex<Vec<RankRequest>>,
+    }
+
+    #[async_trait]
+    impl VMRankerClient for Ranker {
+        async fn rank(
+            &self,
+            _cluster: VMRankerCluster,
+            request: RankRequest,
+        ) -> Result<RankResponse, Status> {
+            self.requests.lock().unwrap().push(request);
+            Ok(RankResponse::default())
+        }
+    }
+
+    #[derive(Default)]
+    struct Labels {
+        lookups: Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl TweetSafetyLabelClient for Labels {
+        async fn get_safety_labels(
+            &self,
+            _tweet_ids: Vec<u64>,
+        ) -> Result<SafetyLabelsBatch, Status> {
+            *self.lookups.lock().unwrap() += 1;
+            Ok(SafetyLabelsBatch {
+                labels: HashMap::from([(
+                    1,
+                    HashMap::from([(SafetyLabelType::NEGATIVE_SENTIMENT, SafetyLabel::default())]),
+                )]),
+                failures: HashMap::new(),
+            })
+        }
+    }
+
+    fn query(has_cached_posts: bool) -> ScoredPostsQuery {
+        let fs = FeatureSwitches::new(vec![]).unwrap();
+        let mut results = fs.match_recipient(&RecipientBuilder::new().build());
+        for (key, value) in [
+            (
+                "rust_home_mixer_vm_ranker_send_engagement_ineligible",
+                "true",
+            ),
+            ("rust_home_mixer_engagement_labels_max_candidates", "200"),
+            ("rust_home_mixer_value_model_mode", "weighted"),
+            ("rust_home_mixer_vm_ranker_send_pacing_inputs", "false"),
+            ("rust_home_mixer_vm_ranker_send_post_topics", "false"),
+        ] {
+            results.override_fs(key.to_string(), value);
+        }
+        ScoredPostsQuery {
+            params: results.into(),
+            has_cached_posts,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn negative_sentiment_label_is_sent_and_kept_on_cached_posts() {
+        let (ranker, labels) = (Arc::new(Ranker::default()), Arc::new(Labels::default()));
+        let scorer = VMRanker {
+            client: ranker.clone(),
+            xds_client: None,
+            author_cold_start: AuthorColdStart {
+                author_rules: Arc::new(AuthorRulesEvaluator::new(Arc::new(
+                    FeatureSwitches::new(vec![]).unwrap(),
+                ))),
+            },
+            strato_client: Arc::new(MockStratoClient::default()),
+            safety_label_client: labels.clone(),
+        };
+        let sent = || -> Vec<bool> {
+            let requests = ranker.requests.lock().unwrap();
+            let last = requests.last().unwrap();
+            last.candidates
+                .iter()
+                .map(|c| {
+                    CandidatePayload::decode(c.experiment_payload.as_ref())
+                        .unwrap()
+                        .negative_sentiment
+                })
+                .collect()
+        };
+        let mut candidates: Vec<PostCandidate> = [1, 2]
+            .map(|tweet_id| PostCandidate {
+                tweet_id,
+                ..Default::default()
+            })
+            .into();
+
+        let scored = scorer.score(&query(false), &candidates).await;
+        for (candidate, scored) in candidates.iter_mut().zip(scored) {
+            scorer.update(candidate, scored.unwrap());
+        }
+        assert_eq!(sent(), [true, false]);
+
+        let cached: Vec<PostCandidate> =
+            serde_json::from_slice(&serde_json::to_vec(&candidates).unwrap()).unwrap();
+        scorer.score(&query(true), &cached).await;
+        assert_eq!(sent(), [true, false]);
+        assert_eq!(*labels.lookups.lock().unwrap(), 1);
     }
 }

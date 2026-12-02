@@ -1,6 +1,7 @@
 import logging
 import os
 from pathlib import Path
+from typing import Any
 
 from embed.embed_http import EmbeddingModelConfig
 from grok_sampler.config import OaiModelConfig
@@ -117,6 +118,8 @@ class MediaHydrationConfig(BaseModel):
     enable_combined_view: bool = False
     enable_url_videos: bool = True
     highest_video_bitrate: bool = False
+    enable_self_replies: bool = False
+    deluxe_min_fav_count_threshold: int = 32
     deluxe_fav_count_threshold: int = 64
     deluxe_video_max_frames: int = 30
     deluxe_video_tile_size: int = 600
@@ -273,6 +276,7 @@ class GroxConfig(BaseSettings):
     xreview_intake: XReviewIntakeConfig | None = None
     strato: StratoPoolConfig | None = None
     xreview_reporting: XReviewReportingConfig | None = None
+    flows: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
     model_config = SettingsConfigDict(yaml_file=_get_config_file_paths(), frozen=True)
 

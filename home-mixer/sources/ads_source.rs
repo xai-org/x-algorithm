@@ -79,6 +79,7 @@ fn build_ad_index_request(query: &ScoredPostsQuery) -> AdIndexRequest {
             mobile_device_id: query.mobile_device_id.clone(),
             mobile_device_ad_id: query.mobile_device_ad_id.clone(),
             client_version: query.client_version.clone(),
+            time_zone: query.time_zone_name.clone(),
             ..Default::default()
         }),
         ..Default::default()
@@ -117,6 +118,18 @@ mod tests {
             build_ad_index_request(&query).client_seen_post_ids,
             vec![7, 9]
         );
+    }
+
+    #[test]
+    fn forwards_the_raw_time_zone_name_into_ad_index_request() {
+        let query = ScoredPostsQuery {
+            time_zone_name: "Africa/Lagos".to_string(),
+            ..Default::default()
+        };
+        let ctx = build_ad_index_request(&query)
+            .client_context
+            .expect("client_context set");
+        assert_eq!(ctx.time_zone, "Africa/Lagos");
     }
 
     #[test]

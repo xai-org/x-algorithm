@@ -21,11 +21,11 @@ lazy_static! {
             &["topic", "entity_type", "model", "head", "status"])
             .unwrap();
 
-                                                                                pub static ref ACTION_DISPATCH_TOTAL: IntCounterVec =
+                                                                                            pub static ref ACTION_DISPATCH_TOTAL: IntCounterVec =
         register_int_counter_vec!(
             "abuse_enforcement_action_dispatch_total",
             "Composite-action dispatch outcomes (one row per composite execution).",
-            &["kind", "outcome"])
+            &["kind", "outcome", "dry_run"])
             .unwrap();
 
                                                     pub static ref DEDUP_CLASS_BYPASS_TOTAL: IntCounterVec =
@@ -479,10 +479,27 @@ pub fn observe_user_active_seconds(
     }
 }
 
+lazy_static! {
+    pub static ref DECISIONS_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "abuse_enforcement_decisions_total",
+        "Final enforcement decisions (one row per decision-outcome record).",
+        &[
+            "topic",
+            "entity_type",
+            "status",
+            "dry_run",
+            "env",
+            "backfill"
+        ]
+    )
+    .unwrap();
+}
+
 pub fn init() {
     let _ = &*ENFORCEMENT_TOTAL;
     let _ = &*FIRED_HEADS_TOTAL;
     let _ = &*ACTION_DISPATCH_TOTAL;
+    let _ = &*DECISIONS_TOTAL;
     let _ = &*DEDUP_CLASS_BYPASS_TOTAL;
     let _ = &*DEDUP_WRITE_FENCED_TOTAL;
     let _ = &*DEDUP_DISPLACED_RESTORED_TOTAL;

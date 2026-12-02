@@ -39,6 +39,7 @@ pub(crate) fn make_urt_timeline(
     request_type: RequestType,
     request_id: u64,
     video_carousel_header_icon: bool,
+    video_carousel_see_less_often: bool,
 ) -> TimelineResponse {
     let page = urt_page(request_type);
     let initial_sort_index = cursors::initial_sort_index(cursor);
@@ -122,14 +123,22 @@ pub(crate) fn make_urt_timeline(
                 request_id,
             )),
             Some(FeedItemKind::VideoCarousel(carousel)) => {
-                video_carousel_marshaller::marshal_video_carousel(
+                let fb = video_carousel_see_less_often
+                    .then(|| feedback::build_video_carousel_feedback(language_code, country_code))
+                    .flatten();
+                let entry = video_carousel_marshaller::marshal_video_carousel(
                     carousel,
                     feed_item.position as i64,
                     initial_sort_index,
                     language_code,
                     country_code,
                     video_carousel_header_icon,
-                )
+                    fb.as_ref().map(|f| f.feedback_info.clone()),
+                )?;
+                if let Some(f) = fb {
+                    all_feedback_actions.extend(f.actions);
+                }
+                Some(entry)
             }
             _ => None,
         })
@@ -242,6 +251,7 @@ mod tests {
             entry_id_nonce,
             RequestType::Following,
             0,
+            false,
             false,
         );
         resp.timeline

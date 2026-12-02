@@ -118,13 +118,20 @@ REQUEST_BATCH_KEYS: frozenset[str] = frozenset(
 
 ADS_COUNT_BUCKETS_KEY = "candidate_seq.ads_count_buckets"
 ADS_CTR_BUCKETS_KEY = "candidate_seq.ads_ctr_buckets"
+VIEWER_AUTHOR_COUNT_BUCKETS_KEY = "candidate_seq.viewer_author_count_buckets"
 AD_SIDE_IDS_KEY = "candidate_seq.ad_side_ids"
+
+
+def viewer_author_counts_emb_dim(model_config: Any) -> int:
+    feature_prep = getattr(model_config, "feature_prep", None)
+    return int(getattr(feature_prep, "viewer_author_counts_emb_dim", 0) or 0)
 
 
 class SideInputs(NamedTuple):
     ads_count_features: bool
     ad_side_fields: tuple[str, ...]
     ads_ctr_features: bool = False
+    viewer_author_count_features: bool = False
 
     @staticmethod
     def of(model_config: Any, *, two_tower: bool) -> SideInputs:
@@ -135,7 +142,9 @@ class SideInputs(NamedTuple):
         fields: tuple[str, ...] = ()
         if int(getattr(model_config, "ad_side_ids_emb_dim", 0) or 0) > 0:
             fields = parse_ad_side_fields(model_config.ad_side_fields)
-        return SideInputs(ads_counts, fields, ads_ctr)
+        return SideInputs(
+            ads_counts, fields, ads_ctr, viewer_author_counts_emb_dim(model_config) > 0
+        )
 
     @property
     def request_keys(self) -> frozenset[str]:
@@ -144,6 +153,8 @@ class SideInputs(NamedTuple):
             keys.add(ADS_COUNT_BUCKETS_KEY)
         if self.ads_ctr_features:
             keys.add(ADS_CTR_BUCKETS_KEY)
+        if self.viewer_author_count_features:
+            keys.add(VIEWER_AUTHOR_COUNT_BUCKETS_KEY)
         if self.ad_side_fields:
             keys.add(AD_SIDE_IDS_KEY)
         return frozenset(keys)
@@ -1588,6 +1599,7 @@ def _prep_spec(
         ),
         "ads_count_features": side_inputs.ads_count_features,
         "ads_ctr_features": side_inputs.ads_ctr_features,
+        "viewer_author_count_features": side_inputs.viewer_author_count_features,
         "ad_side_fields": list(side_inputs.ad_side_fields),
         "video_completion_history": bool(
             getattr(features, "video_completion_history", False)

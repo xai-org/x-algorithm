@@ -439,7 +439,6 @@ def _embed_scalar_times_vector(
 
 
 DWELL_TIME_DEFAULT_SENTINEL_SEC = 2.0
-IMMERSIVE_NOT_DWELLED_SEC = 3.0
 MIN_VALID_DWELL_SEC = 0.0
 MAX_VALID_DWELL_SEC = 86_400.0
 
@@ -1097,7 +1096,7 @@ def _add_history_features(
             _cast_jax(int64_feats)[:, :, Int64Feature.firstVideoDurationMsSeq].astype(jnp.float32)
             / 1000.0
         )
-        known = (duration_s > 0.0) & (dwell >= IMMERSIVE_NOT_DWELLED_SEC)
+        known = (duration_s > 0.0) & (dwell != DWELL_TIME_DEFAULT_SENTINEL_SEC)
         cap = config.video_completion_rate_history_cap
         rate = jnp.where(known, jnp.clip(dwell / jnp.where(known, duration_s, 1.0), 0.0, cap), 0.0)
         vec = _get_learned_vector(

@@ -554,6 +554,9 @@ class RecsysTrainer(Trainer):
     )
     _last_history_user_dropout_count: int = field(default=0, init=False, repr=False)
     _last_history_user_dropout_bsz: int = field(default=0, init=False, repr=False)
+    _reported_unimpressed_drop_totals: tuple[int, int] = field(
+        default=(0, 0), init=False, repr=False
+    )
     _recent_history_dropout_rng: np.random.Generator | None = field(
         default=None, init=False, repr=False
     )
@@ -1372,6 +1375,15 @@ class RecsysTrainer(Trainer):
             metrics["train/recent_history_dropped_rows_per_user"] = (
                 self._last_recent_history_dropped_rows / users
             )
+
+        if isinstance(self.dataset, PhoenixDataset) and self.dataset.drop_unimpressed_candidates:
+            candidates, dropped = self.dataset.unimpressed_drop_counts.totals
+            last_candidates, last_dropped = self._reported_unimpressed_drop_totals
+            if candidates > last_candidates:
+                metrics["train/unimpressed_candidate_drop_frac"] = (dropped - last_dropped) / (
+                    candidates - last_candidates
+                )
+                self._reported_unimpressed_drop_totals = (candidates, dropped)
 
         self._report_save_timing(metrics)
 
@@ -3905,8 +3917,6 @@ class RecsysTrainer(Trainer):
         if port and not should_persist_disk:
             return None
 
-        result = super().save_checkpoint(*args, **kwargs)
-        self._last_disk_checkpoint_ts = now
         data_pos = self._checkpoint_data_position()
         if data_pos is not None:
             ckpt_path = self.get_checkpoint_path(self.ctx)
@@ -3915,6 +3925,8 @@ class RecsysTrainer(Trainer):
             with open(pos_path, "w") as f:
                 json.dump(data_pos, f)
             rank_logger.info("Saved data position to %s: %s", pos_path, data_pos)
+        result = super().save_checkpoint(*args, **kwargs)
+        self._last_disk_checkpoint_ts = now
 
         gc_start = time.perf_counter()
         gc.collect()

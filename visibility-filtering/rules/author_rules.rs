@@ -99,14 +99,6 @@ pub(super) const SUSPENDED_VIEWER_DROP_UNSPECIFIED: UserRule = Rule {
     action: drop_post(DropAs::UnspecifiedReason),
 };
 
-pub(super) const VIEWER_MUTES_AND_DOES_NOT_FOLLOW_AUTHOR_DROP_VIEWER_MUTES_AUTHOR: UserRule =
-    Rule {
-        id: RuleId::ViewerMutesAndDoesNotFollowAuthor,
-        audience: NonAuthors,
-        when: all![!ViewerLoggedOut, ViewerMutesAuthor, !ViewerFollowsAuthor],
-        action: drop_post(DropAs::ViewerMutesAuthor),
-    };
-
 pub(super) const NO_CONFIRMED_EMAIL_DROP_UNSPECIFIED: UserRule = Rule {
     id: RuleId::NoConfirmedEmail,
     audience: NonFollowers,

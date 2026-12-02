@@ -24,8 +24,9 @@ use wingman_client::Exists;
 use xai_core_entities::entities::{
     ApiCounts, CashtagAttachments, ConversationControl, ConversationControlArm, EditControl,
     EscherbirdEntityAnnotation, ExclusiveTweetControl, GizmoduckAccount, GizmoduckUser,
-    GizmoduckUserResult, MediaEntities, NoteTweet, PCFLabel, PureCoreData, QuotedTweet,
-    ReactionContext, Safety, TakedownReason, TrustedFriendsControl, UrlEntities, UserResponseState,
+    GizmoduckUserResult, MediaEntities, MentionEntities, NoteTweet, PCFLabel, PureCoreData,
+    QuotedTweet, ReactionContext, Safety, SelfThreadMetadata, TakedownReason,
+    TrustedFriendsControl, UrlEntities, UserResponseState,
 };
 use xai_core_entities::gizmoduck_client::{
     GizmoduckClient, LookupContext, MockGizmoduckClient, UserFields, ViewerData,
@@ -239,6 +240,18 @@ impl TESClient for Tes {
     }
 
     async fn get_urls(&self, _: Vec<u64>) -> Answers<UrlEntities> {
+        unreachable!()
+    }
+
+    async fn get_mentions(&self, _: Vec<u64>) -> Answers<MentionEntities> {
+        unreachable!()
+    }
+
+    async fn get_self_thread_metadata(&self, _: Vec<u64>) -> Answers<SelfThreadMetadata> {
+        unreachable!()
+    }
+
+    async fn get_favorites_counts(&self, _: Vec<u64>) -> Answers<i64> {
         unreachable!()
     }
 

@@ -216,6 +216,9 @@ impl Fixture {
                 has_video: i % 6 == 0,
                 media_count: i64::from(i % 3 == 0),
                 video_durations_ms: if i % 6 == 0 { vec![15_000] } else { vec![] },
+                media_ids: None,
+                media_source_status_ids: None,
+                media_md5_hashes: None,
             };
             media.insert(id, Some(info.clone()));
             if let Some(original) = retweet {

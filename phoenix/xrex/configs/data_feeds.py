@@ -59,7 +59,6 @@ _RETRIEVAL_DUMP_PATH = settings.RETRIEVAL_DUMP_PATH
 
 
 GROUP_IDS: dict[str, str] = {
-    "xrecsys_seqpack": "user_action_sequence_xrecsys",
     "xrecsys_search": "user_action_sequence_xrecsys",
     "home_direct_packed": "user_action_sequence_home_direct_packed",
     "home_direct_packed_gb300": "user_action_sequence_home_direct_packed",

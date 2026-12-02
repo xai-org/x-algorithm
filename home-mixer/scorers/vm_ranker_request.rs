@@ -3,7 +3,7 @@ use crate::models::fs_recipient::FsRecipientInputs;
 use crate::models::query::{RequestType, ScoredPostsQuery};
 use crate::params::*;
 use crate::scorers::vm_ranker_debias_payload::{candidate_payload, request_payload};
-use crate::scorers::vm_ranker_engagement_labels::EngagementIneligible;
+use crate::scorers::vm_ranker_engagement_labels::PostLabels;
 use crate::side_effects::update_served_history_side_effect::request_type as served_request_type;
 use rustc_hash::FxHashSet;
 use std::cmp::Reverse;
@@ -21,6 +21,8 @@ pub(crate) struct RequestShape {
     dpp_history: bool,
     omit_cached_weighted_score: bool,
     engagement_ineligible: bool,
+    engagement_counts: bool,
+    content_dedup_inputs: bool,
 }
 
 impl RequestShape {
@@ -40,6 +42,8 @@ impl RequestShape {
             omit_cached_weighted_score,
             engagement_ineligible: ranker_reads_heads
                 && query.params.get(VMRankerSendEngagementIneligible),
+            engagement_counts: query.params.get(VMRankerNegativityDemotionEnabled),
+            content_dedup_inputs: query.params.get(VMRankerSendContentDedupInputs),
         }
     }
 
@@ -61,19 +65,18 @@ impl RequestShape {
         candidates: &[PostCandidate],
         local: &[PostCandidate],
         topics: &[Option<PostTopics>],
-        ineligible: &[EngagementIneligible],
+        labels: &[PostLabels],
     ) -> pb::RankRequest {
         let proto_candidates = candidates
             .iter()
             .zip(local)
             .enumerate()
             .map(|(i, (c, local))| {
-                self.candidate(
-                    c,
-                    local,
-                    topics.get(i).and_then(Option::as_ref),
-                    ineligible.get(i).copied().unwrap_or_default(),
-                )
+                let labels = PostLabels {
+                    negative_sentiment: local.negative_sentiment,
+                    ..labels.get(i).copied().unwrap_or_default()
+                };
+                self.candidate(c, local, topics.get(i).and_then(Option::as_ref), labels)
             })
             .collect();
         let mut request = pb::RankRequest {
@@ -111,7 +114,7 @@ impl RequestShape {
         c: &PostCandidate,
         local: &PostCandidate,
         topics: Option<&PostTopics>,
-        ineligible: EngagementIneligible,
+        labels: PostLabels,
     ) -> pb::RankCandidate {
         let mut out = pb::RankCandidate {
             tweet_id: c.tweet_id,
@@ -133,9 +136,22 @@ impl RequestShape {
             semantic_ids: c.semantic_ids.clone().unwrap_or_default(),
             ..Default::default()
         };
-        if self.debias || self.pacing || topics.is_some() || ineligible.any() {
-            out.experiment_payload =
-                candidate_payload(c, self.debias, self.pacing, topics, ineligible).into();
+        if self.engagement_counts {
+            out.fav_count = c.fav_count;
+            out.repost_count = c.repost_count;
+        }
+        let content_dedup =
+            self.content_dedup_inputs && (c.quoted_tweet_id.is_some() || c.content_media.is_some());
+        if self.debias || self.pacing || topics.is_some() || labels.any() || content_dedup {
+            out.experiment_payload = candidate_payload(
+                c,
+                self.debias,
+                self.pacing,
+                self.content_dedup_inputs,
+                topics,
+                labels,
+            )
+            .into();
         }
         out
     }
@@ -236,6 +252,7 @@ fn phoenix_scores_proto(s: &PhoenixScores) -> pb::PhoenixScores {
         post_unexplored_score: s.post_unexplored_score,
         post_video_score: s.post_video_score,
         grok_analyze_score: s.grok_analyze_score,
+        completion_score: s.completion_score,
         home_video_continuation_secs: s.home_video_continuation_secs,
         home_profile_visit_secs: s.home_profile_visit_secs,
     }
@@ -244,6 +261,7 @@ fn phoenix_scores_proto(s: &PhoenixScores) -> pb::PhoenixScores {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scorers::vm_ranker_engagement_labels::EngagementIneligible;
     use prost::Message;
     use xai_feature_switches::{FeatureSwitches, RecipientBuilder};
     use xai_vm_ranker_proto::experiment::CandidatePayload;
@@ -286,12 +304,15 @@ mod tests {
         let query = query("false", "200", Vec::new());
         let candidates = [PostCandidate::default(), PostCandidate::default()];
         let ineligible = [
-            EngagementIneligible {
-                reply: true,
-                click: true,
+            PostLabels {
+                ineligible: EngagementIneligible {
+                    reply: true,
+                    click: true,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
-            EngagementIneligible::default(),
+            PostLabels::default(),
         ];
 
         let request = RequestShape::from_query(&query).build(
@@ -538,5 +559,62 @@ mod tests {
             RequestShape::from_query(&control).build(&control, &[candidate], &[local], &[], &[]);
         assert_eq!(control_req.candidates[0].weighted_score, Some(99.0));
         assert!(control_req.experiment_payload.is_empty());
+    }
+
+    #[test]
+    fn completion_score_reaches_the_ranker_and_the_fallback() {
+        use crate::scorers::value_model;
+
+        let candidate = PostCandidate {
+            tweet_id: 1,
+            min_video_duration_ms: Some(10_001),
+            phoenix_scores: PhoenixScores {
+                favorite_score: Some(0.5),
+                completion_score: Some(0.2),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let query = |overrides: &[(&str, &str)]| {
+            let fs = FeatureSwitches::new(vec![]).unwrap();
+            let mut results = fs.match_recipient(&RecipientBuilder::new().build());
+            for (key, value) in overrides {
+                results.override_fs(key.to_string(), value);
+            }
+            ScoredPostsQuery {
+                params: results.into(),
+                ..Default::default()
+            }
+        };
+        let fallback = |q: &ScoredPostsQuery| {
+            value_model::weighted_score(q, &value_model::weights_for(q), &candidate)
+        };
+        let control = query(&[]);
+        let treatment = query(&[
+            ("rust_home_mixer_completion_weight", "1.5"),
+            ("rust_home_mixer_completion_min_video_duration_ms", "10000"),
+        ]);
+
+        let req = RequestShape::from_query(&treatment).build(
+            &treatment,
+            std::slice::from_ref(&candidate),
+            std::slice::from_ref(&candidate),
+            &[],
+            &[],
+        );
+        assert_eq!(
+            req.candidates[0]
+                .phoenix_scores
+                .as_ref()
+                .unwrap()
+                .completion_score,
+            Some(0.2)
+        );
+        assert_eq!(req.candidates[0].min_video_duration_ms, Some(10_001));
+        assert!((fallback(&treatment) - fallback(&control) - 1.5 * 0.2).abs() < 1e-12);
+        assert_eq!(
+            fallback(&query(&[("rust_home_mixer_completion_weight", "1.5")])),
+            fallback(&control)
+        );
     }
 }

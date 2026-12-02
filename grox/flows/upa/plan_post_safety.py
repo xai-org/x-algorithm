@@ -6,6 +6,9 @@ from grox.core.tasks.task_media import TaskMediaHydration
 from grox.flows.upa.task_post_safety_screen_deluxe import TaskPostSafetyScreenDeluxe
 from grox.flows.upa.task_rate_limit import TaskRateLimitPostSafetyAnnotationWithPost
 from grox.flows.upa.task_grok_upa_action_with_labels import TaskGrokUpaActionWithLabels
+from grox.flows.upa.task_apply_negative_sentiment_label import (
+    TaskApplyNegativeSentimentLabel,
+)
 
 
 @register
@@ -19,6 +22,7 @@ class PlanPostSafety(Plan):
         "task_post_safety_screen_deluxe": TaskPostSafetyScreenDeluxe,
         "task_grok_upa_action_with_labels": TaskGrokUpaActionWithLabels,
         "task_upsert_tweet_bool_metadata_to_unified_post_annotations_manhattan": TaskUpsertTweetBoolMetadataToUnifiedPostAnnotation,
+        "task_apply_negative_sentiment_label": TaskApplyNegativeSentimentLabel,
     }
 
     TASK_DEPENDENCIES = {
@@ -30,4 +34,5 @@ class PlanPostSafety(Plan):
         "task_upsert_tweet_bool_metadata_to_unified_post_annotations_manhattan": {
             "task_post_safety_screen_deluxe"
         },
+        "task_apply_negative_sentiment_label": {"task_post_safety_screen_deluxe"},
     }

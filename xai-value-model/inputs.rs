@@ -10,6 +10,7 @@ pub struct CandidateScoringInputs {
     pub is_mutual_follow_author: bool,
     pub vqv_eligible: bool,
     pub quoted_vqv_eligible: bool,
+    pub min_video_duration_ms: Option<i32>,
     pub cold_start_lift_to_rank: Option<u32>,
     pub weighted_score: Option<f64>,
     pub author_exploration_bonus: f64,

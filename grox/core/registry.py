@@ -1,3 +1,4 @@
+from grox.core.flow_config import FlowConfig, register_flow_config
 from grox.core.generators.registry import register_task_generator
 from grox.core.generators.task_generator import TaskGenerator
 from grox.core.plans.plan import Plan
@@ -12,6 +13,8 @@ def register[T: type](cls: T) -> T:
         return register_task_generator(cls)
     if isinstance(cls, type) and issubclass(cls, GrpcServicer):
         return register_servicer(cls)
+    if isinstance(cls, type) and issubclass(cls, FlowConfig):
+        return register_flow_config(cls)
     raise TypeError(
-        f"@register expects a Plan, TaskGenerator, or GrpcServicer subclass, got {cls!r}"
+        f"@register expects a Plan, TaskGenerator, GrpcServicer, or FlowConfig subclass, got {cls!r}"
     )

@@ -1,6 +1,8 @@
 use crate::models::candidate::{CandidateHelpers, PostCandidate, RetrievalSource};
 use crate::models::query::ScoredPostsQuery;
-use crate::params::{PhoenixExperimentOverrides, RerankerHeadTag};
+use crate::params::{
+    EnableUserSignupTime, PhoenixExperimentOverrides, PhoenixScoresResultSize, RerankerHeadTag,
+};
 use crate::util::post_engagers::set_post_engagers;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashMap;
@@ -8,10 +10,13 @@ use std::sync::{Arc, LazyLock, RwLock};
 use tracing::warn;
 use xai_candidate_pipeline::component_library::clients::phoenix_prediction_client::TOP_LOG_PROBS_NUM;
 use xai_candidate_pipeline::component_library::clients::phoenix_retrieval_client::PhoenixRetrievalCluster;
+use xai_candidate_pipeline::component_library::utils::client_utils::{
+    feed_cursor_direction, RequestContext,
+};
 use xai_geo_ip::zip_to_dma_code;
 use xai_home_mixer_proto as pb;
 use xai_recsys_proto::{
-    country_code_string_to_enum, CandidateSet, ClientContext, DeviceFeature,
+    country_code_string_to_enum, CandidateSet, ClientContext, DeviceFeature, FeedRequestContext,
     PredictNextActionsRequest, ProductSurface, RetrieveTopKCandidatesResponse, TweetInfo,
     UserContext,
 };
@@ -105,6 +110,12 @@ pub fn build_client_context(query: &ScoredPostsQuery) -> Option<ClientContext> {
         user_roles: query.user_roles.clone(),
         ip_address: query.ip_address.clone(),
         client_version: query.client_version.clone(),
+        battery_level: query.device_state.battery_level,
+        is_charging: query.device_state.is_charging,
+        brightness_level: query.device_state.brightness_level,
+        video_muted: query.device_state.video_muted,
+        volume_level: query.device_state.volume_level,
+        audio_route: query.device_state.audio_route.clone(),
         ..Default::default()
     })
 }
@@ -155,6 +166,14 @@ pub fn build_user_context(query: &ScoredPostsQuery) -> Option<UserContext> {
         ) as i32,
         user_installed_apps: query.user_installed_apps.clone().unwrap_or_default(),
         recent_search_queries: query.recent_search_queries.clone(),
+        user_account_age_secs: if query.params.get(EnableUserSignupTime) {
+            query
+                .user_created_at_msec
+                .filter(|&created_at_msec| created_at_msec > 0)
+                .map(|created_at_msec| (query.request_time_ms - created_at_msec).max(0) / 1000)
+        } else {
+            None
+        },
         ..Default::default()
     })
 }
@@ -193,6 +212,10 @@ fn candidate_to_tweet_info(
     tweet_info
 }
 
+fn max_request_candidates(query: &ScoredPostsQuery) -> usize {
+    PHOENIX_CLIENT_MAX_CANDIDATES.max(query.params.get(PhoenixScoresResultSize) as usize)
+}
+
 pub fn build_tweet_infos(
     query: &ScoredPostsQuery,
     candidates: &[PostCandidate],
@@ -201,7 +224,7 @@ pub fn build_tweet_infos(
     let followed_ids = followed_user_ids(query);
     candidates
         .iter()
-        .take(PHOENIX_CLIENT_MAX_CANDIDATES)
+        .take(max_request_candidates(query))
         .map(|c| candidate_to_tweet_info(c, query, &followed_ids, serve_time_ms))
         .collect()
 }
@@ -227,6 +250,10 @@ pub fn build_request_without_sequence_and_candidates(
         experiment_overrides: parse_experiment_overrides(
             &query.params.get(PhoenixExperimentOverrides),
         ),
+        feed_request_context: FeedRequestContext::from(RequestContext::parse(
+            &query.request_context,
+        )) as i32,
+        feed_cursor_direction: feed_cursor_direction(query.cursor.as_ref()) as i32,
         ..Default::default()
     }
 }
@@ -371,6 +398,79 @@ mod tests {
             0,
         );
         assert!(request.return_candidate_tweet_id_only);
+    }
+
+    fn query_with_scores_result_size(size: &str) -> ScoredPostsQuery {
+        let fs = xai_feature_switches::FeatureSwitches::new(vec![]).unwrap();
+        let mut results =
+            fs.match_recipient(&xai_feature_switches::RecipientBuilder::new().build());
+        results.override_fs(
+            "rust_home_mixer_phoenix_scores_result_size".to_string(),
+            size,
+        );
+        ScoredPostsQuery {
+            params: results.into(),
+            ..query()
+        }
+    }
+
+    fn sent_candidates(query: &ScoredPostsQuery, pool: u64) -> usize {
+        let candidates: Vec<PostCandidate> = (1..=pool).map(candidate).collect();
+        build_prediction_request(query, &candidates, ProductSurface::HomeTimelineRanking, 0)
+            .candidate_sets[0]
+            .candidates
+            .len()
+    }
+
+    #[test]
+    fn prediction_request_carries_at_most_2800_candidates_by_default() {
+        assert_eq!(sent_candidates(&query(), 5_000), 2_800);
+        assert_eq!(sent_candidates(&query(), 2_000), 2_000);
+    }
+
+    #[test]
+    fn a_higher_scores_result_size_raises_the_request_candidate_limit() {
+        let query = query_with_scores_result_size("4992");
+        assert_eq!(sent_candidates(&query, 5_000), 4_992);
+        assert_eq!(sent_candidates(&query, 3_500), 3_500);
+    }
+
+    #[test]
+    fn a_lower_scores_result_size_leaves_the_request_candidate_limit_at_2800() {
+        let query = query_with_scores_result_size("1024");
+        assert_eq!(sent_candidates(&query, 5_000), 2_800);
+    }
+
+    #[test]
+    fn ranker_request_carries_the_account_age_only_when_enabled() {
+        let request_time_ms = 1_795_660_000_999;
+        let created_at_msec = 1_142_974_214_000;
+        for (flag, created, expected) in [
+            ("true", Some(created_at_msec), Some(652_685_786)),
+            ("false", Some(created_at_msec), None),
+            ("true", None, None),
+            ("true", Some(0), None),
+            ("true", Some(request_time_ms + 5_000), Some(0)),
+        ] {
+            let fs = xai_feature_switches::FeatureSwitches::new(vec![]).unwrap();
+            let mut results =
+                fs.match_recipient(&xai_feature_switches::RecipientBuilder::new().build());
+            results.override_fs("rust_home_mixer_enable_user_signup_time".to_string(), flag);
+            let query = ScoredPostsQuery {
+                user_created_at_msec: created,
+                request_time_ms,
+                params: results.into(),
+                ..query()
+            };
+            let request = build_prediction_request(
+                &query,
+                &[candidate(1)],
+                ProductSurface::HomeTimelineRanking,
+                0,
+            );
+            let sent = request.user_context.unwrap().user_account_age_secs;
+            assert_eq!(sent, expected, "switch {flag}, created {created:?}");
+        }
     }
 
     #[test]

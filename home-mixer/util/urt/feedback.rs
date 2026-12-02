@@ -20,6 +20,8 @@ mod keys {
     pub const SHOW_FEWER_TWEETS_CONFIRMATION: &str = "Feedback.showFewerTweetsConfirmation";
     pub const SHOW_FEWER_RETWEETS: &str = "Feedback.showFewerRetweets";
     pub const SHOW_FEWER_RETWEETS_CONFIRMATION: &str = "Feedback.showFewerRetweetsConfirmation";
+    pub const SEE_LESS_OFTEN: &str = "Feedback.seeLessOften";
+    pub const SEE_LESS_OFTEN_CONFIRMATION: &str = "Feedback.seeLessOftenConfirmation";
     pub const NOT_INTERESTED_IN_TOPIC: &str = "Feedback.notInterestedInTopic";
     pub const NOT_INTERESTED_IN_TOPIC_CONFIRMATION: &str =
         "Feedback.notInterestedInTopicConfirmation";
@@ -244,6 +246,40 @@ pub(super) fn build_dont_like_feedback(
             client_event_info: None,
         },
         actions,
+    })
+}
+
+pub(super) fn build_video_carousel_feedback(
+    language: &str,
+    country: Option<&str>,
+) -> Option<PostFeedback> {
+    let action = FeedbackAction {
+        feedback_type: FeedbackType::SEE_FEWER,
+        prompt: Some(lookup(keys::SEE_LESS_OFTEN, language, country)?),
+        confirmation: Some(lookup(
+            keys::SEE_LESS_OFTEN_CONFIRMATION,
+            language,
+            country,
+        )?),
+        child_keys: None,
+        feedback_url: None,
+        has_undo_action: Some(true),
+        confirmation_display_type: None,
+        client_event_info: None,
+        icon: Some(HorizonIcon::FROWN),
+        rich_behavior: None,
+        subprompt: None,
+        encoded_feedback_request: None,
+    };
+    let key = generate_key(&action);
+    Some(PostFeedback {
+        feedback_info: FeedbackInfo {
+            feedback_keys: vec![key.clone()],
+            feedback_metadata: None,
+            display_context: None,
+            client_event_info: None,
+        },
+        actions: BTreeMap::from([(key, action)]),
     })
 }
 

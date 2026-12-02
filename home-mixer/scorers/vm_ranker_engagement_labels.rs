@@ -27,15 +27,34 @@ impl EngagementIneligible {
     }
 }
 
-pub(crate) async fn fetch_engagement_ineligible(
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PostLabels {
+    pub(crate) ineligible: EngagementIneligible,
+    pub(crate) negative_sentiment: bool,
+}
+
+impl PostLabels {
+    fn from_labels(labels: &SafetyLabelMap) -> Self {
+        Self {
+            ineligible: EngagementIneligible::from_labels(labels),
+            negative_sentiment: labels.contains_key(&SafetyLabelType::NEGATIVE_SENTIMENT),
+        }
+    }
+
+    pub(crate) fn any(self) -> bool {
+        self.ineligible.any() || self.negative_sentiment
+    }
+}
+
+pub(crate) async fn fetch_post_labels(
     client: &dyn TweetSafetyLabelClient,
     post_ids: Vec<u64>,
-) -> HashMap<u64, EngagementIneligible> {
+) -> HashMap<u64, PostLabels> {
     match tokio::time::timeout(TIMEOUT, client.get_safety_labels(post_ids)).await {
         Ok(Ok(batch)) => batch
             .labels
             .iter()
-            .map(|(id, labels)| (*id, EngagementIneligible::from_labels(labels)))
+            .map(|(id, labels)| (*id, PostLabels::from_labels(labels)))
             .collect(),
         _ => HashMap::new(),
     }

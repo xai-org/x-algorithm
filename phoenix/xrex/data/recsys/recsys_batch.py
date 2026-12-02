@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import enum
 import logging
+import threading
 import time
 import typing
 from collections.abc import Callable
@@ -448,6 +449,23 @@ PAGE_RECORD_COLUMNS: dict[str, tuple[str, type, float]] = {
     "rl_rerank_prob": ("rewardRerankSlotProbSeq", np.float32, 0.0),
     "rl_decode_prob": ("pageDecodeSlotProbSeq", np.float32, 0.0),
 }
+
+
+class CandidateDropCounts:
+    def __init__(self) -> None:
+        self._lock: threading.Lock = threading.Lock()
+        self._totals: tuple[int, int] = (0, 0)
+
+    def __reduce__(self):
+        return CandidateDropCounts, ()
+
+    def add(self, candidates: int, dropped: int) -> None:
+        with self._lock:
+            self._totals = (self._totals[0] + candidates, self._totals[1] + dropped)
+
+    @property
+    def totals(self) -> tuple[int, int]:
+        return self._totals
 
 
 def empty_page_record_arrays(batch_size: int, seq_len: int) -> dict[str, np.ndarray]:
@@ -1036,7 +1054,19 @@ def from_record_batch(
     distill_teacher: str = "",
     distill_actions: tuple[int, ...] = (),
     distill_bad_spans_ms: tuple[tuple[int, int], ...] = (),
+    drop_unimpressed_candidates: bool = False,
+    drop_counts: CandidateDropCounts | None = None,
 ) -> RecsysFeaturesBatch:
+    if drop_unimpressed_candidates and page_records:
+        raise ValueError(
+            "drop_unimpressed_candidates removes the backfilled slots page RL reads; page_records "
+            "already keeps them out of the heads' losses"
+        )
+    if drop_unimpressed_candidates and (read_ads_engagement_counts or read_ads_ctr_features):
+        raise ValueError(
+            "drop_unimpressed_candidates shifts candidate slots; read_ads_engagement_counts and "
+            "read_ads_ctr_features fill slot j from raw candidate j"
+        )
     if read_ads_engagement_counts and (
         num_negatives_per_example or num_global_negatives_per_example
     ):
@@ -1084,6 +1114,14 @@ def from_record_batch(
     product_surface = _col(record_batch, "productSurfaceSeq", batch_size, np.int32, alloc=alloc)
     new_event_mask = _col(record_batch, "newEventMask", batch_size, np.bool_, alloc=alloc)
     padding_mask = _col(record_batch, "paddingMask", batch_size, np.bool_, alloc=alloc)
+    impressed_candidates: npt.NDArray[np.bool_] | None = None
+    if drop_unimpressed_candidates:
+        impressed_candidates = impression_timestamps_ms > 0
+        if drop_counts is not None:
+            candidate_rows = new_event_mask & padding_mask
+            drop_counts.add(
+                int(candidate_rows.sum()), int((candidate_rows & ~impressed_candidates).sum())
+            )
     promoted_ids = _col(record_batch, "promotedIdSeq", batch_size, np.int64, alloc=alloc)
     if per_candidate_sample_weight and SAMPLE_WEIGHT_SEQ_COLUMN in record_batch.schema.names:
         sample_weight_seq = _col(
@@ -1596,7 +1634,7 @@ def from_record_batch(
         candidate_embedding = alloc.zeros(
             (batch_size, max_candidate_post_action_pairs, embedding_dim), dtype=np.float32
         )
-        if embedding_raw is not None:
+        if embedding_raw is not None and impressed_candidates is None:
             copy_len = min(max_candidates_for_embeddings, max_candidate_post_action_pairs)
             candidate_embedding[:, :copy_len, :] = embedding_raw[:, :copy_len, :]
 
@@ -1672,6 +1710,11 @@ def from_record_batch(
         user_new_event_mask = new_event_mask[user_idx]
         user_padding_mask = padding_mask[user_idx]
         all_candidate_indices = np.where(user_new_event_mask & user_padding_mask)[0]
+        cand_offset = all_candidate_indices[0] if len(all_candidate_indices) > 0 else 0
+        if impressed_candidates is not None:
+            all_candidate_indices = all_candidate_indices[
+                impressed_candidates[user_idx, all_candidate_indices]
+            ]
 
         if (
             candidate_negative_filter is not None
@@ -1746,11 +1789,10 @@ def from_record_batch(
                     search_query_embeddings[user_idx, :num_candidates, :]
                 )
 
-            if (
+            if impressed_candidates is not None or (
                 candidate_negative_filter is not None
                 and candidate_negative_filter != CandidateNegativeFilter.NONE
             ):
-                cand_offset = all_candidate_indices[0] if len(all_candidate_indices) > 0 else 0
                 emb_indices = user_candidate_indices[:num_candidates] - cand_offset
 
                 if candidate_embedding is not None and embedding_raw is not None:

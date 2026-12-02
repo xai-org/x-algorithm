@@ -150,6 +150,11 @@ class KafkaLoader(MessageQueueLoader):
                 payloads.extend(result)
         return payloads
 
+    async def _filter_payloads(
+        self, payloads: list[MessageQueuePayload]
+    ) -> list[MessageQueuePayload]:
+        return payloads
+
     async def _prefetcher(self) -> None:
         logger.info(f"Starting prefetcher, topic: {self.topic_name}")
         prefetching_threshold = self.loader_config.prefetching_threshold
@@ -162,6 +167,8 @@ class KafkaLoader(MessageQueueLoader):
                 try:
                     messages = await self.consumer.poll(prefetching_batch_size)
                     payloads = self._process_messages(messages)
+                    if payloads:
+                        payloads = await self._filter_payloads(payloads)
                     await asyncio.gather(
                         *[self.queue.put(payload) for payload in payloads]
                     )
