@@ -825,6 +825,7 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
         init_params.pop("__class")
         init_params.pop("num_microbatch")
         init_params.pop("use_async_emb")
+        init_params.pop("use_row_emb")
         init_params.pop("seqpack_candidate_packing")
         init_params.pop("overlap_step_host_work")
         if isinstance(t.model_config, RecsysTwoTowerModelConfig):

@@ -192,6 +192,16 @@ SEARCH_RELEVANCE_ACTION_INDICES = [
     recsys_pb2.ActionName.CLIENT_TWEET_NOT_RELEVANT_TO_SEARCH,
 ]
 
+SEARCH_DISTILL_HEADS = {
+    "judge": ("judgeTeacherLogitSeq", recsys_pb2.ActionName.LLM_JUDGE_RELEVANT_TO_SEARCH),
+    "feedback": (
+        "feedbackTeacherLogitSeq",
+        recsys_pb2.ActionName.DISTILLED_FEEDBACK_RELEVANT_TO_SEARCH,
+    ),
+}
+SEARCH_TEACHER_LOGIT_COLUMNS = [column for column, _ in SEARCH_DISTILL_HEADS.values()]
+SEARCH_DISTILL_ACTION_INDICES = [action for _, action in SEARCH_DISTILL_HEADS.values()]
+
 search_engagement_to_action_types = {
     **primary_engagement_to_action_types,
     "IsRelevantToSearch": [

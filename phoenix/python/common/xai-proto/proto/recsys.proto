@@ -113,6 +113,12 @@ message UserContext {
   bytes id_list_features_ipc = 20;
   RecentSearchQueries recent_search_queries = 21;
   optional int64 user_account_age_secs = 22;
+  FollowedUsers followed_users = 23;
+}
+
+message FollowedUsers {
+  repeated fixed64 user_ids = 1;
+  uint32 total = 2;
 }
 
 message EngagementCountRow {
@@ -212,6 +218,21 @@ message PredictNextActionsRequest {
   bool getScoreCacheLogits = 30;
 
   RawHistoryInfo raw_history = 31;
+
+  optional int64 request_timestamp_ms = 32;
+
+  ReplyRankingContext reply_ranking_context = 33;
+}
+
+message ReplyRankingContext {
+  uint64 focal_post_id = 1;
+  uint64 focal_author_id = 2;
+  repeated int32 focal_semantic_ids = 3;
+  int64 focal_fav_count = 4;
+  int64 focal_reply_count = 5;
+  int64 focal_view_count = 6;
+  int64 focal_author_follower_count = 7;
+  LanguageCode focal_language_code = 8;
 }
 
 message ScoreCacheInfo {
@@ -1584,6 +1605,18 @@ message TweetInfo {
   uint64 report_count = 75;
   uint64 click_count = 76;
   uint64 view_count_on_home = 77;
+  ReplyCandidateFeatures reply_candidate_features = 78;
+}
+
+message ReplyCandidateFeatures {
+  optional int64 negfb_report_count = 1;
+  optional int64 negfb_block_count = 2;
+  optional int64 negfb_mute_count = 3;
+  optional int32 section = 4;
+  optional int64 grox_score_x100 = 5;
+  optional int32 author_verified = 6;
+  optional bool fav_by_root_author = 7;
+  optional bool focal_author_follows_author = 8;
 }
 
 message SearchLexicalMatch {

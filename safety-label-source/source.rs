@@ -9,7 +9,7 @@ use tracing::info;
 use xai_visibility_filtering_proto as vf_pb;
 
 use super::dragonfly::LabelCacheSwitches;
-use super::metrics::{self, BatchStage, CacheKeyCounts, CacheTier, LabelMetrics, OutageResult};
+use super::metrics::{self, CacheKeyCounts, CacheTier, LabelMetrics, OutageResult};
 use super::remote::{FailureKind, LookupError, LookupResults, RemoteLabels, StaleEntries};
 
 const TTL: Duration = Duration::from_secs(10);
@@ -273,7 +273,6 @@ impl SafetyLabelSource {
             ..CacheKeyCounts::default()
         };
         metrics::record_cache_keys(&self.metrics, CacheTier::Local, &counts);
-        metrics::record_batch_size(&self.metrics, BatchStage::LocalMiss, batch_size);
     }
 }
 
@@ -511,7 +510,7 @@ mod tests {
         ));
         let outage = |result| {
             stats.count(
-                "safety_labels_outage_keys",
+                "vf_label_source_outage_keys",
                 &[("result", result), ("kind", "manhattan_fetch")],
             )
         };

@@ -241,6 +241,7 @@ def _ranking_offline_kafka_dump(mparams, hash_table, use_post_sid, sid_num_level
         num_negatives_per_example=mparams.get("num_negatives_per_example", 1),
         num_kafka_partitions=1024,
         output_vocab_size=mparams["output_vocab_size"],
+        search_query_embedding_dim=mparams.get("search_query_embedding_dim", 0),
         multimodal_embedding_type=mparams.get("multimodal_embedding_type"),
         use_post_sid=use_post_sid,
         sid_num_levels=sid_num_levels,

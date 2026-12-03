@@ -1,7 +1,7 @@
 use crate::hydration::{Hydrator, Hydrators};
 use crate::models::{
     tweet_timestamp_ms, ClientCapability, Placement, PostCandidate, PostEntity, Quote,
-    RequestFacts, UserEntity, ViewerFeatures,
+    RequestFacts, RuleSwitchSet, UserEntity, ViewerFeatures,
 };
 use crate::params::{CountryList, CountryLists};
 use crate::rules::rule_spec::engine::Candidate;
@@ -163,8 +163,8 @@ impl<'a> CoreFacts<'a> {
     }
 
     #[inline]
-    pub(super) fn soft_nsfw_new_user_drop(self) -> bool {
-        self.request_facts.soft_nsfw_new_user_drop()
+    pub(super) fn rule_switches(self) -> RuleSwitchSet {
+        self.request_facts.rule_switches()
     }
 
     #[inline]

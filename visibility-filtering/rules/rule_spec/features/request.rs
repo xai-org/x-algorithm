@@ -1,6 +1,6 @@
 use super::{Feature, Leaf, Meaning, Reads};
 use crate::hydration::Hydrators;
-use crate::models::{ClientSwitch, Placement, VerifyBlurSupport};
+use crate::models::{ClientSwitch, Placement, RuleSwitch, VerifyBlurSupport};
 use crate::params::CountryList;
 use crate::rules::context::At;
 use crate::rules::rule_spec::engine::{Candidate, Engine};
@@ -29,7 +29,7 @@ pub enum RequestLeaf {
     RequestCountryIs(&'static str),
     ClientVerifyBlurSupportIs(VerifyBlurSupport),
     ClientHas(ClientSwitch),
-    RequestHasSoftNsfwNewUserDrop,
+    RuleSwitchEnabled(RuleSwitch),
 }
 
 impl Leaf for RequestLeaf {
@@ -57,8 +57,8 @@ impl Leaf for RequestLeaf {
             Self::ClientHas(switch) => {
                 m.run_with(switch, |(), facts| facts.client_capability().has(switch))
             }
-            Self::RequestHasSoftNsfwNewUserDrop => {
-                m.run(|(), facts| facts.soft_nsfw_new_user_drop())
+            Self::RuleSwitchEnabled(switch) => {
+                m.run_with(switch, |(), facts| facts.rule_switches().contains(switch))
             }
         }
     }

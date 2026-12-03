@@ -441,19 +441,29 @@ def _time_order_record_batches(
     end_batch_id: int | None,
     skip_rows: int,
     resume_position: DataPosition | None,
+    get_segment_end_batch_ids: Callable[[], tuple[int, ...]] | None = None,
 ) -> Iterator[tuple[pa.RecordBatch, DataPosition]]:
     pps = num_partitions // num_shards
-    meta = load_valid_batches_metadata(os.path.join(topic_dir, ".valid_batches.json"))
-    if meta is None:
-        raise ValueError(f"Cannot load metadata from {topic_dir}/.valid_batches.json")
-    lo = max(meta["min_valid_batch"], start_batch_id or 0)
-    end = meta["max_valid_batch"] + 1
+    initial_segment_ends = (
+        get_segment_end_batch_ids() if get_segment_end_batch_ids is not None else ()
+    )
+    if initial_segment_ends and start_batch_id is not None:
+        lo = start_batch_id
+        initial_end_batch_id = initial_segment_ends[-1]
+    else:
+        meta = load_valid_batches_metadata(os.path.join(topic_dir, ".valid_batches.json"))
+        if meta is None:
+            raise ValueError(f"Cannot load metadata from {topic_dir}/.valid_batches.json")
+        lo = max(meta["min_valid_batch"], start_batch_id or 0)
+        initial_end_batch_id = (
+            initial_segment_ends[-1] if initial_segment_ends else meta["max_valid_batch"] + 1
+        )
     if end_batch_id is not None:
-        end = min(end, end_batch_id)
+        initial_end_batch_id = min(initial_end_batch_id, end_batch_id)
     row_counts = _row_counter(topic_dir, shard_index, num_shards, pps)
     first, bulk, discard = _time_order_start(
         lo=lo,
-        end=end,
+        end=initial_end_batch_id,
         resume_position=resume_position,
         skip_rows=skip_rows,
         batch_size=batch_size,
@@ -461,34 +471,56 @@ def _time_order_record_batches(
         pps=pps,
         row_counts=row_counts,
     )
-    if first >= end:
+    if first >= initial_end_batch_id:
         return
-    rank_logger.info(
-        "Rust reader: batch_ids [%d, %d), skipping %d rows per partition and %d reads",
-        first,
-        end,
-        bulk,
-        discard,
+
+    segment_start = first
+    segment_end = min(
+        initial_end_batch_id,
+        next((end_id for end_id in initial_segment_ends if end_id > first), initial_end_batch_id),
     )
-    bids = range(first, end)
-    for record_batch, f, in_file, n, exact in _sequence_reads(
-        make_provider(skip_rows=bulk, start_batch_id=first, end_batch_id=end),
-        bids=bids,
-        row_counts=row_counts,
-        bulk=bulk,
-        discard=discard,
-        pps=pps,
-        batch_size=batch_size,
-    ):
-        reads, rows_in_file, _ = _position_reads(
-            in_file, _max_rows(row_counts, bids[f]), n, pps, batch_size, exact
+    segment_bulk, segment_discard = bulk, discard
+    while True:
+        rank_logger.info(
+            "Rust reader: batch_ids [%d, %d), skipping %d rows per partition and %d reads",
+            segment_start,
+            segment_end,
+            segment_bulk,
+            segment_discard,
         )
-        position = DataPosition(
-            last_batch_id=bids[f], rows_read_in_batch=reads, batch_size=batch_size
-        )
-        if rows_in_file is not None:
-            position["rows_in_file"] = rows_in_file
-        yield record_batch, position
+        bids = range(segment_start, segment_end)
+        for record_batch, f, in_file, n, exact in _sequence_reads(
+            make_provider(
+                skip_rows=segment_bulk, start_batch_id=segment_start, end_batch_id=segment_end
+            ),
+            bids=bids,
+            row_counts=row_counts,
+            bulk=segment_bulk,
+            discard=segment_discard,
+            pps=pps,
+            batch_size=batch_size,
+        ):
+            reads, rows_in_file, _ = _position_reads(
+                in_file, _max_rows(row_counts, bids[f]), n, pps, batch_size, exact
+            )
+            position = DataPosition(
+                last_batch_id=bids[f], rows_read_in_batch=reads, batch_size=batch_size
+            )
+            if rows_in_file is not None:
+                position["rows_in_file"] = rows_in_file
+            yield record_batch, position
+
+        if get_segment_end_batch_ids is None:
+            return
+
+        later_segment_ends = [
+            end_id for end_id in get_segment_end_batch_ids() if end_id > segment_end
+        ]
+        if not later_segment_ends:
+            return
+
+        segment_start, segment_end = segment_end, later_segment_ends[0]
+        segment_bulk, segment_discard = 0, 0
 
 
 def _time_order_start(
@@ -600,6 +632,8 @@ class RustParquetDataset(PhoenixDataset):
 
     _position: DataPosition | None = dataclasses.field(init=False, default=None, repr=False)
     _rust_window_start: int | None = dataclasses.field(init=False, default=None, repr=False)
+    _agreed_start_batch_id: int | None = dataclasses.field(init=False, default=None, repr=False)
+    _segment_end_batch_ids: tuple[int, ...] = dataclasses.field(init=False, default=(), repr=False)
     _copy_root_bounds: dict[str, tuple[int, int]] | None = dataclasses.field(
         init=False, default=None, repr=False
     )
@@ -678,8 +712,63 @@ class RustParquetDataset(PhoenixDataset):
     def _counts_steps_from_manifest(self) -> bool:
         return self.python_reader_reason() is not None and super()._counts_steps_from_manifest()
 
+    def reads_time_order_on_rust(self) -> bool:
+        return self.python_reader_reason() is None and self.shuffle_mode == ShuffleMode.NONE
+
     def supports_follow_data_end(self) -> bool:
         return True
+
+    def set_start_batch_id(self, start_batch_id: int) -> None:
+        self._agreed_start_batch_id = start_batch_id
+
+    def set_end_batch_id(self, end_batch_id: int) -> None:
+        if self._segment_end_batch_ids and end_batch_id < self._segment_end_batch_ids[-1]:
+            raise ValueError(
+                f"end_batch_id can only move forward: "
+                f"{self._segment_end_batch_ids[-1]} -> {end_batch_id}"
+            )
+
+        if end_batch_id not in self._segment_end_batch_ids[-1:]:
+            self._segment_end_batch_ids = (*self._segment_end_batch_ids, end_batch_id)
+
+        super().set_end_batch_id(end_batch_id)
+
+    def count_time_order_batches_per_shard(
+        self,
+        *,
+        num_shards: int,
+        batch_size: int,
+        start_batch_id: int,
+        end_batch_id: int,
+        resume_position: DataPosition | None = None,
+        skip_rows: int = 0,
+    ) -> dict[int, int] | None:
+        if self.path is None:
+            return None
+
+        valid_batches_meta = load_valid_batches_metadata(
+            os.path.join(self.path, ".valid_batches.json")
+        )
+        if valid_batches_meta is None:
+            return None
+
+        clamped_start_batch_id = max(start_batch_id, valid_batches_meta["min_valid_batch"])
+        clamped_end_batch_id = min(end_batch_id, valid_batches_meta["max_valid_batch"] + 1)
+        if clamped_end_batch_id <= clamped_start_batch_id:
+            return {}
+
+        batches_per_shard, _ = self._rust_shard_batches(
+            self.path,
+            clamped_start_batch_id,
+            clamped_end_batch_id,
+            valid_batches_meta["num_partitions"],
+            num_shards,
+            batch_size,
+            resume_position,
+            skip_rows=skip_rows,
+        )
+
+        return batches_per_shard
 
     def reader_window_start(self) -> int | None:
         if self._rb_provider is not None:
@@ -780,6 +869,8 @@ class RustParquetDataset(PhoenixDataset):
         num_shards: int,
         batch_size: int,
         resume_position: DataPosition | None,
+        *,
+        skip_rows: int = 0,
     ) -> tuple[dict[int, int], str]:
         shards_per_partition = _shards_per_partition(num_partitions, num_shards)
         owners = num_shards // shards_per_partition
@@ -831,7 +922,7 @@ class RustParquetDataset(PhoenixDataset):
                     lo=start_bid,
                     end=end_bid,
                     resume_position=resume_position,
-                    skip_rows=0,
+                    skip_rows=skip_rows,
                     batch_size=batch_size,
                     num_shards=num_shards,
                     pps=pps,
@@ -993,9 +1084,9 @@ class RustParquetDataset(PhoenixDataset):
         pps = num_partitions // owners
         lookahead_files = max(1, self.lookahead_files // pps) if self.lookahead_files > 0 else 0
 
-        start_batch_id: int | None = None
+        start_batch_id: int | None = self._agreed_start_batch_id if not block_shuffle else None
         range_end: int | None = None
-        if self.date_range is not None:
+        if start_batch_id is None and self.date_range is not None:
             min_ts = parse_date_bound(self.date_range[0])
             max_ts = parse_date_bound(self.date_range[1])
             if min_ts is not None or max_ts is not None:
@@ -1050,6 +1141,7 @@ class RustParquetDataset(PhoenixDataset):
             skip: int,
             resume: DataPosition | None,
             on_window: Callable[[int], None] | None = None,
+            get_segment_end_batch_ids: Callable[[], tuple[int, ...]] | None = None,
         ) -> Iterator[tuple[pa.RecordBatch, DataPosition]]:
             common: dict = dict(
                 topic_dir=root,
@@ -1075,7 +1167,9 @@ class RustParquetDataset(PhoenixDataset):
                     shards_per_partition=shards_per_partition,
                     **common,
                 )
-            return _time_order_record_batches(provider, **common)
+            return _time_order_record_batches(
+                provider, get_segment_end_batch_ids=get_segment_end_batch_ids, **common
+            )
 
         reads = root_reads(
             topic_dir,
@@ -1084,6 +1178,7 @@ class RustParquetDataset(PhoenixDataset):
             0 if self.is_eval else skip_rows,
             resume_position,
             self._set_rust_window_start,
+            get_segment_end_batch_ids=lambda: self._segment_end_batch_ids,
         )
         if not copy_roots:
             return self._tracking_position(reads)

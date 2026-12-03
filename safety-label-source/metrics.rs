@@ -1,25 +1,24 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use xai_stats_receiver::{HistogramBuckets, StatsReceiverExt};
+use xai_stats_receiver::StatsReceiverExt;
 
 use super::remote::{FailureKind, FallbackReason, LabelSource};
 
-const SOURCE_REQUESTS: &str = "safety_labels_source_requests";
-const SOURCE_LATENCY_MS: &str = "safety_labels_source_latency_ms";
-const CACHE_KEYS: &str = "safety_labels_cache_keys";
-const MANHATTAN_KEYS: &str = "safety_labels_manhattan_keys";
-const CACHE_FALLBACK_KEYS: &str = "safety_labels_cache_fallback_keys";
-const BATCH_SIZE: &str = "safety_labels_lookup_batch_size";
-const CACHE_WARM_KEYS: &str = "safety_labels_cache_warm_keys";
-const EXPIRED_LABELS: &str = "safety_labels_expired_labels";
-const CACHE_FILL_KEYS: &str = "safety_labels_cache_fill_keys";
-const CACHE_REFRESH_KEYS: &str = "safety_labels_cache_refresh_keys";
-const SHADOW_KEYS: &str = "safety_labels_shadow_keys";
-const SHADOW_MANHATTAN_KEYS: &str = "safety_labels_shadow_manhattan_keys";
-const SHADOW_MH_CHECK_KEYS: &str = "safety_labels_shadow_mh_check_keys";
-const OUTAGE_KEYS: &str = "safety_labels_outage_keys";
-const DELETES: &str = "safety_label_store_deletes";
+const SOURCE_REQUESTS: &str = "vf_label_source_requests";
+const SOURCE_LATENCY_MS: &str = "vf_label_source_latency_ms";
+const CACHE_KEYS: &str = "vf_label_source_cache_keys";
+const MANHATTAN_KEYS: &str = "vf_label_source_manhattan_keys";
+const CACHE_FALLBACK_KEYS: &str = "vf_label_source_cache_fallback_keys";
+const CACHE_WARM_KEYS: &str = "vf_label_source_cache_warm_keys";
+const EXPIRED_LABELS: &str = "vf_label_source_expired_labels";
+const CACHE_FILL_KEYS: &str = "vf_label_source_cache_fill_keys";
+const CACHE_REFRESH_KEYS: &str = "vf_label_source_cache_refresh_keys";
+const SHADOW_KEYS: &str = "vf_label_source_shadow_keys";
+const SHADOW_MANHATTAN_KEYS: &str = "vf_label_source_shadow_manhattan_keys";
+const SHADOW_MANHATTAN_CHECK_KEYS: &str = "vf_label_source_shadow_manhattan_check_keys";
+const OUTAGE_KEYS: &str = "vf_label_source_outage_keys";
+const DELETES: &str = "vf_label_store_deletes";
 
 #[derive(Clone, Default)]
 pub(crate) struct LabelMetrics {
@@ -36,12 +35,6 @@ impl LabelMetrics {
             && count > 0
         {
             sink.incr(metric, labels, count as u64);
-        }
-    }
-
-    fn observe(&self, metric: &str, labels: &[(&str, &str)], value: f64) {
-        if let Some(sink) = &self.sink {
-            sink.observe(metric, labels, value, HistogramBuckets::Bucket50To500);
         }
     }
 
@@ -82,13 +75,6 @@ enum CacheResult {
 pub(crate) enum ManhattanResult {
     Success,
     Failed,
-}
-
-#[derive(Clone, Copy, strum::IntoStaticStr)]
-#[strum(serialize_all = "snake_case")]
-pub(crate) enum BatchStage {
-    LocalMiss,
-    ManhattanFallback,
 }
 
 pub(crate) fn record_source_request(
@@ -250,7 +236,7 @@ pub(crate) fn record_shadow_mh_check_keys(
         ("sample", sample.into()),
         ("view", view.into()),
     ];
-    metrics.incr(SHADOW_MH_CHECK_KEYS, &labels, count);
+    metrics.incr(SHADOW_MANHATTAN_CHECK_KEYS, &labels, count);
 }
 
 #[derive(Clone, Copy, strum::IntoStaticStr)]
@@ -298,8 +284,4 @@ pub(crate) fn record_outage_keys(
 
 pub(crate) fn record_expired_labels(metrics: &LabelMetrics, count: usize) {
     metrics.incr(EXPIRED_LABELS, &[], count);
-}
-
-pub(crate) fn record_batch_size(metrics: &LabelMetrics, stage: BatchStage, size: usize) {
-    metrics.observe(BATCH_SIZE, &[("stage", stage.into())], size as f64);
 }

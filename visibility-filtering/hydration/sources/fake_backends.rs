@@ -362,6 +362,10 @@ fn tweet() -> Thrift {
         (1, id(TWEET)),
         (2, Struct(vec![(1, id(AUTHOR)), (9, Bool(true))])),
         (
+            11,
+            Struct(vec![(1, id(SOURCE_TWEET)), (2, id(SOURCE_AUTHOR))]),
+        ),
+        (
             125,
             Struct(vec![(1, List(TType::I64, vec![id(COMMUNITY)]))]),
         ),
@@ -385,6 +389,7 @@ fn tweet_features() -> TweetFeatures {
         latest_edit_tweet_id: Some(EDIT_TWEET),
         article_id: NonZeroU64::new(ARTICLE),
         narrowcast_place_id: Some(PLACE),
+        quoted_tweet_id: NonZeroU64::new(SOURCE_TWEET),
         ..Default::default()
     }
 }

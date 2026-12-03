@@ -44,6 +44,7 @@ from xrex.data.recsys.constants import (
     MMP_CLICK_ACTION_INDEX,
     NEGATIVE_FEEDBACK_HEAD_INDICES,
     PURCHASE_VALUE_ACTION_INDEX,
+    SEARCH_DISTILL_ACTION_INDICES,
     SEARCH_RELEVANCE_ACTION_INDICES,
     VIEW_LOSS_ACTION_INDICES,
     LineItemObjective,
@@ -59,6 +60,7 @@ from xrex.data.recsys.feature_config import (
     DPA_SID_LEVEL_NAMES,
     DPA_SID_NUM_LEVELS,
     ENGAGEMENT_COUNT_BUCKET_MAP,
+    POST_NSFW_LABELS_CARDINALITY,
     BoolFeature,
     CategoricalFeature,
     FloatFeature,
@@ -76,6 +78,7 @@ from xrex.data.recsys.recsys_batch import (
 )
 from xrex.data.recsys.safety_filter import apply_safety_filter, safety_filter_stats
 from xrex.data.recsys.sequence_packing import SequencePackedLayout, packed_prefix_positions
+from xrex.models.candidate_set_block import CandidateSetBlock, page_key_mask
 from xrex.models.layers import Linear, get_parameter
 from xrex.models.loss_recsys import (
     EgmnMixture,
@@ -91,6 +94,7 @@ from xrex.models.loss_recsys import (
     multihot_loss_compute,
     multihot_loss_weights,
     tweedie_loss_compute,
+    weighted_ce_loss_compute,
 )
 from xrex.models.model_utils import Parameter
 from xrex.models.normalization import rms_norm_fn
@@ -121,12 +125,16 @@ from xrex.models.recsys_embedding import (
     get_recsys_embed_param_to_jax_array,
 )
 from xrex.models.recsys_feature_prep import (
+    DWELL_BUCKET_CAP,
+    DWELL_BUCKET_LOG_MIN_THRESHOLD,
+    DWELL_BUCKET_NUM_THRESHOLDS,
     DWELL_TIME_DEFAULT_SENTINEL_SEC,
     MAX_VALID_DWELL_SEC,
     MIN_VALID_DWELL_SEC,
     NOTIFICATION_COUNT_ORDER,
     FeaturePrepConfig,
     build_feature_prep_inputs,
+    dwell_bucket_weights,
     user_history_stats_features,
 )
 from xrex.models.recsys_sid import (
@@ -138,6 +146,12 @@ from xrex.models.recsys_user_features import (
     UserFeaturesConfig,
     build_user_feature_parts,
     build_user_features_token,
+)
+from xrex.models.search_distill import (
+    search_distill_loss,
+    search_distill_metrics,
+    search_distill_row_counts,
+    search_distill_targets,
 )
 from xrex.models.sharding_context import ShardingContext
 from xrex.models.transformer import (
@@ -316,6 +330,47 @@ def compute_matched_word_fraction_bucket(fraction: jax.Array, is_set: jax.Array)
     bucket = jnp.where(f <= 0.0, 1, jnp.where(f < 0.5, 2, jnp.where(f == 0.5, 3, 4)))
     bucket = jnp.where(f >= 1.0, MATCHED_WORD_FRACTION_NUM_BUCKETS - 1, bucket)
     return jnp.where(is_set, bucket, 0)
+
+
+AUTHOR_NAME_OVERLAP_NUM_BUCKETS = 6
+
+
+class SearchCandidateFeature(NamedTuple):
+    index: CategoricalFeature
+    cardinality: int
+    enabled_by: str
+
+
+SEARCH_CANDIDATE_FEATURES = {
+    "post_nsfw_labels": SearchCandidateFeature(
+        CategoricalFeature.postNsfwLabelsSeq,
+        POST_NSFW_LABELS_CARDINALITY,
+        "enable_post_nsfw_labels",
+    ),
+    "is_reply": SearchCandidateFeature(
+        CategoricalFeature.isReplySeq, 2, "enable_reply_and_media_flags"
+    ),
+    "has_media": SearchCandidateFeature(
+        CategoricalFeature.hasMediaSeq, 2, "enable_reply_and_media_flags"
+    ),
+    "has_video": SearchCandidateFeature(
+        CategoricalFeature.hasVideoSeq, 2, "enable_reply_and_media_flags"
+    ),
+    "author_handle_exact": SearchCandidateFeature(
+        CategoricalFeature.authorHandleExactSeq, 2, "enable_search_author_match"
+    ),
+    "author_name_overlap_bucket": SearchCandidateFeature(
+        CategoricalFeature.authorNameOverlapBucketSeq,
+        AUTHOR_NAME_OVERLAP_NUM_BUCKETS,
+        "enable_search_author_match",
+    ),
+}
+
+
+def compute_author_name_overlap_bucket(overlap: jax.Array) -> jax.Array:
+    f = jnp.clip(jnp.nan_to_num(overlap.astype(jnp.float32)), 0.0, 1.0)
+    bucket = jnp.ceil(f * (AUTHOR_NAME_OVERLAP_NUM_BUCKETS - 2)).astype(jnp.int32)
+    return jnp.where(f >= 1.0, AUTHOR_NAME_OVERLAP_NUM_BUCKETS - 1, bucket)
 
 
 def right_anchored_rope_positions(
@@ -531,7 +586,9 @@ class ContinuousActionLossConfig(Config):
 
     loss_weight: float = 0.0
 
-    loss_type: Literal["mse", "mae", "huber", "tweedie", "binary", "cread", "egmn"] = "mae"
+    loss_type: Literal[
+        "mse", "mae", "huber", "weighted_ce", "tweedie", "binary", "cread", "egmn"
+    ] = "mae"
 
     tweedie_power: float = 1.5
 
@@ -576,8 +633,15 @@ class ContinuousActionLossConfig(Config):
 
     exclude_product_surfaces: tuple[int, ...] = ()
     condition_action_index: int | None = None
+    zero_label_unless_action_indices: tuple[int, ...] = ()
+    mask_label_at: float | None = None
+    stop_backbone_gradient: bool = False
+    numerator_action_index: int | None = None
+    denominator_action_index: int | None = None
 
     def __post_init__(self):
+        if self.numerator_action_index is not None and self.denominator_action_index is None:
+            raise ValueError("numerator_action_index needs denominator_action_index")
         if self.metric_name is None:
             self.metric_name = (
                 recsys_pb2.ContinuousActionName.Name(self.action_index).lower().replace("_", "-")
@@ -653,6 +717,15 @@ def validate_continuous_action_losses(losses: list[ContinuousActionLossConfig]) 
 def continuous_action_label(
     continuous_actions: jax.Array, loss_config: ContinuousActionLossConfig
 ) -> jax.Array:
+    if loss_config.denominator_action_index is not None:
+        numerator_index = loss_config.numerator_action_index
+        if numerator_index is None:
+            numerator_index = loss_config.action_index
+        numerator = continuous_actions[..., numerator_index]
+        denominator = continuous_actions[..., loss_config.denominator_action_index]
+        has_denominator = denominator > 0
+        ratio = jnp.minimum(numerator, denominator) / jnp.where(has_denominator, denominator, 1.0)
+        return jnp.where(has_denominator, ratio, jnp.zeros_like(ratio))
     label = continuous_actions[..., loss_config.action_index]
     if not loss_config.cread_add_click_dwell:
         return label
@@ -792,7 +865,7 @@ def _rescale_sigmoid_heads_for_inference(
     for loss_config in continuous_action_losses:
         if (
             loss_config.activation != "sigmoid"
-            or loss_config.loss_type == "binary"
+            or loss_config.loss_type in ("binary", "weighted_ce")
             or loss_config.loss_weight <= 0
         ):
             continue
@@ -828,6 +901,18 @@ class CategoricalFeatureConfig(Config):
         return self.embedding_name if self.embedding_name else f"ctx_cat_{self.feature_name}_emb"
 
 
+def search_candidate_feature_configs(embedding_dim: int) -> list[CategoricalFeatureConfig]:
+    return [
+        CategoricalFeatureConfig(
+            index=feature.index,
+            feature_name=name,
+            cardinality=feature.cardinality,
+            embedding_dim=embedding_dim,
+        )
+        for name, feature in SEARCH_CANDIDATE_FEATURES.items()
+    ]
+
+
 @configclass
 class ContextFeaturesConfig(Config):
     enabled: bool = False
@@ -843,6 +928,19 @@ class ContextFeaturesConfig(Config):
     enable_search_lexical_match: bool = False
 
     enable_web_conv_tracking_integration: bool = False
+
+    enable_dwell_bucket_table: bool = False
+
+    enable_post_nsfw_labels: bool = False
+    enable_reply_and_media_flags: bool = False
+    enable_search_author_match: bool = False
+
+    def enabled_search_candidate_features(self) -> dict[str, SearchCandidateFeature]:
+        return {
+            name: feature
+            for name, feature in SEARCH_CANDIDATE_FEATURES.items()
+            if getattr(self, feature.enabled_by)
+        }
 
 
 def metric_num_tokens(y: jnp.ndarray, valid_mask: jnp.ndarray) -> jnp.ndarray:
@@ -1508,6 +1606,7 @@ class RecsysAggregatedModelConfig(Config):
             )
 
     continuous_action_hidden_dim: int = 64
+    continuous_readout_hidden_dim: int = 0
 
     final_logit_cap: float = -1.0
     embed_init_scale: float = 1.0
@@ -1556,6 +1655,7 @@ class RecsysAggregatedModelConfig(Config):
     post_age_num_buckets: int = 80
 
     mask_candidate_positive_when_negative_action_present: bool = False
+    zero_continuous_label_when_negative_action_present: bool = False
 
     metric_group: str = "default"
 
@@ -1620,6 +1720,10 @@ class RecsysAggregatedModelConfig(Config):
 
     condition_search_relevance_on_prompt: bool = False
 
+    search_distill: bool = False
+    search_distill_loss_weight: float = 1.0
+    candidate_set_attention: bool = False
+
     enable_platform_metrics: bool = False
 
     enable_broadcast_metrics: bool = False
@@ -1659,6 +1763,16 @@ class RecsysAggregatedModelConfig(Config):
     def engagement_ids(self) -> dict[str, list[int]]:
         return {**engagement_to_ids(self.metric_group), **self.extra_metric_heads()}
 
+    def validate_search_distill(self) -> None:
+        if self.search_distill and (self.use_seqpack or self.page_rl.enabled):
+            raise ValueError("search_distill needs the dense path without page_rl")
+
+    def validate_candidate_set_attention(self) -> None:
+        if self.candidate_set_attention and (self.use_seqpack or self.candidate_seq_len < 2):
+            raise ValueError(
+                "candidate_set_attention needs the dense candidate layout and candidate_seq_len > 1"
+            )
+
     def make(self, sharding_context: ShardingContext) -> RecsysAggregatedModel:
         self.validate()
         return RecsysAggregatedModel(
@@ -1673,6 +1787,8 @@ class RecsysAggregatedModelConfig(Config):
         self.validate_ads_head_masking()
         self.validate_side_inputs()
         self.validate_recent_positive()
+        self.validate_search_distill()
+        self.validate_candidate_set_attention()
         if (
             not (self.pad_candidates_to_128 or self.use_seqpack)
             and self.model_config.attn_config.attn_impl != "cutedsl_ranker_attn"
@@ -1957,6 +2073,39 @@ def compute_continuous_metrics(
     stats[f"{name}-pred-max"] = jnp.where(
         n_pred > 0, jnp.max(jnp.where(pred_mask, pred_in_original_units, -jnp.inf)), 0.0
     )
+
+
+NEGATIVE_FEEDBACK_ACTION_NAMES = (
+    "ServerTweetReport",
+    "ClientTweetReport",
+    "ClientTweetNotInterestedIn",
+    "ClientTweetSeeFewer",
+    "ClientTweetUnfollowAuthor",
+    "ClientTweetBlockAuthor",
+    "ClientTweetMuteAuthor",
+    "ClientTweetMuteConversation",
+    "ClientTweetNotRelevant",
+    "ClientNotificationSeeLessOften",
+)
+
+
+def negative_feedback_action_indices() -> jax.Array:
+    return jnp.array(
+        [action_type_map[name] for name in NEGATIVE_FEEDBACK_ACTION_NAMES], dtype=jnp.int32
+    )
+
+
+def zero_label_unless_actions(
+    label: jax.Array, targets: jax.Array, action_indices: tuple[int, ...]
+) -> jax.Array:
+    required = jnp.array(action_indices, dtype=jnp.int32)
+    keep = jnp.all(targets[:, :, required] > 0, axis=-1)
+    return jnp.where(keep, label, jnp.zeros_like(label))
+
+
+def zero_label_on_negative_feedback(label: jax.Array, targets: jax.Array) -> jax.Array:
+    has_negative = jnp.any(targets[:, :, negative_feedback_action_indices()] > 0, axis=-1)
+    return jnp.where(has_negative, jnp.zeros_like(label), label)
 
 
 def project_continuous_value_to_embedding(
@@ -2812,6 +2961,7 @@ class CandidateInputs(NamedTuple):
     loss_weights: jax.Array | None
     continuous_heads: dict[int, tuple[jax.Array, jax.Array | None]]
     value_heads: dict[str, tuple[jax.Array, jax.Array, jax.Array]]
+    search_distill: tuple[jax.Array, jax.Array] | None
 
 
 @dataclass
@@ -3353,6 +3503,30 @@ class RecsysAggregatedModel(hk.Module):
         )
         return stats
 
+    def compute_search_candidate_feature_metrics(
+        self, batch: RecsysFeaturesBatch, stats: dict | None = None
+    ) -> dict:
+        if stats is None:
+            stats = {}
+        enabled_features = self.config.context_features.enabled_search_candidate_features()
+        if not enabled_features:
+            return stats
+        cand = batch["candidate_seq"]
+        request_candidates = slice(0, self.config.candidate_seq_len)
+        rows = cast_jax(cand["post_hashes"])[:, request_candidates, 0] != 0
+        num_rows = jnp.maximum(jnp.sum(rows, dtype=jnp.float32), 1.0)
+        raw_float = cand.get("float_features")
+        categorical = self.set_author_name_overlap_bucket(
+            cast_jax(cand["categorical_features"]),
+            None if raw_float is None else cast_jax(raw_float),
+        )
+        for name, feature in enabled_features.items():
+            is_set = (categorical[:, request_candidates, feature.index] != 0) & rows
+            stats[f"search_candidate_features/frac_{name}_candidate"] = (
+                jnp.sum(is_set, dtype=jnp.float32) / num_rows
+            )
+        return stats
+
     def compute_author_nsfw_metrics(
         self,
         batch: RecsysFeaturesBatch,
@@ -3488,9 +3662,17 @@ class RecsysAggregatedModel(hk.Module):
 
         _DEDICATED_FEATURE_NAMES = {"product_surface"}
 
+        enabled_search_candidate_features = (
+            ctx_config.enabled_search_candidate_features() if is_candidate else {}
+        )
         cat_embeddings_list: list[jax.Array] = []
         for cat_feat in ctx_config.categorical_features:
             if cat_feat.feature_name in _DEDICATED_FEATURE_NAMES:
+                continue
+            if (
+                cat_feat.feature_name in SEARCH_CANDIDATE_FEATURES
+                and cat_feat.feature_name not in enabled_search_candidate_features
+            ):
                 continue
             if (
                 cat_feat.feature_name.endswith("_count_bucket")
@@ -3551,6 +3733,42 @@ class RecsysAggregatedModel(hk.Module):
         )
         return cat_features.at[:, :, bucket_idx].set(buckets.astype(cat_features.dtype))
 
+    @staticmethod
+    def set_author_name_overlap_bucket(
+        cat_features: jax.Array, float_features: jax.Array | None
+    ) -> jax.Array:
+        bucket_idx = CategoricalFeature.authorNameOverlapBucketSeq.value
+        overlap_idx = FloatFeature.authorNameOverlapSeq.value
+        if (
+            float_features is None
+            or bucket_idx >= cat_features.shape[-1]
+            or overlap_idx >= float_features.shape[-1]
+        ):
+            return cat_features
+        buckets = compute_author_name_overlap_bucket(float_features[:, :, overlap_idx])
+        return cat_features.at[:, :, bucket_idx].set(buckets.astype(cat_features.dtype))
+
+    @hk.transparent
+    def dwell_bucket_embedding(
+        self, name: str, dwell_time_values: jax.Array, dwell_actions: jax.Array | None
+    ) -> jax.Array:
+        weights = dwell_bucket_weights(
+            dwell_time_values.astype(jnp.float32),
+            dwell_actions,
+            cread_log_thresholds(
+                DWELL_BUCKET_CAP, DWELL_BUCKET_LOG_MIN_THRESHOLD, DWELL_BUCKET_NUM_THRESHOLDS
+            ),
+        )
+        table = get_parameter(
+            f"{name}_dwell_table",
+            [weights.shape[-1], self.config.unified_context_dwell_time_dim],
+            dtype=jnp.float32,
+            init=hk.initializers.Constant(0.0),
+            pspec=P(),
+            rms_clip_axes=(-2, -1),
+        )
+        return jnp.einsum("bsr,rd->bsd", weights.astype(table.dtype), table)
+
     @hk.transparent
     def build_unified_context_embedding(
         self,
@@ -3559,6 +3777,7 @@ class RecsysAggregatedModel(hk.Module):
         cat_features: jax.Array | None = None,
         name: str = "unified_ctx",
         is_candidate: bool = False,
+        dwell_actions: jax.Array | None = None,
     ) -> jax.Array | None:
         _config = self.config
         ctx_config = _config.context_features
@@ -3587,7 +3806,10 @@ class RecsysAggregatedModel(hk.Module):
             )
             parts.append(ps_emb)
 
-        if dwell_time_values is not None:
+        if dwell_time_values is not None and ctx_config.enable_dwell_bucket_table:
+            dwell_emb = self.dwell_bucket_embedding(name, dwell_time_values, dwell_actions)
+            parts.append(dwell_emb.astype(fprop_dtype))
+        elif dwell_time_values is not None:
             dwell_dim = _config.unified_context_dwell_time_dim
             hidden_dim = _config.continuous_action_hidden_dim
             norm_config = NormConfig(norm_scale=30.0, use_log=False)
@@ -3738,6 +3960,45 @@ class RecsysAggregatedModel(hk.Module):
             rms_clip_axes=(-1, -2),
         )
         return with_sharding_constraint_unless_manual(unembed_mat, out_pspec)
+
+    @hk.transparent
+    def _continuous_swish_readout(self, inputs: jax.Array, num_heads: int) -> jax.Array:
+        scale_config = self.config.model_config.scale_config
+        fan_in = self.readout_width
+        hidden_dim = self.config.continuous_readout_hidden_dim
+        bound = 1.0 / math.sqrt(fan_in)
+        init = hk.initializers.RandomUniform(-bound, bound)
+        hidden_weight = get_parameter(
+            "continuous_unembedding_hidden",
+            [fan_in, hidden_dim],
+            dtype=jnp.float32,
+            init=init,
+            pspec=P(None, None),
+            lr_multiplier=scale_config.head_lr_multiplier(fan_in),
+            rms_clip_axes=(-1, -2),
+        )
+        hidden_bias = get_parameter(
+            "continuous_unembedding_hidden_bias",
+            [hidden_dim],
+            dtype=jnp.float32,
+            init=init,
+            pspec=P(None),
+            lr_multiplier=scale_config.head_lr_multiplier(fan_in),
+        )
+        out_weight = get_parameter(
+            "continuous_unembedding_out",
+            [hidden_dim, num_heads],
+            dtype=jnp.float32,
+            init=hk.initializers.Constant(0.0),
+            pspec=P(None, None),
+            lr_multiplier=scale_config.head_lr_multiplier(hidden_dim),
+            rms_clip_axes=(-1, -2),
+        )
+        hidden = jax.nn.silu(
+            jnp.dot(inputs.astype(hidden_weight.dtype), hidden_weight)
+            + hidden_bias.astype(hidden_weight.dtype)
+        )
+        return jnp.dot(hidden, out_weight.astype(hidden.dtype)).astype(inputs.dtype)
 
     @hk.transparent
     def _value_bin_logits(
@@ -3982,10 +4243,37 @@ class RecsysAggregatedModel(hk.Module):
         num_heads = logits.shape[-1]
         activated_slices = []
         head_logits_by_index: dict[int, jax.Array] = {}
+        readout_bias = None
+        swish_logits = None
+        if any(c.stop_backbone_gradient for cs in configs_by_index.values() for c in cs):
+            readout_bias = get_parameter(
+                "continuous_unembedding_bias",
+                [num_heads],
+                dtype=jnp.float32,
+                init=hk.initializers.Constant(0.0),
+                pspec=P(None),
+                lr_multiplier=self.config.model_config.scale_config.head_lr_multiplier(
+                    self.config.model_config.emb_size
+                ),
+            )
+            if self.config.continuous_readout_hidden_dim > 0:
+                swish_logits = self._continuous_swish_readout(
+                    jax.lax.stop_gradient(inputs), num_heads
+                )
 
         for i in range(num_heads):
             head_logits = logits[..., i : i + 1]
             configs = configs_by_index.get(i, [])
+            if configs and any(c.stop_backbone_gradient for c in configs):
+                if swish_logits is not None:
+                    head_logits = swish_logits[..., i : i + 1]
+                else:
+                    head_logits = jnp.dot(
+                        jax.lax.stop_gradient(inputs).astype(unembeddings.dtype),
+                        unembeddings[:, i : i + 1],
+                    ).astype(inputs.dtype)
+                assert readout_bias is not None
+                head_logits = head_logits + readout_bias[i].astype(head_logits.dtype)
 
             if i == PURCHASE_VALUE_ACTION_INDEX and self.config.purchase_value_enabled:
                 if self.config.purchase_value_binned:
@@ -4018,6 +4306,9 @@ class RecsysAggregatedModel(hk.Module):
                 activated_slices.append(head_logits)
                 continue
 
+            if any(c.loss_type == "weighted_ce" for c in configs):
+                head_logits_by_index[i] = head_logits.astype(jnp.float32)
+
             def _activated_for_config(
                 c: ContinuousActionLossConfig, head_logits: jax.Array
             ) -> jax.Array:
@@ -4026,6 +4317,11 @@ class RecsysAggregatedModel(hk.Module):
                     return self._decode_cread(inputs, c, request_decode)
                 if c.loss_type == "egmn":
                     return self._decode_egmn(inputs, c)
+                if c.loss_type == "weighted_ce":
+                    odds = jnp.exp(head_logits.astype(jnp.float32))
+                    if c.denominator_action_index is not None:
+                        odds = jnp.minimum(odds, c.norm_config.norm_scale)
+                    return odds.astype(head_logits.dtype)
                 out = self._apply_activation(head_logits, c.activation)
                 if c.output_cap > 0:
                     out = c.output_cap * jnp.tanh(out / c.output_cap)
@@ -4564,16 +4860,26 @@ class RecsysAggregatedModel(hk.Module):
                         candidate_cat_features = cat_feats
 
         self.product_surface_embedding_table: jax.Array
+        history_actions = recsys_features_batch["history_seq"]["actions"]
+        assert history_actions is not None
         history_unified_context = self.build_unified_context_embedding(
             product_surface=cast_jax(recsys_features_batch["history_seq"]["product_surface"]),
             dwell_time_values=history_dwell_time,
             cat_features=history_cat_features,
             name="unified_ctx_history",
+            dwell_actions=cast_jax(history_actions),
         )
 
         if ctx_config.enable_search_lexical_match and candidate_cat_features is not None:
             raw_cand_float = recsys_features_batch["candidate_seq"].get("float_features")
             candidate_cat_features = self.set_matched_word_fraction_bucket(
+                candidate_cat_features,
+                None if raw_cand_float is None else cast_jax(raw_cand_float),
+            )
+
+        if ctx_config.enable_search_author_match and candidate_cat_features is not None:
+            raw_cand_float = recsys_features_batch["candidate_seq"].get("float_features")
+            candidate_cat_features = self.set_author_name_overlap_bucket(
                 candidate_cat_features,
                 None if raw_cand_float is None else cast_jax(raw_cand_float),
             )
@@ -4586,8 +4892,6 @@ class RecsysAggregatedModel(hk.Module):
             is_candidate=True,
         )
 
-        history_actions = recsys_features_batch["history_seq"]["actions"]
-        assert history_actions is not None
         self.action_embedding_table: jax.Array
         history_actions_embeddings, self.action_embedding_table = self.multi_hot_to_embeddings(
             cast_jax(history_actions),
@@ -4955,6 +5259,7 @@ class RecsysAggregatedModel(hk.Module):
         with_aux_value_heads: bool = False,
         purchase_value_features: jax.Array | None = None,
         cread_decode: dict[str, tuple[jax.Array, jax.Array]] | None = None,
+        candidate_set_key: jax.Array | None = None,
     ) -> tuple[jax.Array, ...]:
         _debug_dir = self.config.model_config.debug_tensor_dump_output_folder
         dump_to_file(_debug_dir, "input_embeddings", input_embeddings)
@@ -5036,6 +5341,15 @@ class RecsysAggregatedModel(hk.Module):
         elif candidate_start_offset is not None:
             out_embeddings = out_embeddings[:, candidate_start_offset:, :]
 
+        if config.candidate_set_attention:
+            assert candidate_start_offset is not None and padding_mask is not None
+            candidate_padding = padding_mask[:, candidate_start_offset:].astype(jnp.bool_)
+            out_embeddings = self.candidate_set_block(
+                out_embeddings,
+                candidate_padding,
+                candidate_padding if candidate_set_key is None else candidate_set_key,
+            )
+
         readout = self.readout_inputs(out_embeddings)
         logits = self.decode(readout)
         logits *= scale_config.output_scale(self.readout_width)
@@ -5088,6 +5402,33 @@ class RecsysAggregatedModel(hk.Module):
             aux_value_logits,
             candidate_embeddings,
             user_embeddings,
+        )
+
+    @hk.transparent
+    def candidate_set_block(
+        self, candidates: jax.Array, query_mask: jax.Array, key_mask: jax.Array
+    ) -> jax.Array:
+        attn_config = self.config.model_config.attn_config
+        assert attn_config is not None
+        return CandidateSetBlock(
+            num_heads=attn_config.num_q_heads,
+            head_size=attn_config.key_size,
+            set_len=self.config.candidate_seq_len,
+            scale_config=self.config.model_config.scale_config,
+            sharding_context=self.sharding_context,
+        )(candidates, query_mask, key_mask)
+
+    def page_candidate_set_key(
+        self, batch: RecsysFeaturesBatch, num_candidates: int
+    ) -> jax.Array | None:
+        if not self.config.candidate_set_attention:
+            return None
+        candidate_set_key = batch["candidate_seq"].get("candidate_set_key")
+        assert candidate_set_key is not None, (
+            "candidate_set_attention needs the dataset's candidate_set_key"
+        )
+        return page_key_mask(
+            cast_jax(candidate_set_key), self.config.candidate_seq_len, num_candidates
         )
 
     @hk.transparent
@@ -5289,6 +5630,10 @@ class RecsysAggregatedModel(hk.Module):
                             head_valid_mask = head_valid_mask * in_range.astype(
                                 head_valid_mask.dtype
                             )
+                        if loss_config.mask_label_at is not None:
+                            label = candidate_continuous_actions[:, :, loss_config.action_index]
+                            keep = label != loss_config.mask_label_at
+                            head_valid_mask = head_valid_mask * keep.astype(head_valid_mask.dtype)
                         continuous_heads[index] = (head_valid_mask, head_mask)
                         valid_mask = head_valid_mask
                         if loss_config.loss_type in ("cread", "egmn"):
@@ -5353,6 +5698,11 @@ class RecsysAggregatedModel(hk.Module):
                 _, weights = value_valid_weights(value_ratio, baseline, value_mask, loss_weights)
                 total[f"value/{head.ema_key}"] = jnp.sum(weights)
 
+            search_distill = None
+            if self.config.search_distill:
+                search_distill = search_distill_targets(batch["candidate_seq"])
+                total.update(search_distill_row_counts(search_distill[1]))
+
             candidate_inputs.append(
                 CandidateInputs(
                     targets=targets,
@@ -5373,6 +5723,7 @@ class RecsysAggregatedModel(hk.Module):
                     loss_weights=loss_weights,
                     continuous_heads=continuous_heads,
                     value_heads=value_heads,
+                    search_distill=search_distill,
                 )
             )
             totals.append(total)
@@ -5532,6 +5883,7 @@ class RecsysAggregatedModel(hk.Module):
                     loss_padding_mask=pad(c.loss_padding_mask),
                     continuous_heads=jax.tree.map(pad, c.continuous_heads),
                     value_heads=jax.tree.map(pad, c.value_heads),
+                    search_distill=jax.tree.map(pad, c.search_distill),
                 )
 
             segment_ids = attention_segment_ids(
@@ -5584,6 +5936,9 @@ class RecsysAggregatedModel(hk.Module):
                     act_l2_mask=act_l2_mask,
                     with_aux_value_heads=True,
                     purchase_value_features=purchase_value_features,
+                    candidate_set_key=self.page_candidate_set_key(
+                        batch, padding_mask.shape[1] - candidate_start_offset
+                    ),
                 )
 
             history_padding = padding_mask[
@@ -5606,29 +5961,15 @@ class RecsysAggregatedModel(hk.Module):
 
         targets_for_loss = targets
         if self.config.mask_candidate_positive_when_negative_action_present:
-            negative_feedback_action_indices = jnp.array(
-                [
-                    action_type_map["ServerTweetReport"],
-                    action_type_map["ClientTweetReport"],
-                    action_type_map["ClientTweetNotInterestedIn"],
-                    action_type_map["ClientTweetSeeFewer"],
-                    action_type_map["ClientTweetUnfollowAuthor"],
-                    action_type_map["ClientTweetBlockAuthor"],
-                    action_type_map["ClientTweetMuteAuthor"],
-                    action_type_map["ClientTweetMuteConversation"],
-                    action_type_map["ClientTweetNotRelevant"],
-                    action_type_map["ClientNotificationSeeLessOften"],
-                ],
-                dtype=jnp.int32,
-            )
+            negative_action_indices = negative_feedback_action_indices()
             negative_feedback_action_mask = (
                 jnp.zeros(targets_for_loss.shape[-1], dtype=jnp.bool_)
-                .at[negative_feedback_action_indices]
+                .at[negative_action_indices]
                 .set(True)
             )
             non_negative_feedback_action_mask = ~negative_feedback_action_mask
             has_negative_feedback_action = jnp.any(
-                targets_for_loss[:, :, negative_feedback_action_indices], axis=-1
+                targets_for_loss[:, :, negative_action_indices], axis=-1
             )
             has_negative_feedback_action_expanded = jnp.expand_dims(
                 has_negative_feedback_action, axis=-1
@@ -5681,6 +6022,9 @@ class RecsysAggregatedModel(hk.Module):
             search_zero_mask = no_prompt[:, :, None] * search_head_mask
             loss_mask = loss_mask * (1 - search_zero_mask)
 
+        if self.config.search_distill:
+            loss_mask = loss_mask.at[:, :, jnp.array(SEARCH_DISTILL_ACTION_INDICES)].set(0.0)
+
         loss_padding_mask, loss_weights = c.loss_padding_mask, c.loss_weights
 
         def normalizer(term: str) -> jax.Array | None:
@@ -5706,6 +6050,12 @@ class RecsysAggregatedModel(hk.Module):
             loss_config = self.config.continuous_action_losses[index]
             assert c.continuous_actions is not None
             gt_raw = continuous_action_label(c.continuous_actions, loss_config)
+            if loss_config.zero_label_unless_action_indices:
+                gt_raw = zero_label_unless_actions(
+                    gt_raw, targets, loss_config.zero_label_unless_action_indices
+                )
+            if self.config.zero_continuous_label_when_negative_action_present:
+                gt_raw = zero_label_on_negative_feedback(gt_raw, targets)
             pred_raw = candidate_continuous_preds[:, :, loss_config.action_index]
             head_normalizer = normalizer(f"continuous/{index}")
 
@@ -5792,6 +6142,27 @@ class RecsysAggregatedModel(hk.Module):
                     raw_weights=loss_weights,
                     normalizer=head_normalizer,
                 )
+            elif loss_config.loss_type == "weighted_ce":
+                (
+                    action_loss,
+                    gt_clamped,
+                    pred_in_original_units,
+                    cont_loss_mask,
+                    per_element_loss,
+                ) = weighted_ce_loss_compute(
+                    gt_raw=gt_raw,
+                    logit=head_logits_by_index[loss_config.action_index][..., 0],
+                    valid_mask=head_valid_mask,
+                    negative_sample_mask=c.negative_sample_mask,
+                    norm_scale=loss_config.norm_config.norm_scale,
+                    mask_negatives=loss_config.mask_negatives,
+                    raw_weights=loss_weights,
+                    normalizer=head_normalizer,
+                )
+                if loss_config.denominator_action_index is not None:
+                    pred_in_original_units = jnp.minimum(
+                        pred_in_original_units, loss_config.norm_config.norm_scale
+                    )
             elif loss_config.loss_type == "binary":
                 (
                     action_loss,
@@ -5912,6 +6283,19 @@ class RecsysAggregatedModel(hk.Module):
             )
         regularization_loss += continuous_action_loss_total
         regularization_loss += extra_loss
+
+        if self.config.search_distill:
+            assert c.search_distill is not None
+            distill_losses = search_distill_loss(
+                candidate_logits[:, :, jnp.array(SEARCH_DISTILL_ACTION_INDICES)],
+                *c.search_distill,
+                normalizer,
+            )
+            for name, head_loss in distill_losses.items():
+                stats[f"search-distill-loss/{name}"] = head_loss
+            regularization_loss += self.config.search_distill_loss_weight * sum(
+                distill_losses.values()
+            )
 
         if self.config.page_rl.enabled:
             page_loss, page_stats = self.page_rl_loss(batch, c, *outputs[4:])
@@ -6158,6 +6542,15 @@ class RecsysAggregatedModel(hk.Module):
         stats = self.compute_engagement_count_metrics(batch=batch, stats=stats)
         stats = self.compute_author_nsfw_metrics(batch=batch, stats=stats)
         stats = self.compute_search_lexical_match_metrics(batch=batch, stats=stats)
+        stats = self.compute_search_candidate_feature_metrics(batch=batch, stats=stats)
+        if self.config.search_distill:
+            assert c.search_distill is not None
+            stats.update(
+                search_distill_metrics(
+                    metric_inputs["logits"][:, :, jnp.array(SEARCH_DISTILL_ACTION_INDICES)],
+                    *c.search_distill,
+                )
+            )
 
         history_len = metric_inputs["history_len"]
         if history_len is not None:
@@ -6204,6 +6597,20 @@ class RecsysAggregatedModel(hk.Module):
                         & (head["gt_raw"] != 0.0)
                         & (head["gt_raw"] != DWELL_TIME_DEFAULT_SENTINEL_SEC)
                     )
+                if loss_config.mask_label_at is not None:
+                    original = c.continuous_actions[:, :, loss_config.action_index]
+                    variant_name = (
+                        f"{loss_config.metric_name}_{mask_suffix}"
+                        if mask_suffix
+                        else loss_config.metric_name
+                    )
+                    stats[f"{variant_name}-num-labels-eq-2"] = jnp.sum(
+                        (original == loss_config.mask_label_at).astype(variant_loss_mask.dtype)
+                        * variant_loss_mask
+                    )
+                    keep = original != loss_config.mask_label_at
+                    head_variant_mask = head_variant_mask * keep.astype(head_variant_mask.dtype)
+                    variant_loss_mask = variant_loss_mask & keep
                 pred_mask = variant_loss_mask
                 num_out_of_range = None
                 if loss_config.action_index == recsys_pb2.ContinuousActionName.DWELL_TIME:
@@ -6233,7 +6640,6 @@ class RecsysAggregatedModel(hk.Module):
                     stats=stats,
                     mean_baseline=self.config.continuous_metrics_mae_mean,
                 )
-
                 if loss_config.loss_type == "binary":
                     variant_name = (
                         f"{loss_config.metric_name}_{mask_suffix}"

@@ -47,6 +47,8 @@ pub enum VMRankerCluster {
     Experiment7,
     #[strum(props(host = "experiment-8.prod.fou"))]
     Experiment8,
+    #[strum(props(host = "experiment-9.prod.fou"))]
+    Experiment9,
 }
 
 impl VMRankerCluster {

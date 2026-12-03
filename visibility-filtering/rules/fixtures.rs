@@ -242,6 +242,14 @@ pub(crate) fn appealed(
     })
 }
 
+pub(crate) fn local_laws_withheld(by: &'static str) -> Verdict {
+    Verdict::Withheld(Decided {
+        value: Withholding::Drop(DropReason::LocalLawsWithheld),
+        id: id_of(by),
+        by,
+    })
+}
+
 pub(crate) fn dropped(reason: FilteredReason, by: &'static str) -> Verdict {
     Verdict::Withheld(Decided {
         value: Withholding::Drop(DropReason::Legacy(reason)),
@@ -336,6 +344,9 @@ pub(crate) fn builder_call(verdict: &Verdict) -> String {
             Withholding::Drop(DropReason::NsfwViewer(reason)) => Some(format!(
                 "nsfw_viewer_dropped(NsfwViewerDropReason::{reason:?}, {by:?})"
             )),
+            Withholding::Drop(DropReason::LocalLawsWithheld) => {
+                Some(format!("local_laws_withheld({by:?})"))
+            }
             Withholding::Tombstone(reason) => {
                 Some(format!("tombstoned(TombstoneReason::{reason:?}, {by:?})"))
             }

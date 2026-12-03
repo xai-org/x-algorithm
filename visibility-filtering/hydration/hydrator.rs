@@ -232,9 +232,10 @@ impl NodeSpec {
     }
 
     pub(super) const fn fetcher(self) -> FetcherId {
-        let owner = match self.key.relation() {
-            Some(relation) if !self.is_viewer_edge() => Owner::Related(relation),
-            Some(_) | None => Owner::Request,
+        let owner = match (self.key, self.key.relation()) {
+            (KeyOrigin::QuotedAuthor, _) => Owner::Related(Relation::QuoteOuter),
+            (_, Some(relation)) if !self.is_viewer_edge() => Owner::Related(relation),
+            (_, Some(_) | None) => Owner::Request,
         };
         FetcherId {
             source: self.source(),
@@ -259,6 +260,7 @@ impl Hydrator {
         }
         const VIEWER_AUTHOR_EDGES: &str = "viewer_author_edges";
         const QUOTE_AUTHOR_EDGES: &str = "quote_author_edges";
+        const QUOTE_FOLLOW_EDGES: &str = "quote_follow_edges";
         const CONVERSATION_ROOT_AUTHOR_EDGES: &str = "conversation_root_author_edges";
         match self {
             H::PureCore => node(
@@ -463,7 +465,7 @@ impl Hydrator {
             H::OuterAuthorFollowsAuthor => node(
                 Part::Edge(Edge::Follows),
                 K::QuotingAuthorToProtectedQuotedAuthor,
-                QUOTE_AUTHOR_EDGES,
+                QUOTE_FOLLOW_EDGES,
                 BestEffort,
             ),
             H::QuotedTweet => node(
@@ -540,6 +542,36 @@ impl Hydrator {
             },
             (RequestRows::Posts | RequestRows::Users | RequestRows::ActorPosts, _, _) => spec,
         }
+    }
+
+    pub(super) const fn spec_for(self, rows: RequestRows, quote_only: Hydrators) -> NodeSpec {
+        const QUOTE_VIEWER_AND_BLOCK_EDGES: &str = "quote_viewer_and_block_edges";
+        let spec = self.spec_at(rows);
+        if !quote_only.contains(self) {
+            return spec;
+        }
+        let declared = match spec.declared {
+            Stake::MustHave => Stake::BestEffort,
+            Stake::Absent(Tier::MustHave) => Stake::Absent(Tier::BestEffort),
+            Stake::Exists | Stake::BestEffort | Stake::Absent(Tier::BestEffort) => spec.declared,
+        };
+        let (key, call) = if matches!(self, Hydrator::Blocks | Hydrator::Mutes) {
+            (KeyOrigin::QuotedAuthor, QUOTE_VIEWER_AND_BLOCK_EDGES)
+        } else if matches!(self, Hydrator::AuthorBlocksOuterAuthor) {
+            (spec.key, QUOTE_VIEWER_AND_BLOCK_EDGES)
+        } else {
+            (spec.key, spec.call)
+        };
+        NodeSpec {
+            key,
+            call,
+            declared,
+            ..spec
+        }
+    }
+
+    pub(super) const fn key_for(self, rows: RequestRows, quote_only: Hydrators) -> KeyOrigin {
+        self.spec_for(rows, quote_only).key
     }
 
     pub(crate) const fn is_best_effort(self) -> bool {

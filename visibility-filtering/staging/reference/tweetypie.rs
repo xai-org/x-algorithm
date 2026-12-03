@@ -5,7 +5,7 @@ use super::{
 use crate::config::ENV_REFERENCE;
 use crate::hydration::HYDRATION_TIMEOUT;
 use crate::metrics::Metrics;
-use crate::metrics::families::{TWEETYPIE_REFERENCE_BATCHES, TWEETYPIE_REFERENCE_COMPARE};
+use crate::metrics::families::{TWEETYPIE_REFERENCE_BATCHES, TWEETYPIE_REFERENCE_COMPARISONS};
 use crate::models::{Evaluation, Placement, TweetId};
 use crate::params::LimitedActionsPolicies;
 use crate::post_evaluator::PostEvaluation;
@@ -265,7 +265,7 @@ impl TweetypieReference {
         drop(sampler);
         for (bucket, count) in counts {
             self.metrics.count(
-                &TWEETYPIE_REFERENCE_COMPARE,
+                &TWEETYPIE_REFERENCE_COMPARISONS,
                 bucket.counter_values(&self.build_sha),
                 count,
             );
@@ -743,12 +743,12 @@ mod tests {
     pub(super) fn counted(bucket: &Bucket) -> Recorded {
         let (metrics, recording) = Metrics::recording();
         metrics.count(
-            &TWEETYPIE_REFERENCE_COMPARE,
+            &TWEETYPIE_REFERENCE_COMPARISONS,
             bucket.counter_values("sha"),
             1,
         );
         let [sample] = recording
-            .take(&TWEETYPIE_REFERENCE_COMPARE.family)
+            .take(&TWEETYPIE_REFERENCE_COMPARISONS.family)
             .try_into()
             .unwrap();
         sample
@@ -766,8 +766,8 @@ mod tests {
         let compared = compared(&tp, Some(&vf));
         let bucket = compared.bucket();
         let mut emitted = json!({
-            "compare_metric": TWEETYPIE_REFERENCE_COMPARE.family.name,
-            "compare_labels": TWEETYPIE_REFERENCE_COMPARE.family.labels,
+            "compare_metric": TWEETYPIE_REFERENCE_COMPARISONS.family.name,
+            "compare_labels": TWEETYPIE_REFERENCE_COMPARISONS.family.labels,
             "record": compared.to_json(&bucket, "abc123def456", Some("xai-vf-service-cand--abcde-0")),
         });
         emitted.sort_all_objects();

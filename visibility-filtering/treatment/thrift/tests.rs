@@ -2,7 +2,8 @@ use super::*;
 use crate::models::VerdictAction;
 use crate::rules::fixtures::{
     allow, appealed, blurred, blurred_and_limited, dropped, fosnr, label_interstitial,
-    legacy_interstitial, limited, limited_for, tombstoned, verify_blurred, with_label_interstitial,
+    legacy_interstitial, limited, limited_for, local_laws_withheld, tombstoned, verify_blurred,
+    with_label_interstitial,
 };
 use crate::rules::RuleId;
 use crate::treatment::proto::proto_action;
@@ -100,7 +101,7 @@ struct Projected {
     rows: &'static [(&'static str, &'static str)],
 }
 
-fn verdict_cases() -> [(Verdict, Projected); 19] {
+fn verdict_cases() -> [(Verdict, Projected); 20] {
     use action::LimitedActionType as T;
     let proto_drop = Kind::Drop(vf_pb::DropReason {});
     let tombstone = |reason, code| {
@@ -166,6 +167,19 @@ fn verdict_cases() -> [(Verdict, Projected); 19] {
         nsfw_viewer_drop(
             NsfwViewerDropReason::LoggedOut,
             action::DropReason::NsfwLoggedOut(true),
+        ),
+        (
+            local_laws_withheld("rule"),
+            Projected {
+                thrift: Some(Action::Drop(action::Drop::new(
+                    Some(action::DropReason::LocalLawsWithheld(true)),
+                    None,
+                ))),
+                proto: proto_drop,
+                reason: Some(FilteredReason::UnspecifiedReason),
+                label: "drop",
+                rows: &[("rule", "drop")],
+            },
         ),
         tombstone(TombstoneReason::Bounced, 2),
         tombstone(TombstoneReason::SensitiveViewerAgeVerification, 30),

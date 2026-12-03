@@ -1,4 +1,4 @@
-use crate::metrics::families::{LOOKUP_FAILURES, LOOKUP_TWEET_IDS};
+use crate::metrics::families::{LABEL_LOOKUP_FAILURES, LABEL_LOOKUP_TWEETS};
 use crate::metrics::Metrics;
 use enum_map::EnumMap;
 use prost::bytes::BufMut;
@@ -64,17 +64,17 @@ impl GetSafetyLabelsEndpoint {
             CachedGetSafetyLabelsResponse::try_from_resolved(resolved, unique_ids.len())?;
 
         metrics.count(
-            &LOOKUP_TWEET_IDS,
+            &LABEL_LOOKUP_TWEETS,
             ["success"],
             response.results.len() as u64,
         );
         metrics.count(
-            &LOOKUP_TWEET_IDS,
+            &LABEL_LOOKUP_TWEETS,
             ["failed"],
             response.failed_ids.len() as u64,
         );
         for (kind, &count) in &failure_counts {
-            metrics.count(&LOOKUP_FAILURES, [kind.into()], count as u64);
+            metrics.count(&LABEL_LOOKUP_FAILURES, [kind.into()], count as u64);
         }
 
         Ok(Response::new(response))

@@ -22,6 +22,7 @@ class OaiSampler:
             base_url=config.api_base_url,
             api_key="unused",
             timeout=config.timeout,
+            max_retries=config.max_retries,
         )
 
     async def sample(self, messages: list[dict], **kwargs) -> str:

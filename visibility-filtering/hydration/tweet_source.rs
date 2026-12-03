@@ -40,7 +40,7 @@ impl TweetSource {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray)]
 #[strum(serialize_all = "snake_case")]
 pub(crate) enum TweetState {
     Found,
@@ -108,6 +108,7 @@ struct Tweet {
     article_id: Option<NonZeroU64>,
     narrowcast_place_id: Option<u64>,
     reaction_context: Option<ReactionContext>,
+    quoted_tweet_id: Option<NonZeroU64>,
 }
 
 #[derive(Default)]
@@ -161,6 +162,7 @@ impl Tweet {
             article_id: self.article_id,
             narrowcast_place_id: self.narrowcast_place_id,
             reaction_context: self.reaction_context,
+            quoted_tweet_id: self.quoted_tweet_id,
         })
     }
 }
@@ -196,6 +198,9 @@ impl StratoRead for Tweet {
                     }
                     proto.read_list_end()?;
                     tweet.media = media;
+                }
+                Some(11) if field.field_type == TType::Struct => {
+                    tweet.quoted_tweet_id = read_quoted_tweet_id(proto)?;
                 }
                 Some(30) => tweet.takedown_reasons = Vec::<TakedownReason>::from_thrift(proto),
                 Some(118) => {
@@ -362,6 +367,18 @@ fn read_reaction_context(proto: &mut MValProtocol<'_>) -> thrift::Result<Option<
         }))
 }
 
+fn read_quoted_tweet_id(proto: &mut MValProtocol<'_>) -> thrift::Result<Option<NonZeroU64>> {
+    let mut id = None;
+    read_fields(proto, |proto, field| {
+        match (field.id, field.field_type) {
+            (Some(1), TType::I64) => id = NonZeroU64::new(proto.read_i64()?.cast_unsigned()),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    })?;
+    Ok(id)
+}
+
 fn read_id_field<T>(
     proto: &mut MValProtocol<'_>,
     read: impl Fn(&mut MValProtocol<'_>) -> thrift::Result<Option<T>>,
@@ -405,6 +422,7 @@ mod tests {
     const PHOTO_REPLY_ID: i64 = 20_000;
     const REACTED_TO_POST_ID: i64 = 9003;
     const REACTED_TO_USER_ID: i64 = 7004;
+    const QUOTED_TWEET_ID: i64 = 9004;
 
     fn exclusive_conversation() -> (i16, Thrift) {
         (155, Struct(vec![(1, I64(CONVERSATION_AUTHOR_ID))]))
@@ -746,6 +764,14 @@ mod tests {
             vec![
                 (7, List(TType::Struct, vec![media])),
                 (
+                    11,
+                    Struct(vec![
+                        (1, I64(QUOTED_TWEET_ID)),
+                        (2, I64(AUTHOR_ID)),
+                        (3, Struct(vec![(1, Str("https://t.co/q".into()))])),
+                    ]),
+                ),
+                (
                     30,
                     List(TType::Struct, vec![Struct(vec![(4, Struct(vec![]))])]),
                 ),
@@ -795,8 +821,27 @@ mod tests {
                     reacted_to_post_id: REACTED_TO_POST_ID as u64,
                     reacted_to_user_id: REACTED_TO_USER_ID as u64,
                 }),
+                quoted_tweet_id: NonZeroU64::new(QUOTED_TWEET_ID as u64),
             }
         );
+    }
+
+    #[test]
+    fn a_quoted_tweet_with_id_0_or_another_wire_type_is_no_quote() {
+        for (name, quoted) in [
+            ("id 0", Struct(vec![(1, I64(0)), (2, I64(AUTHOR_ID))])),
+            ("missing id", Struct(vec![(2, I64(AUTHOR_ID))])),
+            ("an i64 quoted_tweet", I64(QUOTED_TWEET_ID)),
+            ("a string tweet_id", Struct(vec![(1, Str("9004".into()))])),
+        ] {
+            let bytes = encode_tweet(vec![], vec![(11, quoted), (32766, non_empty_list(true))]);
+            let features = decode_fixture(&bytes);
+            assert_eq!(features.quoted_tweet_id, None, "{name}");
+            assert!(
+                features.media.has_uploaded_media,
+                "{name}: the field after quoted_tweet did not decode"
+            );
+        }
     }
 
     #[test]

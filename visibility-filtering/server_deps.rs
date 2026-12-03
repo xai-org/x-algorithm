@@ -17,7 +17,7 @@ use crate::models::{
 use crate::params::limited_actions_copy::LimitedActionsCopy;
 use crate::params::{ClientSwitches, CountryLists};
 use crate::post_evaluator::{PostBatch, PostEvaluation, PostEvaluator};
-use crate::quote::QuotePassRunner;
+use crate::quote::QuotePassMode;
 use crate::rules::{NoTrace, SafetyLevel};
 use crate::server::VFServer;
 use anyhow::Context;
@@ -235,7 +235,7 @@ impl ServerDeps {
                 Arc::clone(&self.post_evaluator),
                 self.client_switches.clone(),
                 comparator,
-                QuotePassRunner::new(crate::config::quote_pass()),
+                crate::config::quote_pass(),
             ),
             filter_notifications: FilterNotificationsEndpoint::new(
                 Arc::clone(&self.post_evaluator),
@@ -489,6 +489,7 @@ fn warm_filter_tweets_request() -> PostBatch {
             request_author_id: None,
         })],
         retweet_merge: RetweetMerge::Unmerged,
+        quote_pass: QuotePassMode::Off,
     }
 }
 
@@ -510,11 +511,11 @@ async fn warm_post_evaluator(post_evaluator: &PostEvaluator) {
     while start.elapsed() < WARM_FILTER_TWEETS_DEADLINE {
         attempts += 1;
         let request = warm_filter_tweets_request();
-        let metrics = post_evaluator.metrics().request(
+        let metrics = Metrics::none().request(
             Endpoint::FilterTweets,
             RequestLevel::Named(request.safety_level),
         );
-        let (_, outcomes) = post_evaluator.run(request, &metrics, &mut NoTrace).await;
+        let (_, outcomes, _) = post_evaluator.run(request, &metrics, &mut NoTrace).await;
         if filter_tweets_response_is_warm(&outcomes) {
             consecutive_warm += 1;
             if consecutive_warm >= WARM_FILTER_TWEETS_CONSECUTIVE {
@@ -544,7 +545,29 @@ async fn warm_post_evaluator(post_evaluator: &PostEvaluator) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hydration::sources::InMemorySources;
+    use crate::metrics::families::FAMILIES;
+    use crate::rules::RuleEngine;
     use std::cell::Cell;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_warmup_records_no_request_metrics() {
+        let (metrics, recording) = Metrics::recording();
+        let post_evaluator = PostEvaluator::new(
+            Arc::new(
+                InMemorySources::default()
+                    .tweet(WARM_FILTER_TWEETS_TWEET_ID, 200)
+                    .authors(&[200]),
+            ),
+            RuleEngine::for_tests(),
+            Arc::default(),
+            metrics,
+        );
+        warm_post_evaluator(&post_evaluator).await;
+        for family in FAMILIES {
+            assert_eq!(recording.take(family), [], "{}", family.name);
+        }
+    }
 
     #[test]
     fn only_as_configured_calls_the_warmer_builder() {

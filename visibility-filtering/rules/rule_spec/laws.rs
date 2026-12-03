@@ -10,8 +10,8 @@ use super::rule::{Rule, RuleCond};
 use super::*;
 use crate::hydration::{Hydrator, Relation};
 use crate::models::{
-    ClientCapability, ClientSwitch, PostCandidate, RequestFacts, SafetyLabelMap, SafetyLabelType,
-    UserCandidate, VerifyBlurSupport, ViewerFeatures,
+    ClientCapability, ClientSwitch, PostCandidate, RequestFacts, RuleSwitch, RuleSwitchSet,
+    SafetyLabelMap, SafetyLabelType, UserCandidate, VerifyBlurSupport, ViewerFeatures,
 };
 use crate::params::CountryLists;
 use crate::rules::fixtures::{candidate, viewer, VIEWER_ID};
@@ -512,20 +512,29 @@ fn every_client_capability_and_rule_switch_is_live() {
             base.with(switch)
         })
     };
-    let toggled: Vec<(&str, Vec<RequestFacts>)> = [
-        ("verify_blur_support", blur_supports),
-        (
-            "soft_nsfw_new_user_drop",
-            vec![RequestFacts::default().with_soft_nsfw_new_user_drop(true)],
-        ),
-    ]
-    .into_iter()
-    .chain(
-        ClientSwitch::VARIANTS
-            .iter()
-            .map(|&switch| (<&str>::from(switch), vec![toggle(switch)])),
-    )
-    .collect();
+    let toggle_rule_switch = |switch: RuleSwitch| {
+        let set = RuleSwitchSet::DEFAULT_ON;
+        RequestFacts::default().with_rule_switches(if set.contains(switch) {
+            set.without(switch)
+        } else {
+            set.with(switch)
+        })
+    };
+    let toggled: Vec<(&str, Vec<RequestFacts>)> = [("verify_blur_support", blur_supports)]
+        .into_iter()
+        .chain(
+            ClientSwitch::VARIANTS
+                .iter()
+                .map(|&switch| (<&str>::from(switch), vec![toggle(switch)])),
+        )
+        .chain(
+            RuleSwitch::VARIANTS
+                .iter()
+                .copied()
+                .filter(|switch| !matches!(switch, RuleSwitch::TestOff | RuleSwitch::TestOn))
+                .map(|switch| (<&str>::from(switch), vec![toggle_rule_switch(switch)])),
+        )
+        .collect();
     let leaves = wired_leaves();
     let fetched = candidate().build();
     let holds = |facts: &RequestFacts, leaf: Predicate| {

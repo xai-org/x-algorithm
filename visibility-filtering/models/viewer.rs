@@ -66,13 +66,19 @@ impl RequestViewer {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct RequestFacts {
     viewer: RequestViewer,
     request_country: Option<String>,
     client_capability: ClientCapability,
-    soft_nsfw_new_user_drop: bool,
+    rule_switches: RuleSwitchSet,
     experiments: RequestExperiments,
+}
+
+impl Default for RequestFacts {
+    fn default() -> Self {
+        Self::new(RequestViewer::default(), ClientCapability::DEFAULT)
+    }
 }
 
 impl RequestFacts {
@@ -81,11 +87,12 @@ impl RequestFacts {
             request_country: viewer.country_code().map(str::to_ascii_lowercase),
             viewer,
             client_capability,
-            soft_nsfw_new_user_drop: false,
+            rule_switches: RuleSwitchSet::DEFAULT_ON,
             experiments: RequestExperiments::default(),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn logged_in(id: u64) -> Self {
         Self::new(
             RequestViewer::new(Some(id), None),
@@ -94,9 +101,9 @@ impl RequestFacts {
     }
 
     #[must_use]
-    pub(crate) fn with_soft_nsfw_new_user_drop(self, soft_nsfw_new_user_drop: bool) -> Self {
+    pub(crate) fn with_rule_switches(self, rule_switches: RuleSwitchSet) -> Self {
         Self {
-            soft_nsfw_new_user_drop,
+            rule_switches,
             ..self
         }
     }
@@ -117,7 +124,7 @@ impl RequestFacts {
             ..RequestViewer::new(self.viewer.id, Some(country_code.to_owned()))
         };
         Self::new(viewer, self.client_capability)
-            .with_soft_nsfw_new_user_drop(self.soft_nsfw_new_user_drop)
+            .with_rule_switches(self.rule_switches)
             .with_experiments(self.experiments)
     }
 
@@ -146,8 +153,8 @@ impl RequestFacts {
         self.client_capability
     }
 
-    pub(crate) fn soft_nsfw_new_user_drop(&self) -> bool {
-        self.soft_nsfw_new_user_drop
+    pub(crate) fn rule_switches(&self) -> RuleSwitchSet {
+        self.rule_switches
     }
 
     pub(crate) fn experiments(&self) -> &RequestExperiments {
@@ -173,7 +180,6 @@ pub struct ViewerProfile {
     pub has_idv_premium: bool,
     pub is_read_only: bool,
     pub account_country_code: Option<String>,
-    pub is_new_account: bool,
     pub is_suspended: bool,
     pub is_deactivated: bool,
     pub has_uqf_enabled: bool,
@@ -395,6 +401,83 @@ impl ClientCapability {
 impl Default for ClientCapability {
     fn default() -> Self {
         Self::DEFAULT
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::VariantArray, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+pub enum RuleSwitch {
+    #[cfg(test)]
+    TestOff,
+    #[cfg(test)]
+    TestOn,
+    RegulatedGoodsGambling,
+}
+
+impl RuleSwitch {
+    pub const fn default_on(self) -> bool {
+        match self {
+            #[cfg(test)]
+            Self::TestOff => false,
+            #[cfg(test)]
+            Self::TestOn => true,
+            Self::RegulatedGoodsGambling => false,
+        }
+    }
+
+    const fn bit(self) -> u32 {
+        1 << self as u8
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RuleSwitchSet(u32);
+
+const _: () = assert!(RuleSwitch::VARIANTS.len() <= u32::BITS as usize);
+
+impl RuleSwitchSet {
+    pub(crate) const NONE: Self = Self(0);
+
+    pub(crate) const DEFAULT_ON: Self = {
+        let mut set = Self::NONE;
+        let mut rest = RuleSwitch::VARIANTS;
+        while let [switch, tail @ ..] = rest {
+            if switch.default_on() {
+                set = set.with(*switch);
+            }
+            rest = tail;
+        }
+        set
+    };
+
+    #[must_use]
+    pub(crate) const fn with(self, switch: RuleSwitch) -> Self {
+        Self(self.0 | switch.bit())
+    }
+
+    #[must_use]
+    pub(crate) const fn without(self, switch: RuleSwitch) -> Self {
+        Self(self.0 & !switch.bit())
+    }
+
+    #[must_use]
+    pub(crate) const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub(crate) const fn contains(self, switch: RuleSwitch) -> bool {
+        self.0 & switch.bit() != 0
+    }
+
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub(crate) fn iter(self) -> impl Iterator<Item = RuleSwitch> {
+        RuleSwitch::VARIANTS
+            .iter()
+            .copied()
+            .filter(move |&switch| self.contains(switch))
     }
 }
 

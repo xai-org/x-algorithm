@@ -347,7 +347,7 @@ impl Fixture {
                 _ => {}
             }
         }
-        for hydrator in &mut pipeline.hydrators {
+        for hydrator in Arc::get_mut(&mut pipeline.hydrators).unwrap() {
             match hydrator.name() {
                 "CoreDataCandidateHydrator" => {
                     *hydrator = Box::new(CoreDataCandidateHydrator::new(tes.clone()).await)

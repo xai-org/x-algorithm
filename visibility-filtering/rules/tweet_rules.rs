@@ -1,6 +1,6 @@
 use crate::models::{
-    ClientSwitch, LimitedActionType, LimitedEngagementReason, SafetyLabelType, TombstoneReason,
-    VerifyBlurSupport,
+    ClientSwitch, LimitedActionType, LimitedEngagementReason, RuleSwitch, SafetyLabelType,
+    TombstoneReason, VerifyBlurSupport,
 };
 use crate::params::CountryList;
 use crate::rules::rule_spec::conditions::*;
@@ -266,6 +266,16 @@ pub(super) const LOCAL_LAWS_TAKEDOWN_DROP_UNSPECIFIED: Rule = Rule {
     audience: NonAuthors,
     when: all![TweetLocalLawsTakedownInRequestCountry],
     action: drop_post(DropAs::UnspecifiedReason),
+};
+
+pub(super) const REGULATED_GOODS_GAMBLING_DROP_LOCAL_LAWS_WITHHELD: Rule = Rule {
+    id: RuleId::RegulatedGoodsGambling,
+    audience: NonAuthors,
+    when: all![
+        RuleSwitchEnabled(RuleSwitch::RegulatedGoodsGambling),
+        TweetHasLabel(SafetyLabelType::REGULATED_GOODS_GAMBLING)
+    ],
+    action: drop_post(DropAs::LocalLawsWithheld),
 };
 
 pub(super) const ARTICLE_TWEET_CONTENT_DROP_UNSPECIFIED: Rule = Rule {
@@ -927,17 +937,6 @@ pub(super) const NSFW_HIGH_RECALL_DROP_NSFW_MEDIA: Rule = Rule {
     audience: NonAuthors,
     when: all![TweetHasLabel(SafetyLabelType::NSFW_HIGH_RECALL)],
     action: drop_post(DropAs::ContainNsfwMedia),
-};
-
-pub(super) const SOFT_NSFW_NEW_USER_DROP_UNSPECIFIED: Rule = Rule {
-    id: RuleId::SoftNsfwNewUser,
-    audience: NonAuthors,
-    when: all![
-        RequestHasSoftNsfwNewUserDrop,
-        ViewerIsNewAccount,
-        TweetHasLabel(SafetyLabelType::SOFT_NSFW)
-    ],
-    action: drop_post(DropAs::UnspecifiedReason),
 };
 
 pub(super) const DO_NOT_AMPLIFY_DROP_UNDESIRABLE: Rule = Rule {

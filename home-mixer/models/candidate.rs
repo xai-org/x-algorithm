@@ -31,6 +31,27 @@ pub struct PostEngagementCounts {
     pub view_count_on_home: u64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImmersivePostCounts {
+    pub video_playback_start_count: u64,
+    pub video_playback_50_count: u64,
+    pub video_playback_95_count: u64,
+    pub video_playback_complete_count: u64,
+    pub video_quality_view_count_on_immersive_surface: u64,
+    pub video_playback_start_count_on_immersive_surface: u64,
+    pub video_playback_50_count_on_immersive_surface: u64,
+    pub video_playback_95_count_on_immersive_surface: u64,
+    pub video_playback_complete_count_on_immersive_surface: u64,
+    pub linger_lt3s_count_on_immersive_surface: u64,
+    pub linger_3_10s_count_on_immersive_surface: u64,
+    pub linger_10_30s_count_on_immersive_surface: u64,
+    pub linger_30_60s_count_on_immersive_surface: u64,
+    pub linger_60_120s_count_on_immersive_surface: u64,
+    pub linger_2_5min_count_on_immersive_surface: u64,
+    pub linger_5min_plus_count_on_immersive_surface: u64,
+    pub view_count_on_immersive_surface: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PostCandidate {
     pub tweet_id: u64,
@@ -218,6 +239,10 @@ pub struct PostCandidate {
     pub post_engagers: Option<Arc<PostEngagers>>,
     #[serde(skip)]
     pub author_engagement_counts: Option<Arc<xai_recsys_proto::EngagementCounts>>,
+    #[serde(skip)]
+    pub immersive_post_counts: Option<Arc<ImmersivePostCounts>>,
+    #[serde(skip)]
+    pub immersive_author_engagement_counts: Option<Arc<xai_recsys_proto::EngagementCounts>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use strum::VariantArray;
 use tonic::metadata::MetadataMap;
 use tonic::{Request, Status};
 #[cfg(test)]
@@ -17,10 +18,10 @@ use crate::treatment;
 pub(crate) mod families;
 
 use families::{
-    Buckets, ByRequest, Counter, Family, Gauge, Histogram, Kind, Plain, EVALUATED_CANDIDATES,
-    LOGGED_OUT_VIEWER, MAX_LABELS, NOTIFICATION_RESULTS, PHASE_MS, REQUESTS, REQUESTS_BY_CALLER,
-    REQUEST_BATCH_SIZE, REQUEST_DEADLINE, REQUEST_LATENCY_BY_CALLER_MS, REQUEST_LATENCY_MS,
-    UNRESOLVED_TWEETS, VERDICTS, VERDICTS_BY_RULE, VIEWER_ID_NORMALIZED,
+    ByRequest, Counter, Family, Gauge, Histogram, Plain, EVALUATED_CANDIDATES, MAX_LABELS,
+    NOTIFICATIONS, PHASE_LATENCY_MS, REQUESTS, REQUESTS_BY_CALLER, REQUESTS_BY_DEADLINE,
+    REQUEST_ENTRIES, REQUEST_LATENCY_BY_CALLER_MS, REQUEST_LATENCY_MS, UNRESOLVED_TWEETS, VERDICTS,
+    VERDICTS_BY_RULE,
 };
 
 const FAIL_OPEN_DEFAULTS_NONE: &str = "none";
@@ -125,6 +126,10 @@ impl Metrics {
         Self { sink: None }
     }
 
+    pub(crate) fn records(&self) -> bool {
+        self.sink.is_some()
+    }
+
     pub(crate) fn request(&self, endpoint: Endpoint, level: RequestLevel) -> RequestMetrics {
         RequestMetrics {
             metrics: self.clone(),
@@ -190,11 +195,7 @@ fn count(metrics: &Metrics, family: &Family, own: &[&str], request: &[&str], n: 
 
 fn observe(metrics: &Metrics, family: &Family, own: &[&str], request: &[&str], value: f64) {
     metrics.emit(family, own, request, |sink, name, pairs| {
-        match family.kind {
-            Kind::Histogram(Buckets::Vm) => sink.observe_vm(name, pairs, value),
-            Kind::Histogram(Buckets::Fixed(buckets)) => sink.observe(name, pairs, value, buckets),
-            Kind::Counter | Kind::Gauge => {}
-        }
+        sink.observe_vm(name, pairs, value);
     });
 }
 
@@ -244,29 +245,24 @@ impl RequestMetrics {
     }
 }
 
-pub(crate) fn record_viewer_state(metrics: &Metrics, raw: Option<u64>, normalized: Option<u64>) {
-    if normalized.is_some() {
-        return;
-    }
-    metrics.count(&LOGGED_OUT_VIEWER, [], 1);
-    if raw.is_some() {
-        metrics.count(&VIEWER_ID_NORMALIZED, [], 1);
-    }
-}
-
 pub(crate) fn record_verdicts<'a>(
     metrics: &RequestMetrics,
     verdicts: impl IntoIterator<Item = &'a Verdict>,
 ) {
-    let mut mix: HashMap<VerdictAction, u64> = HashMap::new();
+    let mut mix = [0; VerdictAction::VARIANTS.len()];
     let mut by_rule: HashMap<(&str, VerdictAction), u64> = HashMap::new();
     for verdict in verdicts {
-        *mix.entry(treatment::verdict_action(verdict)).or_default() += 1;
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "VerdictAction::VARIANTS sizes the array, so every VerdictAction indexes it"
+        )]
+        let slot = &mut mix[treatment::verdict_action(verdict) as usize];
+        *slot += 1;
         for row in treatment::decided_rows(verdict) {
             *by_rule.entry(row).or_default() += 1;
         }
     }
-    for (action, count) in mix {
+    for (&action, count) in VerdictAction::VARIANTS.iter().zip(mix) {
         metrics.count(&VERDICTS, [action.into()], count);
     }
     for ((rule, action), count) in by_rule {
@@ -300,18 +296,25 @@ fn record_unresolved<'a>(
     metrics: &RequestMetrics,
     evaluations: impl IntoIterator<Item = &'a Evaluation>,
 ) {
-    let mut counts: HashMap<(Lookup, Cause), u64> = HashMap::new();
+    let mut counts = [[0; Cause::VARIANTS.len()]; Lookup::VARIANTS.len()];
     for evaluation in evaluations {
-        let unresolved = match *evaluation {
+        let (lookup, cause) = match *evaluation {
             Evaluation::NotFound(lookup) => (lookup, Cause::NotFound),
             Evaluation::Deleted(_) => (Lookup::Tweet, Cause::NotFound),
             Evaluation::Failed(lookup) => (lookup, Cause::Failed),
             Evaluation::Complete { .. } | Evaluation::Partial { .. } => continue,
         };
-        *counts.entry(unresolved).or_default() += 1;
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "Lookup::VARIANTS and Cause::VARIANTS size the arrays, so every pair fits"
+        )]
+        let slot = &mut counts[lookup as usize][cause as usize];
+        *slot += 1;
     }
-    for ((lookup, cause), count) in counts {
-        metrics.count(&UNRESOLVED_TWEETS, [lookup.into(), cause.into()], count);
+    for (&lookup, by_cause) in Lookup::VARIANTS.iter().zip(counts) {
+        for (&cause, count) in Cause::VARIANTS.iter().zip(by_cause) {
+            metrics.count(&UNRESOLVED_TWEETS, [lookup.into(), cause.into()], count);
+        }
     }
 }
 
@@ -412,7 +415,11 @@ pub(crate) fn record_phase(
     sources: RetweetSources,
     elapsed: Duration,
 ) {
-    metrics.observe(&PHASE_MS, [stage.into(), sources.into()], millis(elapsed));
+    metrics.observe(
+        &PHASE_LATENCY_MS,
+        [stage.into(), sources.into()],
+        millis(elapsed),
+    );
 }
 
 fn millis(d: Duration) -> f64 {
@@ -438,7 +445,7 @@ impl RequestMetricsGuard {
             );
         }
         if let Some(deadline) = DeadlineOutcome::of(self.outcome, self.grpc_timeout, elapsed) {
-            metrics.count(&REQUEST_DEADLINE, [deadline.into()], 1);
+            metrics.count(&REQUESTS_BY_DEADLINE, [deadline.into()], 1);
         }
     }
 }
@@ -459,16 +466,12 @@ pub(crate) fn record_notification_results(
         *counts.entry(result).or_default() += 1;
     }
     for ((outcome, reason), count) in counts {
-        metrics.count(
-            &NOTIFICATION_RESULTS,
-            [notification_type, outcome, reason],
-            count,
-        );
+        metrics.count(&NOTIFICATIONS, [notification_type, outcome, reason], count);
     }
 }
 
 pub(crate) fn record_batch_size(metrics: &RequestMetrics, size: usize) {
-    metrics.observe(&REQUEST_BATCH_SIZE, [], size as f64);
+    metrics.observe(&REQUEST_ENTRIES, [], size as f64);
 }
 
 #[cfg(test)]
@@ -551,8 +554,8 @@ impl StatsReceiverExt for Recording {
     fn incr(&self, name: &str, scopes: &[(&str, &str)], count: u64) {
         self.push(name, scopes, count as f64);
     }
-    fn observe(&self, name: &str, scopes: &[(&str, &str)], value: f64, _: HistogramBuckets) {
-        self.push(name, scopes, value);
+    fn observe(&self, name: &str, _: &[(&str, &str)], _: f64, _: HistogramBuckets) {
+        panic!("{name} records fixed buckets; every family records vmrange buckets");
     }
     fn observe_expo(&self, name: &str, scopes: &[(&str, &str)], value: f64) {
         self.push(name, scopes, value);
@@ -568,27 +571,35 @@ impl StatsReceiverExt for Recording {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{Decided, DropReason, LimitedEngagementReason, Withholding};
+    use crate::models::{Decided, Deletion, DropReason, LimitedEngagementReason, Withholding};
     use crate::rules::fixtures::{allow, blurred, blurred_and_limited, limited};
     use crate::rules::RuleId;
     use xai_visibility_filtering::models::FilteredReason;
-    use xai_visibility_filtering::tweet_safety_label::{
-        BATCH_LATENCY_VM_METRIC, LATENCY_VM_METRIC,
-    };
-    use xai_visibility_filtering::vf_client::FILTER_TWEETS_LATENCY_VM_METRIC;
     use xai_x_thrift::action::InterstitialReason;
 
     #[test]
-    fn dashboard_generator_pins_the_client_vm_latency_metrics() {
-        let dashboard =
-            std::fs::read_to_string(crate::pinned::crate_path("scripts/dashboard.py")).unwrap();
-        for pin in [
-            format!("VF_CLIENT_LATENCY_VM_METRIC = \"{LATENCY_VM_METRIC}\""),
-            format!("VF_CLIENT_BATCH_LATENCY_VM_METRIC = \"{BATCH_LATENCY_VM_METRIC}\""),
-            format!("VF_CLIENT_FT_LATENCY_VM_METRIC = \"{FILTER_TWEETS_LATENCY_VM_METRIC}\""),
-        ] {
-            assert!(dashboard.contains(&pin), "dashboard.py is missing `{pin}`");
-        }
+    fn the_entry_count_and_backend_latency_record_vmrange_buckets() {
+        let (metrics, recording) = Metrics::recording();
+        record_batch_size(
+            &metrics.request(Endpoint::GetSafetyLabels, RequestLevel::Absent),
+            50,
+        );
+        metrics.observe(&families::HYDRATOR_LATENCY_MS, ["tes", "tweets"], 12.0);
+        let rendered = |family: &Family| -> Vec<String> {
+            recording
+                .take(family)
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(
+            rendered(&REQUEST_ENTRIES.family),
+            ["vf_request_entries{rpc=get_safety_labels} 50"]
+        );
+        assert_eq!(
+            rendered(&families::HYDRATOR_LATENCY_MS.family),
+            ["vf_hydrator_latency_ms{backend=tes,call=tweets} 12"]
+        );
     }
 
     fn drop_by(rule: &'static str) -> Verdict {
@@ -654,10 +665,10 @@ mod tests {
             ]
         );
         assert_eq!(
-            rendered(&REQUEST_DEADLINE.family),
+            rendered(&REQUESTS_BY_DEADLINE.family),
             [
-                "vf_request_deadline{outcome=within,rpc=filter_notifications,safety_level=notifications_follow} 1",
-                "vf_request_deadline{outcome=cancelled_early,rpc=filter_notifications,safety_level=notifications_follow} 1",
+                "vf_requests_by_deadline{outcome=within,rpc=filter_notifications,safety_level=notifications_follow} 1",
+                "vf_requests_by_deadline{outcome=cancelled_early,rpc=filter_notifications,safety_level=notifications_follow} 1",
             ]
         );
     }
@@ -793,6 +804,52 @@ mod tests {
                 row(Some("conversation_control"), "limited_engagement", 2.0),
                 row(Some("nsfw_media"), "drop", 1.0),
                 row(Some("nsfw_media"), "interstitial", 1.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn unresolved_posts_count_by_lookup_and_cause() {
+        let (metrics, recording) = Metrics::recording();
+        let evaluations = [
+            Evaluation::NotFound(Lookup::Author),
+            Evaluation::Deleted(Deletion::BounceDeleted),
+            Evaluation::NotFound(Lookup::Tweet),
+            Evaluation::Failed(Lookup::SharedTweet),
+            Evaluation::Failed(Lookup::SharedTweet),
+            Evaluation::Complete {
+                verdict: allow(),
+                fail_open_defaults: Hydrators::empty(),
+            },
+        ];
+        record_sent(
+            &metrics.request(
+                Endpoint::EvaluateTweets,
+                RequestLevel::Named(SafetyLevel::FilterAll),
+            ),
+            evaluations.iter(),
+            0,
+        );
+        let mut counts: Vec<(String, String, f64)> = recording
+            .take(&UNRESOLVED_TWEETS.family)
+            .into_iter()
+            .map(|sample| {
+                (
+                    sample.label("lookup").unwrap().to_owned(),
+                    sample.label("cause").unwrap().to_owned(),
+                    sample.value,
+                )
+            })
+            .collect();
+        counts.sort_by(|x, y| (&x.0, &x.1).cmp(&(&y.0, &y.1)));
+        let row =
+            |lookup: &str, cause: &str, count: f64| (lookup.to_owned(), cause.to_owned(), count);
+        assert_eq!(
+            counts,
+            [
+                row("author", "not_found", 1.0),
+                row("shared_tweet", "failed", 2.0),
+                row("tweet", "not_found", 2.0),
             ]
         );
     }

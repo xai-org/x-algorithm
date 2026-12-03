@@ -7,7 +7,7 @@ use quick_cache::OptionsBuilder;
 use crate::hydration::batch::{Hydrated, RawHydrationBatch};
 use crate::hydration::decode::author::AuthorFallbackCache;
 use crate::hydration::decode::tweet::TweetFallbackCache;
-use crate::hydration::metrics::FallbackCacheCounts;
+use crate::hydration::metrics::{FallbackCacheCounts, FallbackCacheResult};
 use crate::metrics::families::FALLBACK_CACHE_ENTRIES;
 use crate::metrics::Metrics;
 
@@ -39,7 +39,7 @@ pub(crate) struct FallbackCaches {
 pub(crate) struct FallbackCache<E> {
     cache: &'static str,
     entries: Cache<u64, E>,
-    resolved_batches: AtomicU64,
+    recorded_batches: AtomicU64,
 }
 
 impl<E: Clone> FallbackCache<E> {
@@ -64,7 +64,7 @@ impl<E: Clone> FallbackCache<E> {
         Self {
             cache,
             entries,
-            resolved_batches: AtomicU64::new(0),
+            recorded_batches: AtomicU64::new(0),
         }
     }
 
@@ -78,38 +78,36 @@ impl<E: Clone> FallbackCache<E> {
         for (&key, hydrated) in &mut resolved {
             match hydrated {
                 Hydrated::Found(value) => {
-                    counts.resident += usize::from(self.set::<C>(key, value));
-                    counts.fresh += 1;
+                    counts.add(FallbackCacheResult::Fresh, Some(self.set::<C>(key, value)))
                 }
                 Hydrated::NotFound => {
-                    counts.resident += usize::from(self.clear::<C>(key));
-                    counts.not_found += 1;
+                    counts.add(FallbackCacheResult::NotFound, Some(self.clear::<C>(key)))
                 }
                 Hydrated::Partial(_) => match self.entries.get(&key).as_ref().and_then(C::get) {
                     Some(cached) => {
-                        counts.resident += 1;
-                        counts.partial_stale += 1;
+                        counts.add(FallbackCacheResult::PartialStale, Some(true));
                         *hydrated = Hydrated::Found(cached);
                     }
-                    None => counts.partial += 1,
+                    None => counts.add(FallbackCacheResult::Partial, Some(false)),
                 },
                 Hydrated::Failed | Hydrated::Unanswered => {
                     match self.entries.get(&key).as_ref().and_then(C::get) {
                         Some(value) => {
-                            counts.stale += 1;
+                            counts.add(FallbackCacheResult::Stale, None);
                             *hydrated = Hydrated::Found(value);
                         }
-                        None => counts.unavailable += 1,
+                        None => counts.add(FallbackCacheResult::Unavailable, None),
                     }
                 }
             }
         }
 
         counts.record(metrics, self.cache, C::NAME);
-        if self
-            .resolved_batches
-            .fetch_add(1, Ordering::Relaxed)
-            .is_multiple_of(OCCUPANCY_SAMPLE_INTERVAL)
+        if metrics.records()
+            && self
+                .recorded_batches
+                .fetch_add(1, Ordering::Relaxed)
+                .is_multiple_of(OCCUPANCY_SAMPLE_INTERVAL)
         {
             let entries = self.entries.len() as f64;
             metrics.set(&FALLBACK_CACHE_ENTRIES, [self.cache], entries);
@@ -274,6 +272,76 @@ mod tests {
 
         assert_eq!(partial.hydrated(&1), Some(&found("complete")));
         assert_eq!(later.hydrated(&1), Some(&found("complete")));
+    }
+
+    #[test]
+    fn the_first_recorded_batch_samples_the_occupancy_after_an_unrecorded_one() {
+        let cache = cache();
+        cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, found("warm"))]));
+        let (metrics, recording) = Metrics::recording();
+
+        cache.resolve_hydration_batch::<Left>(&metrics, batch([(1, found("live"))]));
+
+        assert_eq!(recording.take(&FALLBACK_CACHE_ENTRIES.family).len(), 1);
+    }
+
+    #[test]
+    fn a_batch_counts_each_key_by_result_and_live_answers_by_residency() {
+        use crate::metrics::families::{FALLBACK_CACHE_KEYS, FALLBACK_CACHE_RESIDENT_KEYS};
+        let cache = cache();
+        let warm = batch([1, 2, 3, 8].map(|key| (key, found("warm"))));
+        cache.resolve_hydration_batch::<Left>(&Metrics::none(), warm);
+        let (metrics, recording) = Metrics::recording();
+
+        cache.resolve_hydration_batch::<Left>(
+            &metrics,
+            batch([
+                (1, found("live")),
+                (4, found("live")),
+                (2, Hydrated::NotFound),
+                (5, Hydrated::NotFound),
+                (3, Hydrated::Partial("partial".to_string())),
+                (6, Hydrated::Partial("partial".to_string())),
+                (8, failed()),
+                (9, failed()),
+            ]),
+        );
+
+        let counted = |family| {
+            let mut counted: Vec<(String, f64)> = recording
+                .take(family)
+                .into_iter()
+                .map(|sample| {
+                    (
+                        sample.label("result").unwrap_or_default().to_owned(),
+                        sample.value,
+                    )
+                })
+                .collect();
+            counted.sort_by(|a, b| a.0.cmp(&b.0));
+            counted
+        };
+        let pairs = |pairs: &[(&str, f64)]| -> Vec<(String, f64)> {
+            pairs
+                .iter()
+                .map(|&(result, n)| (result.to_owned(), n))
+                .collect()
+        };
+        assert_eq!(
+            counted(&FALLBACK_CACHE_KEYS.family),
+            pairs(&[
+                ("fresh", 2.0),
+                ("not_found", 2.0),
+                ("partial", 1.0),
+                ("partial_stale", 1.0),
+                ("stale", 1.0),
+                ("unavailable", 1.0),
+            ])
+        );
+        assert_eq!(
+            counted(&FALLBACK_CACHE_RESIDENT_KEYS.family),
+            pairs(&[("absent", 3.0), ("resident", 3.0)])
+        );
     }
 
     #[test]

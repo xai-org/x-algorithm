@@ -34,6 +34,7 @@ from xrex.models.recsys_model import (
     NormConfig,
     RecsysAggregatedModelConfig,
     UserFeaturesConfig,
+    search_candidate_feature_configs,
 )
 from xrex.models.scaling import ScaleConfig
 from xrex.models.transformer import FeedForwardConfig, RematType, TransformerConfig
@@ -315,6 +316,65 @@ def _home_excursion_losses(mparams) -> list[ContinuousActionLossConfig]:
             )
         )
     return losses
+
+
+def _seconds_wce_losses(mparams) -> list[ContinuousActionLossConfig]:
+    return [
+        ContinuousActionLossConfig(
+            action_index=recsys_pb2.ContinuousActionName.HOME_PROFILE_VISIT_SECS,
+            metric_name="home-profile-visit-secs-wce",
+            loss_weight=mparams.get("home_profile_visit_secs_mse_loss_weight", 0.0),
+            loss_type="weighted_ce",
+            mask_label_at=2.0,
+            stop_backbone_gradient=mparams.get(
+                "home_profile_visit_secs_stop_backbone_gradient", False
+            ),
+            norm_config=NormConfig(
+                norm_scale=mparams.get("home_profile_visit_secs_norm_scale", 120.0),
+                use_log=False,
+            ),
+        ),
+        ContinuousActionLossConfig(
+            action_index=recsys_pb2.ContinuousActionName.CLICK_DWELL_TIME,
+            metric_name="click-dwell-wce",
+            loss_weight=mparams.get("click_dwell_wce_loss_weight", 0.0),
+            loss_type="weighted_ce",
+            zero_label_unless_action_indices=(
+                recsys_pb2.ActionName.CLIENT_TWEET_OPEN_LINK,
+                recsys_pb2.ActionName.ADS_PIXEL_FIRE,
+            ),
+            stop_backbone_gradient=mparams.get("click_dwell_wce_stop_backbone_gradient", False),
+            norm_config=NormConfig(
+                norm_scale=mparams.get("click_dwell_wce_norm_scale", 120.0),
+                use_log=False,
+            ),
+        ),
+        ContinuousActionLossConfig(
+            action_index=recsys_pb2.ContinuousActionName.ADS_VIDEO_WATCH_TIME_SECS,
+            metric_name="ads-video-watch-time-secs-wce",
+            loss_weight=mparams.get("ads_video_watch_time_wce_loss_weight", 0.0),
+            loss_type="weighted_ce",
+            stop_backbone_gradient=mparams.get(
+                "ads_video_watch_time_wce_stop_backbone_gradient", False
+            ),
+            norm_config=NormConfig(
+                norm_scale=mparams.get("ads_video_watch_time_wce_norm_scale", 120.0),
+                use_log=False,
+            ),
+        ),
+        ContinuousActionLossConfig(
+            action_index=recsys_pb2.ContinuousActionName.ADS_VIDEO_LENGTH_SECS,
+            metric_name="ads-video-completion-ratio-wce",
+            loss_weight=mparams.get("ads_video_completion_wce_loss_weight", 0.0),
+            loss_type="weighted_ce",
+            numerator_action_index=recsys_pb2.ContinuousActionName.ADS_VIDEO_WATCH_TIME_SECS,
+            denominator_action_index=recsys_pb2.ContinuousActionName.ADS_VIDEO_LENGTH_SECS,
+            stop_backbone_gradient=mparams.get(
+                "ads_video_completion_wce_stop_backbone_gradient", False
+            ),
+            norm_config=NormConfig(norm_scale=1.0, use_log=False),
+        ),
+    ]
 
 
 def _home_direct_packed_base() -> dict:
@@ -662,6 +722,7 @@ MODEL_CFGS = {
     ),
 }
 
+
 for _build_model_cfgs in config_registry.RANKING_MODEL_CFG_BUILDERS:
     MODEL_CFGS.update(_build_model_cfgs(_make_cfg))
 
@@ -822,6 +883,9 @@ def make_trainer(config_name: str, mparams: dict, dataset_type: str) -> RecsysTr
             mask_candidate_positive_when_negative_action_present=mparams.get(
                 "mask_candidate_positive_when_negative_action_present", False
             ),
+            zero_continuous_label_when_negative_action_present=mparams.get(
+                "zero_continuous_label_when_negative_action_present", False
+            ),
             ads_head_masking=mparams.get("ads_head_masking", False),
             ads_pixel_head_masking=mparams.get("ads_pixel_head_masking", False),
             ads_late_window_heads=mparams.get("ads_late_window_heads", False),
@@ -851,6 +915,8 @@ def make_trainer(config_name: str, mparams: dict, dataset_type: str) -> RecsysTr
             condition_search_relevance_on_prompt=mparams.get(
                 "condition_search_relevance_on_prompt", False
             ),
+            search_distill=mparams.get("search_distill", False),
+            candidate_set_attention=mparams.get("candidate_set_attention", False),
             metric_group=mparams.get("metric_group", "default"),
             enable_platform_metrics=mparams.get("enable_platform_metrics", False),
             enable_broadcast_metrics=mparams.get("enable_broadcast_metrics", False),
@@ -861,6 +927,7 @@ def make_trainer(config_name: str, mparams: dict, dataset_type: str) -> RecsysTr
                 mparams.get("conversion_delay_slice_thresholds_s", ())
             ),
             continuous_metrics_mae_mean=mparams.get("continuous_metrics_mae_mean", False),
+            continuous_readout_hidden_dim=mparams.get("continuous_readout_hidden_dim", 0),
             emb_table_width=mparams["emb_table_width"],
             history_seq_len=mparams["history_seq_len"],
             candidate_seq_len=mparams["candidate_seq_len"],
@@ -926,6 +993,7 @@ def make_trainer(config_name: str, mparams: dict, dataset_type: str) -> RecsysTr
                     norm_config=NormConfig(norm_scale=240.0, use_log=False),
                 ),
                 *_home_excursion_losses(mparams),
+                *_seconds_wce_losses(mparams),
             ],
             context_features=ContextFeaturesConfig(
                 enabled=mparams.get("enable_context_features", True),
@@ -936,6 +1004,10 @@ def make_trainer(config_name: str, mparams: dict, dataset_type: str) -> RecsysTr
                 enable_web_conv_tracking_integration=mparams.get(
                     "enable_web_conv_tracking_integration", False
                 ),
+                enable_dwell_bucket_table=mparams.get("enable_dwell_bucket_table", False),
+                enable_post_nsfw_labels=mparams.get("enable_post_nsfw_labels", False),
+                enable_reply_and_media_flags=mparams.get("enable_reply_and_media_flags", False),
+                enable_search_author_match=mparams.get("enable_search_author_match", False),
                 categorical_features=[
                     CategoricalFeatureConfig(
                         feature_name="product_surface",
@@ -1027,6 +1099,7 @@ def make_trainer(config_name: str, mparams: dict, dataset_type: str) -> RecsysTr
                         cardinality=MATCHED_WORD_FRACTION_NUM_BUCKETS,
                         embedding_dim=16,
                     ),
+                    *search_candidate_feature_configs(embedding_dim=16),
                 ],
             ),
             model_config=TransformerConfig(

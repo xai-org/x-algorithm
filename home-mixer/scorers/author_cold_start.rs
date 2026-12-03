@@ -55,6 +55,7 @@ struct ColdStartParams {
     beta_beta0: f64,
     impression_scale: f64,
     ts_top_k: usize,
+    viewer_languages: Option<HashSet<String>>,
 }
 
 impl ColdStartParams {
@@ -74,8 +75,59 @@ impl ColdStartParams {
             beta_beta0: query.params.get(ColdStartBetaBeta0),
             impression_scale: query.params.get(ColdStartImpressionScale),
             ts_top_k: query.params.get(ColdStartTsTopK) as usize,
+            viewer_languages: viewer_languages(query),
         }
     }
+}
+
+const TEXTLESS_LANGUAGES: [&str; 9] = [
+    "art",
+    "art-x-emoji",
+    "qam",
+    "qct",
+    "qht",
+    "qme",
+    "qst",
+    "und",
+    "zxx",
+];
+
+fn viewer_languages(query: &ScoredPostsQuery) -> Option<HashSet<String>> {
+    let languages = query.understood_languages.as_ref()?;
+    languages
+        .iter()
+        .any(|language| !TEXTLESS_LANGUAGES.contains(&language.as_str()))
+        .then(|| languages.iter().cloned().collect())
+}
+
+const TWEET_LANGUAGE_ALIASES: [(&str, &str); 16] = [
+    ("ar-x-fm", "ar"),
+    ("en-gb", "en"),
+    ("en-ss", "en"),
+    ("en-xx", "en"),
+    ("eo", "en"),
+    ("fil", "tl"),
+    ("ga", "en"),
+    ("gl", "sp"),
+    ("he", "iw"),
+    ("hr", "en"),
+    ("id", "in"),
+    ("msa", "ms"),
+    ("sq", "en"),
+    ("xx-lc", "en"),
+    ("zh-cn", "zh"),
+    ("zh-tw", "zh"),
+];
+
+fn readable_by_viewer(viewer_languages: &HashSet<String>, candidate: &PostCandidate) -> bool {
+    candidate.language_code.as_ref().is_none_or(|language| {
+        let lowercase = language.to_ascii_lowercase();
+        let normalized = TWEET_LANGUAGE_ALIASES
+            .iter()
+            .find(|(alias, _)| *alias == lowercase)
+            .map_or(language.as_str(), |(_, tweet_language)| tweet_language);
+        viewer_languages.contains(normalized)
+    })
 }
 
 fn viewer_arm(query: &ScoredPostsQuery) -> ViewerArm {
@@ -304,6 +356,10 @@ fn apply_cold_start(
                 && positions[*i] < max_cold_start_slot
                 && c.view_count_on_home
                     .is_some_and(|imp| imp < params.impression_threshold)
+                && params
+                    .viewer_languages
+                    .as_ref()
+                    .is_none_or(|viewer| readable_by_viewer(viewer, c))
         })
         .map(|(i, _)| i)
         .collect();

@@ -49,6 +49,7 @@ from xrex.data.recsys import (
     teacher_distill,
 )
 from xrex.data.recsys.ad_side_ids import AD_SIDE_FIELD_COLUMNS
+from xrex.data.recsys.constants import SEARCH_TEACHER_LOGIT_COLUMNS
 from xrex.data.recsys.feature_config import (
     OPTIONAL_COLUMNS,
     REQUIRED_COLUMNS,
@@ -1260,6 +1261,8 @@ class PhoenixKafkaDataset(PhoenixDataset):
             optional_columns = list(dict.fromkeys([*optional_columns, *ad_columns]))
         if self.distill_teacher:
             optional_columns = [*optional_columns, teacher_distill.COLUMN]
+        if self.search_distill:
+            optional_columns = [*optional_columns, *SEARCH_TEACHER_LOGIT_COLUMNS]
         candidate_mm_lookup = self._candidate_mm_lookup
         embedding_col_name: str | None = None
         if self.multimodal_embedding_type is not None and candidate_mm_lookup is None:
@@ -1322,6 +1325,8 @@ class PhoenixKafkaDataset(PhoenixDataset):
             distill_teacher=self.distill_teacher,
             distill_actions=self.distill_actions,
             distill_bad_spans_ms=self.distill_bad_spans_ms,
+            search_distill=self.search_distill,
+            candidate_set_attention=self.candidate_set_attention,
             candidate_negative_filter=self.candidate_negative_filter,
             candidate_negative_mode=(
                 self.candidate_negative_mode

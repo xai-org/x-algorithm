@@ -142,7 +142,7 @@ mod tests {
         Hydrator, Hydrators, Lookup, Relation, Unresolved, BEST_EFFORT_HYDRATION_TIMEOUT,
         HYDRATION_TIMEOUT,
     };
-    use crate::metrics::families::HYDRATOR_TWEET_IDS;
+    use crate::metrics::families::HYDRATOR_CANDIDATES;
     use crate::metrics::Metrics;
     use crate::models::{Evaluation, Placement, RetweetMerge, SafetyLabelType};
     use crate::rules::{RuleEngine, SafetyLevel};
@@ -354,7 +354,7 @@ mod tests {
             let sources = scenario.sources();
             let hydrated = scenario.hydrate(&raw).await;
             let mut recorded: Vec<(String, String, usize)> = recording
-                .take(&HYDRATOR_TWEET_IDS.family)
+                .take(&HYDRATOR_CANDIDATES.family)
                 .iter()
                 .filter(|sample| {
                     matches!(
@@ -690,7 +690,7 @@ mod tests {
                 .await
                 .evaluations();
             let calls: BTreeSet<String> = recording
-                .take(&HYDRATOR_TWEET_IDS.family)
+                .take(&HYDRATOR_CANDIDATES.family)
                 .iter()
                 .filter(|sample| sample.label("backend") == Some("tes"))
                 .filter_map(|sample| Some(sample.label("call")?.to_owned()))

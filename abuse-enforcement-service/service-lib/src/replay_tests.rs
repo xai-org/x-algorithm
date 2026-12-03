@@ -248,6 +248,7 @@ impl TestBed {
                 String::new(),
             )),
             post_labels: Some(post_labels.clone()),
+            dedup_locks: Arc::new(crate::backfill_claims::KeyLocks::default()),
             outcome_log: Some(outcomes.clone()),
         };
         TestBed {
@@ -304,7 +305,7 @@ impl TestBed {
             negative_labels: HashSet::new(),
             ctx: self.ctx.clone(),
             dedup_cache: self.dedup.clone(),
-            retry_queue: Arc::new(Mutex::new(BinaryHeap::new())),
+            retry_queue: Arc::new(RetryQueue::new(RETRY_QUEUE_CAP)),
             last_progress: Arc::new(AtomicI64::new(0)),
             max_in_flight: 1,
             backfill_topic: false,

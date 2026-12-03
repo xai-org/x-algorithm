@@ -1,12 +1,13 @@
+use crate::candidate_hydrators::immersive_author_engagement_counts_hydrator::is_immersive_video_candidate;
 use crate::models::candidate::{CandidateHelpers, PostCandidate};
 use crate::models::query::ScoredPostsQuery;
 use crate::params::{
-    EnablePageDecodeRerank, EnablePageLogging, EnablePageRlExploration,
-    EnablePhoenixRequestCacheSideEffect, LogSlateContext, PageDecodeTemperature, PageLogTtlSeconds,
-    PhoenixRequestCacheSideEffectTtlSeconds,
+    EnableImmersiveEngagementCounts, EnablePageDecodeRerank, EnablePageLogging,
+    EnablePageRlExploration, EnablePhoenixRequestCacheSideEffect, LogSlateContext,
+    PageDecodeTemperature, PageLogTtlSeconds, PhoenixRequestCacheSideEffectTtlSeconds,
 };
 use crate::util::phoenix_request::{
-    build_request_without_sequence_and_candidates, build_tweet_infos,
+    build_request_without_sequence_and_candidates, build_tweet_infos, request_cache_followed_users,
 };
 use crate::util::post_engagers::clear_post_engagers;
 use futures::future::{join_all, BoxFuture};
@@ -18,7 +19,9 @@ use xai_candidate_pipeline::component_library::clients::redis_client::RedisClien
 use xai_candidate_pipeline::component_library::utils::is_prod;
 use xai_candidate_pipeline::side_effect::{SideEffect, SideEffectInput};
 use xai_home_mixer_proto::{feed_item, FeedItem, ScoredPost};
-use xai_recsys_proto::{CandidateSet, ProductSurface, ScoreInfo, TweetInfo};
+use xai_recsys_proto::{
+    CandidateSet, EngagementCountRow, EngagementCounts, ProductSurface, ScoreInfo, TweetInfo,
+};
 use xai_stats_receiver::global_stats_receiver;
 
 const KEY_PREFIX: &str = "phoenix_request_cache";
@@ -164,8 +167,11 @@ impl SideEffect<ScoredPostsQuery, PostCandidate> for PhoenixRequestCacheSideEffe
         let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
 
         if !query.has_cached_posts {
-            let phoenix_request =
+            let mut phoenix_request =
                 build_request_without_sequence_and_candidates(query, product_surface(query));
+            if let Some(user_context) = phoenix_request.user_context.as_mut() {
+                user_context.followed_users = request_cache_followed_users(query);
+            }
             entries.push((
                 request_level_cache_key(prediction_request_id),
                 encode_cache_value(&phoenix_request)?,
@@ -179,6 +185,13 @@ impl SideEffect<ScoredPostsQuery, PostCandidate> for PhoenixRequestCacheSideEffe
         if log_slate_context {
             for (info, candidate) in tweet_infos.iter_mut().zip(input.selected_candidates.iter()) {
                 info.score_info = Some(candidate.as_score_info_no_prediction_scores());
+            }
+        }
+        if query.params.get(EnableImmersiveEngagementCounts) {
+            for (info, candidate) in tweet_infos.iter_mut().zip(input.selected_candidates.iter()) {
+                if is_immersive_video_candidate(candidate) {
+                    add_immersive_video_counts(info, candidate);
+                }
             }
         }
         for candidate in tweet_infos {
@@ -196,6 +209,93 @@ impl SideEffect<ScoredPostsQuery, PostCandidate> for PhoenixRequestCacheSideEffe
         )
         .await
     }
+}
+
+fn add_immersive_video_counts(info: &mut TweetInfo, candidate: &PostCandidate) {
+    let widened = match (
+        info.author_engagement_counts.as_ref(),
+        candidate.immersive_author_engagement_counts.as_deref(),
+    ) {
+        (Some(served), Some(wide)) => widen_author_counts(served, wide),
+        _ => None,
+    };
+    if widened.is_some() {
+        info.author_engagement_counts = widened;
+    }
+    if let Some(counts) = candidate.immersive_post_counts.as_deref() {
+        info.video_playback_start_count = counts.video_playback_start_count;
+        info.video_playback_50_count = counts.video_playback_50_count;
+        info.video_playback_95_count = counts.video_playback_95_count;
+        info.video_playback_complete_count = counts.video_playback_complete_count;
+        info.video_quality_view_count_on_immersive_surface =
+            counts.video_quality_view_count_on_immersive_surface;
+        info.video_playback_start_count_on_immersive_surface =
+            counts.video_playback_start_count_on_immersive_surface;
+        info.video_playback_50_count_on_immersive_surface =
+            counts.video_playback_50_count_on_immersive_surface;
+        info.video_playback_95_count_on_immersive_surface =
+            counts.video_playback_95_count_on_immersive_surface;
+        info.video_playback_complete_count_on_immersive_surface =
+            counts.video_playback_complete_count_on_immersive_surface;
+        info.linger_lt3s_count_on_immersive_surface = counts.linger_lt3s_count_on_immersive_surface;
+        info.linger_3_10s_count_on_immersive_surface =
+            counts.linger_3_10s_count_on_immersive_surface;
+        info.linger_10_30s_count_on_immersive_surface =
+            counts.linger_10_30s_count_on_immersive_surface;
+        info.linger_30_60s_count_on_immersive_surface =
+            counts.linger_30_60s_count_on_immersive_surface;
+        info.linger_60_120s_count_on_immersive_surface =
+            counts.linger_60_120s_count_on_immersive_surface;
+        info.linger_2_5min_count_on_immersive_surface =
+            counts.linger_2_5min_count_on_immersive_surface;
+        info.linger_5min_plus_count_on_immersive_surface =
+            counts.linger_5min_plus_count_on_immersive_surface;
+        info.view_count_on_immersive_surface = counts.view_count_on_immersive_surface;
+    }
+}
+
+fn widen_author_counts(
+    served: &EngagementCounts,
+    wide: &EngagementCounts,
+) -> Option<EngagementCounts> {
+    if served.present != wide.present || served.collected_actions.is_empty() {
+        return None;
+    }
+    let slots: Vec<usize> = served
+        .window_secs
+        .iter()
+        .map(|window| wide.window_secs.iter().position(|w| w == window))
+        .collect::<Option<_>>()?;
+    let mut merged = wide.clone();
+    for &action in &served.collected_actions {
+        let served_counts = served
+            .rows
+            .iter()
+            .find(|row| row.action == action)
+            .map_or(&[][..], |row| row.counts.as_slice());
+        let index = match merged.rows.iter().position(|row| row.action == action) {
+            Some(index) => index,
+            None => {
+                merged.rows.push(EngagementCountRow {
+                    action,
+                    counts: vec![0; merged.window_secs.len()],
+                });
+                merged.rows.len() - 1
+            }
+        };
+        let counts = &mut merged.rows[index].counts;
+        for (i, &slot) in slots.iter().enumerate() {
+            if let Some(cell) = counts.get_mut(slot) {
+                *cell = served_counts.get(i).copied().unwrap_or(0);
+            }
+        }
+    }
+    merged
+        .rows
+        .retain(|row| row.counts.iter().any(|&count| count != 0));
+    merged.updated_at_ms = served.updated_at_ms;
+    merged.window_end_ms = served.window_end_ms;
+    Some(merged)
 }
 
 pub fn served_page_log_key(prediction_request_id: u64) -> String {
@@ -345,6 +445,7 @@ impl SideEffect<ScoredPostsQuery, FeedItem> for ServedSlateCacheSideEffect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::candidate::ImmersivePostCounts;
     use crate::models::query::ScoredPostsQuery;
     use xai_candidate_pipeline::component_library::clients::redis_client::MockRedisClient;
     use xai_feature_switches::Param;
@@ -404,6 +505,54 @@ mod tests {
         }
         query.params = results.into();
         Arc::new(query)
+    }
+
+    async fn cached_followed_users(
+        size: &str,
+        followed_user_ids: Vec<i64>,
+    ) -> Option<xai_recsys_proto::FollowedUsers> {
+        let atla_redis_client = Arc::new(MockRedisClient::default());
+        let pdxa_redis_client = Arc::new(MockRedisClient::default());
+        let side_effect =
+            PhoenixRequestCacheSideEffect::new(atla_redis_client.clone(), pdxa_redis_client);
+        let flags = [(
+            "rust_home_mixer_phoenix_request_cache_followed_users_size",
+            size,
+        )];
+        let mut query = Arc::unwrap_or_clone(test_query_with_flags(&flags));
+        query.user_features.followed_user_ids = followed_user_ids;
+        query.followed_user_ids_hydrated = true;
+        let input = Arc::new(SideEffectInput {
+            query: Arc::new(query),
+            selected_candidates: vec![candidate(1, 100)],
+            non_selected_candidates: vec![],
+        });
+        side_effect
+            .side_effect(input)
+            .await
+            .expect("side effect should succeed");
+        decode_request(
+            &atla_redis_client,
+            &request_level_cache_key(TEST_PREDICTION_REQUEST_ID),
+        )
+        .await
+        .user_context
+        .expect("user_context should be set")
+        .followed_users
+    }
+
+    #[tokio::test]
+    async fn caches_the_followed_users_with_the_request_only_when_sized() {
+        let sent = cached_followed_users("2", vec![7, 8, 9])
+            .await
+            .expect("followed_users should be set");
+        assert_eq!(sent.user_ids.len(), 2);
+        assert_eq!(sent.total, 3);
+        assert_eq!(
+            cached_followed_users("2", vec![]).await,
+            Some(xai_recsys_proto::FollowedUsers::default())
+        );
+        assert_eq!(cached_followed_users("0", vec![7, 8, 9]).await, None);
     }
 
     #[tokio::test]
@@ -495,6 +644,111 @@ mod tests {
         )
         .await;
         assert!(t1.score_info.is_none());
+    }
+
+    #[tokio::test]
+    async fn widens_cached_counts_of_video_candidates_when_enabled() {
+        let served = EngagementCounts {
+            present: true,
+            window_secs: vec![3_600, 86_400],
+            rows: vec![EngagementCountRow {
+                action: 1,
+                counts: vec![5, 7],
+            }],
+            updated_at_ms: 11,
+            window_end_ms: 12,
+            collected_actions: vec![1, 2],
+        };
+        let wide = EngagementCounts {
+            present: true,
+            window_secs: vec![3_600, 43_200, 86_400],
+            rows: vec![
+                EngagementCountRow {
+                    action: 1,
+                    counts: vec![6, 9, 8],
+                },
+                EngagementCountRow {
+                    action: 2,
+                    counts: vec![4, 0, 0],
+                },
+                EngagementCountRow {
+                    action: 3,
+                    counts: vec![1, 2, 3],
+                },
+            ],
+            updated_at_ms: 21,
+            window_end_ms: 22,
+            collected_actions: vec![1, 2, 3],
+        };
+        let widened = EngagementCounts {
+            present: true,
+            window_secs: vec![3_600, 43_200, 86_400],
+            rows: vec![
+                EngagementCountRow {
+                    action: 1,
+                    counts: vec![5, 9, 7],
+                },
+                EngagementCountRow {
+                    action: 3,
+                    counts: vec![1, 2, 3],
+                },
+            ],
+            updated_at_ms: 11,
+            window_end_ms: 12,
+            collected_actions: vec![1, 2, 3],
+        };
+        let with_counts = |tweet_id: u64, min_video_duration_ms: Option<i32>| PostCandidate {
+            min_video_duration_ms,
+            author_engagement_counts: Some(Arc::new(served.clone())),
+            immersive_author_engagement_counts: Some(Arc::new(wide.clone())),
+            immersive_post_counts: Some(Arc::new(ImmersivePostCounts {
+                video_playback_start_count: 31,
+                view_count_on_immersive_surface: 32,
+                ..Default::default()
+            })),
+            ..candidate(tweet_id, tweet_id * 10)
+        };
+
+        for (flag, expected_video_counts, expected_starts) in
+            [("true", &widened, 31), ("false", &served, 0)]
+        {
+            let atla_redis_client = Arc::new(MockRedisClient::default());
+            let side_effect = PhoenixRequestCacheSideEffect::new(
+                atla_redis_client.clone(),
+                Arc::new(MockRedisClient::default()),
+            );
+            side_effect
+                .side_effect(Arc::new(SideEffectInput {
+                    query: test_query_with_flags(&[(
+                        "rust_home_mixer_enable_immersive_engagement_counts",
+                        flag,
+                    )]),
+                    selected_candidates: vec![with_counts(1, Some(30_000)), with_counts(2, None)],
+                    non_selected_candidates: vec![],
+                }))
+                .await
+                .expect("side effect should succeed");
+
+            let video = decode_tweet_info(
+                &atla_redis_client,
+                &candidate_cache_key(TEST_PREDICTION_REQUEST_ID, 1),
+            )
+            .await;
+            assert_eq!(
+                video.author_engagement_counts.as_ref(),
+                Some(expected_video_counts)
+            );
+            assert_eq!(video.video_playback_start_count, expected_starts);
+
+            let other = decode_tweet_info(
+                &atla_redis_client,
+                &candidate_cache_key(TEST_PREDICTION_REQUEST_ID, 2),
+            )
+            .await;
+            assert_eq!(other.author_engagement_counts.as_ref(), Some(&served));
+            assert_eq!(other.video_playback_start_count, 0);
+            assert_eq!(other.view_count_on_immersive_surface, 0);
+        }
     }
 
     #[tokio::test]

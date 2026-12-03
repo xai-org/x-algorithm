@@ -5,8 +5,9 @@ use crate::metrics::{self as ft_metrics, Metrics, RequestMetrics, RetweetSources
 use crate::models::{
     Evaluation, EvaluationKey, PlacedCandidate, Placement, RequestFacts, RetweetMerge, TweetId,
 };
-use crate::rules::engine::{Admitted, AdmittedPost};
-use crate::rules::{NoTrace, RuleEngine, SafetyLevel};
+use crate::quote::{self, Passes, QuotePassMode};
+use crate::rules::engine::{Admitted, AdmittedPost, AdmittedUser};
+use crate::rules::{LevelSpec, NoTrace, QuoteEntries, RuleEngine, SafetyLevel};
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -27,6 +28,15 @@ pub struct PostBatch {
     pub safety_level: SafetyLevel,
     pub candidates: Vec<PlacedCandidate>,
     pub retweet_merge: RetweetMerge,
+    pub(crate) quote_pass: QuotePassMode,
+}
+
+fn runs_quote_pass(level: SafetyLevel, mode: QuotePassMode) -> bool {
+    mode != QuotePassMode::Off
+        && matches!(
+            level.spec().quote_entries(),
+            QuoteEntries::JudgedWithQuotePass { .. }
+        )
 }
 
 impl PostBatch {
@@ -35,6 +45,25 @@ impl PostBatch {
         fallback_caches: &'a FallbackCaches,
         metrics: &'a RequestMetrics,
     ) -> HydrationRequest<'a> {
+        let needs_quotes = match self.safety_level.spec() {
+            LevelSpec::QuotePass { .. } => true,
+            LevelSpec::Posts(_) => runs_quote_pass(self.safety_level, self.quote_pass),
+            LevelSpec::Notifications { .. } => false,
+        };
+        let quotes = if needs_quotes {
+            self.candidates
+                .iter()
+                .filter_map(|placed| match placed.placement {
+                    Placement::InnerQuoted { outer } => Some(QuoteEntry {
+                        inner: placed.tweet_id(),
+                        outer,
+                    }),
+                    Placement::Standalone | Placement::RetweetSource => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         HydrationRequest::new(
             self.facts.clone(),
             self.candidates
@@ -45,18 +74,7 @@ impl PostBatch {
             fallback_caches,
             metrics,
         )
-        .with_quotes(
-            self.candidates
-                .iter()
-                .filter_map(|placed| match placed.placement {
-                    Placement::InnerQuoted { outer } => Some(QuoteEntry {
-                        inner: placed.tweet_id(),
-                        outer,
-                    }),
-                    Placement::Standalone | Placement::RetweetSource => None,
-                })
-                .collect(),
-        )
+        .with_quotes(quotes)
     }
 }
 
@@ -113,13 +131,42 @@ impl PostEvaluator {
         request: PostBatch,
         metrics: &RequestMetrics,
         observer: &mut O,
-    ) -> (HydratedRequest, Vec<PostEvaluation>) {
+    ) -> (HydratedRequest, Vec<PostEvaluation>, Passes) {
         let hydrated = self.hydrate(request, metrics).await;
         let evaluations = match hydrated.retweet_merge {
             RetweetMerge::Unmerged => self.evaluate(&hydrated, [], false, observer).0,
             RetweetMerge::Merged => retweet::merge_sources(self, &hydrated, observer),
         };
-        (hydrated, evaluations)
+        let quote_passes = self.run_quote_pass(&hydrated, &evaluations, metrics, observer);
+        (hydrated, evaluations, quote_passes)
+    }
+
+    fn run_quote_pass<O: PostObserver>(
+        &self,
+        hydrated: &HydratedRequest,
+        evaluations: &[PostEvaluation],
+        metrics: &RequestMetrics,
+        observer: &mut O,
+    ) -> Passes {
+        if !runs_quote_pass(hydrated.safety_level, hydrated.quote_pass)
+            || !hydrated
+                .candidates
+                .iter()
+                .any(|placed| matches!(placed.placement, Placement::InnerQuoted { .. }))
+        {
+            return Passes::Skipped;
+        }
+        let admitted = self
+            .rule_engine
+            .admit(SafetyLevel::QuotedTweetRules, hydrated.hydration());
+        Passes::Ran(quote::run_pass(
+            hydrated.safety_level,
+            hydrated.quote_pass,
+            hydrated.hydration(),
+            evaluations,
+            |key, entry| author::judge_quoted_author(admitted.as_ref(), key, entry, observer),
+            &metrics.at_level(SafetyLevel::QuotedTweetRules),
+        ))
     }
 
     async fn hydrate(&self, request: PostBatch, metrics: &RequestMetrics) -> HydratedRequest {
@@ -156,6 +203,7 @@ impl PostEvaluator {
             metrics: metrics.clone(),
             retweet_sources,
             retweet_merge: request.retweet_merge,
+            quote_pass: request.quote_pass,
             candidates: request.candidates,
             hydration,
         }
@@ -260,6 +308,11 @@ pub(crate) trait PostObserver {
     }
 
     #[inline]
+    fn judge_quote_author(&mut self, _: EvaluationKey, author: &AdmittedUser<'_>) -> Evaluation {
+        author.evaluate()
+    }
+
+    #[inline]
     fn select(&mut self, _: EvaluationKey, _: MergeSelection) {}
 }
 
@@ -270,6 +323,7 @@ pub(crate) struct HydratedRequest {
     metrics: RequestMetrics,
     retweet_sources: RetweetSources,
     retweet_merge: RetweetMerge,
+    quote_pass: QuotePassMode,
     candidates: Vec<PlacedCandidate>,
     hydration: Hydration,
 }

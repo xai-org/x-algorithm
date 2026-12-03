@@ -27,11 +27,13 @@ impl QueryHydrator<ScoredPostsQuery> for FollowedUserIdsQueryHydrator {
                 followed_user_ids,
                 ..Default::default()
             },
+            followed_user_ids_hydrated: true,
             ..Default::default()
         })
     }
 
     fn update(&self, query: &mut ScoredPostsQuery, hydrated: ScoredPostsQuery) {
         query.user_features.followed_user_ids = hydrated.user_features.followed_user_ids;
+        query.followed_user_ids_hydrated = hydrated.followed_user_ids_hydrated;
     }
 }

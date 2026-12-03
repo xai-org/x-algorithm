@@ -1,18 +1,10 @@
 use std::fmt;
 use std::marker::PhantomData;
 
-use xai_stats_receiver::HistogramBuckets;
-
-#[derive(Clone, Copy)]
-pub(crate) enum Buckets {
-    Fixed(HistogramBuckets),
-    Vm,
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
     Counter,
-    Histogram(Buckets),
+    Histogram,
     Gauge,
 }
 
@@ -100,28 +92,18 @@ impl<const N: usize> Counter<N, Plain> {
 }
 
 impl<const N: usize> Histogram<N, ByRequest> {
-    const fn by_request(
-        name: &'static str,
-        buckets: Buckets,
-        labels: &'static [&'static str; N],
-    ) -> Self {
-        let kind = Kind::Histogram(buckets);
+    const fn by_request(name: &'static str, labels: &'static [&'static str; N]) -> Self {
         Self {
-            family: Family::new(name, kind, labels, RequestLabels::Rpc),
+            family: Family::new(name, Kind::Histogram, labels, RequestLabels::Rpc),
             scope: PhantomData,
         }
     }
 }
 
 impl<const N: usize> Histogram<N, Plain> {
-    const fn plain(
-        name: &'static str,
-        buckets: Buckets,
-        labels: &'static [&'static str; N],
-    ) -> Self {
-        let kind = Kind::Histogram(buckets);
+    const fn plain(name: &'static str, labels: &'static [&'static str; N]) -> Self {
         Self {
-            family: Family::new(name, kind, labels, RequestLabels::None),
+            family: Family::new(name, Kind::Histogram, labels, RequestLabels::None),
             scope: PhantomData,
         }
     }
@@ -138,16 +120,13 @@ impl<const N: usize> Gauge<N> {
 pub(crate) const REQUESTS: Counter<1, ByRequest> = Counter::by_request("vf_requests", &["outcome"]);
 
 pub(crate) const REQUEST_LATENCY_MS: Histogram<0, ByRequest> =
-    Histogram::by_request("vf_request_latency_ms", Buckets::Vm, &[]);
+    Histogram::by_request("vf_request_latency_ms", &[]);
 
-pub(crate) const REQUEST_DEADLINE: Counter<1, ByRequest> =
-    Counter::by_request("vf_request_deadline", &["outcome"]);
+pub(crate) const REQUESTS_BY_DEADLINE: Counter<1, ByRequest> =
+    Counter::by_request("vf_requests_by_deadline", &["outcome"]);
 
-pub(crate) const REQUEST_BATCH_SIZE: Histogram<0, ByRequest> = Histogram::by_request(
-    "vf_request_batch_size",
-    Buckets::Fixed(HistogramBuckets::Bucket50To500),
-    &[],
-);
+pub(crate) const REQUEST_ENTRIES: Histogram<0, ByRequest> =
+    Histogram::by_request("vf_request_entries", &[]);
 
 pub(crate) const REQUESTS_BY_CALLER: Counter<3, Plain> = Counter::plain(
     "vf_requests_by_caller",
@@ -156,7 +135,6 @@ pub(crate) const REQUESTS_BY_CALLER: Counter<3, Plain> = Counter::plain(
 
 pub(crate) const REQUEST_LATENCY_BY_CALLER_MS: Histogram<2, Plain> = Histogram::plain(
     "vf_request_latency_by_caller_ms",
-    Buckets::Vm,
     &["caller_identity", "rpc"],
 );
 
@@ -171,24 +149,19 @@ pub(crate) const EVALUATED_CANDIDATES: Counter<1, ByRequest> =
 pub(crate) const UNRESOLVED_TWEETS: Counter<2, ByRequest> =
     Counter::by_request("vf_unresolved_tweets", &["lookup", "cause"]);
 
-pub(crate) const LOGGED_OUT_VIEWER: Counter<0, Plain> = Counter::plain("vf_logged_out_viewer", &[]);
+pub(crate) const PHASE_LATENCY_MS: Histogram<2, ByRequest> =
+    Histogram::by_request("vf_phase_latency_ms", &["stage", "sources"]);
 
-pub(crate) const VIEWER_ID_NORMALIZED: Counter<0, Plain> =
-    Counter::plain("vf_viewer_id_normalized", &[]);
-
-pub(crate) const PHASE_MS: Histogram<2, ByRequest> =
-    Histogram::by_request("vf_phase_ms", Buckets::Vm, &["stage", "sources"]);
-
-pub(crate) const NOTIFICATION_RESULTS: Counter<3, ByRequest> = Counter::by_request(
-    "filter_notifications_results",
+pub(crate) const NOTIFICATIONS: Counter<3, ByRequest> = Counter::by_request(
+    "vf_notifications",
     &["notification_type", "outcome", "reason"],
 );
 
 pub(crate) const RETWEET_SOURCES: Counter<1, ByRequest> =
-    Counter::by_request("evaluate_tweets_retweet_sources", &["outcome"]);
+    Counter::by_request("vf_retweet_sources", &["outcome"]);
 
-pub(crate) const QUOTE_PASS: Counter<1, ByRequest> =
-    Counter::by_request("vf_quote_pass", &["outcome"]);
+pub(crate) const QUOTE_PASS_ENTRIES: Counter<2, ByRequest> =
+    Counter::by_request("vf_quote_pass_entries", &["outcome", "mode"]);
 
 pub(crate) const HYDRATOR_REQUESTS: Counter<3, ByRequest> =
     Counter::by_request("vf_hydrator_requests", &["backend", "call", "outcome"]);
@@ -196,14 +169,11 @@ pub(crate) const HYDRATOR_REQUESTS: Counter<3, ByRequest> =
 pub(crate) const HYDRATOR_KEYS: Counter<3, ByRequest> =
     Counter::by_request("vf_hydrator_keys", &["backend", "call", "result"]);
 
-pub(crate) const HYDRATOR_TWEET_IDS: Counter<3, ByRequest> =
-    Counter::by_request("vf_hydrator_tweet_ids", &["backend", "call", "result"]);
+pub(crate) const HYDRATOR_CANDIDATES: Counter<3, ByRequest> =
+    Counter::by_request("vf_hydrator_candidates", &["backend", "call", "result"]);
 
-pub(crate) const HYDRATOR_LATENCY_MS: Histogram<2, Plain> = Histogram::plain(
-    "vf_hydrator_latency_ms",
-    Buckets::Fixed(HistogramBuckets::Bucket50To500),
-    &["backend", "call"],
-);
+pub(crate) const HYDRATOR_LATENCY_MS: Histogram<2, Plain> =
+    Histogram::plain("vf_hydrator_latency_ms", &["backend", "call"]);
 
 pub(crate) const HYDRATOR_EXPANDED_BATCHES: Counter<2, Plain> =
     Counter::plain("vf_hydrator_expanded_batches", &["backend", "call"]);
@@ -228,29 +198,29 @@ pub(crate) const FALLBACK_CACHE_RESIDENT_KEYS: Counter<3, Plain> = Counter::plai
 pub(crate) const FALLBACK_CACHE_ENTRIES: Gauge<1> =
     Gauge::new("vf_fallback_cache_entries", &["cache"]);
 
-pub(crate) const VIEWER_COUNTRY: Counter<1, ByRequest> =
-    Counter::by_request("vf_viewer_country", &["result"]);
+pub(crate) const VIEWER_COUNTRY_LOOKUPS: Counter<1, ByRequest> =
+    Counter::by_request("vf_viewer_country_lookups", &["result"]);
 
-pub(crate) const VIEWER_STATE: Counter<1, ByRequest> =
-    Counter::by_request("vf_viewer_state", &["state"]);
+pub(crate) const REQUESTS_BY_VIEWER_STATE: Counter<1, ByRequest> =
+    Counter::by_request("vf_requests_by_viewer_state", &["state"]);
 
-pub(crate) const TWEET_STATE: Counter<1, ByRequest> =
-    Counter::by_request("vf_tweet_state", &["state"]);
+pub(crate) const TWEET_STATE_KEYS: Counter<1, ByRequest> =
+    Counter::by_request("vf_tweet_state_keys", &["state"]);
 
-pub(crate) const REQUEST_COUNTRY: Counter<1, Plain> =
-    Counter::plain("vf_request_country", &["country"]);
+pub(crate) const REQUESTS_BY_COUNTRY: Counter<1, Plain> =
+    Counter::plain("vf_requests_by_country", &["country"]);
 
-pub(crate) const VIEWER_NOT_AGE_VERIFIED: Counter<2, Plain> =
-    Counter::plain("vf_viewer_not_age_verified", &["country", "age"]);
+pub(crate) const AGE_UNVERIFIED_REQUESTS: Counter<2, Plain> =
+    Counter::plain("vf_age_unverified_requests", &["country", "age"]);
 
-pub(crate) const LOOKUP_TWEET_IDS: Counter<1, Plain> =
-    Counter::plain("safety_labels_lookup_tweet_ids", &["result"]);
+pub(crate) const LABEL_LOOKUP_TWEETS: Counter<1, Plain> =
+    Counter::plain("vf_label_lookup_tweets", &["result"]);
 
-pub(crate) const LOOKUP_FAILURES: Counter<1, Plain> =
-    Counter::plain("safety_labels_lookup_failures", &["kind"]);
+pub(crate) const LABEL_LOOKUP_FAILURES: Counter<1, Plain> =
+    Counter::plain("vf_label_lookup_failures", &["kind"]);
 
-pub(crate) const TWEETYPIE_REFERENCE_COMPARE: Counter<11, Plain> = Counter::plain(
-    "vf_tweetypie_reference_compare",
+pub(crate) const TWEETYPIE_REFERENCE_COMPARISONS: Counter<11, Plain> = Counter::plain(
+    "vf_tweetypie_reference_comparisons",
     &[
         "safety_level",
         "placement",
@@ -272,15 +242,16 @@ pub(crate) const TWEETYPIE_REFERENCE_BATCHES: Counter<3, Plain> = Counter::plain
 );
 
 pub(crate) const FEATURE_SWITCH_LOAD_FAILURES: Counter<1, Plain> =
-    Counter::plain("feature_switch_load_failures", &["file"]);
+    Counter::plain("vf_feature_switch_load_failures", &["file"]);
 
-pub(crate) const LIMITED_ACTIONS_POLICY_MISSING: Counter<2, Plain> =
-    Counter::plain("limited_actions_policy_missing", &["reason", "missing"]);
+pub(crate) const LIMITED_ACTIONS_POLICY_MISSES: Counter<2, Plain> =
+    Counter::plain("vf_limited_actions_policy_misses", &["reason", "missing"]);
 
-pub(crate) const LIMITED_ACTIONS_COPY_KEYS: Gauge<0> = Gauge::new("limited_actions_copy_keys", &[]);
+pub(crate) const LIMITED_ACTIONS_COPY_KEYS: Gauge<0> =
+    Gauge::new("vf_limited_actions_copy_keys", &[]);
 
 pub(crate) const LIMITED_ACTIONS_COPY_DRIFT_CHECKS: Counter<1, Plain> =
-    Counter::plain("limited_actions_copy_drift_checks", &["result"]);
+    Counter::plain("vf_limited_actions_copy_drift_checks", &["result"]);
 
 #[cfg(test)]
 pub(crate) const REQUEST_LABEL_EXEMPTIONS: &[(&Family, &str)] = &[
@@ -307,11 +278,11 @@ pub(crate) const REQUEST_LABEL_EXEMPTIONS: &[(&Family, &str)] = &[
         "measures the shared fallback cache",
     ),
     (
-        &REQUEST_COUNTRY.family,
+        &REQUESTS_BY_COUNTRY.family,
         "country times safety_level multiplies the series",
     ),
     (
-        &VIEWER_NOT_AGE_VERIFIED.family,
+        &AGE_UNVERIFIED_REQUESTS.family,
         "country times safety_level multiplies the series",
     ),
     (
@@ -322,22 +293,20 @@ pub(crate) const REQUEST_LABEL_EXEMPTIONS: &[(&Family, &str)] = &[
         &REQUEST_LATENCY_BY_CALLER_MS.family,
         "keeps its own rpc beside the caller",
     ),
-    (&LOGGED_OUT_VIEWER.family, "no reader"),
-    (&VIEWER_ID_NORMALIZED.family, "no reader"),
     (
-        &LOOKUP_TWEET_IDS.family,
+        &LABEL_LOOKUP_TWEETS.family,
         "GetSafetyLabels only, whose rpc and safety_level never vary",
     ),
     (
-        &LOOKUP_FAILURES.family,
+        &LABEL_LOOKUP_FAILURES.family,
         "GetSafetyLabels only, whose rpc and safety_level never vary",
     ),
     (
-        &LIMITED_ACTIONS_POLICY_MISSING.family,
+        &LIMITED_ACTIONS_POLICY_MISSES.family,
         "EvaluateTweets only; no reader",
     ),
     (
-        &TWEETYPIE_REFERENCE_COMPARE.family,
+        &TWEETYPIE_REFERENCE_COMPARISONS.family,
         "keeps its own safety_level, the staging comparator's re-evaluation level",
     ),
     (
@@ -357,67 +326,52 @@ pub(crate) const REQUEST_LABEL_EXEMPTIONS: &[(&Family, &str)] = &[
 
 #[cfg(test)]
 pub(crate) const FAMILIES: &[Family] = &[
-    RETWEET_SOURCES.family,
-    FEATURE_SWITCH_LOAD_FAILURES.family,
-    NOTIFICATION_RESULTS.family,
-    LIMITED_ACTIONS_COPY_DRIFT_CHECKS.family,
-    LIMITED_ACTIONS_COPY_KEYS.family,
-    LIMITED_ACTIONS_POLICY_MISSING.family,
-    LOOKUP_FAILURES.family,
-    LOOKUP_TWEET_IDS.family,
+    AGE_UNVERIFIED_REQUESTS.family,
     EVALUATED_CANDIDATES.family,
     FALLBACK_CACHE_ENTRIES.family,
     FALLBACK_CACHE_KEYS.family,
     FALLBACK_CACHE_RESIDENT_KEYS.family,
+    FEATURE_SWITCH_LOAD_FAILURES.family,
     FLOCK_MISSING_KEYS.family,
+    HYDRATOR_CANDIDATES.family,
     HYDRATOR_EXPANDED_BATCHES.family,
     HYDRATOR_EXPANDED_KEYS.family,
     HYDRATOR_KEYS.family,
     HYDRATOR_LATENCY_MS.family,
     HYDRATOR_REQUESTS.family,
-    HYDRATOR_TWEET_IDS.family,
     HYDRATOR_UNASKED_KEYS.family,
-    LOGGED_OUT_VIEWER.family,
-    PHASE_MS.family,
-    QUOTE_PASS.family,
-    REQUEST_BATCH_SIZE.family,
-    REQUEST_COUNTRY.family,
-    REQUEST_DEADLINE.family,
+    LABEL_LOOKUP_FAILURES.family,
+    LABEL_LOOKUP_TWEETS.family,
+    LIMITED_ACTIONS_COPY_DRIFT_CHECKS.family,
+    LIMITED_ACTIONS_COPY_KEYS.family,
+    LIMITED_ACTIONS_POLICY_MISSES.family,
+    NOTIFICATIONS.family,
+    PHASE_LATENCY_MS.family,
+    QUOTE_PASS_ENTRIES.family,
+    REQUEST_ENTRIES.family,
     REQUEST_LATENCY_BY_CALLER_MS.family,
     REQUEST_LATENCY_MS.family,
     REQUESTS.family,
     REQUESTS_BY_CALLER.family,
-    TWEET_STATE.family,
+    REQUESTS_BY_COUNTRY.family,
+    REQUESTS_BY_DEADLINE.family,
+    REQUESTS_BY_VIEWER_STATE.family,
+    RETWEET_SOURCES.family,
+    TWEET_STATE_KEYS.family,
     TWEETYPIE_REFERENCE_BATCHES.family,
-    TWEETYPIE_REFERENCE_COMPARE.family,
+    TWEETYPIE_REFERENCE_COMPARISONS.family,
     UNRESOLVED_TWEETS.family,
     VERDICTS.family,
     VERDICTS_BY_RULE.family,
-    VIEWER_COUNTRY.family,
-    VIEWER_ID_NORMALIZED.family,
-    VIEWER_NOT_AGE_VERIFIED.family,
-    VIEWER_STATE.family,
+    VIEWER_COUNTRY_LOOKUPS.family,
 ];
-
-fn bucket_name(buckets: HistogramBuckets) -> &'static str {
-    match buckets {
-        HistogramBuckets::Bucket0To1 => "Bucket0To1",
-        HistogramBuckets::Bucket0To50 => "Bucket0To50",
-        HistogramBuckets::Bucket50To500 => "Bucket50To500",
-        HistogramBuckets::Bucket500To1000 => "Bucket500To1000",
-        HistogramBuckets::Bucket500To2500 => "Bucket500To2500",
-    }
-}
 
 impl fmt::Display for Family {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.name)?;
         match self.kind {
             Kind::Counter => write!(f, " counter")?,
-            Kind::Histogram(Buckets::Vm) => write!(f, " histogram:vm")?,
-            Kind::Histogram(Buckets::Fixed(buckets)) => {
-                write!(f, " histogram:{}", bucket_name(buckets))?;
-            }
+            Kind::Histogram => write!(f, " histogram:vm")?,
             Kind::Gauge => write!(f, " gauge")?,
         }
         for key in self.labels {
@@ -435,7 +389,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
-    const SAFETY_LABEL_SOURCE_PREFIX: &str = "safety_labels_";
+    const SAFETY_LABEL_SOURCE_PREFIX: &str = "vf_label_source_";
 
     #[test]
     fn the_registry_is_pinned() {

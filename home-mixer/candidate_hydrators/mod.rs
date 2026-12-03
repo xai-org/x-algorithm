@@ -11,6 +11,8 @@ pub mod filtered_topics_hydrator;
 pub mod following_blocked_by_hydrator;
 pub mod following_replied_users_hydrator;
 pub mod gizmoduck_hydrator;
+pub mod immersive_author_engagement_counts_hydrator;
+pub mod immersive_post_engagement_counts_hydrator;
 pub mod in_network_candidate_hydrator;
 pub mod language_code_hydrator;
 pub mod media_info_hydrator;

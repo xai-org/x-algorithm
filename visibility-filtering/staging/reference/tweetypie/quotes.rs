@@ -451,6 +451,12 @@ mod tests {
                 pair("allow", NONE),
                 "failed_open",
             ),
+            (
+                PassOutcome::Unquoted,
+                Lens::QuotePass,
+                pair("allow", NONE),
+                "unquoted",
+            ),
         ] {
             let pass = QuotePass {
                 key: inner.key(),

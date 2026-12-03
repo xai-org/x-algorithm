@@ -174,6 +174,10 @@ use crate::feature_config::bool_feature::{
     IS_AUTHOR_FOLLOWED_BY_VIEWER_SEQ, IS_AUTHOR_FOLLOWED_BY_VIEWER_SEQ_COLUMN,
     IS_AUTHOR_FOLLOWING_VIEWER_SEQ, IS_AUTHOR_FOLLOWING_VIEWER_SEQ_COLUMN, IS_STALE_POST14D,
 };
+#[cfg(recsys_search_candidate_features)]
+use crate::feature_config::categorical_feature::{
+    AUTHOR_HANDLE_EXACT_SEQ, HAS_MEDIA_SEQ, HAS_VIDEO_SEQ, IS_REPLY_SEQ, POST_NSFW_LABELS_SEQ,
+};
 use crate::feature_config::categorical_feature::{
     AUTHOR_IS_NSFW_SEQ, EXACT_PHRASE_SEQ, LOCAL_DAY_OF_WEEK_SEQ, LOCAL_HOUR_OF_DAY_SEQ,
     PRODUCT_SURFACE_SEQ, PRODUCT_SURFACE_SEQ_COLUMN, TIMEZONE_SEQ,
@@ -186,7 +190,11 @@ use crate::feature_config::constants::{
 };
 #[cfg(recsys_dpa_sid)]
 use crate::feature_config::constants::{DPA_SID_CODEBOOK_SIZE, DPA_SID_NUM_LEVELS};
+#[cfg(recsys_search_candidate_features)]
+use crate::feature_config::constants::{POST_NSFW_FIRST_BIT, POST_NSFW_NUM_BITS};
 use crate::feature_config::constants::{STALE_POST_14D_TTL_SEC, STALE_POST_30D_TTL_SEC};
+#[cfg(recsys_search_candidate_features)]
+use crate::feature_config::float_feature::AUTHOR_NAME_OVERLAP_SEQ;
 use crate::feature_config::float_feature::MATCHED_WORD_FRACTION_SEQ;
 use crate::feature_config::int64_feature;
 #[cfg(recsys_dpa_sid)]
@@ -654,6 +662,55 @@ fn stamp_matched_word_fraction(
         && num_features > MATCHED_WORD_FRACTION_SEQ
     {
         dest[entry_idx * num_features + MATCHED_WORD_FRACTION_SEQ] = m.matched_word_fraction;
+    }
+}
+
+#[cfg(recsys_search_candidate_features)]
+type CandidateCategorical = fn(&pb::TweetInfo) -> i32;
+
+#[cfg(recsys_search_candidate_features)]
+const SEARCH_CANDIDATE_CATEGORICALS: [(usize, CandidateCategorical); 5] = [
+    (POST_NSFW_LABELS_SEQ, |c| {
+        ((c.safety_label_mask >> POST_NSFW_FIRST_BIT) & ((1 << POST_NSFW_NUM_BITS) - 1)) as i32
+    }),
+    (IS_REPLY_SEQ, |c| (c.in_reply_to_tweet_id != 0) as i32),
+    (HAS_MEDIA_SEQ, |c| (c.has_image || c.has_video) as i32),
+    (HAS_VIDEO_SEQ, |c| c.has_video as i32),
+    (AUTHOR_HANDLE_EXACT_SEQ, |c| {
+        c.search_author_match
+            .as_ref()
+            .is_some_and(|m| m.author_handle_exact) as i32
+    }),
+];
+
+#[cfg(recsys_search_candidate_features)]
+fn stamp_author_name_overlap(
+    dest: &mut [f32],
+    num_features: usize,
+    entry_idx: usize,
+    author_match: Option<&pb::SearchAuthorMatch>,
+) {
+    if let Some(m) = author_match
+        && num_features > AUTHOR_NAME_OVERLAP_SEQ
+    {
+        dest[entry_idx * num_features + AUTHOR_NAME_OVERLAP_SEQ] = m.author_name_overlap;
+    }
+}
+
+#[cfg(recsys_search_candidate_features)]
+fn stamp_search_candidate_features(
+    candidates: &[pb::TweetInfo],
+    categorical: &mut [i16],
+    num_categorical: usize,
+    float: &mut [f32],
+    num_float: usize,
+) {
+    for (feature_idx, value) in SEARCH_CANDIDATE_CATEGORICALS {
+        let values: Vec<i32> = candidates.iter().map(value).collect();
+        stamp_i32_as_categorical(&values, categorical, num_categorical, feature_idx);
+    }
+    for (j, candidate) in candidates.iter().enumerate() {
+        stamp_author_name_overlap(float, num_float, j, candidate.search_author_match.as_ref());
     }
 }
 
@@ -1675,6 +1732,15 @@ impl InputBuffer {
             &mut categorical_features,
             n_post_cat,
             AUTHOR_IS_NSFW_CATEGORICAL_IDX,
+        );
+
+        #[cfg(recsys_search_candidate_features)]
+        stamp_search_candidate_features(
+            &candidate_set.candidates[..candidates_to_process],
+            &mut categorical_features,
+            n_post_cat,
+            &mut candidate_float_features,
+            n_post_float,
         );
 
         stamp_bool_seq(
@@ -3145,6 +3211,72 @@ mod tests {
         assert_eq!((0, 0.0), (exact_phrase(2), fraction(2)));
     }
 
+    #[cfg(recsys_search_candidate_features)]
+    #[test]
+    fn search_candidate_features_match_training_encodings() {
+        let n_post_cat = [
+            POST_NSFW_LABELS_SEQ,
+            IS_REPLY_SEQ,
+            HAS_MEDIA_SEQ,
+            HAS_VIDEO_SEQ,
+            AUTHOR_HANDLE_EXACT_SEQ,
+        ]
+        .into_iter()
+        .max()
+        .unwrap()
+            + 1;
+        let n_post_float = AUTHOR_NAME_OVERLAP_SEQ + 1;
+        let mut model_config = test_model_config(n_post_cat);
+        model_config.hash_table.num_post_float_features = n_post_float;
+
+        let author_match = |exact: bool, overlap: f32| pb::SearchAuthorMatch {
+            author_handle_exact: exact,
+            author_name_overlap: overlap,
+        };
+        let candidate_set = pb::CandidateSet {
+            candidates: vec![
+                pb::TweetInfo {
+                    tweet_id: 1,
+                    safety_label_mask: (1 << AUTHOR_NSFW_BIT) | (1 << 3),
+                    in_reply_to_tweet_id: 99,
+                    has_image: true,
+                    search_author_match: Some(author_match(true, 0.5)),
+                    ..Default::default()
+                },
+                pb::TweetInfo {
+                    tweet_id: 2,
+                    safety_label_mask: (1 << 4) | (1 << 5),
+                    has_video: true,
+                    search_author_match: Some(author_match(false, 1.0)),
+                    ..Default::default()
+                },
+                pb::TweetInfo {
+                    tweet_id: 3,
+                    safety_label_mask: 1 << AUTHOR_NSFW_BIT,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let cand = InputBuffer::new_with_candidates(&model_config, &candidate_set, None);
+
+        let cat = |j: usize, idx: usize| cand.categorical_features[j * n_post_cat + idx];
+        let row = |j: usize| {
+            (
+                cat(j, POST_NSFW_LABELS_SEQ),
+                cat(j, IS_REPLY_SEQ),
+                cat(j, HAS_MEDIA_SEQ),
+                cat(j, HAS_VIDEO_SEQ),
+                cat(j, AUTHOR_HANDLE_EXACT_SEQ),
+                cand.float_features[j * n_post_float + AUTHOR_NAME_OVERLAP_SEQ],
+            )
+        };
+        assert_eq!((1, 1, 1, 0, 1, 0.5), row(0));
+        assert_eq!((6, 0, 1, 1, 0, 1.0), row(1));
+        assert_eq!((0, 0, 0, 0, 0, 0.0), row(2));
+    }
+
     #[test]
     fn author_is_nsfw_noop_when_feature_idx_out_of_range() {
         let n_post_cat = 1;
@@ -3156,6 +3288,10 @@ mod tests {
             candidate_set.candidates.push(pb::TweetInfo {
                 tweet_id: 1000 + i as u64,
                 safety_label_mask: 1 << AUTHOR_NSFW_BIT,
+                search_author_match: Some(pb::SearchAuthorMatch {
+                    author_handle_exact: true,
+                    author_name_overlap: 1.0,
+                }),
                 ..Default::default()
             });
         }

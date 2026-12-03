@@ -77,12 +77,12 @@ lazy_static! {
             exponential_buckets(0.01, 2.0, 12).unwrap())
             .unwrap();
 
-                                                                    pub static ref AIS_LATENCY: HistogramVec =
+                                                                        pub static ref AIS_LATENCY: HistogramVec =
         register_histogram_vec!(
             "abuse_enforcement_ais_latency_seconds",
             "AIS thriftmux RPC latency by method, transport outcome, and call context.",
             &["method", "status", "source", "topic", "entity_type", "action"],
-            exponential_buckets(0.01, 2.0, 12).unwrap())
+            ais_latency_buckets())
             .unwrap();
 
 
@@ -91,7 +91,7 @@ lazy_static! {
             "abuse_enforcement_kafka_message_seconds",
             "Per-message processing latency by outcome.",
             &["topic", "entity_type", "status", "enforced"],
-            exponential_buckets(0.001, 2.0, 14).unwrap())
+            kafka_message_buckets())
             .unwrap();
 
 
@@ -150,7 +150,7 @@ lazy_static! {
             .unwrap();
 
 
-                pub static ref RETRY_ATTEMPTS: HistogramVec =
+                            pub static ref RETRY_ATTEMPTS: HistogramVec =
         register_histogram_vec!(
             "abuse_enforcement_retry_attempts",
             "Number of attempts before a retry sequence terminates.",
@@ -495,6 +495,54 @@ lazy_static! {
     .unwrap();
 }
 
+lazy_static! {
+                                        pub static ref AIS_ERRORS_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "abuse_enforcement_ais_errors_total",
+            "Failed AIS thriftmux calls by method, action, topic and error class.",
+            &["method", "action", "topic", "error_class"])
+            .unwrap();
+
+                pub static ref AIS_ENDPOINTS_LISTED: IntGauge =
+        register_int_gauge!(
+            "abuse_enforcement_ais_endpoints_listed",
+            "AIS endpoints in the thriftmux client's current list.")
+            .unwrap();
+
+                pub static ref AIS_ENDPOINT_LIST_CHANGES_TOTAL: IntCounter =
+        register_int_counter!(
+            "abuse_enforcement_ais_endpoint_list_changes_total",
+            "Resolves that changed the AIS thriftmux client's endpoint list.")
+            .unwrap();
+
+                pub static ref AIS_ENDPOINT_REFRESHES_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "abuse_enforcement_ais_endpoint_refreshes_total",
+            "Timed refreshes of the AIS thriftmux client's endpoint list, by outcome.",
+            &["outcome"])
+            .unwrap();
+
+                    pub static ref RETRY_OLDEST_AGE_SECONDS: IntGauge =
+        register_int_gauge!(
+            "abuse_enforcement_retry_oldest_age_seconds",
+            "Seconds since the oldest failed decision awaiting or running a retry first failed (0 when none).")
+            .unwrap();
+
+                        pub static ref DEDUP_EMPTY_CLAIM_LOST_TOTAL: IntCounter =
+        register_int_counter!(
+            "abuse_enforcement_dedup_empty_claim_lost_total",
+            "Empty-slot dedup claims lost to a concurrent claimant at nonce verification.")
+            .unwrap();
+}
+
+pub fn ais_latency_buckets() -> Vec<f64> {
+    exponential_buckets(0.01, 2.0, 14).unwrap()
+}
+
+pub fn kafka_message_buckets() -> Vec<f64> {
+    exponential_buckets(0.001, 2.0, 18).unwrap()
+}
+
 pub fn init() {
     let _ = &*ENFORCEMENT_TOTAL;
     let _ = &*FIRED_HEADS_TOTAL;
@@ -504,10 +552,17 @@ pub fn init() {
     let _ = &*DEDUP_WRITE_FENCED_TOTAL;
     let _ = &*DEDUP_DISPLACED_RESTORED_TOTAL;
     let _ = &*DEDUP_BYPASS_CLAIM_LOST_TOTAL;
+    let _ = &*DEDUP_EMPTY_CLAIM_LOST_TOTAL;
     let _ = &*SUSPEND_ORDER_TOTAL;
     let _ = &*POST_LABEL_READ_TOTAL;
     let _ = &*STRATO_LATENCY;
     let _ = &*AIS_LATENCY;
+    let _ = &*AIS_ERRORS_TOTAL;
+    let _ = &*AIS_ENDPOINTS_LISTED;
+    let _ = &*AIS_ENDPOINT_LIST_CHANGES_TOTAL;
+    for outcome in ["ok", "failed"] {
+        AIS_ENDPOINT_REFRESHES_TOTAL.with_label_values(&[outcome]);
+    }
     let _ = &*KAFKA_MESSAGE_LATENCY;
     let _ = &*USER_ACTIVE_SECONDS;
     let _ = &*GIZMODUCK_CHECK_TOTAL;
@@ -518,6 +573,7 @@ pub fn init() {
     let _ = &*STRATO_RETRIES;
     let _ = &*RETRY_ATTEMPTS;
     let _ = &*RETRY_QUEUE_SIZE;
+    let _ = &*RETRY_OLDEST_AGE_SECONDS;
     let _ = &*LIMITER_DECISIONS_TOTAL;
     let _ = &*RATE_LIMIT_REMAINING;
     let _ = &*CONFIG_RESTART_PENDING;
@@ -552,8 +608,85 @@ pub fn init() {
 
 #[cfg(test)]
 mod tests {
+    use prometheus::{Encoder, TextEncoder};
+
     use super::*;
     use crate::facts::EntityType;
+
+    #[test]
+    fn latency_buckets_keep_every_earlier_bound_and_reach_past_a_minute() {
+        let ais = ais_latency_buckets();
+        for bound in exponential_buckets(0.01, 2.0, 12).unwrap() {
+            assert!(ais.contains(&bound), "AIS bucket {bound} kept");
+        }
+        assert_eq!(ais.len(), 14);
+        assert!(*ais.last().unwrap() > 60.0);
+
+        let kafka = kafka_message_buckets();
+        for bound in exponential_buckets(0.001, 2.0, 14).unwrap() {
+            assert!(kafka.contains(&bound), "message bucket {bound} kept");
+        }
+        assert_eq!(kafka.len(), 18);
+        assert!(*kafka.last().unwrap() > 120.0);
+    }
+
+    #[test]
+    fn ais_health_retry_age_and_dedup_race_metrics_are_exported() {
+        init();
+        AIS_ERRORS_TOTAL
+            .with_label_values(&[
+                "intakeAction",
+                "addPostLabelsV2",
+                "bucket-test",
+                "request_timeout",
+            ])
+            .inc();
+        AIS_LATENCY
+            .with_label_values(&[
+                "intakeAction",
+                "error",
+                "kafka",
+                "bucket-test",
+                "post",
+                "addPostLabelsV2",
+            ])
+            .observe(45.0);
+        let mut buf = Vec::new();
+        TextEncoder::new()
+            .encode(&prometheus::gather(), &mut buf)
+            .unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        for name in [
+            "abuse_enforcement_ais_errors_total{",
+            "abuse_enforcement_ais_endpoints_listed ",
+            "abuse_enforcement_ais_endpoint_list_changes_total ",
+            r#"abuse_enforcement_ais_endpoint_refreshes_total{outcome="ok"} "#,
+            r#"abuse_enforcement_ais_endpoint_refreshes_total{outcome="failed"} "#,
+            "abuse_enforcement_retry_oldest_age_seconds ",
+            "abuse_enforcement_dedup_empty_claim_lost_total ",
+            "abuse_enforcement_dedup_bypass_claim_lost_total ",
+            "abuse_enforcement_ais_latency_seconds_bucket{",
+            "abuse_enforcement_retry_queue_size ",
+        ] {
+            assert!(text.contains(name), "{name} exported");
+        }
+        let bucket = |le: &str| {
+            text.lines()
+                .find(|l| {
+                    l.starts_with("abuse_enforcement_ais_latency_seconds_bucket{")
+                        && l.contains(r#"topic="bucket-test""#)
+                        && l.contains(&format!(r#"le="{le}""#))
+                })
+                .and_then(|l| l.rsplit(' ').next())
+                .map(str::to_owned)
+        };
+        assert_eq!(bucket("40.96").as_deref(), Some("0"));
+        assert_eq!(
+            bucket("81.92").as_deref(),
+            Some("1"),
+            "a 45 s call lands in a finite bucket"
+        );
+    }
 
     #[test]
     fn observe_user_active_seconds_records_each_row() {

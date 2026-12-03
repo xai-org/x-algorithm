@@ -15,8 +15,8 @@ pub mod tweet_source;
 
 use crate::metrics::RequestMetrics;
 use crate::models::{
-    AuthorId, Deletion, EdgeSet, Evaluation, Placement, PostCandidate, Quote, RawCandidate,
-    RequestFacts, RetweetMerge, TweetId, UserCandidate, UserEntity, ViewerFeatures,
+    AuthorId, Deletion, EdgeSet, Evaluation, PostCandidate, RawCandidate, RequestFacts,
+    RetweetMerge, TweetId, UserCandidate, UserEntity, ViewerFeatures,
 };
 pub(crate) use decode::author::AuthorNotFound;
 pub(crate) use decode::author::fallback_cache as author_fallback_cache;
@@ -31,6 +31,7 @@ pub(crate) use relation::Relation;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use std::time::Duration;
+use strum::VariantArray;
 use xai_visibility_filtering_proto as vf_pb;
 
 pub(crate) const HYDRATION_TIMEOUT: Duration = Duration::from_secs(1);
@@ -117,7 +118,7 @@ pub(crate) struct Hydration {
     viewer_failed: Hydrators,
     tweets: FxHashMap<TweetId, HydratedTweet>,
     users: FxHashMap<AuthorId, HydratedUser>,
-    quotes: FxHashMap<QuoteEntry, Quoted>,
+    quotes: FxHashMap<QuoteEntry, QuotedAuthor>,
     has_fetched_retweet_sources: bool,
 }
 
@@ -130,10 +131,9 @@ pub(crate) enum HydratedUser {
     Unresolved(Cause),
 }
 
-#[derive(Clone, Copy, Default)]
-struct Quoted {
-    quote: Option<Quote>,
-    failed: Hydrators,
+pub(crate) enum QuotedAuthor {
+    Resolved(UserCandidate),
+    Unresolved(Unresolved),
 }
 
 impl Hydration {
@@ -161,27 +161,30 @@ impl Hydration {
         self.users.get(&id)
     }
 
-    pub(crate) fn author(
-        &self,
-        id: TweetId,
-        placement: Placement,
-        reads: Hydrators,
-    ) -> Option<UserCandidate> {
+    pub(crate) fn post_author(&self, id: TweetId, reads: Hydrators) -> Option<UserCandidate> {
         let post = self.tweet(id)?.candidate()?;
-        let quoted = match placement {
-            Placement::InnerQuoted { outer } => self
-                .quotes
-                .get(&QuoteEntry { inner: id, outer })
-                .copied()
-                .unwrap_or_default(),
-            Placement::Standalone | Placement::RetweetSource => Quoted::default(),
-        };
         Some(UserCandidate {
             user: post.author.clone(),
             edges: post.edges,
-            quote: quoted.quote,
-            failed: post.failed.intersection(reads).union(quoted.failed),
+            quote: None,
+            failed: post.failed.intersection(reads),
         })
+    }
+
+    pub(crate) fn quoted_author(
+        &self,
+        entry: QuoteEntry,
+        reads: Hydrators,
+    ) -> Option<Result<UserCandidate, Unresolved>> {
+        match self.quotes.get(&entry)? {
+            QuotedAuthor::Resolved(candidate) => Some(Ok(UserCandidate {
+                user: candidate.user.clone(),
+                edges: candidate.edges,
+                quote: candidate.quote,
+                failed: candidate.failed.intersection(reads),
+            })),
+            QuotedAuthor::Unresolved(reason) => Some(Err(*reason)),
+        }
     }
 
     pub(crate) fn user_candidate(&self, id: AuthorId, reads: Hydrators) -> Option<UserCandidate> {
@@ -251,7 +254,7 @@ impl Unresolved {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, strum::IntoStaticStr)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, strum::IntoStaticStr, VariantArray)]
 #[strum(serialize_all = "snake_case")]
 pub enum Lookup {
     Tweet,
@@ -260,7 +263,9 @@ pub enum Lookup {
     SharedAuthor,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, strum::IntoStaticStr)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, strum::IntoStaticStr, VariantArray,
+)]
 #[strum(serialize_all = "snake_case")]
 pub(crate) enum Cause {
     NotFound,

@@ -5,12 +5,13 @@ use crate::evaluated::EvaluationResult;
 use crate::metrics::{ClientRpc, RequestMetrics};
 use crate::models::{Action, DropReason, FilteredReason, SafetyResult};
 use crate::tweet_safety_label::{proto_to_safety_label_map, SafetyLabelFailure};
+use crate::vf_rpc::RpcCall;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use thrift::protocol::{
     TFieldIdentifier, TInputProtocol, TOutputProtocol, TStructIdentifier, TType,
 };
@@ -24,8 +25,6 @@ use xai_strato::{
 use xai_twittercontext_proto::TwitterContextViewer;
 use xai_visibility_filtering_proto as vf_pb;
 use xai_visibility_filtering_proto::visibility_filtering_service_client::VisibilityFilteringServiceClient;
-
-pub const FILTER_TWEETS_LATENCY_VM_METRIC: &str = "vf_client_filter_tweets_latency_ms_vm";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default, Hash, Eq, strum::FromRepr)]
 #[serde(rename_all = "camelCase")]
@@ -279,42 +278,31 @@ impl XaiVfClient {
         &self,
         mut request: vf_pb::EvaluateTweetsRequest,
         metadata: &tonic::metadata::MetadataMap,
-        mut request_metrics: RequestMetrics,
+        request_metrics: RequestMetrics,
     ) -> Result<Vec<EvaluationResult>> {
         let tweets = std::mem::take(&mut request.tweets);
         let plan = plan_evaluate_chunks(&tweets);
-        let chunks: Vec<_> = plan
-            .iter()
-            .map(|chunk| {
-                let request = &request;
-                let request_metrics = &request_metrics;
-                let tweets = &tweets;
-                async move {
-                    let mut client = self.client.clone();
-                    let mut rpc = tonic::Request::new(vf_pb::EvaluateTweetsRequest {
-                        tweets: chunk.iter().map(|&i| tweets[i]).collect(),
-                        ..request.clone()
-                    });
-                    *rpc.metadata_mut() = metadata.clone();
-                    rpc.set_timeout(self.timeout);
-                    let batch_start = Instant::now();
-                    let response = client
-                        .evaluate_tweets(rpc)
-                        .await
-                        .map_err(timeout_as_deadline_exceeded);
-                    request_metrics.batch(batch_start.elapsed(), response.as_ref().err());
-                    decode_response(chunk.len(), response?.into_inner())
-                }
-            })
-            .collect();
-        let results = within_deadline(self.timeout, futures::future::try_join_all(chunks)).await;
-        match &results {
-            Ok(_) => request_metrics.answered(0),
-            Err(_) => request_metrics.failed(),
-        }
+        let call = RpcCall::with_metrics(request_metrics, self.timeout);
+        let chunks = plan.iter().map(|chunk| {
+            let request = &request;
+            let call = &call;
+            let tweets = &tweets;
+            async move {
+                let mut client = self.client.clone();
+                let mut rpc = tonic::Request::new(vf_pb::EvaluateTweetsRequest {
+                    tweets: chunk.iter().map(|&i| tweets[i]).collect(),
+                    ..request.clone()
+                });
+                *rpc.metadata_mut() = metadata.clone();
+                let response = call.send(rpc, |req| client.evaluate_tweets(req)).await?;
+                decode_response(chunk.len(), response)
+            }
+        });
+        let results = futures::future::try_join_all(chunks).await;
+        let results = call.finish(results)?;
         let mut ordered: Vec<Option<EvaluationResult>> =
             std::iter::repeat_with(|| None).take(tweets.len()).collect();
-        for (chunk, results) in plan.iter().zip(results?) {
+        for (chunk, results) in plan.iter().zip(results) {
             for (&i, result) in chunk.iter().zip(results) {
                 ordered[i].get_or_insert(result);
             }
@@ -347,38 +335,6 @@ impl XaiVfClient {
         };
         self
     }
-}
-
-const EVALUATION_DEADLINE_EXCEEDED: &str = "VF evaluation deadline exceeded";
-
-pub(crate) async fn within_deadline<T, E: From<tonic::Status>>(
-    timeout: Duration,
-    call: impl Future<Output = Result<T, E>>,
-) -> Result<T, E> {
-    tokio::time::timeout(timeout, call)
-        .await
-        .unwrap_or_else(|_| {
-            Err(tonic::Status::deadline_exceeded(EVALUATION_DEADLINE_EXCEEDED).into())
-        })
-}
-
-pub(crate) fn timeout_as_deadline_exceeded(status: tonic::Status) -> tonic::Status {
-    if grpc_timeout_expired(&status) {
-        tonic::Status::deadline_exceeded(EVALUATION_DEADLINE_EXCEEDED)
-    } else {
-        status
-    }
-}
-
-pub(crate) fn grpc_timeout_expired(status: &tonic::Status) -> bool {
-    let mut source = std::error::Error::source(status);
-    while let Some(err) = source {
-        if err.is::<tonic::TimeoutExpired>() {
-            return true;
-        }
-        source = err.source();
-    }
-    false
 }
 
 fn plan_evaluate_chunks(tweets: &[vf_pb::TweetData]) -> Vec<Vec<usize>> {
@@ -524,7 +480,7 @@ impl VfClient for XaiVfClient {
             return HashMap::new();
         }
 
-        let mut request_metrics = RequestMetrics::start(&ClientRpc::FILTER_TWEETS);
+        let call = RpcCall::start(&ClientRpc::FILTER_TWEETS, self.timeout);
         let country_code = context
             .map(|v| v.request_country_code)
             .filter(|c| !c.is_empty());
@@ -534,6 +490,7 @@ impl VfClient for XaiVfClient {
         let responses = futures::future::join_all(chunks.clone().map(|chunk| {
             let country_code = country_code.clone();
             let mut client = self.client.clone();
+            let call = &call;
             async move {
                 let tweets = chunk
                     .iter()
@@ -543,27 +500,23 @@ impl VfClient for XaiVfClient {
                     })
                     .collect();
 
-                let mut request = tonic::Request::new(vf_pb::VisibilityFilterRequest {
+                let request = tonic::Request::new(vf_pb::VisibilityFilterRequest {
                     safety_level: safety_level_proto,
                     tweets,
                     viewer_id: Some(for_user_id),
                     country_code,
                 });
-                request.set_timeout(self.timeout);
 
-                let batch_start = Instant::now();
-                let response = within_deadline(self.timeout, client.filter_tweets(request)).await;
-                let elapsed = batch_start.elapsed();
-                let answered = response.map(|r| chunk_results(chunk, r.into_inner().results));
-                (answered, elapsed)
+                call.send(request, |req| client.filter_tweets(req))
+                    .await
+                    .map(|r| chunk_results(chunk, r.results))
             }
         }))
         .await;
 
         let mut out = HashMap::with_capacity(tweet_ids.len());
         let mut failed_ids = 0;
-        for (chunk, (answered, elapsed)) in chunks.zip(responses) {
-            request_metrics.batch(elapsed, answered.as_ref().err());
+        for (chunk, answered) in chunks.zip(responses) {
             match answered {
                 Ok(chunk_map) => out.extend(chunk_map.into_iter().map(|(id, v)| (id, Ok(v)))),
                 Err(status) => {
@@ -578,7 +531,7 @@ impl VfClient for XaiVfClient {
             }
         }
 
-        request_metrics.answered(failed_ids);
+        call.answered(failed_ids);
         out
     }
 }
@@ -636,6 +589,7 @@ mod rust_vf_tests {
     use super::*;
     use crate::models::Action;
     use crate::test_support::RecordingReceiver;
+    use crate::vf_rpc::EVALUATION_DEADLINE_EXCEEDED;
     use tokio::sync::Mutex;
     use tokio_stream::wrappers::TcpListenerStream;
     use tonic::transport::Server;
@@ -808,9 +762,8 @@ mod rust_vf_tests {
         assert_eq!(
             sr.series(),
             [
-                "incr vf_client_evaluate_tweets|requests=completed",
-                "observe_vm vf_client_evaluate_tweets_batch_latency_ms_vm|result=success",
-                "observe_vm vf_client_evaluate_tweets_latency_ms_vm",
+                "incr vf_client_evaluate_tweets_requests|outcome=completed",
+                "observe_vm vf_client_evaluate_tweets_latency_ms",
             ]
         );
         {
@@ -833,9 +786,12 @@ mod rust_vf_tests {
         )
         .await;
         assert!(failed.is_err());
-        assert_eq!(sr.counter("vf_client_evaluate_tweets|requests=failed"), 1);
         assert_eq!(
-            sr.counter("vf_client_evaluate_tweets_batch_error|code=unavailable"),
+            sr.counter("vf_client_evaluate_tweets_requests|outcome=failed"),
+            1
+        );
+        assert_eq!(
+            sr.counter("vf_client_evaluate_tweets_batch_errors|code=unavailable"),
             1
         );
         let (deadline, sr) = evaluate_against(
@@ -855,10 +811,13 @@ mod rust_vf_tests {
                 .map(tonic::Status::code),
             Some(tonic::Code::DeadlineExceeded)
         );
-        assert_eq!(sr.counter("vf_client_evaluate_tweets|requests=failed"), 1);
+        assert_eq!(
+            sr.counter("vf_client_evaluate_tweets_requests|outcome=failed"),
+            1
+        );
         assert!(sr
             .series()
-            .contains(&"observe_vm vf_client_evaluate_tweets_latency_ms_vm".to_string()));
+            .contains(&"observe_vm vf_client_evaluate_tweets_latency_ms".to_string()));
     }
 
     #[tokio::test]
@@ -879,7 +838,7 @@ mod rust_vf_tests {
         RequestMetrics::with_receiver(&ClientRpc::EVALUATE_TWEETS, Some(sr.clone()))
             .batch(Duration::ZERO, Some(&status));
         assert_eq!(
-            sr.counter("vf_client_evaluate_tweets_batch_error|code=deadline_exceeded"),
+            sr.counter("vf_client_evaluate_tweets_batch_errors|code=deadline_exceeded"),
             1
         );
     }
@@ -1266,6 +1225,7 @@ mod rust_vf_tests {
     #[derive(Clone, Default)]
     struct StubVfService {
         requests: Arc<Mutex<Vec<vf_pb::VisibilityFilterRequest>>>,
+        hang: bool,
     }
 
     #[tonic::async_trait]
@@ -1274,6 +1234,9 @@ mod rust_vf_tests {
             &self,
             request: Request<vf_pb::VisibilityFilterRequest>,
         ) -> Result<Response<vf_pb::VisibilityFilterResponse>, Status> {
+            if self.hang {
+                std::future::pending::<()>().await;
+            }
             let req = request.into_inner();
             self.requests.lock().await.push(req.clone());
             let results = req
@@ -1403,6 +1366,31 @@ mod rust_vf_tests {
         assert_eq!(result.len(), 2);
         for id in [1, 2] {
             let err = result[&id].as_ref().unwrap_err().to_string();
+            assert!(err.contains(EVALUATION_DEADLINE_EXCEEDED), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_result_fails_at_client_deadline_as_deadline_exceeded() {
+        let (channel, handle) = serve_stub(StubVfService {
+            hang: true,
+            ..Default::default()
+        })
+        .await;
+        let client = XaiVfClient::from_channel(channel).with_timeout_ms(50);
+
+        let result = client
+            .get_result(vec![1, 2], SafetyLevel::TimelineHome, 99, None)
+            .await;
+        handle.abort();
+
+        assert_eq!(result.len(), 2);
+        for id in [1, 2] {
+            let err = result[&id].as_ref().unwrap_err().to_string();
+            assert!(
+                err.contains(tonic::Code::DeadlineExceeded.description()),
+                "{err}"
+            );
             assert!(err.contains(EVALUATION_DEADLINE_EXCEEDED), "{err}");
         }
     }

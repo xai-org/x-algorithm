@@ -102,7 +102,6 @@ pub(crate) fn decode_viewer(user: Option<&GizmoduckUser>, fields: &[QueryFields]
     let mute_settings = mute_settings(user, fields);
     DecodedViewer {
         profile: ViewerProfile {
-            is_new_account: is_younger_than(user.created_at_msec, NEW_VIEWER_AGE),
             has_uqf_enabled: fields.contains(&QueryFields::SAFETY)
                 && user.safety.universal_quality_filtering == UniversalQualityFiltering::Enabled,
             has_blink_label: fields.contains(&QueryFields::LABELS) && has_blink_label(&user.labels),
@@ -116,8 +115,6 @@ pub(crate) fn decode_viewer(user: Option<&GizmoduckUser>, fields: &[QueryFields]
         state: Some(ViewerState::of(&user.safety)),
     }
 }
-
-const NEW_VIEWER_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub(super) fn is_younger_than(created_at_msec: Option<i64>, age: Duration) -> bool {
     let Some(created_at) = created_at_msec
@@ -143,7 +140,6 @@ fn profile(data: ViewerData) -> ViewerProfile {
         has_idv_premium: has_idv_premium(&data),
         is_read_only: data.access_policy == AccessPolicy::BounceAllPublicWrites,
         account_country_code: data.account_country_code.map(|c| c.to_ascii_lowercase()),
-        is_new_account: false,
         is_suspended: data.is_suspended,
         is_deactivated: data.is_deactivated,
         has_uqf_enabled: false,
@@ -350,6 +346,6 @@ mod tests {
         let ahead = std::time::SystemTime::now() + Duration::from_secs(60);
         let since = ahead.duration_since(std::time::UNIX_EPOCH).unwrap();
         let ms = i64::try_from(since.as_millis()).unwrap();
-        assert!(is_younger_than(Some(ms), NEW_VIEWER_AGE));
+        assert!(is_younger_than(Some(ms), Duration::from_secs(24 * 60 * 60)));
     }
 }

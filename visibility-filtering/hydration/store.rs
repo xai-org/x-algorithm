@@ -167,6 +167,7 @@ pub(super) struct Store {
     quotes: Quotes,
     retweet_merge: RetweetMerge,
     callable: Hydrators,
+    quote_only: Hydrators,
     deciding_existence: Hydrators,
     fetchers: SourceFetchers,
     has_called: Vec<bool>,
@@ -182,6 +183,7 @@ impl Store {
         let callable = plan.callable(facts.viewer_id());
         Self {
             callable,
+            quote_only: plan.quote_only(),
             deciding_existence: plan.deciding_existence().intersection(callable),
             facts,
             retweet_merge,
@@ -237,7 +239,7 @@ impl Store {
     }
 
     fn spec(&self, node: Hydrator) -> NodeSpec {
-        node.spec_at(self.request_rows)
+        node.spec_for(self.request_rows, self.quote_only)
     }
 
     fn stake(&self, node: Hydrator) -> Stake {
@@ -256,7 +258,7 @@ impl Store {
     }
 
     fn origin(&self, node: Hydrator) -> KeyOrigin {
-        node.key_at(self.request_rows)
+        self.spec(node).key
     }
 
     fn viewer_filters(&self, filters: impl FnOnce(NotificationFilters) -> bool) -> bool {
@@ -471,17 +473,26 @@ impl Store {
                 from,
                 destination_ids,
             };
-            if nodes.iter().any(Hydrator::is_quote_pair_edge) {
-                for (source, destination_ids) in self.claim_quote_pairs(nodes) {
+            let viewer_nodes = nodes
+                .iter()
+                .filter(|node| !node.is_quote_pair_edge())
+                .fold(Hydrators::empty(), Hydrators::with);
+            let pair_nodes = nodes.difference(viewer_nodes);
+            if !viewer_nodes.is_empty() {
+                let destinations = self.claim(viewer_nodes);
+                if !destinations.is_empty() || group.fetcher.owner == Owner::Request {
+                    queried_edges.push(edge);
+                    queries.push(query(EdgeFrom::Viewer, destinations));
+                }
+            }
+            if !pair_nodes.is_empty() {
+                for (source, destination_ids) in self.claim_quote_pairs(pair_nodes) {
                     queried_edges.push(edge);
                     queries.push(query(EdgeFrom::User(source), destination_ids));
                 }
-            } else {
-                queried_edges.push(edge);
-                queries.push(query(EdgeFrom::Viewer, self.claim(nodes)));
             }
         }
-        let keys = if queries.is_empty() {
+        let keys = if group.edges().is_empty() {
             self.claim(callable)
         } else {
             Vec::new()
@@ -642,6 +653,7 @@ impl Store {
                 .plain()
                 .count(&HYDRATOR_UNASKED_KEYS, [backend, call], keys as u64);
         }
+        let quotes = self.quoted();
         for (id, tweet) in &mut tweets {
             let labels = self.take::<source::SafetyLabels>(id.0);
             match tweet {
@@ -689,7 +701,6 @@ impl Store {
                 (viewer, state)
             }
         };
-        let quotes = self.quoted();
         let has_fetched_retweet_sources = self.has_joined_retweet_sources();
         Hydration {
             viewer: ViewerFeatures {
@@ -731,7 +742,8 @@ impl Store {
         let has_joined_retweet_sources = self.has_joined_retweet_sources();
         let mut edges = EdgeSet::default();
         let mut answered_incompletely = Hydrators::empty();
-        for node in self.callable.iter() {
+        let post_nodes = self.callable.difference(self.quote_only);
+        for node in post_nodes.iter() {
             let Some(key) = self.parent_key(node, row, position) else {
                 continue;
             };
@@ -755,12 +767,11 @@ impl Store {
             }
         }
         answered_incompletely =
-            answered_incompletely.union(root_author_block.failed().intersection(self.callable));
+            answered_incompletely.union(root_author_block.failed().intersection(post_nodes));
         if answered_incompletely.is_empty() {
             return (edges, answered_incompletely);
         }
-        let failed = self
-            .callable
+        let failed = post_nodes
             .iter()
             .fold(answered_incompletely, |failed, node| {
                 match node.input_at(self.request_rows) {

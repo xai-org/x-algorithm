@@ -6,6 +6,7 @@ use crate::params::{
     EnableHomeExcursionScores, EnablePageDecodeRerank, EnableRankerVmRank, PageDecodeEta,
     PageDecodePriorTau, PhoenixInferenceClusterId, PhoenixRankerNewUserHistoryThreshold,
     PhoenixRankerNewUserInferenceClusterId, RerankerHeadTag, VMRankerClusterId,
+    VMRankerContinuousIndices,
 };
 use crate::scorers::page_decode_rerank_scorer::{
     page_decode_params, record_decode_picks_returned, record_decode_request_sent,
@@ -14,7 +15,7 @@ use crate::util::egress::PredictionDispatch;
 use crate::util::phoenix_request::build_prediction_request;
 use crate::util::post_engagers::record_sent_post_engagers;
 use prost::Message;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tonic::async_trait;
 use xai_candidate_pipeline::component_library::clients::phoenix_prediction_client::{
@@ -152,6 +153,7 @@ impl Scorer<ScoredPostsQuery, PostCandidate> for PhoenixScorer {
             .flatten();
 
         let home_excursion_scores = query.params.get(EnableHomeExcursionScores);
+        let continuous_indices = query.params.get(VMRankerContinuousIndices);
         candidates
             .iter()
             .map(|c| {
@@ -166,6 +168,11 @@ impl Scorer<ScoredPostsQuery, PostCandidate> for PhoenixScorer {
                         completion_score: predictions.candidate_action_prob(
                             &c.get_original_tweet_id(),
                             VIDEO_COMPLETED_COLUMN,
+                        ),
+                        continuous_values: continuous_values(
+                            &predictions,
+                            c.get_original_tweet_id(),
+                            &continuous_indices,
                         ),
                         ..scores
                     },
@@ -250,4 +257,19 @@ fn with_home_excursion_heads(predictions: &PredictNextActions, tweet_id: u64) ->
         ),
         ..predictions.candidate_scores(&tweet_id)
     }
+}
+
+fn continuous_values(
+    predictions: &PredictNextActions,
+    tweet_id: u64,
+    indices: &[u64],
+) -> BTreeMap<i32, f32> {
+    indices
+        .iter()
+        .filter_map(|&index| {
+            let key = i32::try_from(index).ok()?;
+            let value = predictions.candidate_continuous_value(&tweet_id, key as usize)?;
+            Some((key, value as f32))
+        })
+        .collect()
 }

@@ -2,6 +2,7 @@ use super::conversation_root::ConversationRootAuthor;
 use super::{RequestRow, RowSubject, Store};
 use crate::hydration::fetcher::AnyFetcher;
 use crate::hydration::hydrator::UserPair;
+use crate::hydration::inventory::Answer;
 use crate::hydration::relation::{Related, Relation};
 use crate::hydration::sources::source;
 use crate::hydration::{Cause, Hydrator, Hydrators, RequestRows};
@@ -17,6 +18,7 @@ pub(in crate::hydration) enum KeyOrigin {
     RequestUsers,
     Viewer,
     PureCoreAuthor,
+    QuotedAuthor,
     PureCoreRetweeter,
     PureCoreReplyRoot,
     ExclusiveConversationAuthor,
@@ -155,6 +157,17 @@ impl KeyOrigin {
                 names: Names::Author,
                 needs_viewer: false,
                 keyed_by: KeyedBy::Row(|_, row| row.tweet_id().and(row.author).map(AuthorId::get)),
+            },
+            K::QuotedAuthor => Spec {
+                label: "quoted_author",
+                input: Some(H::PureCore),
+                also_reads: Hydrators::of(H::QuotedTweet),
+                names: Names::Author,
+                needs_viewer: false,
+                keyed_by: KeyedBy::Row(|store, row| {
+                    let tweet_id = row.tweet_id()?;
+                    store.quotes.is_inner(tweet_id).then_some(row.author?.get())
+                }),
             },
             K::PureCoreRetweeter => Spec {
                 label: "retweeter",
@@ -406,6 +419,9 @@ impl KeyOrigin {
                 keyed_by: KeyedBy::Quote(|store, parent, outer| {
                     store.quote_pair(parent, outer, |quoted, quoting| {
                         let authors = store.request_fetcher::<source::GizmoduckAuthor>();
+                        if authors.answer(quoted.get()) == Answer::NotFound {
+                            return PairKey::Unasked;
+                        }
                         match authors
                             .get(quoted.get())
                             .filter(|_| !authors.is_incomplete(quoted.get()))

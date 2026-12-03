@@ -1,8 +1,8 @@
 use crate::models::{
-    AuthorId, ClientCapability, NotificationKind, PlacedCandidate, Placement, RawCandidate,
-    RequestFacts, RequestViewer, RetweetMerge, TweetId,
+    AuthorId, NotificationKind, PlacedCandidate, Placement, RawCandidate, RequestFacts,
+    RequestViewer, RetweetMerge, TweetId,
 };
-use crate::params::ClientSwitches;
+use crate::params::{ClientSwitches, RequestedSwitches};
 use crate::post_evaluator::PostBatch;
 use crate::rules::notification_kind::{self, Judged};
 use crate::rules::{LevelError, QuoteEntries, RuleEngine, SafetyLevel, WireLevel};
@@ -122,8 +122,8 @@ pub(crate) fn filter_notifications(
     rule_engine: &RuleEngine,
     client_switches: &ClientSwitches,
 ) -> Result<(SafetyLevel, NotificationRequest), Status> {
-    let facts = RequestFacts::logged_in(request.recipient_id);
-    if facts.viewer_id().is_none() {
+    let viewer = RequestViewer::new(Some(request.recipient_id), None);
+    if viewer.id().is_none() {
         return Err(Status::invalid_argument(
             "FilterNotifications needs a recipient",
         ));
@@ -178,8 +178,14 @@ pub(crate) fn filter_notifications(
             }
         }
     }
-    let experiments = client_switches.experiments(rule_engine.experiments(level), facts.viewer());
-    let facts = facts.with_experiments(experiments);
+    let facts = client_switches.resolve_facts(
+        viewer,
+        RequestedSwitches {
+            rule_switches: rule_engine.rule_switches(level),
+            experiments: rule_engine.experiments(level),
+            ..RequestedSwitches::default()
+        },
+    );
     let request = match (users.is_empty(), posts.is_empty()) {
         (false, false) => {
             return Err(Status::invalid_argument(
@@ -216,31 +222,44 @@ pub(crate) fn filter_tweets_batch(
     safety_level: SafetyLevel,
     candidates: Vec<PlacedCandidate>,
 ) -> PostBatch {
-    let soft_nsfw_new_user_drop = rule_engine.reads_soft_nsfw_new_user_drop(safety_level)
-        && client_switches.soft_nsfw_new_user_drop(&viewer);
-    let experiments = client_switches.experiments(rule_engine.experiments(safety_level), &viewer);
+    let facts = client_switches.resolve_facts(
+        viewer,
+        RequestedSwitches {
+            rule_switches: rule_engine.rule_switches(safety_level),
+            experiments: rule_engine.experiments(safety_level),
+            ..RequestedSwitches::default()
+        },
+    );
     PostBatch {
-        facts: RequestFacts::new(viewer, ClientCapability::DEFAULT)
-            .with_soft_nsfw_new_user_drop(soft_nsfw_new_user_drop)
-            .with_experiments(experiments),
+        facts,
         safety_level,
         candidates,
         retweet_merge: RetweetMerge::Unmerged,
+        quote_pass: crate::quote::QuotePassMode::Off,
     }
 }
 
 pub(crate) fn evaluate_tweets_batch(
+    rule_engine: &RuleEngine,
     client_switches: &ClientSwitches,
     viewer: RequestViewer,
     safety_level: SafetyLevel,
     candidates: Vec<PlacedCandidate>,
 ) -> PostBatch {
-    let client_capability = client_switches.resolve(&viewer);
+    let facts = client_switches.resolve_facts(
+        viewer,
+        RequestedSwitches {
+            client_capability: true,
+            rule_switches: rule_engine.rule_switches(safety_level),
+            ..RequestedSwitches::default()
+        },
+    );
     PostBatch {
-        facts: RequestFacts::new(viewer, client_capability),
+        facts,
         safety_level,
         candidates,
         retweet_merge: RetweetMerge::Merged,
+        quote_pass: crate::quote::QuotePassMode::Off,
     }
 }
 

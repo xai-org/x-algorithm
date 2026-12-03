@@ -188,7 +188,7 @@ pub const TEST_ACCOUNT: SafetyCheck = SafetyCheck {
 pub const INVITED_REPLY: SafetyCheck = SafetyCheck {
     id: "invited_reply",
     reason: "invited_reply_skipped",
-    when: "the reply's parent post mentions the reply's author in its own text",
+    when: "the reply's parent post mentions the reply's author in its own text, or is someone else's reply to the reply's author",
 };
 
 pub const INVITED_REPLY_UNKNOWN: SafetyCheck = SafetyCheck {
@@ -210,7 +210,7 @@ pub fn invited_reply_stop(facts: &Facts) -> Option<&'static SafetyCheck> {
         return None;
     };
     match post.invited {
-        InvitedReply::Mentioned => Some(&INVITED_REPLY),
+        InvitedReply::Mentioned | InvitedReply::RepliedTo => Some(&INVITED_REPLY),
         InvitedReply::Unknown => Some(&INVITED_REPLY_UNKNOWN),
         InvitedReply::NotAReply | InvitedReply::NotInvited => None,
     }
@@ -1702,6 +1702,7 @@ mod tests {
         };
         for (invited, want) in [
             (InvitedReply::Mentioned, Some("invited_reply_skipped")),
+            (InvitedReply::RepliedTo, Some("invited_reply_skipped")),
             (InvitedReply::Unknown, Some("invited_reply_unknown_skipped")),
             (InvitedReply::NotInvited, None),
             (InvitedReply::NotAReply, None),
@@ -1761,6 +1762,10 @@ mod tests {
         assert!(decide(with_followers(1), InvitedReply::NotInvited).starts_with("act:"));
         assert_eq!(
             decide(with_followers(1), InvitedReply::Mentioned),
+            "invited_reply_skipped"
+        );
+        assert_eq!(
+            decide(with_followers(1), InvitedReply::RepliedTo),
             "invited_reply_skipped"
         );
         assert_eq!(

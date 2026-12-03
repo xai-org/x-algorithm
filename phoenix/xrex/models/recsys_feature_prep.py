@@ -58,6 +58,9 @@ class FeaturePrepStreams(NamedTuple):
 
 POST_AGE_MAX_MINUTES = 4800
 TIME_GAP_CARDINALITY = 19
+DWELL_BUCKET_CAP = 240.0
+DWELL_BUCKET_LOG_MIN_THRESHOLD = 2.0
+DWELL_BUCKET_NUM_THRESHOLDS = 30
 
 
 def _compute_post_age_bucket_linear(
@@ -199,9 +202,9 @@ class FeaturePrepConfig(Config):
     enable_dwell_time: bool = True
     dwell_time_norm_scale: float = 30.0
     enable_dwell_bucket_table: bool = False
-    dwell_bucket_cap: float = 240.0
-    dwell_bucket_log_min_threshold: float = 2.0
-    dwell_bucket_num_thresholds: int = 30
+    dwell_bucket_cap: float = DWELL_BUCKET_CAP
+    dwell_bucket_log_min_threshold: float = DWELL_BUCKET_LOG_MIN_THRESHOLD
+    dwell_bucket_num_thresholds: int = DWELL_BUCKET_NUM_THRESHOLDS
     dwell_bucket_thresholds: tuple[float, ...] | None = None
     enable_bridge_prob: bool = False
     enable_click_dwell_time: bool = False
@@ -454,6 +457,48 @@ def dwell_negative_action_ids() -> tuple[int, ...]:
         int(recsys_pb2.ActionName.CLIENT_TWEET_BLOCK_AUTHOR),
         int(recsys_pb2.ActionName.CLIENT_TWEET_MUTE_AUTHOR),
     )
+
+
+def _interpolated_knot_weights(
+    dwell_raw: jax.Array, knots: tuple[float, ...], num_rows: int
+) -> jax.Array:
+    knots_arr = jnp.asarray(knots, dtype=jnp.float32)
+    hi = jnp.clip(jnp.searchsorted(knots_arr, dwell_raw, side="left"), 1, len(knots) - 1)
+    lo = hi - 1
+    w_hi = jnp.clip((dwell_raw - knots_arr[lo]) / (knots_arr[hi] - knots_arr[lo]), 0.0, 1.0)
+    return (
+        jax.nn.one_hot(lo, num_rows) * (1.0 - w_hi)[..., None]
+        + jax.nn.one_hot(hi, num_rows) * w_hi[..., None]
+    )
+
+
+def _has_negative_feedback(dwell_raw: jax.Array, actions: jax.Array | None) -> jax.Array:
+    has_negative = jnp.zeros_like(dwell_raw, dtype=jnp.bool_)
+    if actions is None:
+        return has_negative
+    neg_actions = actions.astype(jnp.float32)
+    neg_ids = [i for i in dwell_negative_action_ids() if i < neg_actions.shape[-1]]
+    if not neg_ids:
+        return has_negative
+    return jnp.any(neg_actions[:, :, jnp.asarray(neg_ids, dtype=jnp.int32)] != 0, axis=-1)
+
+
+def dwell_bucket_weights(
+    dwell_raw: jax.Array, actions: jax.Array | None, thresholds: tuple[float, ...]
+) -> jax.Array:
+    knots = (0.0, *thresholds)
+    sentinel_negative_row, sentinel_other_row = len(knots), len(knots) + 1
+    num_rows = len(knots) + 2
+    sentinel_row = jnp.where(
+        _has_negative_feedback(dwell_raw, actions), sentinel_negative_row, sentinel_other_row
+    )
+    is_sentinel = dwell_raw == DWELL_TIME_DEFAULT_SENTINEL_SEC
+    weights = jnp.where(
+        is_sentinel[..., None],
+        jax.nn.one_hot(sentinel_row, num_rows),
+        _interpolated_knot_weights(dwell_raw, knots, num_rows),
+    )
+    return weights * (dwell_raw != 0.0)[..., None].astype(weights.dtype)
 
 
 def _embed_cyclic(
@@ -1003,34 +1048,12 @@ def _add_history_features(
     dwell_bucket_thresholds = config.dwell_bucket_threshold_values()
     if dwell_bucket_thresholds is not None and cont_actions is not None:
         dwell_raw = _cast_jax(cont_actions)[:, :, 1].astype(jnp.float32)
-        knots = (0.0, *dwell_bucket_thresholds)
-        num_knots = len(knots)
-        num_rows = num_knots + 2
-        knots_arr = jnp.asarray(knots, dtype=jnp.float32)
+        weights = dwell_bucket_weights(
+            dwell_raw, None if actions is None else _cast_jax(actions), dwell_bucket_thresholds
+        )
         table = _get_emb_table(
-            DWELL_TABLE_PARAM_NAME, num_rows, config.emb_size, config, zero_init=True
+            DWELL_TABLE_PARAM_NAME, weights.shape[-1], config.emb_size, config, zero_init=True
         )
-        hi = jnp.clip(jnp.searchsorted(knots_arr, dwell_raw, side="left"), 1, num_knots - 1)
-        lo = hi - 1
-        w_hi = jnp.clip((dwell_raw - knots_arr[lo]) / (knots_arr[hi] - knots_arr[lo]), 0.0, 1.0)
-        value_weights = (
-            jax.nn.one_hot(lo, num_rows) * (1.0 - w_hi)[..., None]
-            + jax.nn.one_hot(hi, num_rows) * w_hi[..., None]
-        )
-        has_negative = jnp.zeros_like(dwell_raw, dtype=jnp.bool_)
-        if actions is not None:
-            neg_actions = _cast_jax(actions).astype(jnp.float32)
-            neg_ids = [i for i in dwell_negative_action_ids() if i < neg_actions.shape[-1]]
-            if neg_ids:
-                has_negative = jnp.any(
-                    neg_actions[:, :, jnp.asarray(neg_ids, dtype=jnp.int32)] != 0, axis=-1
-                )
-        sentinel_weights = jax.nn.one_hot(
-            jnp.where(has_negative, num_knots, num_knots + 1), num_rows
-        )
-        is_sentinel = dwell_raw == DWELL_TIME_DEFAULT_SENTINEL_SEC
-        weights = jnp.where(is_sentinel[..., None], sentinel_weights, value_weights)
-        weights = weights * (dwell_raw != 0.0)[..., None].astype(weights.dtype)
         dwell_emb = jnp.einsum("bsr,rd->bsd", weights.astype(table.dtype), table)
         result = result + dwell_emb.astype(fprop_dtype)
     elif config.enable_dwell_time and cont_actions is not None:

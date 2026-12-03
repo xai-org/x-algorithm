@@ -39,7 +39,6 @@ pub enum ViewerAccountLeaf {
     ViewerAccountOrRequestCountryIn(CountryList),
     ViewerHasVerifiedBadge,
     ViewerReadOnly,
-    ViewerIsNewAccount,
     ViewerIsSuspended,
     ViewerIsDeactivated,
     ViewerHasUqfEnabled,
@@ -71,9 +70,6 @@ impl Leaf for ViewerAccountLeaf {
             }
             Self::ViewerReadOnly => {
                 m.run(|profile, _| profile.is_some_and(|profile| profile.is_read_only))
-            }
-            Self::ViewerIsNewAccount => {
-                m.run(|profile, _| profile.is_some_and(|profile| profile.is_new_account))
             }
             Self::ViewerIsSuspended => {
                 m.run(|profile, _| profile.is_some_and(|profile| profile.is_suspended))

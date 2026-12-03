@@ -1,7 +1,8 @@
 use crate::models::candidate::{CandidateHelpers, PostCandidate, RetrievalSource};
 use crate::models::query::ScoredPostsQuery;
 use crate::params::{
-    EnableUserSignupTime, PhoenixExperimentOverrides, PhoenixScoresResultSize, RerankerHeadTag,
+    EnableUserSignupTime, PhoenixExperimentOverrides, PhoenixRequestCacheFollowedUsersSize,
+    PhoenixScoresResultSize, RerankerHeadTag,
 };
 use crate::util::post_engagers::set_post_engagers;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -17,8 +18,8 @@ use xai_geo_ip::zip_to_dma_code;
 use xai_home_mixer_proto as pb;
 use xai_recsys_proto::{
     country_code_string_to_enum, CandidateSet, ClientContext, DeviceFeature, FeedRequestContext,
-    PredictNextActionsRequest, ProductSurface, RetrieveTopKCandidatesResponse, TweetInfo,
-    UserContext,
+    FollowedUsers, PredictNextActionsRequest, ProductSurface, RetrieveTopKCandidatesResponse,
+    TweetInfo, UserContext,
 };
 use xai_stats_receiver::global_stats_receiver;
 
@@ -195,6 +196,49 @@ fn followed_user_ids(query: &ScoredPostsQuery) -> FxHashSet<u64> {
         .copied()
         .map(|id| id as u64)
         .collect()
+}
+
+fn mix_viewer_account(viewer_id: u64, account_id: u64) -> u64 {
+    let mut z = viewer_id ^ account_id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn sample_followed_users(
+    followed: impl IntoIterator<Item = u64>,
+    size: usize,
+    viewer_id: u64,
+) -> FollowedUsers {
+    let mut keyed: Vec<(u64, u64)> = followed
+        .into_iter()
+        .filter(|&id| id != 0 && id != viewer_id)
+        .map(|id| (mix_viewer_account(viewer_id, id), id))
+        .collect();
+    let total = u32::try_from(keyed.len()).unwrap_or(u32::MAX);
+    if keyed.len() > size {
+        keyed.select_nth_unstable(size);
+        keyed.truncate(size);
+    }
+    keyed.sort_unstable();
+    FollowedUsers {
+        user_ids: keyed.into_iter().map(|(_, id)| id).collect(),
+        total,
+    }
+}
+
+pub fn request_cache_followed_users(query: &ScoredPostsQuery) -> Option<FollowedUsers> {
+    let size = query.params.get(PhoenixRequestCacheFollowedUsersSize);
+    let followed = &query.user_features.followed_user_ids;
+    let known = query.followed_user_ids_hydrated || !followed.is_empty();
+    if size == 0 || !known {
+        return None;
+    }
+    Some(sample_followed_users(
+        followed.iter().map(|&id| id as u64),
+        size,
+        query.user_id,
+    ))
 }
 
 fn candidate_to_tweet_info(
@@ -470,6 +514,114 @@ mod tests {
             );
             let sent = request.user_context.unwrap().user_account_age_secs;
             assert_eq!(sent, expected, "switch {flag}, created {created:?}");
+        }
+    }
+
+    fn query_following(
+        size: &str,
+        followed_user_ids: Vec<i64>,
+        followed_user_ids_hydrated: bool,
+    ) -> ScoredPostsQuery {
+        let fs = xai_feature_switches::FeatureSwitches::new(vec![]).unwrap();
+        let mut results =
+            fs.match_recipient(&xai_feature_switches::RecipientBuilder::new().build());
+        results.override_fs(
+            "rust_home_mixer_phoenix_request_cache_followed_users_size".to_string(),
+            size,
+        );
+        ScoredPostsQuery {
+            user_features: crate::models::user_features::UserFeatures {
+                followed_user_ids,
+                ..Default::default()
+            },
+            followed_user_ids_hydrated,
+            params: results.into(),
+            ..query()
+        }
+    }
+
+    #[test]
+    fn followed_users_that_fit_are_kept_whole_without_the_viewer_or_padding() {
+        let sampled = sample_followed_users([0, 10, 1, 20], 16, 1);
+        let mut ids = sampled.user_ids.clone();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![10, 20]);
+        assert_eq!(sampled.total, 2);
+        assert!(sample_followed_users([], 16, 1).user_ids.is_empty());
+    }
+
+    #[test]
+    fn followed_users_keep_the_hash_order_the_data_job_samples_by() {
+        assert_eq!(
+            sample_followed_users(2..=11, 10, 1).user_ids,
+            vec![11, 3, 4, 8, 5, 2, 6, 9, 10, 7]
+        );
+    }
+
+    #[test]
+    fn followed_users_over_the_size_are_a_stable_uniform_sample_and_so_are_prefixes() {
+        let followed: Vec<u64> = (2..=1001).collect();
+        let sampled = sample_followed_users(followed.iter().copied(), 100, 1);
+        assert_eq!(sampled.user_ids.len(), 100);
+        assert_eq!(sampled.total, 1000);
+        assert_eq!(
+            sampled.user_ids[..10],
+            sample_followed_users(followed.iter().copied(), 10, 1).user_ids
+        );
+        let reversed = sample_followed_users(followed.iter().rev().copied(), 100, 1);
+        assert_eq!(sampled, reversed);
+        let without_one = sample_followed_users(followed[1..].iter().copied(), 100, 1);
+        let shared = without_one
+            .user_ids
+            .iter()
+            .filter(|id| sampled.user_ids.contains(id))
+            .count();
+        assert!(shared >= 99, "{shared}");
+        let older_half = sampled.user_ids.iter().filter(|&&id| id <= 501).count();
+        assert!((35..=65).contains(&older_half), "{older_half}");
+        assert_ne!(
+            sampled.user_ids,
+            sample_followed_users(followed.iter().copied(), 100, 2).user_ids
+        );
+    }
+
+    #[test]
+    fn request_cache_followed_users_are_sized_by_the_param_and_unset_only_when_unknown() {
+        let followed = vec![7, 42, 8, 0, 9];
+        let expected = sample_followed_users([7, 8, 9], 2, 42);
+        assert_eq!(expected.user_ids.len(), 2);
+        assert_eq!(expected.total, 3);
+        assert_eq!(
+            request_cache_followed_users(&query_following("2", followed.clone(), true)),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            request_cache_followed_users(&query_following("2", followed.clone(), false)),
+            Some(expected)
+        );
+        assert_eq!(
+            request_cache_followed_users(&query_following("0", followed, true)),
+            None
+        );
+        assert_eq!(
+            request_cache_followed_users(&query_following("2", vec![], true)),
+            Some(FollowedUsers::default())
+        );
+        assert_eq!(
+            request_cache_followed_users(&query_following("2", vec![], false)),
+            None
+        );
+    }
+
+    #[test]
+    fn ranker_request_never_carries_the_followed_users() {
+        let query = query_following("2", vec![7, 8, 9], true);
+        for product_surface in [
+            ProductSurface::HomeTimelineRanking,
+            ProductSurface::HomeTimelineRankedFollowing,
+        ] {
+            let request = build_request_without_sequence_and_candidates(&query, product_surface);
+            assert_eq!(request.user_context.unwrap().followed_users, None);
         }
     }
 

@@ -3,7 +3,9 @@ use super::inputs::Inputs;
 use super::spelled_label;
 use super::Truth;
 use crate::hydration::{Hydrator, Hydrators};
-use crate::models::{AuthorLabel, ClientSwitch, PostCandidate, SafetyLabelType, VerifyBlurSupport};
+use crate::models::{
+    AuthorLabel, ClientSwitch, PostCandidate, RuleSwitch, SafetyLabelType, VerifyBlurSupport,
+};
 use crate::params::CountryList;
 use crate::rules::context::{At, CoreFacts};
 use crate::rules::rule_spec::engine::Candidate;
@@ -140,6 +142,13 @@ impl Payload for ConversationControlArm {
 }
 
 impl Payload for ClientSwitch {
+    #[cfg(test)]
+    fn spelled(self) -> String {
+        <&str>::from(self).to_owned()
+    }
+}
+
+impl Payload for RuleSwitch {
     #[cfg(test)]
     fn spelled(self) -> String {
         <&str>::from(self).to_owned()

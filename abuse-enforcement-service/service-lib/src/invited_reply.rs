@@ -15,11 +15,13 @@ use crate::metrics;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParentPost {
     pub typed_mentions: Vec<i64>,
+    pub author: Option<i64>,
+    pub in_reply_to_user: Option<i64>,
 }
 
 impl ParentPost {
     pub fn parse(v: &Value) -> Option<Self> {
-        v.get("coreData")?.as_object()?;
+        let core = v.get("coreData")?.as_object()?;
         let visible_from =
             id(v.get("visibleTextRange").and_then(|r| r.get("fromIndex"))).unwrap_or(0);
         let typed_mentions = v
@@ -31,12 +33,21 @@ impl ParentPost {
             .filter_map(|m| id(m.get("user")))
             .filter(|u| *u > 0)
             .collect();
-        Some(Self { typed_mentions })
+        let author = id(core.get("user")).filter(|u| *u > 0);
+        let in_reply_to_user =
+            id(core.get("reply").and_then(|r| r.get("inReplyToUser"))).filter(|u| *u > 0);
+        Some(Self {
+            typed_mentions,
+            author,
+            in_reply_to_user,
+        })
     }
 
     pub fn answer(&self, replier: i64) -> InvitedReply {
         if self.typed_mentions.contains(&replier) {
             InvitedReply::Mentioned
+        } else if self.in_reply_to_user == Some(replier) && self.author != Some(replier) {
+            InvitedReply::RepliedTo
         } else {
             InvitedReply::NotInvited
         }
@@ -243,14 +254,53 @@ mod tests {
         assert_eq!(answer(&v), InvitedReply::Mentioned);
     }
 
+    fn by(author: i64, mut v: Value) -> Value {
+        v["coreData"]["user"] = author.to_string().into();
+        v
+    }
+
     #[test]
-    fn a_parent_that_only_replies_to_the_replier_does_not_invite() {
+    fn someone_elses_reply_to_the_replier_invites() {
         assert_eq!(
             answer(&record(&[REPLIER], &[], Some(REPLIER))),
-            InvitedReply::NotInvited
+            InvitedReply::RepliedTo
+        );
+        assert_eq!(
+            answer(&record(&[], &[], Some(REPLIER))),
+            InvitedReply::RepliedTo
         );
         assert_eq!(
             answer(&record(&[], &[OTHER], Some(REPLIER))),
+            InvitedReply::RepliedTo
+        );
+        assert_eq!(
+            answer(&record(&[REPLIER], &[REPLIER], Some(REPLIER))),
+            InvitedReply::Mentioned,
+            "a typed mention answers first"
+        );
+    }
+
+    #[test]
+    fn the_repliers_own_reply_to_themselves_does_not_invite() {
+        assert_eq!(
+            answer(&by(REPLIER, record(&[], &[], Some(REPLIER)))),
+            InvitedReply::NotInvited
+        );
+        assert_eq!(
+            answer(&by(REPLIER, record(&[REPLIER], &[OTHER], Some(REPLIER)))),
+            InvitedReply::NotInvited
+        );
+    }
+
+    #[test]
+    fn a_reply_to_someone_else_does_not_invite() {
+        assert_eq!(
+            answer(&record(&[OTHER, REPLIER], &[], Some(OTHER))),
+            InvitedReply::NotInvited,
+            "the replier named only in the prefix of a reply to someone else"
+        );
+        assert_eq!(
+            answer(&record(&[POSTER], &[OTHER], Some(POSTER))),
             InvitedReply::NotInvited
         );
     }
@@ -381,5 +431,21 @@ mod tests {
         });
         let p = ParentPost::parse(&v).unwrap();
         assert_eq!(p.typed_mentions, [OTHER]);
+        assert_eq!((p.author, p.in_reply_to_user), (None, None));
+
+        let v = serde_json::json!({
+            "coreData": {"user": "0", "reply": {"inReplyToUser": -5}},
+        });
+        let p = ParentPost::parse(&v).unwrap();
+        assert_eq!((p.author, p.in_reply_to_user), (None, None));
+
+        let v = serde_json::json!({
+            "coreData": {"user": POSTER, "reply": {"inReplyToUser": REPLIER.to_string()}},
+        });
+        let p = ParentPost::parse(&v).unwrap();
+        assert_eq!(
+            (p.author, p.in_reply_to_user),
+            (Some(POSTER), Some(REPLIER))
+        );
     }
 }

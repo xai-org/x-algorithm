@@ -1,10 +1,10 @@
 use super::{Role, Row, Subject};
 use crate::models::{
-    LimitedEngagementReason, RequestFacts, SafetyLabelType, TombstoneReason, ViewerFeatures,
-    ViewerProfile,
+    LimitedEngagementReason, RuleSwitch, SafetyLabelType, TombstoneReason, ViewerFeatures,
 };
 use crate::rules::fixtures::{
-    allow, appealed, candidate, dropped, labeled, limited, tombstoned, viewer_with_profile,
+    allow, appealed, author_viewer, candidate, dropped, labeled, limited, local_laws_withheld,
+    logged_out_viewer, tombstoned, viewer, VIEWER_ID,
 };
 use crate::rules::SafetyLevel::{TimelineHome, TimelineHomeHydration};
 use xai_visibility_filtering::models::{
@@ -12,18 +12,15 @@ use xai_visibility_filtering::models::{
 };
 use xai_x_thrift::action::AppealablePolicy;
 
-fn soft_nsfw_viewer(name: &'static str, is_new_account: bool, switch_on: bool) -> Role {
-    let base = viewer_with_profile(ViewerProfile {
-        is_new_account,
-        ..ViewerProfile::default()
-    });
-    Role::As(
-        name,
-        ViewerFeatures {
-            facts: RequestFacts::default().with_soft_nsfw_new_user_drop(switch_on),
-            ..base
-        },
-    )
+fn gambling_switch(viewer: ViewerFeatures) -> ViewerFeatures {
+    let rule_switches = viewer
+        .facts
+        .rule_switches()
+        .with(RuleSwitch::RegulatedGoodsGambling);
+    ViewerFeatures {
+        facts: viewer.facts.with_rule_switches(rule_switches),
+        ..viewer
+    }
 }
 
 pub(super) fn rows() -> Vec<Row> {
@@ -39,31 +36,6 @@ pub(super) fn rows() -> Vec<Row> {
                 ),
             )],
             at: vec![],
-        },
-        Row {
-            name: "soft_nsfw_label",
-            subject: Subject::Post(labeled(SafetyLabelType::SOFT_NSFW)),
-            expect: vec![
-                (
-                    soft_nsfw_viewer("new_account_switch_on", true, true),
-                    dropped(
-                        FilteredReason::UnspecifiedReason,
-                        "soft_nsfw_new_user/drop/unspecified",
-                    ),
-                ),
-                (
-                    Role::each([
-                        soft_nsfw_viewer("new_account_switch_off", true, false),
-                        soft_nsfw_viewer("old_account_switch_on", false, true),
-                    ]),
-                    allow(),
-                ),
-            ],
-            at: vec![(
-                TimelineHomeHydration,
-                soft_nsfw_viewer("new_account_switch_on", true, true),
-                allow(),
-            )],
         },
         Row {
             name: "for_emergency_use_only_label",
@@ -314,6 +286,27 @@ pub(super) fn rows() -> Vec<Row> {
                 (
                     Role::Follower,
                     dropped(FilteredReason::TweetIsBounced, "bounce/drop/bounced"),
+                ),
+            ],
+            at: vec![],
+        },
+        Row {
+            name: "regulated_goods_gambling_label",
+            subject: Subject::Post(labeled(SafetyLabelType::REGULATED_GOODS_GAMBLING)),
+            expect: vec![
+                (
+                    Role::each([
+                        Role::As("switch_on", gambling_switch(viewer(VIEWER_ID))),
+                        Role::As("logged_out_switch_on", gambling_switch(logged_out_viewer())),
+                    ]),
+                    local_laws_withheld("regulated_goods_gambling/drop/local_laws_withheld"),
+                ),
+                (
+                    Role::each([
+                        Role::NonFollower,
+                        Role::As("author_switch_on", gambling_switch(author_viewer())),
+                    ]),
+                    allow(),
                 ),
             ],
             at: vec![],

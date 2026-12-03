@@ -39,6 +39,8 @@ mod action_control_path_tests;
 #[cfg(test)]
 mod backfill_path_tests;
 #[cfg(test)]
+mod concurrent_decisions_path_tests;
+#[cfg(test)]
 mod confidence_adversarial_tests;
 #[cfg(test)]
 mod confidence_path_tests;
@@ -68,6 +70,7 @@ use crate::dedup_cache::{DedupCheck, DedupKey, DedupSlot, SlotHolder};
 use anyhow::{Context, Result};
 use axum::Router;
 
+use futures::StreamExt;
 use futures::future::join_all;
 use prost::Message;
 use serde::Deserialize;
@@ -150,10 +153,22 @@ enum TopicConfig {
 
 const MAX_RETRIES: u32 = 5;
 
+const RETRY_QUEUE_CAP: usize = 10_000;
+
+const RETRY_IDLE_TICK: Duration = Duration::from_secs(1);
+
+const RETRY_DRAIN_WAIT: Duration = Duration::from_secs(3);
+
+const RETRY_ABORT_WAIT: Duration = Duration::from_secs(1);
+
+const RETRY_RELEASE_WAIT: Duration = Duration::from_secs(2);
+const RETRY_RELEASE_CONCURRENCY: usize = 64;
+
 struct RetryEntry {
     score: abuse_proto::ScoreResult,
     attempt: u32,
     next_retry_at: tokio::time::Instant,
+        queued_at: tokio::time::Instant,
         topic: String,
         dedup_cache: Arc<dyn DedupSlot>,
                     claim_nonce: Option<u64>,
@@ -232,6 +247,109 @@ impl Ord for RetryEntry {
     }
 }
 
+impl RetryEntry {
+    fn dedup_key(&self) -> DedupKey {
+        let (entity_type, entity_id) = Facts::resolve_target(&self.score);
+        self.decision.dedup_key(entity_type, entity_id)
+    }
+
+        fn held_claim(&self) -> Option<HeldClaim> {
+        self.decision.claimed().then(|| HeldClaim {
+            cache: self.dedup_cache.clone(),
+            key: self.dedup_key(),
+            nonce: self.claim_nonce,
+        })
+    }
+}
+
+struct HeldClaim {
+    cache: Arc<dyn DedupSlot>,
+    key: DedupKey,
+    nonce: Option<u64>,
+}
+
+impl HeldClaim {
+        async fn release(&self) {
+        self.cache.invalidate(&self.key, self.nonce).await;
+    }
+}
+
+struct RetryQueue {
+    heap: Mutex<BinaryHeap<RetryEntry>>,
+    cap: usize,
+}
+
+impl RetryQueue {
+    fn new(cap: usize) -> Self {
+        Self {
+            heap: Mutex::new(BinaryHeap::new()),
+            cap,
+        }
+    }
+
+                async fn enqueue(&self, entries: Vec<RetryEntry>) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut dropped = Vec::new();
+        {
+            let mut heap = self.heap.lock().await;
+            for entry in entries {
+                if heap.len() >= self.cap {
+                    dropped.push(entry);
+                } else {
+                    heap.push(entry);
+                }
+            }
+            metrics::RETRY_QUEUE_SIZE.set(heap.len() as i64);
+        }
+        if dropped.is_empty() {
+            return;
+        }
+        warn!(
+            dropped = dropped.len(),
+            cap = self.cap,
+            "retry queue full; dropping failed decisions"
+        );
+        for entry in &dropped {
+            metrics::RETRY_ATTEMPTS
+                .with_label_values(&["queue_full"])
+                .observe(entry.attempt as f64);
+        }
+        futures::stream::iter(dropped.iter().filter_map(RetryEntry::held_claim))
+            .for_each_concurrent(RETRY_RELEASE_CONCURRENCY, |c| async move {
+                c.release().await;
+            })
+            .await;
+    }
+
+                async fn requeue(&self, entry: RetryEntry) {
+        self.heap.lock().await.push(entry);
+    }
+
+    async fn pop_due(&self, now: tokio::time::Instant) -> Option<RetryEntry> {
+        let mut heap = self.heap.lock().await;
+        if heap.peek().is_some_and(|e| e.next_retry_at <= now) {
+            heap.pop()
+        } else {
+            None
+        }
+    }
+
+    async fn next_due(&self) -> Option<tokio::time::Instant> {
+        self.heap.lock().await.peek().map(|e| e.next_retry_at)
+    }
+
+        async fn size_and_oldest(&self) -> (usize, Option<tokio::time::Instant>) {
+        let heap = self.heap.lock().await;
+        (heap.len(), heap.iter().map(|e| e.queued_at).min())
+    }
+
+    async fn drain(&self) -> Vec<RetryEntry> {
+        self.heap.lock().await.drain().collect()
+    }
+}
+
 #[derive(Clone)]
 #[allow(deprecated)]
 struct EnforcementCtx {
@@ -251,6 +369,7 @@ struct EnforcementCtx {
             action_control: Arc<action_control::ActionControl>,
             backfill: Arc<backfill::Backfill>,
             post_labels: Option<Arc<dyn post_labels::PostLabelReader>>,
+                                dedup_locks: Arc<backfill_claims::KeyLocks<DedupKey>>,
         #[cfg(test)]
     outcome_log: Option<Arc<std::sync::Mutex<Vec<abuse_proto::DecisionOutcome>>>>,
 }
@@ -308,7 +427,7 @@ struct ScoreResultProcessor {
     negative_labels: HashSet<String>,
     ctx: EnforcementCtx,
     dedup_cache: Arc<dyn DedupSlot>,
-    retry_queue: Arc<Mutex<BinaryHeap<RetryEntry>>>,
+    retry_queue: Arc<RetryQueue>,
         last_progress: Arc<AtomicI64>,
         max_in_flight: usize,
                 backfill_topic: bool,
@@ -1998,6 +2117,11 @@ impl ScoreResultProcessor {
             incoming_dedup_class(&self.ctx.dynamic_config, &self.ctx.rules_cache, score)
         });
         let dedup_key = decision.dedup_key(entity_type, entity_id);
+        let _key_lock = if decision.claimed() {
+            Some(self.ctx.dedup_locks.lock(&dedup_key).await)
+        } else {
+            None
+        };
         let claim_nonce = if decision.records_only() {
             decision.would_dedup_held = self.dedup_cache.peek(&dedup_key, incoming_class).await;
             None
@@ -2313,21 +2437,22 @@ impl KafkaBatchProcessor for ScoreResultProcessor {
         }))
         .await;
 
-        {
-            let mut queue = self.retry_queue.lock().await;
-            for (score, claim_nonce, decision) in failed_scores.into_iter().flatten() {
-                queue.push(RetryEntry {
-                    score,
-                    attempt: 1,
-                    next_retry_at: tokio::time::Instant::now() + Duration::from_secs(1),
-                    topic: self.topic.clone(),
-                    dedup_cache: self.dedup_cache.clone(),
-                    claim_nonce,
-                    decision,
-                });
-            }
-            metrics::RETRY_QUEUE_SIZE.set(queue.len() as i64);
-        }
+        let now = tokio::time::Instant::now();
+        let failed = failed_scores
+            .into_iter()
+            .flatten()
+            .map(|(score, claim_nonce, decision)| RetryEntry {
+                score,
+                attempt: 1,
+                next_retry_at: now + Duration::from_secs(1),
+                queued_at: now,
+                topic: self.topic.clone(),
+                dedup_cache: self.dedup_cache.clone(),
+                claim_nonce,
+                decision,
+            })
+            .collect();
+        self.retry_queue.enqueue(failed).await;
 
         Ok(BatchResult::CommitAll)
     }
@@ -2407,8 +2532,25 @@ pub async fn build_state(cfg: Config) -> Result<(Arc<service::AppState>, Config)
         s2s_cert_path: ais_cert,
         s2s_key_path: ais_key,
         s2s_ca_path: ais_ca,
+        request_timeout: Duration::from_millis(cfg.ais_request_timeout_ms),
+        call_deadline: Duration::from_millis(cfg.ais_call_deadline_ms()),
+        connect_timeout: Duration::from_millis(cfg.ais_connect_timeout_ms),
+        tls_handshake_timeout: Duration::from_millis(cfg.ais_tls_handshake_timeout_ms),
+        pool_size: cfg.ais_pool_size as usize,
+        connect_retries: cfg.ais_connect_retries,
+        client_id: cfg.ais_client_id(),
     })
     .context("failed to initialise AIS ThriftMux client")?;
+    if cfg.ais_call_deadline_ms < cfg.ais_request_timeout_ms {
+        warn!(
+            call_deadline_ms = cfg.ais_call_deadline_ms,
+            request_timeout_ms = cfg.ais_request_timeout_ms,
+            "AIS call deadline is below the request timeout; using the request timeout"
+        );
+    }
+    if let Some(warning) = cfg.ais_timeout_warning() {
+        warn!("{warning}");
+    }
 
     let limiter = match cfg.limiter_datacenter.as_deref() {
         Some(datacenter) if !datacenter.is_empty() => {
@@ -3150,6 +3292,26 @@ const KAFKA_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
 pub struct KafkaConsumers {
     cancel: CancellationToken,
     supervisor: JoinHandle<()>,
+    retry: Option<RetryWorker>,
+}
+
+struct RetryWorker {
+    cancel: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+impl RetryWorker {
+            async fn stop(self) {
+        self.cancel.cancel();
+        let mut task = self.task;
+        let bound =
+            RETRY_DRAIN_WAIT + RETRY_ABORT_WAIT + RETRY_RELEASE_WAIT + Duration::from_secs(1);
+        if tokio::time::timeout(bound, &mut task).await.is_err() {
+            warn!("retry worker did not stop within {bound:?}; aborting it");
+            task.abort();
+            let _ = task.await;
+        }
+    }
 }
 
 impl KafkaConsumers {
@@ -3166,6 +3328,9 @@ impl KafkaConsumers {
             );
             supervisor.abort();
             let _ = supervisor.await;
+        }
+        if let Some(retry) = self.retry {
+            retry.stop().await;
         }
     }
 }
@@ -3293,12 +3458,20 @@ pub async fn start_kafka_consumers(
         info!("backfill runs' settings read; starting the Kafka consumers");
     }
     let cancel = CancellationToken::new();
+    let cancel_on_drop = cancel.clone().drop_guard();
+    ais_client::spawn_endpoint_stats_export(
+        state.ais_client.clone(),
+        ais_client::ENDPOINT_STATS_INTERVAL,
+        cancel.clone(),
+    );
     if !cfg.kafka_consumer_enabled {
         info!("KAFKA_CONSUMER_ENABLED=false — Kafka consumer disabled");
         state.kafka_ready.store(true, Ordering::Relaxed);
+        cancel_on_drop.disarm();
         return Ok(KafkaConsumers {
             cancel,
             supervisor: tokio::spawn(async {}),
+            retry: None,
         });
     }
 
@@ -3369,7 +3542,6 @@ pub async fn start_kafka_consumers(
         .context("failed to configure mTLS consumer preflight")?
         .with_enable_auto_offset_store(false)
         .with_enable_auto_commit(false)
-        .with_fetch_timeout_ms(10000)
         .build();
 
         let mut attempt = 0u32;
@@ -3476,7 +3648,7 @@ pub async fn start_kafka_consumers(
             }
         };
 
-    let retry_queue = Arc::new(Mutex::new(BinaryHeap::<RetryEntry>::new()));
+    let retry_queue = Arc::new(RetryQueue::new(RETRY_QUEUE_CAP));
 
     let enforcement_ctx = EnforcementCtx {
         ais_client: state.ais_client.clone(),
@@ -3495,103 +3667,32 @@ pub async fn start_kafka_consumers(
         action_control: state.action_control.clone(),
         backfill: state.backfill.clone(),
         post_labels,
+        dedup_locks: Arc::new(backfill_claims::KeyLocks::default()),
         #[cfg(test)]
         outcome_log: None,
     };
 
-    {
-        let retry_ctx = enforcement_ctx.clone();
-        let retry_queue = retry_queue.clone();
-        tokio::spawn(async move {
-            loop {
-                let sleep_until = {
-                    let queue = retry_queue.lock().await;
-                    queue.peek().map(|e| e.next_retry_at)
-                };
-                match sleep_until {
-                    Some(t) => tokio::time::sleep_until(t).await,
-                    None => tokio::time::sleep(Duration::from_secs(5)).await,
-                }
-
-                let now = tokio::time::Instant::now();
-                let mut ready: Vec<RetryEntry> = Vec::new();
-                {
-                    let mut queue = retry_queue.lock().await;
-                    while queue.peek().is_some_and(|e| e.next_retry_at <= now) {
-                        ready.push(queue.pop().unwrap());
-                    }
-                }
-
-                for mut entry in ready {
-                    let (entity_type, entity_id) = Facts::resolve_target(&entry.score);
-                    let dedup_key = entry.decision.dedup_key(entity_type, entity_id);
-                    let span = tracing::info_span!(
-                        "retry",
-                        entity_type = entity_type.as_str(),
-                        entity_id,
-                        attempt = entry.attempt
-                    );
-
-                    match run_enforcement(&retry_ctx, &entry.score, &entry.topic, &entry.decision)
-                        .instrument(span.clone())
-                        .await
-                    {
-                        Ok(outcome) => {
-                            info!(parent: &span, "retry resolved: {}", outcome.status);
-                            metrics::RETRY_ATTEMPTS
-                                .with_label_values(&["success"])
-                                .observe(entry.attempt as f64);
-                            if entry.decision.claimed() {
-                                write_dedup_outcome(
-                                    entry.dedup_cache.as_ref(),
-                                    &dedup_key,
-                                    &entry.score,
-                                    &entry.topic,
-                                    &outcome,
-                                    entry.claim_nonce,
-                                )
-                                .await;
-                            }
-                        }
-                        Err(e) if e.downcast_ref::<PermanentAisFailure>().is_some() => {
-                            error!(parent: &span, "retry abandoned (permanent failure): {e}");
-                            metrics::RETRY_ATTEMPTS
-                                .with_label_values(&["permanent"])
-                                .observe(entry.attempt as f64);
-                            if entry.decision.claimed() {
-                                entry
-                                    .dedup_cache
-                                    .invalidate(&dedup_key, entry.claim_nonce)
-                                    .await;
-                            }
-                        }
-                        Err(e) => {
-                            entry.attempt += 1;
-                            if entry.attempt > MAX_RETRIES {
-                                error!(parent: &span, "retry exhausted after {MAX_RETRIES} attempts: {e}");
-                                metrics::RETRY_ATTEMPTS
-                                    .with_label_values(&["exhausted"])
-                                    .observe((entry.attempt - 1) as f64);
-                                if entry.decision.claimed() {
-                                    entry
-                                        .dedup_cache
-                                        .invalidate(&dedup_key, entry.claim_nonce)
-                                        .await;
-                                }
-                            } else {
-                                let backoff = Duration::from_secs(1 << (entry.attempt - 1));
-                                warn!(parent: &span, "retry failed: {e}, next in {backoff:?}");
-                                entry.next_retry_at = tokio::time::Instant::now() + backoff;
-                                retry_queue.lock().await.push(entry);
-                            }
-                        }
-                    }
-                }
-
-                metrics::RETRY_QUEUE_SIZE.set(retry_queue.lock().await.len() as i64);
-            }
-        });
-    }
+    let retry_cancel = CancellationToken::new();
+    let retry_cancel_on_drop = retry_cancel.clone().drop_guard();
+    let retry = RetryWorker {
+        cancel: retry_cancel.clone(),
+        task: tokio::spawn(run_retry_worker(
+            enforcement_ctx.clone(),
+            retry_queue.clone(),
+            RetrySettings {
+                max_concurrency: cfg.retry_max_concurrency as usize,
+                drain_wait: RETRY_DRAIN_WAIT,
+                abort_wait: RETRY_ABORT_WAIT,
+                release_wait: RETRY_RELEASE_WAIT,
+            },
+            retry_cancel,
+        )),
+    };
+    info!(
+        max_concurrency = cfg.retry_max_concurrency,
+        queue_cap = RETRY_QUEUE_CAP,
+        "retry worker started"
+    );
 
     let last_progress = Arc::new(AtomicI64::new(0));
 
@@ -3612,7 +3713,9 @@ pub async fn start_kafka_consumers(
     let max_in_flight = cfg.kafka_max_in_flight.max(1);
     info!(
         max_messages_per_poll,
-        max_in_flight, "Kafka consumer batch limits"
+        max_in_flight,
+        fetch_timeout_ms = cfg.kafka_fetch_timeout_ms,
+        "Kafka consumer batch limits"
     );
 
     let make_batch_config =
@@ -3629,7 +3732,7 @@ pub async fn start_kafka_consumers(
             })?
             .with_enable_auto_offset_store(false)
             .with_enable_auto_commit(false)
-            .with_fetch_timeout_ms(10000)
+            .with_fetch_timeout_ms(cfg.kafka_fetch_timeout_ms)
             .build();
 
             Ok(BatchConsumerConfig::new(kafka, SERVICE_NAME)
@@ -3748,10 +3851,228 @@ pub async fn start_kafka_consumers(
         }
     });
 
+    cancel_on_drop.disarm();
+    retry_cancel_on_drop.disarm();
     Ok(KafkaConsumers {
         cancel,
         supervisor: supervise(consumers),
+        retry: Some(retry),
     })
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RetrySettings {
+        max_concurrency: usize,
+        drain_wait: Duration,
+        abort_wait: Duration,
+            release_wait: Duration,
+}
+
+struct Running {
+    queued_at: tokio::time::Instant,
+    claim: Option<HeldClaim>,
+}
+
+async fn run_retry_worker(
+    ctx: EnforcementCtx,
+    queue: Arc<RetryQueue>,
+    settings: RetrySettings,
+    cancel: CancellationToken,
+) {
+    let permits = Arc::new(Semaphore::new(settings.max_concurrency.max(1)));
+    let mut tasks: JoinSet<()> = JoinSet::new();
+    let mut running: HashMap<tokio::task::Id, Running> = HashMap::new();
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let now = tokio::time::Instant::now();
+        while let Ok(permit) = permits.clone().try_acquire_owned() {
+            let Some(entry) = queue.pop_due(now).await else {
+                break;
+            };
+            let run = Running {
+                queued_at: entry.queued_at,
+                claim: entry.held_claim(),
+            };
+            let (ctx, queue) = (ctx.clone(), queue.clone());
+            let handle = tasks.spawn(async move {
+                let _permit = permit;
+                retry_once(&ctx, &queue, entry).await;
+            });
+            running.insert(handle.id(), run);
+        }
+        record_retry_gauges(&queue, &running).await;
+        let tick = now + RETRY_IDLE_TICK;
+        let wake = match queue.next_due().await {
+            Some(due) if permits.available_permits() > 0 => due.min(tick),
+            _ => tick,
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            Some(done) = tasks.join_next_with_id(), if !tasks.is_empty() => {
+                if let Some(claim) = retry_finished(done, &mut running) {
+                    claim.release().await;
+                }
+            }
+            _ = tokio::time::sleep_until(wake) => {}
+        }
+    }
+
+    let mut orphaned: Vec<HeldClaim> = Vec::new();
+    let drained = tokio::time::timeout(settings.drain_wait, async {
+        while let Some(done) = tasks.join_next_with_id().await {
+            orphaned.extend(retry_finished(done, &mut running));
+        }
+    })
+    .await
+    .is_ok();
+    if !drained {
+        tasks.abort_all();
+        let _ = tokio::time::timeout(settings.abort_wait, async {
+            while let Some(done) = tasks.join_next_with_id().await {
+                if let Ok((id, ())) = done {
+                    running.remove(&id);
+                }
+            }
+        })
+        .await;
+    }
+    let aborted = running.len();
+    let left = queue.drain().await;
+    for entry in &left {
+        metrics::RETRY_ATTEMPTS
+            .with_label_values(&["shutdown"])
+            .observe(entry.attempt as f64);
+    }
+    let claims: Vec<HeldClaim> = running
+        .into_values()
+        .filter_map(|r| r.claim)
+        .chain(orphaned)
+        .chain(left.iter().filter_map(RetryEntry::held_claim))
+        .collect();
+    let to_release = claims.len();
+    let released = tokio::time::timeout(
+        settings.release_wait,
+        futures::stream::iter(claims).for_each_concurrent(
+            RETRY_RELEASE_CONCURRENCY,
+            |c| async move {
+                c.release().await;
+            },
+        ),
+    )
+    .await
+    .is_ok();
+    metrics::RETRY_QUEUE_SIZE.set(0);
+    metrics::RETRY_OLDEST_AGE_SECONDS.set(0);
+    if released {
+        info!(
+            queued = left.len(),
+            aborted,
+            to_release,
+            "retry worker stopped; released the unfinished decisions' dedup claims"
+        );
+    } else {
+        warn!(
+            queued = left.len(),
+            aborted,
+            to_release,
+            "retry worker stopped before every unfinished decision's dedup claim was released"
+        );
+    }
+}
+
+fn retry_finished(
+    done: Result<(tokio::task::Id, ()), tokio::task::JoinError>,
+    running: &mut HashMap<tokio::task::Id, Running>,
+) -> Option<HeldClaim> {
+    match done {
+        Ok((id, ())) => {
+            running.remove(&id);
+            None
+        }
+        Err(e) => {
+            error!("retry task failed: {e}");
+            running.remove(&e.id()).and_then(|r| r.claim)
+        }
+    }
+}
+
+async fn record_retry_gauges(queue: &RetryQueue, running: &HashMap<tokio::task::Id, Running>) {
+    let (size, oldest_queued) = queue.size_and_oldest().await;
+    let oldest = running
+        .values()
+        .map(|r| r.queued_at)
+        .chain(oldest_queued)
+        .min();
+    metrics::RETRY_QUEUE_SIZE.set(size as i64);
+    metrics::RETRY_OLDEST_AGE_SECONDS.set(oldest.map_or(0, |t| t.elapsed().as_secs() as i64));
+}
+
+async fn retry_once(ctx: &EnforcementCtx, queue: &RetryQueue, mut entry: RetryEntry) {
+    let (entity_type, entity_id) = Facts::resolve_target(&entry.score);
+    let dedup_key = entry.decision.dedup_key(entity_type, entity_id);
+    let span = tracing::info_span!(
+        "retry",
+        entity_type = entity_type.as_str(),
+        entity_id,
+        attempt = entry.attempt
+    );
+    let _key_lock = if entry.decision.claimed() {
+        Some(ctx.dedup_locks.lock(&dedup_key).await)
+    } else {
+        None
+    };
+
+    match run_enforcement(ctx, &entry.score, &entry.topic, &entry.decision)
+        .instrument(span.clone())
+        .await
+    {
+        Ok(outcome) => {
+            info!(parent: &span, "retry resolved: {}", outcome.status);
+            metrics::RETRY_ATTEMPTS
+                .with_label_values(&["success"])
+                .observe(entry.attempt as f64);
+            if entry.decision.claimed() {
+                write_dedup_outcome(
+                    entry.dedup_cache.as_ref(),
+                    &dedup_key,
+                    &entry.score,
+                    &entry.topic,
+                    &outcome,
+                    entry.claim_nonce,
+                )
+                .await;
+            }
+        }
+        Err(e) if e.downcast_ref::<PermanentAisFailure>().is_some() => {
+            error!(parent: &span, "retry abandoned (permanent failure): {e}");
+            metrics::RETRY_ATTEMPTS
+                .with_label_values(&["permanent"])
+                .observe(entry.attempt as f64);
+            if let Some(claim) = entry.held_claim() {
+                claim.release().await;
+            }
+        }
+        Err(e) => {
+            entry.attempt += 1;
+            if entry.attempt > MAX_RETRIES {
+                error!(parent: &span, "retry exhausted after {MAX_RETRIES} attempts: {e}");
+                metrics::RETRY_ATTEMPTS
+                    .with_label_values(&["exhausted"])
+                    .observe((entry.attempt - 1) as f64);
+                if let Some(claim) = entry.held_claim() {
+                    claim.release().await;
+                }
+            } else {
+                let backoff = Duration::from_secs(1 << (entry.attempt - 1));
+                warn!(parent: &span, "retry failed: {e}, next in {backoff:?}");
+                entry.next_retry_at = tokio::time::Instant::now() + backoff;
+                queue.requeue(entry).await;
+            }
+        }
+    }
 }
 
 fn live_topic_config(
@@ -3915,9 +4236,13 @@ mod kafka_shutdown_tests {
             }
         });
 
-        KafkaConsumers { cancel, supervisor }
-            .shutdown(Duration::from_secs(10))
-            .await;
+        KafkaConsumers {
+            cancel,
+            supervisor,
+            retry: None,
+        }
+        .shutdown(Duration::from_secs(10))
+        .await;
 
         assert!(finished.load(Ordering::SeqCst));
     }
@@ -3945,6 +4270,7 @@ mod kafka_shutdown_tests {
         KafkaConsumers {
             cancel: CancellationToken::new(),
             supervisor: supervise(consumers),
+            retry: None,
         }
         .shutdown(Duration::from_millis(50))
         .await;
@@ -6229,6 +6555,7 @@ rules:
                 String::new(),
             )),
             post_labels: None,
+            dedup_locks: Arc::new(backfill_claims::KeyLocks::default()),
             outcome_log: None,
         };
         Harness {

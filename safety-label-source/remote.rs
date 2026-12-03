@@ -16,8 +16,7 @@ use super::dragonfly::{
     DragonflySource, EntryRead, Fill, FillJob, FillLabels, LabelCacheSwitches, ReadContext,
 };
 use super::metrics::{
-    self, BatchStage, CacheKeyCounts, CacheTier, LabelMetrics, ManhattanResult, OutageResult,
-    SourceOutcome,
+    self, CacheKeyCounts, CacheTier, LabelMetrics, ManhattanResult, OutageResult, SourceOutcome,
 };
 use super::mh_client::ManhattanLabelFetcher;
 use super::source::system_unix_ms;
@@ -274,7 +273,7 @@ impl RemoteLabels for RemoteSource {
 
         let mut fills = Vec::new();
         let mut fill_ids = FxHashSet::default();
-        let mut outage_reads = 0;
+        let mut outage_ids = FxHashSet::default();
         for (tweet_id, read) in served_reads {
             if results.contains_key(&tweet_id) || fill_ids.contains(&tweet_id) {
                 continue;
@@ -295,7 +294,7 @@ impl RemoteLabels for RemoteSource {
                     let admitted = !stale.contains_key(&tweet_id)
                         && dragonfly.is_some_and(|dragonfly| dragonfly.admit_outage_read());
                     if admitted {
-                        outage_reads += 1;
+                        outage_ids.insert(tweet_id);
                         fallback_ids.push(tweet_id);
                     } else {
                         results.insert(tweet_id, Err(label_cache_unavailable()));
@@ -303,20 +302,8 @@ impl RemoteLabels for RemoteSource {
                 }
             }
         }
-        metrics::record_outage_keys(
-            &self.metrics,
-            OutageResult::Manhattan,
-            FailureKind::LabelCacheUnavailable,
-            outage_reads,
-        );
-
         fallback_ids.sort_unstable();
         fallback_ids.dedup();
-        metrics::record_batch_size(
-            &self.metrics,
-            BatchStage::ManhattanFallback,
-            fallback_ids.len(),
-        );
         let scan_results = if fallback_ids.is_empty() {
             Some(FxHashMap::default())
         } else if past_deadline {
@@ -328,6 +315,7 @@ impl RemoteLabels for RemoteSource {
             results.extend(fallback_ids.iter().map(|&id| (id, Err(missed_deadline()))));
             FxHashMap::default()
         });
+        let mut outage_answered = 0;
         for (tweet_id, result) in scan_results {
             let result = match result {
                 Ok(Scan { items, labels }) => {
@@ -342,8 +330,17 @@ impl RemoteLabels for RemoteSource {
                 }
                 Err(e) => Err(e),
             };
+            if outage_ids.contains(&tweet_id) && result.is_ok() {
+                outage_answered += 1;
+            }
             results.insert(tweet_id, result);
         }
+        metrics::record_outage_keys(
+            &self.metrics,
+            OutageResult::Manhattan,
+            FailureKind::LabelCacheUnavailable,
+            outage_answered,
+        );
         if let Some(dragonfly) = dragonfly {
             dragonfly.fill(fills);
         }

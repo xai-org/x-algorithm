@@ -20,7 +20,7 @@ use xai_feature_switches::{
 };
 use xai_safety_label_source::{LabelCacheSwitches, SafetyLabelSource};
 
-pub(crate) use client_switches::ClientSwitches;
+pub(crate) use client_switches::{ClientSwitches, RequestedSwitches};
 pub(crate) use limited_actions_policy::LimitedActionsPolicies;
 
 const SCALA_FILES: [&str; 7] = [
@@ -29,7 +29,7 @@ const SCALA_FILES: [&str; 7] = [
     "country_specific_nsfw_content_gating.yml",
     "freedom_of_speech_not_reach.yml",
     "media_visibility_treatments.yml",
-    "soft_nsfw.yml",
+    "regulated_goods_gambling.yml",
     "stale_tweet.yml",
 ];
 
@@ -557,7 +557,7 @@ country_specific_nsfw_content_gating:
                 .match_recipient(&RecipientBuilder::new().build())
                 .get_bool_no_impression("age_verification_ios_tombstone_rule_enabled")
         };
-        let failed = |file: &str| format!("feature_switch_load_failures{{file={file}}} 1");
+        let failed = |file: &str| format!("vf_feature_switch_load_failures{{file={file}}} 1");
         let failures = || -> Vec<String> {
             recording
                 .take(&FEATURE_SWITCH_LOAD_FAILURES.family)
@@ -578,7 +578,7 @@ country_specific_nsfw_content_gating:
                 failed("community_tweet.yml"),
                 failed("freedom_of_speech_not_reach.yml"),
                 failed("media_visibility_treatments.yml"),
-                failed("soft_nsfw.yml"),
+                failed("regulated_goods_gambling.yml"),
                 failed("stale_tweet.yml"),
                 failed("limited_actions_policy.yml"),
             ]
@@ -590,7 +590,6 @@ country_specific_nsfw_content_gating:
             "media_visibility_treatments:\n  parameters: {}\n",
         );
         write("stale_tweet.yml", "stale_tweet:\n  parameters: {}\n");
-        write("soft_nsfw.yml", "soft_nsfw:\n  parameters: {}\n");
         write(
             "community_tweet.yml",
             "community_tweet:\n  parameters: {}\n",
@@ -598,6 +597,10 @@ country_specific_nsfw_content_gating:
         write(
             "freedom_of_speech_not_reach.yml",
             "freedom_of_speech_not_reach:\n  parameters: {}\n",
+        );
+        write(
+            "regulated_goods_gambling.yml",
+            "regulated_goods_gambling:\n  parameters: {}\n",
         );
         std::fs::write(
             policy_dir.join("limited_actions_policy.yml"),

@@ -5,11 +5,14 @@ use crate::ingress;
 use crate::metrics::{Endpoint, Metrics, RequestLevel};
 use crate::models::viewer::Client;
 use crate::models::{
-    Evaluation, EvaluationKey, PlacedCandidate, RawCandidate, RequestViewer, TweetId,
+    Evaluation, EvaluationKey, PlacedCandidate, Placement, RawCandidate, RequestViewer, TweetId,
 };
 use crate::params::{ClientSwitches, CountryLists, Experiments};
 use crate::post_evaluator::{self, MergeSelection, PostEvaluator};
-use crate::result_label::{evaluate_tweets_label, filter_label, label, Class, Label, NONE};
+use crate::quote::{PassOutcome, QuotePassMode, QuoteRendering};
+use crate::result_label::{
+    evaluate_tweets_label, filter_label, label, state_label, Class, Label, NONE,
+};
 use crate::rules::{RequestExperiments, Rpc, RuleEngine, SafetyLevel};
 use crate::server_deps::{self, CacheWarming};
 use crate::treatment;
@@ -35,6 +38,8 @@ pub struct Ask {
     client: Client,
     #[arg(long = "level", value_parser = Route::parse)]
     levels: Vec<Route>,
+    #[arg(long)]
+    pub quoted_by: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -50,6 +55,13 @@ pub struct LevelWhy {
     viewer: ViewerResolution,
     failed: Hydrators,
     retweet: Option<RetweetWhy>,
+    quote: Option<QuoteWhy>,
+}
+
+struct QuoteWhy {
+    outer: TweetId,
+    outcome: &'static str,
+    author_decided_by: Option<&'static str>,
 }
 
 struct RetweetWhy {
@@ -130,40 +142,60 @@ impl Why {
 
     async fn level(&self, ask: &Ask, route: Route) -> LevelWhy {
         let Route { level, rpc } = route;
-        let requested = PlacedCandidate::standalone(RawCandidate {
-            tweet_id: TweetId(ask.post),
+        let raw = |tweet_id| RawCandidate {
+            tweet_id: TweetId(tweet_id),
             request_author_id: None,
-        });
-        let (request, endpoint) = match rpc {
+        };
+        let (requested, request, endpoint) = match rpc {
             Rpc::FilterTweets => {
+                let post = PlacedCandidate::standalone(raw(ask.post));
                 let mut batch = ingress::filter_tweets_batch(
                     self.post_evaluator.rule_engine(),
                     &self.client_switches,
                     RequestViewer::new(ask.viewer, Some(ask.country.clone())),
                     level,
-                    vec![requested],
+                    vec![post],
                 );
                 batch.facts = batch.facts.with_experiments(RequestExperiments::default());
-                (batch, Endpoint::FilterTweets)
+                (post, batch, Endpoint::FilterTweets)
             }
-            Rpc::EvaluateTweets => (
-                ingress::evaluate_tweets_batch(
+            Rpc::EvaluateTweets => {
+                let (requested, candidates) = match ask.quoted_by {
+                    Some(outer) => {
+                        let inner = PlacedCandidate {
+                            candidate: raw(ask.post),
+                            placement: Placement::InnerQuoted {
+                                outer: TweetId(outer),
+                            },
+                        };
+                        (inner, vec![PlacedCandidate::standalone(raw(outer)), inner])
+                    }
+                    None => {
+                        let post = PlacedCandidate::standalone(raw(ask.post));
+                        (post, vec![post])
+                    }
+                };
+                let mut batch = ingress::evaluate_tweets_batch(
+                    self.post_evaluator.rule_engine(),
                     &self.client_switches,
                     RequestViewer::with_context(
                         ask.viewer,
                         Some(ask.client.context(ask.viewer, Some(ask.country.as_str()))),
                     ),
                     level,
-                    vec![requested],
-                ),
-                Endpoint::EvaluateTweets,
-            ),
+                    candidates,
+                );
+                if ask.quoted_by.is_some() {
+                    batch.quote_pass = QuotePassMode::Serve;
+                }
+                (requested, batch, Endpoint::EvaluateTweets)
+            }
         };
         let metrics = self
             .post_evaluator
             .metrics()
             .request(endpoint, RequestLevel::Named(level));
-        let (hydrated, outcomes, mut traced) = request_context(Instant::now(), None)
+        let (hydrated, outcomes, quote_passes, mut traced) = request_context(Instant::now(), None)
             .scope(post_evaluator::hydrate_and_trace(
                 &self.post_evaluator,
                 request,
@@ -171,25 +203,38 @@ impl Why {
             ))
             .await;
         let hydration = hydrated.hydration();
-        let outcome = outcomes.into_iter().next();
+        let outcome = outcomes
+            .into_iter()
+            .find(|outcome| outcome.key() == requested.key());
         let evaluation = outcome
             .as_ref()
             .map_or(Evaluation::Failed(Lookup::Tweet), |outcome| {
                 outcome.evaluation.clone()
             });
+        let quote_pass = ask.quoted_by.and_then(|_| {
+            quote_passes
+                .ran()
+                .iter()
+                .find(|pass| pass.key == requested.key())
+        });
         let served = match rpc {
             Rpc::FilterTweets => outcome.map_or_else(
                 || label(Class::Missing, NONE),
                 |outcome| filter_label(&treatment::filter_tweets_result(outcome)),
             ),
-            Rpc::EvaluateTweets => {
-                let policies = self.client_switches.limited_actions_policies(
-                    hydration.viewer().facts.viewer(),
-                    evaluation.verdict().limited_engagement_reasons(),
-                    &Metrics::none(),
-                );
-                evaluate_tweets_label(&evaluation, level, &policies)
-            }
+            Rpc::EvaluateTweets => match quote_pass.map(|pass| pass.outcome.rendering()) {
+                Some(QuoteRendering::Rerendered(rerendered)) => {
+                    state_label(&treatment::rerendered_state(rerendered.reason))
+                }
+                Some(QuoteRendering::Served | QuoteRendering::Omitted) | None => {
+                    let policies = self.client_switches.limited_actions_policies(
+                        hydration.viewer().facts.viewer(),
+                        evaluation.verdict().limited_engagement_reasons(),
+                        &Metrics::none(),
+                    );
+                    evaluate_tweets_label(&evaluation, level, &policies)
+                }
+            },
         };
         let retweet = hydration
             .tweet(requested.tweet_id())
@@ -206,6 +251,26 @@ impl Why {
                     .remove(&EvaluationKey::retweet_source(source))
                     .and_then(|trace| treatment::decided_by(trace.evaluation.verdict())),
             });
+        let quote = ask.quoted_by.zip(quote_pass).map(|(outer, pass)| {
+            let author_decided_by = match pass.outcome {
+                PassOutcome::OuterWithheld | PassOutcome::OuterAbsent | PassOutcome::Unquoted => {
+                    None
+                }
+                PassOutcome::InnerUnresolved
+                | PassOutcome::FailedOpen
+                | PassOutcome::NotRerendered
+                | PassOutcome::Dropped(_)
+                | PassOutcome::Passed => traced
+                    .quote_policies
+                    .remove(&requested.key())
+                    .and_then(|trace| treatment::decided_by(trace.evaluation.verdict())),
+            };
+            QuoteWhy {
+                outer: TweetId(outer),
+                outcome: (&pass.outcome).into(),
+                author_decided_by,
+            }
+        });
         LevelWhy {
             route,
             served,
@@ -213,6 +278,7 @@ impl Why {
             viewer: ViewerResolution::of(hydration),
             failed: hydration.failed_nodes(requested.tweet_id()),
             retweet,
+            quote,
         }
     }
 }
@@ -276,6 +342,15 @@ impl fmt::Display for LevelWhy {
                 "  retweet of {}: {selection}, source rule: {}",
                 retweet.source.0,
                 retweet.source_decided_by.unwrap_or(NONE)
+            )?;
+        }
+        if let Some(quote) = &self.quote {
+            writeln!(
+                f,
+                "  quoted by {}: {}, quote rule: {}",
+                quote.outer.0,
+                quote.outcome,
+                quote.author_decided_by.unwrap_or(NONE)
             )?;
         }
         Ok(())

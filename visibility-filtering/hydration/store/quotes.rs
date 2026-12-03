@@ -6,8 +6,10 @@ use crate::hydration::hydrator::{EdgeKey, UserPair};
 use crate::hydration::inventory::classify;
 use crate::hydration::relation::{Related, quoting_author};
 use crate::hydration::sources::source;
-use crate::hydration::{Cause, Hydrator, Hydrators, QuoteEntry, Quoted};
-use crate::models::{AuthorId, EdgeSet, Quote, QuoteLink, TweetId};
+use crate::hydration::{Cause, Hydrator, Hydrators, Lookup, QuoteEntry, QuotedAuthor, Unresolved};
+use crate::models::{
+    AuthorFeatures, AuthorId, EdgeSet, Quote, QuoteLink, TweetId, UserCandidate, UserEntity,
+};
 use rustc_hash::FxHashMap;
 use xai_core_entities::entities::QuotedTweet;
 
@@ -21,6 +23,10 @@ impl Quotes {
         entries.sort_unstable();
         entries.dedup();
         Self { entries }
+    }
+
+    pub(super) fn is_inner(&self, tweet_id: TweetId) -> bool {
+        self.entries.iter().any(|quote| quote.inner == tweet_id)
     }
 
     pub(super) fn outers_of(&self, inner: TweetId) -> impl Iterator<Item = TweetId> + '_ {
@@ -155,21 +161,82 @@ impl Store {
         }
     }
 
-    pub(super) fn quoted(&self) -> FxHashMap<QuoteEntry, Quoted> {
+    pub(super) fn quoted(&self) -> FxHashMap<QuoteEntry, QuotedAuthor> {
         self.paired_rows()
             .filter_map(|(parent, outer)| {
-                let quote = QuoteEntry {
-                    inner: parent.tweet_id()?,
-                    outer,
-                };
-                Some((quote, self.quoted_entry(parent, outer)))
+                let inner = parent.tweet_id()?;
+                let quote = QuoteEntry { inner, outer };
+                Some((quote, self.quoted_entry(parent, inner, outer)))
             })
             .collect()
     }
 
-    fn quoted_entry(&self, parent: &RequestRow, outer: TweetId) -> Quoted {
-        let mut pair_edges = EdgeSet::default();
+    fn quoted_entry(&self, parent: &RequestRow, inner: TweetId, outer: TweetId) -> QuotedAuthor {
+        let author_id = match self.existence_miss(Hydrator::PureCore, inner.0) {
+            Some(Cause::Failed) => {
+                return QuotedAuthor::Unresolved(Unresolved {
+                    lookup: Lookup::Tweet,
+                    cause: Cause::Failed,
+                });
+            }
+            Some(Cause::NotFound) => match self
+                .quotes
+                .quoted_author(self.request_fetcher::<source::TesQuotedTweet>(), inner)
+            {
+                Ok(author_id) => author_id,
+                Err(cause) => {
+                    return QuotedAuthor::Unresolved(Unresolved {
+                        lookup: Lookup::Tweet,
+                        cause,
+                    });
+                }
+            },
+            None => match parent.author {
+                Some(author_id) => author_id,
+                None => {
+                    return QuotedAuthor::Unresolved(Unresolved {
+                        lookup: Lookup::Tweet,
+                        cause: Cause::Failed,
+                    });
+                }
+            },
+        };
         let mut failed = Hydrators::empty();
+        let user = match self.existence_miss(Hydrator::AuthorSafety, author_id.get()) {
+            Some(Cause::Failed) => {
+                return QuotedAuthor::Unresolved(Unresolved {
+                    lookup: Lookup::Author,
+                    cause: Cause::Failed,
+                });
+            }
+            Some(Cause::NotFound) => UserEntity {
+                id: author_id.get(),
+                features: AuthorFeatures {
+                    is_erased: true,
+                    ..AuthorFeatures::default()
+                },
+                ..UserEntity::default()
+            },
+            None => {
+                if self.node_failed(Hydrator::AuthorSafety, author_id.get()) {
+                    failed = failed.with(Hydrator::AuthorSafety);
+                }
+                self.author(author_id)
+            }
+        };
+        let mut edges = EdgeSet::default();
+        for node in [Hydrator::Follows, Hydrator::Blocks, Hydrator::Mutes] {
+            if !self.callable.contains(node) {
+                continue;
+            }
+            if self.edge_holds(node, author_id.get()) == Some(true) {
+                edges = edges.with(node);
+            }
+            if self.node_failed(node, author_id.get()) {
+                failed = failed.with(node);
+            }
+        }
+        let mut pair_edges = EdgeSet::default();
         for node in self
             .callable
             .iter()
@@ -196,7 +263,9 @@ impl Store {
                 pair_edges = pair_edges.with(node);
             }
         }
-        Quoted {
+        QuotedAuthor::Resolved(UserCandidate {
+            user,
+            edges,
             quote: self.quoting_author(outer).map(|quoting| Quote {
                 link: QuoteLink {
                     outer,
@@ -205,6 +274,11 @@ impl Store {
                 pair_edges,
             }),
             failed,
-        }
+        })
+    }
+
+    fn node_failed(&self, node: Hydrator, key: u64) -> bool {
+        self.answer(node, key)
+            .is_some_and(|answer| classify(self.stake(node), answer).fails_node())
     }
 }

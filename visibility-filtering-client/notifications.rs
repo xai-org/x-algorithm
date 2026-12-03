@@ -1,5 +1,5 @@
 use std::num::NonZeroU64;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{bail, ensure, Result};
 use xai_visibility_filtering_proto as vf_pb;
@@ -8,10 +8,8 @@ use xai_x_thrift::safety_level::SafetyLevel;
 
 use crate::discovery::VfChannel;
 use crate::metrics::{ClientRpc, RequestMetrics};
-use crate::vf_client::{
-    connect_vf_client, timeout_as_deadline_exceeded, within_deadline, xds_channel_params,
-    XAI_VF_DEFAULT_TIMEOUT_MS,
-};
+use crate::vf_client::{connect_vf_client, xds_channel_params, XAI_VF_DEFAULT_TIMEOUT_MS};
+use crate::vf_rpc::RpcCall;
 
 #[derive(
     Debug,
@@ -251,31 +249,22 @@ impl NotificationsClient {
         safety_level: SafetyLevel,
         recipient_id: u64,
         notifications: Vec<vf_pb::Notification>,
-        mut request_metrics: RequestMetrics,
+        request_metrics: RequestMetrics,
     ) -> Result<Vec<NotificationOutcome>> {
         let sent = notifications.len();
-        let mut rpc = tonic::Request::new(vf_pb::FilterNotificationsRequest {
+        let rpc = tonic::Request::new(vf_pb::FilterNotificationsRequest {
             safety_level: safety_level.0,
             recipient_id,
             notifications,
         });
-        rpc.set_timeout(self.timeout);
+        let call = RpcCall::with_metrics(request_metrics, self.timeout);
         let mut client = self.client.clone();
-        let outcomes = within_deadline(self.timeout, async {
-            let batch_start = Instant::now();
-            let response = client
-                .filter_notifications(rpc)
-                .await
-                .map_err(timeout_as_deadline_exceeded);
-            request_metrics.batch(batch_start.elapsed(), response.as_ref().err());
-            decode_response(sent, response?.into_inner())
-        })
-        .await;
-        match &outcomes {
-            Ok(_) => request_metrics.answered(0),
-            Err(_) => request_metrics.failed(),
-        }
-        outcomes
+        let outcomes = call
+            .send(rpc, |req| client.filter_notifications(req))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|response| decode_response(sent, response));
+        call.finish(outcomes)
     }
 }
 
@@ -579,9 +568,8 @@ mod tests {
         assert_eq!(
             sr.series(),
             [
-                "incr vf_client_filter_notifications|requests=completed",
-                "observe_vm vf_client_filter_notifications_batch_latency_ms_vm|result=success",
-                "observe_vm vf_client_filter_notifications_latency_ms_vm",
+                "incr vf_client_filter_notifications_requests|outcome=completed",
+                "observe_vm vf_client_filter_notifications_latency_ms",
             ]
         );
     }
@@ -610,9 +598,8 @@ mod tests {
         assert_eq!(
             sr.series(),
             [
-                "incr vf_client_filter_notifications|requests=failed",
-                "observe_vm vf_client_filter_notifications_batch_latency_ms_vm|result=success",
-                "observe_vm vf_client_filter_notifications_latency_ms_vm",
+                "incr vf_client_filter_notifications_requests|outcome=failed",
+                "observe_vm vf_client_filter_notifications_latency_ms",
             ]
         );
         let (missing, sr) = filter_against(
@@ -632,9 +619,8 @@ mod tests {
         assert_eq!(
             sr.series(),
             [
-                "incr vf_client_filter_notifications|requests=failed",
-                "observe_vm vf_client_filter_notifications_batch_latency_ms_vm|result=success",
-                "observe_vm vf_client_filter_notifications_latency_ms_vm",
+                "incr vf_client_filter_notifications_requests|outcome=failed",
+                "observe_vm vf_client_filter_notifications_latency_ms",
             ]
         );
 
@@ -649,20 +635,19 @@ mod tests {
         assert_eq!(
             sr.series(),
             [
-                "incr vf_client_filter_notifications_batch_error|code=other",
-                "incr vf_client_filter_notifications|requests=failed",
-                "observe_vm vf_client_filter_notifications_batch_latency_ms_vm|result=error",
-                "observe_vm vf_client_filter_notifications_latency_ms_vm",
+                "incr vf_client_filter_notifications_batch_errors|code=other",
+                "incr vf_client_filter_notifications_requests|outcome=failed",
+                "observe_vm vf_client_filter_notifications_latency_ms",
             ]
         );
         let (deadline, sr) = filter_against(HangStub, 50, &notifications).await;
         assert_eq!(code(deadline), Some(tonic::Code::DeadlineExceeded));
         assert_eq!(
-            sr.counter("vf_client_filter_notifications|requests=failed"),
+            sr.counter("vf_client_filter_notifications_requests|outcome=failed"),
             1
         );
         assert!(sr
             .series()
-            .contains(&"observe_vm vf_client_filter_notifications_latency_ms_vm".to_string()));
+            .contains(&"observe_vm vf_client_filter_notifications_latency_ms".to_string()));
     }
 }

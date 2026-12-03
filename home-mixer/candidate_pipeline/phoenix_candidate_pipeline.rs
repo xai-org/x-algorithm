@@ -9,6 +9,8 @@ use crate::candidate_hydrators::engagement_counts_hydrator::EngagementCountsHydr
 use crate::candidate_hydrators::filtered_topics_hydrator::FilteredTopicsHydrator;
 use crate::candidate_hydrators::following_replied_users_hydrator::FollowingRepliedUsersHydrator;
 use crate::candidate_hydrators::gizmoduck_hydrator::GizmoduckCandidateHydrator;
+use crate::candidate_hydrators::immersive_author_engagement_counts_hydrator::ImmersiveAuthorEngagementCountsHydrator;
+use crate::candidate_hydrators::immersive_post_engagement_counts_hydrator::ImmersivePostEngagementCountsHydrator;
 use crate::candidate_hydrators::in_network_candidate_hydrator::InNetworkCandidateHydrator;
 use crate::candidate_hydrators::language_code_hydrator::LanguageCodeHydrator;
 use crate::candidate_hydrators::media_info_hydrator::MediaInfoHydrator;
@@ -116,6 +118,7 @@ use crate::query_hydrators::recent_views_query_hydrator::RecentViewsQueryHydrato
 use crate::query_hydrators::retrieval_sequence_query_hydrator::RetrievalSequenceQueryHydrator;
 use crate::query_hydrators::scoring_sequence_query_hydrator::ScoringSequenceQueryHydrator;
 use crate::query_hydrators::subscribed_user_ids_query_hydrator::SubscribedUserIdsQueryHydrator;
+use crate::query_hydrators::understood_languages_query_hydrator::UnderstoodLanguagesQueryHydrator;
 use crate::query_hydrators::user_demographics_query_hydrator::UserDemographicsQueryHydrator;
 use crate::query_hydrators::user_inferred_gender_query_hydrator::UserInferredGenderQueryHydrator;
 use crate::query_hydrators::user_installed_apps_query_hydrator::UserInstalledAppsQueryHydrator;
@@ -192,7 +195,7 @@ use xai_candidate_pipeline::component_library::clients::{
 use std::sync::Arc;
 use std::time::Duration;
 use tonic::async_trait;
-use xai_candidate_pipeline::candidate_pipeline::CandidatePipeline;
+use xai_candidate_pipeline::candidate_pipeline::{CandidatePipeline, SharedHydrators};
 use xai_candidate_pipeline::component_library::clients::phoenix_prediction_client::{
     MockPredictClient, PhoenixPredictionClient,
 };
@@ -233,7 +236,7 @@ use xai_x_rpc::wily_lookup_service::ShardCoordinate;
 pub struct PhoenixCandidatePipeline {
     query_hydrators: Vec<Box<dyn QueryHydrator<ScoredPostsQuery>>>,
     sources: Vec<Box<dyn Source<ScoredPostsQuery, PostCandidate>>>,
-    hydrators: Vec<Box<dyn Hydrator<ScoredPostsQuery, PostCandidate>>>,
+    hydrators: SharedHydrators<ScoredPostsQuery, PostCandidate>,
     filters: Vec<Box<dyn Filter<ScoredPostsQuery, PostCandidate>>>,
     scorers: Vec<Box<dyn Scorer<ScoredPostsQuery, PostCandidate>>>,
     selector: TopKScoreSelector,
@@ -323,6 +326,9 @@ impl PhoenixCandidatePipeline {
                 redis_client: redis_client.clone(),
             }),
             Box::new(MutualFollowQueryHydrator {
+                strato_client: strato_client.clone(),
+            }),
+            Box::new(UnderstoodLanguagesQueryHydrator {
                 strato_client: strato_client.clone(),
             }),
             Box::new(UserDemographicsQueryHydrator {
@@ -433,9 +439,9 @@ impl PhoenixCandidatePipeline {
             Box::new(FilteredTopicsHydrator::new(strato_client.clone())),
             Box::new(GizmoduckCandidateHydrator::new(gizmoduck_client).await),
             Box::new(LanguageCodeHydrator::new(tes_client.clone()).await),
-            Box::new(EngagementCountsHydrator::new(engagement_counts_client).await),
+            Box::new(EngagementCountsHydrator::new(engagement_counts_client.clone()).await),
             Box::new(AuthorEngagementCountsHydrator::new(
-                author_engagement_counts_client,
+                author_engagement_counts_client.clone(),
             )),
             Box::new(SemanticIdHydrator::new(sid_client.clone())),
             Box::new(PostEngagersHydrator::new(post_engagers_client)),
@@ -531,6 +537,12 @@ impl PhoenixCandidatePipeline {
             Box::new(AncestorVideoHydrator {
                 media_info_cache_client,
             }),
+            Box::new(ImmersiveAuthorEngagementCountsHydrator::new(
+                author_engagement_counts_client,
+            )),
+            Box::new(ImmersivePostEngagementCountsHydrator::new(
+                engagement_counts_client,
+            )),
         ];
 
         let post_selection_filters: Vec<Box<dyn Filter<ScoredPostsQuery, PostCandidate>>> = vec![
@@ -570,7 +582,7 @@ impl PhoenixCandidatePipeline {
 
         PhoenixCandidatePipeline {
             query_hydrators,
-            hydrators,
+            hydrators: Arc::new(hydrators),
             filters,
             sources,
             scorers,
@@ -1162,6 +1174,13 @@ impl CandidatePipeline<ScoredPostsQuery, PostCandidate> for PhoenixCandidatePipe
     }
     fn hydrators(&self) -> &[Box<dyn Hydrator<ScoredPostsQuery, PostCandidate>>] {
         &self.hydrators
+    }
+
+    fn spawned_hydrators(
+        &self,
+        _query: &ScoredPostsQuery,
+    ) -> Option<SharedHydrators<ScoredPostsQuery, PostCandidate>> {
+        Some(Arc::clone(&self.hydrators))
     }
 
     fn filters(&self) -> &[Box<dyn Filter<ScoredPostsQuery, PostCandidate>>] {

@@ -72,6 +72,7 @@ impl From<&PhoenixScores> for pb::PhoenixScores {
             click_dwell_time: s.click_dwell_time,
             home_video_continuation_secs: s.home_video_continuation_secs,
             home_profile_visit_secs: s.home_profile_visit_secs,
+            continuous_values: Default::default(),
         }
     }
 }

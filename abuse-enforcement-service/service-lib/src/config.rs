@@ -1,5 +1,7 @@
 use clap::Parser;
 
+const MAX_TIMEOUT_MS: u64 = 600_000;
+
 #[derive(Parser, Debug)]
 #[command(
     name = env!("CARGO_PKG_NAME"),
@@ -25,6 +27,65 @@ pub struct Config {
 
     #[arg(long, default_value = "atla", env = "AIS_ZONE")]
     pub ais_zone: String,
+
+    #[arg(
+        long,
+        default_value_t = 2000,
+        env = "AIS_REQUEST_TIMEOUT_MS",
+        value_parser = clap::value_parser!(u64).range(1..=MAX_TIMEOUT_MS)
+    )]
+    pub ais_request_timeout_ms: u64,
+
+    #[arg(
+        long,
+        default_value_t = 3000,
+        env = "AIS_CALL_DEADLINE_MS",
+        value_parser = clap::value_parser!(u64).range(1..=MAX_TIMEOUT_MS)
+    )]
+    pub ais_call_deadline_ms: u64,
+
+    #[arg(
+        long,
+        default_value_t = 500,
+        env = "AIS_CONNECT_TIMEOUT_MS",
+        value_parser = clap::value_parser!(u64).range(50..=30_000)
+    )]
+    pub ais_connect_timeout_ms: u64,
+
+    #[arg(
+        long,
+        default_value_t = 750,
+        env = "AIS_TLS_HANDSHAKE_TIMEOUT_MS",
+        value_parser = clap::value_parser!(u64).range(50..=30_000)
+    )]
+    pub ais_tls_handshake_timeout_ms: u64,
+
+    #[arg(
+        long,
+        default_value_t = 64,
+        env = "AIS_POOL_SIZE",
+        value_parser = clap::value_parser!(u32).range(1..=4096)
+    )]
+    pub ais_pool_size: u32,
+
+    #[arg(
+        long,
+        default_value_t = 2,
+        env = "AIS_CONNECT_RETRIES",
+        value_parser = clap::value_parser!(u32).range(0..=16)
+    )]
+    pub ais_connect_retries: u32,
+
+    #[arg(long, env = "AIS_CLIENT_ID")]
+    pub ais_client_id: Option<String>,
+
+    #[arg(
+        long,
+        default_value_t = 16,
+        env = "RETRY_MAX_CONCURRENCY",
+        value_parser = clap::value_parser!(u32).range(1..=1024)
+    )]
+    pub retry_max_concurrency: u32,
 
     #[arg(long, env = "STRATO_CA_CERT_PATH")]
     pub strato_ca_cert_path: Option<String>,
@@ -80,6 +141,14 @@ pub struct Config {
 
     #[arg(long, default_value_t = 64, env = "KAFKA_MAX_IN_FLIGHT")]
     pub kafka_max_in_flight: usize,
+
+    #[arg(
+        long,
+        default_value_t = 250,
+        env = "KAFKA_FETCH_TIMEOUT_MS",
+        value_parser = clap::value_parser!(u64).range(1..=60_000)
+    )]
+    pub kafka_fetch_timeout_ms: u64,
 
     #[arg(
         long,
@@ -279,6 +348,31 @@ impl Config {
             .unwrap_or_else(|| env!("CARGO_PKG_NAME").to_string())
     }
 
+    pub fn ais_call_deadline_ms(&self) -> u64 {
+        self.ais_call_deadline_ms.max(self.ais_request_timeout_ms)
+    }
+
+    pub fn ais_timeout_warning(&self) -> Option<String> {
+        let (connect, handshake, deadline) = (
+            self.ais_connect_timeout_ms,
+            self.ais_tls_handshake_timeout_ms,
+            self.ais_call_deadline_ms(),
+        );
+        (connect + handshake >= deadline).then(|| {
+            format!(
+                "AIS connect timeout ({connect} ms) plus TLS handshake timeout ({handshake} ms) is not below the call deadline ({deadline} ms); a stalled endpoint is cut off by the deadline before the client can eject it or try another"
+            )
+        })
+    }
+
+    pub fn ais_client_id(&self) -> Option<String> {
+        self.ais_client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+    }
+
     pub fn test_account_policy(&self) -> anyhow::Result<crate::safety_checks::TestAccountPolicy> {
         crate::safety_checks::TestAccountPolicy::new(
             &self.test_account_email_domains,
@@ -396,6 +490,155 @@ mod tests {
         ] {
             let config = Config::parse_from(args);
             assert!(config.test_account_policy().is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn ais_client_kafka_fetch_and_retry_defaults() {
+        let config = Config::parse_from(["xai-abuse-enforcement-service"]);
+        assert_eq!(config.ais_request_timeout_ms, 2000);
+        assert_eq!(config.ais_call_deadline_ms(), 3000);
+        assert_eq!(config.ais_connect_timeout_ms, 500);
+        assert_eq!(config.ais_tls_handshake_timeout_ms, 750);
+        assert_eq!(config.ais_timeout_warning(), None);
+        assert_eq!(config.ais_pool_size, 64);
+        assert_eq!(config.ais_connect_retries, 2);
+        assert_eq!(config.ais_client_id(), None);
+        assert_eq!(config.kafka_fetch_timeout_ms, 250);
+        assert_eq!(config.retry_max_concurrency, 16);
+    }
+
+    #[test]
+    fn ais_client_kafka_fetch_and_retry_settings_parse() {
+        let config = Config::parse_from([
+            "xai-abuse-enforcement-service",
+            "--ais-request-timeout-ms=1500",
+            "--ais-call-deadline-ms=4000",
+            "--ais-connect-timeout-ms=300",
+            "--ais-tls-handshake-timeout-ms=800",
+            "--ais-pool-size=128",
+            "--ais-connect-retries=0",
+            "--ais-client-id= svc.test ",
+            "--kafka-fetch-timeout-ms=100",
+            "--retry-max-concurrency=4",
+        ]);
+        assert_eq!(config.ais_request_timeout_ms, 1500);
+        assert_eq!(config.ais_call_deadline_ms(), 4000);
+        assert_eq!(config.ais_connect_timeout_ms, 300);
+        assert_eq!(config.ais_tls_handshake_timeout_ms, 800);
+        assert_eq!(config.ais_pool_size, 128);
+        assert_eq!(config.ais_connect_retries, 0);
+        assert_eq!(config.ais_client_id().as_deref(), Some("svc.test"));
+        assert_eq!(config.kafka_fetch_timeout_ms, 100);
+        assert_eq!(config.retry_max_concurrency, 4);
+    }
+
+    #[test]
+    fn a_call_deadline_below_the_request_timeout_is_raised_to_it() {
+        let config = Config::parse_from([
+            "xai-abuse-enforcement-service",
+            "--ais-request-timeout-ms=2500",
+            "--ais-call-deadline-ms=1000",
+        ]);
+        assert_eq!(config.ais_call_deadline_ms, 1000);
+        assert_eq!(config.ais_call_deadline_ms(), 2500);
+    }
+
+    #[test]
+    fn connect_and_handshake_timeouts_that_reach_the_call_deadline_are_warned_about() {
+        for (args, warned) in [
+            (vec![], false),
+            (
+                vec![
+                    "--ais-connect-timeout-ms=1000",
+                    "--ais-tls-handshake-timeout-ms=1999",
+                ],
+                false,
+            ),
+            (
+                vec![
+                    "--ais-connect-timeout-ms=1000",
+                    "--ais-tls-handshake-timeout-ms=2000",
+                ],
+                true,
+            ),
+            (vec!["--ais-connect-timeout-ms=5000"], true),
+            (vec!["--ais-tls-handshake-timeout-ms=5000"], true),
+            (
+                vec![
+                    "--ais-tls-handshake-timeout-ms=5000",
+                    "--ais-call-deadline-ms=6000",
+                ],
+                false,
+            ),
+        ] {
+            let config = Config::parse_from(
+                std::iter::once("xai-abuse-enforcement-service").chain(args.iter().copied()),
+            );
+            assert_eq!(config.ais_timeout_warning().is_some(), warned, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_blank_ais_client_id_sends_none() {
+        let config = Config::parse_from(["xai-abuse-enforcement-service", "--ais-client-id=  "]);
+        assert_eq!(config.ais_client_id(), None);
+    }
+
+    #[test]
+    fn out_of_range_ais_kafka_fetch_and_retry_settings_fail_the_boot() {
+        for arg in [
+            "--ais-request-timeout-ms=0",
+            "--ais-request-timeout-ms=600001",
+            "--ais-call-deadline-ms=0",
+            "--ais-tls-handshake-timeout-ms=0",
+            "--ais-tls-handshake-timeout-ms=30001",
+            "--ais-connect-timeout-ms=49",
+            "--ais-connect-timeout-ms=30001",
+            "--ais-pool-size=0",
+            "--ais-pool-size=4097",
+            "--ais-connect-retries=17",
+            "--ais-connect-retries=-1",
+            "--kafka-fetch-timeout-ms=0",
+            "--kafka-fetch-timeout-ms=60001",
+            "--retry-max-concurrency=0",
+            "--retry-max-concurrency=1025",
+            "--ais-pool-size=many",
+        ] {
+            assert!(
+                Config::try_parse_from(["xai-abuse-enforcement-service", arg]).is_err(),
+                "{arg} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn ais_client_kafka_fetch_and_retry_settings_read_the_chart_env_names() {
+        use clap::CommandFactory;
+        let command = Config::command();
+        let env_of = |id: &str| {
+            command
+                .get_arguments()
+                .find(|a| a.get_id() == id)
+                .and_then(|a| a.get_env())
+                .and_then(|e| e.to_str())
+                .map(str::to_owned)
+        };
+        for (field, env) in [
+            ("ais_request_timeout_ms", "AIS_REQUEST_TIMEOUT_MS"),
+            ("ais_call_deadline_ms", "AIS_CALL_DEADLINE_MS"),
+            ("ais_connect_timeout_ms", "AIS_CONNECT_TIMEOUT_MS"),
+            (
+                "ais_tls_handshake_timeout_ms",
+                "AIS_TLS_HANDSHAKE_TIMEOUT_MS",
+            ),
+            ("ais_pool_size", "AIS_POOL_SIZE"),
+            ("ais_connect_retries", "AIS_CONNECT_RETRIES"),
+            ("ais_client_id", "AIS_CLIENT_ID"),
+            ("kafka_fetch_timeout_ms", "KAFKA_FETCH_TIMEOUT_MS"),
+            ("retry_max_concurrency", "RETRY_MAX_CONCURRENCY"),
+        ] {
+            assert_eq!(env_of(field).as_deref(), Some(env), "{field}");
         }
     }
 

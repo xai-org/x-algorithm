@@ -1,5 +1,5 @@
 use super::client_switches::ViewerRecipient;
-use crate::metrics::families::LIMITED_ACTIONS_POLICY_MISSING;
+use crate::metrics::families::LIMITED_ACTIONS_POLICY_MISSES;
 use crate::metrics::Metrics;
 use crate::models::{LimitedActionType, LimitedEngagementReason, RequestViewer};
 use crate::params::limited_actions_copy::{LimitedActionsCopy, Prompt, PromptCopy};
@@ -47,7 +47,7 @@ impl LimitedActionsPolicies {
         let mut policies: Vec<(LimitedEngagementReason, Vec<LimitedAction>)> = Vec::new();
         let count = |reason: LimitedEngagementReason, missing: Missing| {
             metrics.count(
-                &LIMITED_ACTIONS_POLICY_MISSING,
+                &LIMITED_ACTIONS_POLICY_MISSES,
                 [reason.into(), missing.into()],
                 1,
             );
@@ -358,7 +358,7 @@ mod tests {
                 );
             }
         }
-        let counted = recording.take(&LIMITED_ACTIONS_POLICY_MISSING.family);
+        let counted = recording.take(&LIMITED_ACTIONS_POLICY_MISSES.family);
         assert!(counted.is_empty(), "{counted:?}");
     }
 
@@ -399,10 +399,10 @@ limited_actions_policy:
         assert!(policies.actions(StaleTweet).is_empty());
         assert!(policies.actions(BlockedViewer).is_empty());
         let missing = |reason: &str, missing: &str| {
-            format!("limited_actions_policy_missing{{reason={reason},missing={missing}}} 1")
+            format!("vf_limited_actions_policy_misses{{reason={reason},missing={missing}}} 1")
         };
         let counted: Vec<String> = recording
-            .take(&LIMITED_ACTIONS_POLICY_MISSING.family)
+            .take(&LIMITED_ACTIONS_POLICY_MISSES.family)
             .iter()
             .map(ToString::to_string)
             .collect();

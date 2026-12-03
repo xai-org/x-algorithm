@@ -37,6 +37,7 @@ from xrex.data.recsys.constants import (
     CONVERSION_DELAY_NONE,
     CONVERSION_KEEP_APP,
     CONVERSION_KEEP_WEB,
+    SEARCH_TEACHER_LOGIT_COLUMNS,
     action_type_map,
     action_type_map_raw,
 )
@@ -61,6 +62,8 @@ from xrex.data.recsys.feature_config import (
     INT64_FEATURES,
     NUM_ADS_COUNT_FEATURES,
     NUM_ADS_CTR_FEATURES,
+    POST_NSFW_FIRST_BIT,
+    POST_NSFW_NUM_BITS,
     SAMPLE_WEIGHT_SEQ_COLUMN,
     STALE_POST_14D_TTL_SEC,
     STALE_POST_30D_TTL_SEC,
@@ -73,7 +76,12 @@ from xrex.data.recsys.feature_config import (
     UserFloatFeature,
     UserInt64Feature,
 )
-from xrex.data.recsys.negative_word_match import clear_word_match, compute_word_match
+from xrex.data.recsys.negative_word_match import (
+    clear_author_match,
+    clear_word_match,
+    compute_author_match,
+    compute_word_match,
+)
 from xrex.data.recsys.teacher_distill import mask_bad_spans, read_teacher_slots
 from xrex.data.user_debias_feed import history_stats_from_batch
 from xrex.models.recsys_embedding import HashKeys, HashTable
@@ -416,6 +424,8 @@ class PostSeq(TypedDict):
     value_baseline_mean_usd: NotRequired[npt.NDArray[np.float32]]
     conversion_delay_ms: NotRequired[npt.NDArray[np.int32]]
     teacher_probs: NotRequired[npt.NDArray[np.float32]]
+    search_teacher_logits: NotRequired[npt.NDArray[np.float32]]
+    candidate_set_key: NotRequired[npt.NDArray[np.bool_]]
     aux_value_content_view_ratio: NotRequired[npt.NDArray[np.float32]]
     aux_value_content_view_valid: NotRequired[npt.NDArray[np.bool_]]
     aux_value_content_view_baseline_mean_usd: NotRequired[npt.NDArray[np.float32]]
@@ -589,6 +599,9 @@ class RecsysFeaturesBatch(TypedDict):
 LEXICAL_TEXT_COLUMN = "lexicalTextSeq"
 LEXICAL_QUERY_COLUMN = "lexicalQuerySeq"
 LEXICAL_AUTHOR_COLUMN = "lexicalAuthorSeq"
+LEXICAL_AUTHOR_NAME_COLUMN = "lexicalAuthorNameSeq"
+UNSERVED_CANDIDATE_COLUMN = "unservedCandidateSeq"
+TEACHER_TARGET_KEYS = ("teacher_probs", "search_teacher_logits")
 
 AUX_VALUE_EVENTS: dict[str, str] = {"content_view": "ContentView", "add_to_cart": "AddToCart"}
 
@@ -737,6 +750,18 @@ def _read_string_slots(
     return _scatter_candidate_slots(slots.reshape(candidate_mask.shape[0], width), candidate_mask)
 
 
+def _post_nsfw_labels(safety_label_mask: np.ndarray) -> npt.NDArray[np.int16]:
+    labels = (safety_label_mask >> POST_NSFW_FIRST_BIT) & ((1 << POST_NSFW_NUM_BITS) - 1)
+    return labels.astype(np.int16)
+
+
+def _is_reply(record_batch: pa.RecordBatch, shape: tuple[int, int]) -> npt.NDArray[np.int16]:
+    if "inReplyToPostIdSeq" not in record_batch.schema.names:
+        return np.zeros(shape, dtype=np.int16)
+    in_reply_to = _col_null_filled(record_batch, "inReplyToPostIdSeq", shape[0], np.int64)
+    return (in_reply_to != 0).astype(np.int16)
+
+
 def _read_teacher_probs(
     record_batch: pa.RecordBatch,
     teacher: str,
@@ -752,12 +777,52 @@ def _read_teacher_probs(
     return mask_bad_spans(probs, impressed_ms, bad_spans_ms)
 
 
-def _extend_distill_targets(post_seq: PostSeq, shape: tuple[int, int]) -> dict[str, np.ndarray]:
-    if (probs := post_seq.get("teacher_probs")) is None:
+def _read_unserved(
+    record_batch: pa.RecordBatch, candidate_mask: np.ndarray, *, alloc: ArrayAllocator
+) -> npt.NDArray[np.bool_]:
+    if UNSERVED_CANDIDATE_COLUMN not in record_batch.schema.names:
+        return np.zeros(candidate_mask.shape, dtype=np.bool_)
+    unserved = _col(
+        record_batch, UNSERVED_CANDIDATE_COLUMN, candidate_mask.shape[0], np.bool_, alloc=alloc
+    )
+    return unserved & candidate_mask
+
+
+def _read_search_teacher_logits(
+    record_batch: pa.RecordBatch, shape: tuple[int, int], *, alloc: ArrayAllocator
+) -> npt.NDArray[np.float32]:
+    logits = np.full((*shape, len(SEARCH_TEACHER_LOGIT_COLUMNS)), np.nan, dtype=np.float32)
+    for head, column in enumerate(SEARCH_TEACHER_LOGIT_COLUMNS):
+        if column not in record_batch.schema.names:
+            continue
+        values = _col(record_batch, column, shape[0], np.float32, np.nan, alloc=alloc)
+        values[~record_batch.column(column).is_valid().to_numpy(zero_copy_only=False)] = np.nan
+        logits[:, :, head] = values
+    return logits
+
+
+def _candidate_set_key(post_hashes: np.ndarray, unserved: np.ndarray) -> npt.NDArray[np.bool_]:
+    unserved_keep_rate = np.random.uniform(size=(unserved.shape[0], 1))
+    kept_unserved = np.random.uniform(size=unserved.shape) < unserved_keep_rate
+    return (post_hashes[:, :, 0] != 0) & (~unserved | kept_unserved)
+
+
+def _extend_candidate_set_key(post_seq: PostSeq, shape: tuple[int, int]) -> dict[str, np.ndarray]:
+    if (key := post_seq.get("candidate_set_key")) is None:
         return {}
-    widened = np.full((*shape, probs.shape[-1]), np.nan, dtype=np.float32)
-    widened[:, : probs.shape[1]] = probs
-    return {"teacher_probs": widened}
+    widened = np.zeros(shape, dtype=np.bool_)
+    widened[:, : key.shape[1]] = key
+    return {"candidate_set_key": widened}
+
+
+def _extend_distill_targets(post_seq: PostSeq, shape: tuple[int, int]) -> dict[str, np.ndarray]:
+    targets: dict[str, np.ndarray] = {}
+    for key in TEACHER_TARGET_KEYS:
+        if (values := post_seq.get(key)) is None:
+            continue
+        targets[key] = np.full((*shape, values.shape[-1]), np.nan, dtype=np.float32)
+        targets[key][:, : values.shape[1]] = values
+    return targets
 
 
 def _extend_value_labels(post_seq: PostSeq, shape: tuple[int, int]) -> dict[str, np.ndarray]:
@@ -1056,6 +1121,8 @@ def from_record_batch(
     distill_bad_spans_ms: tuple[tuple[int, int], ...] = (),
     drop_unimpressed_candidates: bool = False,
     drop_counts: CandidateDropCounts | None = None,
+    search_distill: bool = False,
+    candidate_set_attention: bool = False,
 ) -> RecsysFeaturesBatch:
     if drop_unimpressed_candidates and page_records:
         raise ValueError(
@@ -1204,7 +1271,12 @@ def from_record_batch(
     conversion_delays = _read_conversion_delays(record_batch, (batch_size, actions.shape[1]))
     lexical_strings = {
         column: slots
-        for column in (LEXICAL_TEXT_COLUMN, LEXICAL_QUERY_COLUMN, LEXICAL_AUTHOR_COLUMN)
+        for column in (
+            LEXICAL_TEXT_COLUMN,
+            LEXICAL_QUERY_COLUMN,
+            LEXICAL_AUTHOR_COLUMN,
+            LEXICAL_AUTHOR_NAME_COLUMN,
+        )
         if (slots := _read_string_slots(record_batch, column, new_event_mask & padding_mask))
         is not None
     }
@@ -1218,6 +1290,12 @@ def from_record_batch(
             distill_bad_spans_ms,
         )
         if distill_teacher
+        else None
+    )
+    unserved = _read_unserved(record_batch, new_event_mask & padding_mask, alloc=alloc)
+    search_teacher_logits = (
+        _read_search_teacher_logits(record_batch, (batch_size, actions.shape[1]), alloc=alloc)
+        if search_distill
         else None
     )
 
@@ -1421,6 +1499,8 @@ def from_record_batch(
     _author_is_nsfw = ((safety_label_mask >> AUTHOR_NSFW_BIT) & 1).astype(np.int16)
     hist_raw_categorical["authorIsNsfwSeq"] = _author_is_nsfw
     cand_raw_categorical["authorIsNsfwSeq"] = _author_is_nsfw
+    cand_raw_categorical["postNsfwLabelsSeq"] = _post_nsfw_labels(safety_label_mask)
+    cand_raw_categorical["isReplySeq"] = _is_reply(record_batch, (batch_size, actions.shape[1]))
 
     _exact_phrase_col = CategoricalFeature.exactPhraseSeq.name
     if _exact_phrase_col in record_batch.schema.names:
@@ -1565,6 +1645,12 @@ def from_record_batch(
     if teacher_probs is not None:
         candidate_teacher_probs["teacher_probs"] = alloc.full(
             (*cand_shape_2d, teacher_probs.shape[-1]), np.nan, dtype=np.float32
+        )
+    candidate_unserved = alloc.zeros(cand_shape_2d, dtype=np.bool_)
+    candidate_search_teacher_logits: dict[str, np.ndarray] = {}
+    if search_teacher_logits is not None:
+        candidate_search_teacher_logits["search_teacher_logits"] = alloc.full(
+            (*cand_shape_2d, search_teacher_logits.shape[-1]), np.nan, dtype=np.float32
         )
     candidate_post_creation_ts_sec = alloc.zeros(cand_shape_2d, dtype=np.int32)
     candidate_actions = alloc.zeros(cand_shape_3d, dtype=actions.dtype)
@@ -1774,6 +1860,11 @@ def from_record_batch(
                 candidate_lexical_strings[column][*cslice] = values[*dslice]
             if teacher_probs is not None:
                 candidate_teacher_probs["teacher_probs"][*cslice] = teacher_probs[*dslice, :]
+            candidate_unserved[*cslice] = unserved[*dslice]
+            if search_teacher_logits is not None:
+                candidate_search_teacher_logits["search_teacher_logits"][*cslice] = (
+                    search_teacher_logits[*dslice, :]
+                )
             candidate_promoted_ids[*cslice] = promoted_ids[*dslice]
             if candidate_sample_weight is not None and sample_weight_seq is not None:
                 candidate_sample_weight[*cslice] = sample_weight_seq[*dslice]
@@ -2008,6 +2099,7 @@ def from_record_batch(
         )
     if page_records:
         candidate_trained_mask &= candidate_page["rl_impressed"][:, :, None]
+    candidate_trained_mask &= ~candidate_unserved[:, :, None]
     candidate_seq = PostSeq(
         impr_ts=candidate_impr_ts,
         actions=candidate_actions,
@@ -2023,6 +2115,7 @@ def from_record_batch(
         **candidate_value_labels,
         conversion_delay_ms=candidate_conversion_delays,
         **candidate_teacher_probs,
+        **candidate_search_teacher_logits,
         continuous_actions=candidate_continuous_actions,
         promoted_ids=candidate_promoted_ids,
         line_item_objective=candidate_line_item_objective,
@@ -2037,6 +2130,10 @@ def from_record_batch(
         post_sids=candidate_post_sids,
         **candidate_page,
     )
+    if candidate_set_attention:
+        candidate_seq["candidate_set_key"] = _candidate_set_key(
+            candidate_seq["post_hashes"], candidate_unserved
+        )
 
     candidate_seq_with_negatives = apply_negative_sampling(
         user_ids,
@@ -2047,10 +2144,12 @@ def from_record_batch(
         sample_source=sample_source,
         ads_head_masking=ads_head_masking,
         negatives_from_trained_rows=page_records,
+        unserved=candidate_unserved,
         clear_negative_word_match=search_negative_clear_word_match,
         lexical_text=candidate_lexical_strings.get(LEXICAL_TEXT_COLUMN),
         lexical_query=candidate_lexical_strings.get(LEXICAL_QUERY_COLUMN),
         lexical_author=candidate_lexical_strings.get(LEXICAL_AUTHOR_COLUMN),
+        lexical_author_name=candidate_lexical_strings.get(LEXICAL_AUTHOR_NAME_COLUMN),
         alloc=alloc,
     )
 
@@ -2164,7 +2263,9 @@ def apply_negative_sampling(
     lexical_text: np.ndarray | None = None,
     lexical_query: np.ndarray | None = None,
     lexical_author: np.ndarray | None = None,
+    lexical_author_name: np.ndarray | None = None,
     negatives_from_trained_rows: bool = False,
+    unserved: npt.NDArray[np.bool_] | None = None,
     alloc: ArrayAllocator,
 ) -> PostSeq:
     if num_negatives_per_example == 0:
@@ -2359,6 +2460,8 @@ def apply_negative_sampling(
     new_lexical_text = np.zeros((batch_size, total_candidate_slots), dtype=object)
     new_lexical_query = np.zeros((batch_size, total_candidate_slots), dtype=object)
     new_lexical_author = np.zeros((batch_size, total_candidate_slots), dtype=object)
+    author_names = lexical_author_name if lexical is not None else None
+    new_lexical_author_name = np.zeros((batch_size, total_candidate_slots), dtype=object)
 
     def _copy_neg_features(curr_user_idx, start_slot, end_slot, post_src, query_src):
         src_hashes = post_hashes[post_src]
@@ -2367,6 +2470,8 @@ def apply_negative_sampling(
             src_hashes = np.where(
                 trained_candidate_mask[post_src].any(-1)[..., None], src_hashes, 0
             )
+        if unserved is not None:
+            src_hashes = np.where(unserved[post_src][..., None], 0, src_hashes)
         new_post_hashes[curr_user_idx, start_slot:end_slot, :] = src_hashes
         new_auth_hashes[curr_user_idx, start_slot:end_slot, :] = auth_hashes[post_src]
         new_ip_hashes[curr_user_idx, start_slot:end_slot, :] = ip_hashes[post_src]
@@ -2411,6 +2516,8 @@ def apply_negative_sampling(
             new_lexical_text[curr_user_idx, start_slot:end_slot] = lexical[0][post_src]
             new_lexical_query[curr_user_idx, start_slot:end_slot] = lexical[1][query_src, 0:1]
             new_lexical_author[curr_user_idx, start_slot:end_slot] = lexical[2][post_src]
+        if author_names is not None:
+            new_lexical_author_name[curr_user_idx, start_slot:end_slot] = author_names[post_src]
 
     for i in range(num_negatives_per_example):
         neg_user_idx = neg_user_indices[:, i]
@@ -2454,6 +2561,7 @@ def apply_negative_sampling(
     negative_slots[:, :max_candidate_post_action_pairs] = False
     if has_search_query and clear_negative_word_match:
         clear_word_match(new_categorical_features, new_float_features, negative_slots)
+        clear_author_match(new_categorical_features, new_float_features, negative_slots)
     if has_search_query and lexical is not None:
         compute_word_match(
             new_categorical_features,
@@ -2462,6 +2570,15 @@ def apply_negative_sampling(
             new_lexical_text,
             new_lexical_query,
             new_lexical_author,
+        )
+    if has_search_query and author_names is not None:
+        compute_author_match(
+            new_categorical_features,
+            new_float_features,
+            negative_slots,
+            new_lexical_query,
+            new_lexical_author,
+            new_lexical_author_name,
         )
 
     negative_slice = slice(max_candidate_post_action_pairs, total_candidate_slots)
@@ -2492,6 +2609,7 @@ def apply_negative_sampling(
             post_seq, (batch_size, total_candidate_slots)
         ),
         **_extend_distill_targets(post_seq, (batch_size, total_candidate_slots)),
+        **_extend_candidate_set_key(post_seq, (batch_size, total_candidate_slots)),
         continuous_actions=new_continuous_actions,
         promoted_ids=new_promoted_ids,
         line_item_objective=new_line_item_objective,
@@ -2758,6 +2876,7 @@ def apply_global_negative_sampling(
             post_seq, (batch_size, expanded_candidate_slots)
         ),
         **_extend_distill_targets(post_seq, (batch_size, expanded_candidate_slots)),
+        **_extend_candidate_set_key(post_seq, (batch_size, expanded_candidate_slots)),
         continuous_actions=new_continuous_actions,
         promoted_ids=new_promoted_ids,
         line_item_objective=new_line_item_objective,

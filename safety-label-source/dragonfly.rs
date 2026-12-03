@@ -1270,10 +1270,15 @@ mod tests {
     struct FakeManhattan {
         scores: Mutex<HashMap<u64, f64>>,
         others: Mutex<HashMap<u64, Vec<SafetyLabelType>>>,
+        failing: Mutex<FxHashSet<u64>>,
         calls: Mutex<Vec<Vec<u64>>>,
     }
 
     impl FakeManhattan {
+        fn fail(&self, id: u64) {
+            self.failing.lock().unwrap().insert(id);
+        }
+
         fn set_spam(&self, id: u64, score: f64) {
             self.scores.lock().unwrap().insert(id, score);
         }
@@ -1298,9 +1303,13 @@ mod tests {
             self.calls.lock().unwrap().push(ids.to_vec());
             let scores = self.scores.lock().unwrap();
             let others = self.others.lock().unwrap();
+            let failing = self.failing.lock().unwrap();
             Ok(ids
                 .iter()
                 .map(|id| {
+                    if failing.contains(id) {
+                        return Err(ManhattanError::NativeProtocol("fake failure".to_owned()));
+                    }
                     let spam = scores
                         .get(id)
                         .map(|&s| raw_label(SafetyLabelType::SPAM, mval_with_score(s)));
@@ -2242,7 +2251,7 @@ rust_vf:
 
         let refreshes = |step, status, result| {
             w.stats.count(
-                "safety_labels_cache_refresh_keys",
+                "vf_label_source_cache_refresh_keys",
                 &[("step", step), ("status", status), ("result", result)],
             )
         };
@@ -2318,7 +2327,7 @@ rust_vf:
         assert!(fill_rx.try_recv().is_err());
         let fills = |result| {
             w.stats
-                .count("safety_labels_cache_fill_keys", &[("result", result)])
+                .count("vf_label_source_cache_fill_keys", &[("result", result)])
         };
         assert_eq!(fills("dropped_queue_full"), 1);
         assert!(
@@ -2348,7 +2357,10 @@ rust_vf:
         assert_eq!(w.manhattan.calls(), vec![vec![2]]);
         assert!(w.dragonfly.entry(1).is_none());
         assert!(w.dragonfly.entry(2).is_none());
-        assert_eq!(w.stats.count("safety_labels_shadow_manhattan_keys", &[]), 2);
+        assert_eq!(
+            w.stats.count("vf_label_source_shadow_manhattan_keys", &[]),
+            2
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -2363,7 +2375,7 @@ rust_vf:
         w.manhattan.set_spam(2, 0.5);
         let shadow = |result| {
             w.stats
-                .count("safety_labels_shadow_keys", &[("result", result)])
+                .count("vf_label_source_shadow_keys", &[("result", result)])
         };
 
         let answers = w.source.get(&[1, 2], None).await;
@@ -2380,7 +2392,10 @@ rust_vf:
             }
         );
         assert!(w.dragonfly.entry(2).is_none(), "past the budget");
-        assert_eq!(w.stats.count("safety_labels_shadow_manhattan_keys", &[]), 2);
+        assert_eq!(
+            w.stats.count("vf_label_source_shadow_manhattan_keys", &[]),
+            2
+        );
 
         w.dragonfly
             .put(2, Status::Found(spam(0.5)), fill(BASE_MS, 2));
@@ -2453,11 +2468,14 @@ rust_vf:
                 status: Status::Found(spam(0.8)),
             }
         );
-        assert_eq!(w.stats.count("safety_labels_shadow_manhattan_keys", &[]), 2);
+        assert_eq!(
+            w.stats.count("vf_label_source_shadow_manhattan_keys", &[]),
+            2
+        );
         for step in ["0", "2_plus"] {
             assert_eq!(
                 w.stats.count(
-                    "safety_labels_cache_refresh_keys",
+                    "vf_label_source_cache_refresh_keys",
                     &[("step", step), ("status", "found"), ("result", "added")],
                 ),
                 1,
@@ -2497,7 +2515,7 @@ rust_vf:
                 "only the check reads Manhattan"
             );
             assert_eq!(
-                w.stats.count("safety_labels_shadow_manhattan_keys", &[]),
+                w.stats.count("vf_label_source_shadow_manhattan_keys", &[]),
                 0,
                 "serving would not have read Manhattan for it"
             );
@@ -2527,7 +2545,7 @@ rust_vf:
         for view in ["filtered", "raw"] {
             assert_eq!(
                 w.stats.count(
-                    "safety_labels_shadow_mh_check_keys",
+                    "vf_label_source_shadow_manhattan_check_keys",
                     &[
                         ("class", "dragonfly_differs"),
                         ("sample", "mismatch"),
@@ -2561,7 +2579,7 @@ rust_vf:
         );
         let shadow = |result| {
             w.stats
-                .count("safety_labels_shadow_keys", &[("result", result)])
+                .count("vf_label_source_shadow_keys", &[("result", result)])
         };
 
         w.source.get(&[1, 2], None).await;
@@ -2611,11 +2629,11 @@ rust_vf:
         );
         let shadow = |result| {
             w.stats
-                .count("safety_labels_shadow_keys", &[("result", result)])
+                .count("vf_label_source_shadow_keys", &[("result", result)])
         };
         let mh_check = |class, sample, view| {
             w.stats.count(
-                "safety_labels_shadow_mh_check_keys",
+                "vf_label_source_shadow_manhattan_check_keys",
                 &[("class", class), ("sample", sample), ("view", view)],
             )
         };
@@ -2659,7 +2677,7 @@ rust_vf:
         w.manhattan.set_spam(in_match_slice, 0.5);
         let mh_check = |class, view| {
             w.stats.count(
-                "safety_labels_shadow_mh_check_keys",
+                "vf_label_source_shadow_manhattan_check_keys",
                 &[("class", class), ("sample", "match"), ("view", view)],
             )
         };
@@ -2685,7 +2703,7 @@ rust_vf:
             None,
             None,
         );
-        let projected = || w.stats.count("safety_labels_shadow_manhattan_keys", &[]);
+        let projected = || w.stats.count("vf_label_source_shadow_manhattan_keys", &[]);
         w.dragonfly.failing.store(true, Ordering::SeqCst);
 
         w.source.get(&[1, 2], None).await;
@@ -2698,7 +2716,7 @@ rust_vf:
         w.source.get(&[3], None).await;
         assert_eq!(
             w.stats
-                .count("safety_labels_shadow_keys", &[("result", "shed")]),
+                .count("vf_label_source_shadow_keys", &[("result", "shed")]),
             1
         );
         assert_eq!(projected(), 3, "shed reads");
@@ -2729,7 +2747,7 @@ rust_vf:
         }));
         let outage = |result| {
             w.stats.count(
-                "safety_labels_outage_keys",
+                "vf_label_source_outage_keys",
                 &[("result", result), ("kind", "label_cache_unavailable")],
             )
         };
@@ -2763,7 +2781,7 @@ rust_vf:
         assert_eq!(calls[1], vec![2, 3]);
         let outage = |result| {
             w.stats.count(
-                "safety_labels_outage_keys",
+                "vf_label_source_outage_keys",
                 &[("result", result), ("kind", "label_cache_unavailable")],
             )
         };
@@ -2783,9 +2801,37 @@ rust_vf:
         assert!(matches!(&answers[&2], Err(failure) if failure.kind == FailureKind::Deadline));
         assert!(w.manhattan.calls().is_empty());
         let manhattan = [("result", "manhattan"), ("kind", "label_cache_unavailable")];
-        assert_eq!(w.stats.count("safety_labels_outage_keys", &manhattan), 0);
+        assert_eq!(w.stats.count("vf_label_source_outage_keys", &manhattan), 0);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn an_outage_read_manhattan_fails_counts_as_failed() {
+        let (clock, _mock) = quanta::Clock::mock();
+        let w = build(LabelCacheSwitches::serving_every_post(), Some(clock), None).world;
+        w.manhattan.set_spam(1, 0.5);
+        w.manhattan.fail(2);
+        w.dragonfly.fail(1);
+        w.dragonfly.fail(2);
+
+        let answers = w.source.get(&[1, 2], None).await;
+
+        assert_eq!(labels(&answers, 1), spam(0.5));
+        assert!(answers[&2].is_err());
+        let outage = |result, kind| {
+            w.stats.count(
+                "vf_label_source_outage_keys",
+                &[("result", result), ("kind", kind)],
+            )
+        };
+        assert_eq!(
+            (
+                outage("stale", "label_cache_unavailable"),
+                outage("manhattan", "label_cache_unavailable"),
+                outage("failed", "manhattan_fetch"),
+            ),
+            (0, 1, 1)
+        );
+    }
     fn invalidator(w: &World, repeat_queue: usize) -> LabelCacheInvalidator {
         LabelCacheInvalidator::with_repeat_queue(
             Arc::<FakeDragonfly>::clone(&w.dragonfly),
@@ -2796,7 +2842,7 @@ rust_vf:
 
     fn deletes(w: &World, attempt: &str, result: &str) -> u64 {
         w.stats.count(
-            "safety_label_store_deletes",
+            "vf_label_store_deletes",
             &[("attempt", attempt), ("result", result)],
         )
     }
@@ -2898,7 +2944,7 @@ rust_vf:
         );
         let fills = |result| {
             w.stats
-                .count("safety_labels_cache_fill_keys", &[("result", result)])
+                .count("vf_label_source_cache_fill_keys", &[("result", result)])
         };
         assert_eq!(fills("dropped_old_read"), 1);
         assert_eq!(fills("written"), 3);

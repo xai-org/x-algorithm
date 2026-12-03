@@ -273,6 +273,9 @@ impl InMemorySources {
         self.hold::<source::TesQuotedTweet>(|quoted| {
             quoted.insert(outer, QuotedTweet { tweet_id, user_id });
         })
+        .hold::<source::TesTweetForVisibility>(|tweets| {
+            tweets.entry(outer).or_default().quoted_tweet_id = NonZeroU64::new(tweet_id);
+        })
     }
 
     pub(crate) fn tweet_state(self, tweet_id: u64, state: TweetState) -> Self {

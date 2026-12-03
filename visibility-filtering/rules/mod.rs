@@ -30,7 +30,7 @@ pub(crate) use rule_spec::RuleId;
 pub(crate) use rule_spec::observed::NoTrace;
 pub use rule_spec::observed::PolicyTrace;
 pub use rule_spec::{Predicate, RequestLeaf};
-pub(crate) use safety_level::{LevelError, QuoteEntries, RerenderReason, WireLevel};
+pub(crate) use safety_level::{LevelError, LevelSpec, QuoteEntries, RerenderReason, WireLevel};
 pub use safety_level::{Rpc, SafetyLevel};
 
 #[cfg(test)]

@@ -47,9 +47,7 @@ impl FilterTweetsEndpoint {
         let req = request.into_inner();
         ft_metrics::record_batch_size(&metrics, req.tweets.len());
         let safety_level = safety_level?;
-        let raw_viewer_id = req.viewer_id;
         let request = ingress::filter_tweets(req);
-        ft_metrics::record_viewer_state(metrics.plain(), raw_viewer_id, request.viewer.id());
 
         let request = ingress::filter_tweets_batch(
             self.post_evaluator.rule_engine(),
@@ -58,7 +56,7 @@ impl FilterTweetsEndpoint {
             safety_level,
             request.rows,
         );
-        let (hydrated, outcomes) = context
+        let (hydrated, outcomes, _) = context
             .scope(self.post_evaluator.run(request, &metrics, &mut NoTrace))
             .await;
         self.client_switches

@@ -40,6 +40,7 @@ pub struct TweetFeatures {
     pub article_id: Option<NonZeroU64>,
     pub narrowcast_place_id: Option<u64>,
     pub reaction_context: Option<ReactionContext>,
+    pub quoted_tweet_id: Option<NonZeroU64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

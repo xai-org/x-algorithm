@@ -489,6 +489,9 @@ def remove_old_from_storage(
     storage_url: str, n: int, name_size_pairs: List[Tuple[str, int]]
 ) -> None: ...
 def adler32_parallel(data: npt.NDArray[np.uint8]) -> int: ...
+def adler32_parallel_checked(
+    data: npt.NDArray[np.uint8], dtype: str | None = None
+) -> Tuple[int, bool]: ...
 def adler32_combine_py(checksum1: int, checksum2: int, len2: int) -> int: ...
 def adler32_shard_partial(
     shard: npt.NDArray[np.uint8],
@@ -497,6 +500,14 @@ def adler32_shard_partial(
     total_cols: int,
     num_chunks: int,
 ) -> npt.NDArray[np.uint32]: ...
+def adler32_shard_partial_checked(
+    shard: npt.NDArray[np.uint8],
+    shard_width: int,
+    shard_index: int,
+    total_cols: int,
+    num_chunks: int,
+    dtype: str | None = None,
+) -> Tuple[npt.NDArray[np.uint32], bool]: ...
 def adler32_combine_partials(
     partials: npt.NDArray[np.uint32],
     total_len: int,

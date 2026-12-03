@@ -113,7 +113,7 @@ fn s2s_tls(tls_domain: &str) -> Result<TlsMode, VfChannelError> {
 fn incr_build_metric(name: &str, transport: &str, result: &str) {
     if let Some(sr) = global_stats_receiver() {
         sr.incr(
-            "vf_client_channel_build",
+            "vf_client_channel_builds",
             &[
                 ("channel", name),
                 ("transport", transport),

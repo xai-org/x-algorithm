@@ -87,6 +87,7 @@ pub struct ScoredPostsQuery {
     #[serde(skip)]
     pub columnar_retrieval_sequence: Option<bytes::Bytes>,
     pub user_features: UserFeatures,
+    pub followed_user_ids_hydrated: bool,
     pub user_roles: Vec<String>,
     pub params: Params,
     #[serde(skip)]
@@ -128,6 +129,7 @@ pub struct ScoredPostsQuery {
     #[serde(serialize_with = "serialize_debug")]
     pub user_inferred_gender: Option<InferredGenderLabel>,
     pub user_inferred_gender_score: Option<f32>,
+    pub understood_languages: Option<Vec<String>>,
     pub followed_grok_topics: Option<[bool; 32]>,
     pub followed_starter_packs: Option<[bool; 20]>,
     pub explicit_engagement_signals: Option<EngagementSignalsByType>,
@@ -235,6 +237,7 @@ impl ScoredPostsQuery {
                 follower_count,
                 ..Default::default()
             },
+            followed_user_ids_hydrated: false,
             user_roles,
             params,
             decider: Some(decider),
@@ -269,6 +272,7 @@ impl ScoredPostsQuery {
             fs_recipient_inputs: None,
             user_inferred_gender: None,
             user_inferred_gender_score: None,
+            understood_languages: None,
             followed_grok_topics: None,
             followed_starter_packs: None,
             explicit_engagement_signals: None,

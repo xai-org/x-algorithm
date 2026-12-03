@@ -19,6 +19,7 @@ import sys
 import time
 import typing
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from typing import Iterator, NamedTuple, Sequence
 
 import grpc
@@ -43,7 +44,15 @@ from xai_checkpointing.tree_util import tree_to_dict
 from xai_configlib import configclass
 from xai_proto import copy_pb2, copy_pb2_grpc
 from xrex.data.parquet_recsys import DataPosition, PhoenixDataset, ShuffleMode
-from xrex.data.parquet_recsys_metadata import check_resume_path, parse_date_bound
+from xrex.data.parquet_recsys_metadata import (
+    batch_path,
+    batch_start_time_ms,
+    check_resume_path,
+    load_batch_manifest,
+    load_valid_batches_metadata,
+    parquet_file,
+    parse_date_bound,
+)
 
 if typing.TYPE_CHECKING:
     from xrex.cuda.async_emb import (
@@ -99,7 +108,13 @@ from xrex.optimizers.optim import InjectHyperparamsState, apply_updates, partiti
 from xrex.optimizers.recsys import RecsysEmbeddingOptimConfig
 from xrex.optimizers.recsys.protocol import AsyncEmbOptimizer
 from xrex.train import retrieval_corpus_stager as corpus_stager
-from xrex.train.follow_data_end import DataEnd, DataEndFollower, KeyValueCoordination, agree
+from xrex.train.follow_data_end import (
+    CatchupEtaTracker,
+    DataEnd,
+    DataEndFollower,
+    KeyValueCoordination,
+    agree,
+)
 from xrex.train.misc import (
     CheckpointConfig,
     PostEmbeddings,
@@ -131,6 +146,55 @@ _DATA_POSITION_FILENAME = "data_position.json"
 _CONFIG_FILENAME = "config.json"
 _FORWARD_ONLY_PROGRESS_FILENAME = "forward_only_progress.json"
 _FORWARD_ONLY_PROGRESS_EVERY_S = 60.0
+
+
+def _estimate_data_end_timestamp_and_rate(
+    topic_dir: str, start_batch_id: int, end_batch_id: int
+) -> tuple[int | None, float | None]:
+    try:
+        if end_batch_id < 1:
+            return None, None
+        valid_batches_meta = load_valid_batches_metadata(
+            os.path.join(topic_dir, ".valid_batches.json")
+        )
+        if valid_batches_meta is None:
+            return None, None
+        min_valid_batch_id = valid_batches_meta["min_valid_batch"]
+        num_partitions = valid_batches_meta["num_partitions"]
+        end_batch_timestamp_ms = batch_start_time_ms(topic_dir, end_batch_id - 1)
+        rate_window_start_batch_id = max(start_batch_id, min_valid_batch_id)
+        if end_batch_id - rate_window_start_batch_id < 2:
+            rate_window_start_batch_id = min_valid_batch_id
+        if end_batch_id - rate_window_start_batch_id < 2:
+            return end_batch_timestamp_ms, None
+
+        window_start_timestamp_ms = batch_start_time_ms(topic_dir, rate_window_start_batch_id)
+        window_duration_seconds = (end_batch_timestamp_ms - window_start_timestamp_ms) / 1000.0
+        if window_duration_seconds <= 0:
+            return end_batch_timestamp_ms, None
+
+        manifest = load_batch_manifest(topic_dir)
+        if manifest is not None:
+            total_rows = int(
+                manifest.rows_matrix(
+                    topic_dir, rate_window_start_batch_id, end_batch_id - 1, num_partitions
+                ).sum()
+            )
+        else:
+            rows_per_file_estimate = parquet_file(
+                batch_path(topic_dir, 0, rate_window_start_batch_id)
+            ).metadata.num_rows
+            num_window_batches = end_batch_id - 1 - rate_window_start_batch_id
+            total_rows = rows_per_file_estimate * num_partitions * num_window_batches
+        realtime_samples_per_sec = total_rows / window_duration_seconds if total_rows > 0 else None
+        return end_batch_timestamp_ms, realtime_samples_per_sec
+    except (OSError, ValueError, KeyError):
+        rank_logger.warning(
+            "follow_data_end: failed to estimate realtime sample rate under %s",
+            topic_dir,
+            exc_info=True,
+        )
+        return None, None
 
 
 def follow_data_end_dataset(dataset: typing.Any) -> typing.Any:
@@ -378,7 +442,77 @@ def _write_all_bytes(path: str, mv: memoryview, chunk_size: int = 1 << 30) -> No
 
 
 _CHECKSUM_PARTS_KV_DIR = "recsys-shm-checksum-parts"
+_NONFINITE_KV_DIR = "recsys-shm-nonfinite"
+_REPLICATED_CHECKSUMS_KV_DIR = "recsys-shm-replicated-checksums"
 _ROW_SHARDED_CHECKSUM_KEYS = ("emb_table", "post_embeddings.embeddings")
+_MISSING_CHECKED_ADLER32_WARNED: set[str] = set()
+
+
+class _ShmemPublishResult(NamedTuple):
+    write_s: float
+    checksum_s: float
+    aborted_nonfinite: bool = False
+    replicated_mismatch_count: int | None = None
+    checked_finite: bool = True
+
+
+def _is_serving_weight_key(key: str) -> bool:
+    return key == "emb_table" or key.startswith(("params.", "post_embeddings."))
+
+
+def _finite_check_dtype(arr: npt.NDArray) -> str | None:
+    name = arr.dtype.name
+    if name in ("bfloat16", "float16", "float32", "float64"):
+        return name
+    return None
+
+
+def _warn_missing_checked_adler32_once(fn_name: str) -> None:
+    if fn_name not in _MISSING_CHECKED_ADLER32_WARNED:
+        _MISSING_CHECKED_ADLER32_WARNED.add(fn_name)
+        rank_logger.warning(
+            "xai_recsys_engine.%s is unavailable in this build; skipping copy_port non-finite "
+            "weight check (rebuild xai-recsys-engine to enable)",
+            fn_name,
+        )
+
+
+def _adler32_parallel_checked(
+    arr_bytes: npt.NDArray[np.uint8], check_dtype: str | None
+) -> tuple[int, bool]:
+    if check_dtype is None:
+        return xai_recsys_engine.adler32_parallel(arr_bytes), True
+    checked_fn = getattr(xai_recsys_engine, "adler32_parallel_checked", None)
+    if checked_fn is not None:
+        return checked_fn(arr_bytes, check_dtype)
+    _warn_missing_checked_adler32_once("adler32_parallel_checked")
+    return xai_recsys_engine.adler32_parallel(arr_bytes), True
+
+
+def _adler32_shard_partial_checked(
+    arr_bytes: npt.NDArray[np.uint8],
+    shard_row_bytes: int,
+    shard_index: int,
+    row_bytes: int,
+    num_chunks: int,
+    check_dtype: str | None,
+) -> tuple[list[int], bool]:
+    if check_dtype is None:
+        partial = xai_recsys_engine.adler32_shard_partial(
+            arr_bytes, shard_row_bytes, shard_index, row_bytes, num_chunks
+        )
+        return partial.tolist(), True
+    checked_fn = getattr(xai_recsys_engine, "adler32_shard_partial_checked", None)
+    if checked_fn is not None:
+        partial, all_finite = checked_fn(
+            arr_bytes, shard_row_bytes, shard_index, row_bytes, num_chunks, check_dtype
+        )
+        return partial.tolist(), all_finite
+    _warn_missing_checked_adler32_once("adler32_shard_partial_checked")
+    partial = xai_recsys_engine.adler32_shard_partial(
+        arr_bytes, shard_row_bytes, shard_index, row_bytes, num_chunks
+    )
+    return partial.tolist(), True
 
 
 def _shard_position(value: jax.Array) -> tuple[int, int, int] | None:
@@ -392,28 +526,155 @@ def _shard_position(value: jax.Array) -> tuple[int, int, int] | None:
 
 
 def _local_checksums(
-    write_items: Sequence[tuple[str, jax.Array, npt.NDArray]], checksum_replicated: bool
-) -> tuple[dict[str, int], dict[str, list[int]]]:
-    checksums, parts = {}, {}
+    write_items: Sequence[tuple[str, jax.Array, npt.NDArray]],
+    checksum_replicated: bool,
+    *,
+    check_finite: bool = True,
+) -> tuple[dict[str, int], dict[str, list[int]], list[str]]:
+    checksums: dict[str, int] = {}
+    parts: dict[str, list[int]] = {}
+    nonfinite: list[str] = []
     for key, value, arr in write_items:
         arr_bytes = np.ndarray(shape=arr.nbytes, dtype=np.uint8, buffer=arr)
+        check_dtype = (
+            _finite_check_dtype(arr) if (check_finite and _is_serving_weight_key(key)) else None
+        )
         shard_position = _shard_position(value)
         if shard_position is None:
             if checksum_replicated:
-                checksums[key] = xai_recsys_engine.adler32_parallel(arr_bytes)
+                ck, all_finite = _adler32_parallel_checked(arr_bytes, check_dtype)
+                checksums[key] = ck
+                if not all_finite:
+                    nonfinite.append(key)
         elif key in _ROW_SHARDED_CHECKSUM_KEYS:
-            parts[key] = [xai_recsys_engine.adler32_parallel(arr_bytes), arr.nbytes]
+            ck, all_finite = _adler32_parallel_checked(arr_bytes, check_dtype)
+            parts[key] = [ck, arr.nbytes]
+            if not all_finite:
+                nonfinite.append(key)
         else:
             _, shard_index, _ = shard_position
             shard_row_bytes, row_bytes = arr.shape[1] * arr.itemsize, value.shape[1] * arr.itemsize
-            parts[key] = xai_recsys_engine.adler32_shard_partial(
+            partial, all_finite = _adler32_shard_partial_checked(
                 arr_bytes,
                 shard_row_bytes,
                 shard_index,
                 row_bytes,
                 128,
-            ).tolist()
-    return checksums, parts
+                check_dtype,
+            )
+            parts[key] = partial
+            if not all_finite:
+                nonfinite.append(key)
+    return checksums, parts, nonfinite
+
+
+def _collect_nonfinite_entries(
+    entries: Sequence[tuple[str, str]], prefix: str
+) -> dict[int, list[str]]:
+    by_process: dict[int, list[str]] = {}
+    for kv_key, raw in entries:
+        published_prefix, keys = json.loads(raw)
+        if published_prefix == prefix and keys:
+            by_process[int(kv_key.rsplit("/", 1)[-1])] = list(keys)
+    return by_process
+
+
+def _collect_replicated_checksums(
+    entries: Sequence[tuple[str, str]], prefix: str
+) -> dict[int, dict[str, int]]:
+    by_process: dict[int, dict[str, int]] = {}
+    for kv_key, raw in entries:
+        published_prefix, replicated = json.loads(raw)
+        if published_prefix == prefix and isinstance(replicated, dict):
+            by_process[int(kv_key.rsplit("/", 1)[-1])] = replicated
+    return by_process
+
+
+def _replicated_checksum_mismatches(
+    replicated_by_process: typing.Mapping[int, typing.Mapping[str, int]],
+) -> dict[str, dict[int, int]]:
+    if len(replicated_by_process) < 2:
+        return {}
+    by_key: dict[str, dict[int, int]] = {}
+    for proc_idx in sorted(replicated_by_process):
+        for key, ck in replicated_by_process[proc_idx].items():
+            by_key.setdefault(key, {})[proc_idx] = ck
+    return {key: proc_cks for key, proc_cks in by_key.items() if len(set(proc_cks.values())) > 1}
+
+
+def _combine_published_checksum_parts(
+    client: typing.Any,
+    write_items: Sequence[tuple[str, typing.Any, npt.NDArray]],
+    checksums: dict[str, int],
+    prefix: str,
+    proc_count: int,
+) -> dict[str, int]:
+    published = dict(client.key_value_dir_get(f"{_CHECKSUM_PARTS_KV_DIR}/"))
+    parts_by_process = []
+    for process in range(proc_count):
+        published_prefix, process_parts = json.loads(
+            published[f"{_CHECKSUM_PARTS_KV_DIR}/{process}"]
+        )
+        assert published_prefix == prefix, f"stale checksum parts of process {process}"
+        parts_by_process.append(process_parts)
+    return _combine_checksums(write_items, checksums, parts_by_process)
+
+
+def _write_shmem_tensor_files(
+    write_items: Sequence[tuple[str, typing.Any, npt.NDArray]],
+    prefix: str,
+    proc_idx: int,
+    proc_count: int,
+    has_engine: bool,
+    devices_per_node: int,
+    use_rdma: bool,
+    stub: typing.Any,
+) -> None:
+    for key, value, arr in write_items:
+        shard = value.addressable_shards[0]
+        sharded = [(x.start, x.stop, x.step) != (None,) * 3 for x in shard.index]
+        path = f"{OUT_PATH}/.{prefix}/{key}/c"
+        if any(sharded):
+            err = NotImplementedError(f"unsupported sharding in tensor {key}: {shard.index}")
+            if sharded not in ([False, True], [True, False]):
+                raise err
+            i = sharded.index(True)
+            if shard.index[i].step is not None:
+                raise err
+            delta = shard.index[i].stop - shard.index[i].start
+            if shard.index[i].start % delta != 0 or value.shape[i] % delta != 0:
+                raise err
+            shard_idx = shard.index[i].start // delta
+            num_shards = value.shape[i] // delta
+            if proc_count % num_shards != 0:
+                raise err
+            path += (f"/{shard_idx}/0", f"/0/{shard_idx}")[i]
+            tensor_written = proc_idx % (proc_count // num_shards) == 0
+        else:
+            suffix = "/0" * value.ndim
+            path += suffix
+            tensor_written = has_engine
+        if tensor_written:
+            os.makedirs(path[: path.rindex("/")], exist_ok=True)
+            mv = memoryview(np.ndarray(shape=arr.nbytes, dtype=np.uint8, buffer=arr))
+            _write_all_bytes(path, mv)
+            actual_size = os.path.getsize(path)
+            if actual_size != arr.nbytes:
+                raise RuntimeError(
+                    f"bad checkpoint shard size for {key} at {path}: "
+                    f"wanted {arr.nbytes}, got {actual_size}"
+                )
+            if use_rdma and any(sharded) and not key.startswith("emb_table_state"):
+                d = proc_idx * devices_per_node // proc_count
+                request = copy_pb2.RegisterRequest(
+                    path=f"{OUT_PATH}/.",
+                    name=path[len(OUT_PATH) + 2 :],
+                    rdma_device_indexes=bytes([d]),
+                )
+                try:
+                    stub.Register(request)
+                except Exception as e:
+                    raise RuntimeError(repr(e))
 
 
 def _combine_checksums(
@@ -540,6 +801,9 @@ class RecsysTrainer(Trainer):
     )
     _candidate_size_round: int = field(default=0, init=False, repr=False)
     _data_end_follower: DataEndFollower | None = field(default=None, init=False, repr=False)
+    _follow_data_end_start_step: int = field(default=0, init=False, repr=False)
+    _catchup_eta_tracker: CatchupEtaTracker | None = field(default=None, init=False, repr=False)
+    _catchup_eta_last_log_soft_step: int = field(default=-1, init=False, repr=False)
     _async_emb_lookup_pin: jax.Array | None = field(default=None, init=False, repr=False)
     _allocator_anchors: list[jax.Array] = field(default_factory=list, init=False, repr=False)
     _batch_pipeline: BatchPipelineState = field(
@@ -611,6 +875,8 @@ class RecsysTrainer(Trainer):
                     self.model_config.distill_bad_spans_ms
                 )
             self.dataset.user_history_stats_dim = self.model_config.user_history_stats_dim
+            self.dataset.search_distill = self.model_config.search_distill
+            self.dataset.candidate_set_attention = self.model_config.candidate_set_attention
         if (
             isinstance(self.model_config, RecsysAggregatedModelConfig)
             and self.model_config.page_rl.user_debias.enabled
@@ -629,18 +895,21 @@ class RecsysTrainer(Trainer):
                 "forward_only runs the synchronous step: set use_async_emb=False, "
                 "use_row_emb=False and num_microbatch=1"
             )
-        if self.follow_data_end:
-            self._prepare_follow_data_end()
 
     state: RecsysTrainingState = field(init=False, repr=False, compare=False)
     _pending_shmem_ckpt_write_s: float | None = field(default=None, init=False, repr=False)
     _pending_checksum_s: float | None = field(default=None, init=False, repr=False)
     _pending_gc_collect_s: float | None = field(default=None, init=False, repr=False)
+    _pending_copy_port_nan_aborted: int | None = field(default=None, init=False, repr=False)
+    _pending_replicated_checksum_mismatches: int | None = field(
+        default=None, init=False, repr=False
+    )
     _stablehlo_bundle_files: list | None = field(default=None, init=False, repr=False)
 
     _engine = None
     _shmem_write_pool = None
     _shmem_write_future = None
+    _published_nonfinite_kv = False
     _incremental_state = None
     _last_disk_checkpoint_ts = 0.0
 
@@ -1323,15 +1592,32 @@ class RecsysTrainer(Trainer):
 
             yield batch
 
+    def _consume_shmem_write_result(self, result: _ShmemPublishResult) -> None:
+        self._pending_shmem_ckpt_write_s = result.write_s
+        self._pending_checksum_s = result.checksum_s
+        if result.checked_finite:
+            self._pending_copy_port_nan_aborted = (self._pending_copy_port_nan_aborted or 0) + int(
+                result.aborted_nonfinite
+            )
+        if result.replicated_mismatch_count is not None:
+            self._pending_replicated_checksum_mismatches = max(
+                self._pending_replicated_checksum_mismatches or 0,
+                result.replicated_mismatch_count,
+            )
+
     def _report_save_timing(self, metrics) -> None:
         if (
             self._pending_checksum_s is not None
             or self._pending_shmem_ckpt_write_s is not None
             or self._pending_gc_collect_s is not None
+            or self._pending_copy_port_nan_aborted is not None
+            or self._pending_replicated_checksum_mismatches is not None
         ):
             ckpt_s = self._pending_checksum_s
             shmem_s = self._pending_shmem_ckpt_write_s
             gc_s = self._pending_gc_collect_s
+            nan_aborted = self._pending_copy_port_nan_aborted
+            rep_mismatches = self._pending_replicated_checksum_mismatches
             rank_logger.info(
                 "save_checkpoint timings: background_checksum=%.2fs, shmem_write=%.2fs, "
                 "gc_collect=%.2fs",
@@ -1348,6 +1634,84 @@ class RecsysTrainer(Trainer):
             if gc_s is not None:
                 metrics["save_checkpoint/gc_collect_s"] = gc_s
                 self._pending_gc_collect_s = None
+            if nan_aborted is not None:
+                metrics["save_checkpoint/copy_port_nan_aborted"] = nan_aborted
+                self._pending_copy_port_nan_aborted = None
+            if rep_mismatches is not None:
+                metrics["save_checkpoint/replicated_checksum_mismatch_count"] = rep_mismatches
+                self._pending_replicated_checksum_mismatches = None
+
+    def _report_catchup_eta(self, soft_step: int, metrics: dict[str, float | int]) -> None:
+        if self._catchup_eta_tracker is None or self.max_steps is None:
+            return
+
+        estimate = self._catchup_eta_tracker.record_step(
+            soft_step=soft_step,
+            current_step=int(metrics["step"]),
+            max_steps=self.max_steps,
+            step_time_seconds=float(metrics["step_time"]),
+            now_unix_seconds=time.time(),
+            is_data_end_frozen=bool(self._data_end_follower and self._data_end_follower.frozen),
+        )
+        if estimate is None:
+            return
+
+        metrics["follow_data_end/speedup_over_realtime"] = estimate.speedup_over_realtime
+        metrics["follow_data_end/offline_samples_per_sec"] = estimate.offline_samples_per_sec
+        metrics["follow_data_end/realtime_samples_per_sec"] = estimate.realtime_samples_per_sec
+        metrics["follow_data_end/backlog_samples"] = estimate.backlog_samples
+        metrics["eta (hr)"] = (
+            estimate.seconds_to_catchup / 3600.0
+            if estimate.seconds_to_catchup is not None
+            else -1.0
+        )
+        total_samples_to_catchup = estimate.total_samples_to_catchup
+        if estimate.seconds_to_catchup is not None:
+            assert estimate.estimated_finish_unix_seconds is not None
+            assert total_samples_to_catchup is not None
+            metrics["follow_data_end/total_samples_to_catchup"] = total_samples_to_catchup
+            metrics["follow_data_end/estimated_finish_unix_seconds"] = (
+                estimate.estimated_finish_unix_seconds
+            )
+
+        if (
+            self._catchup_eta_last_log_soft_step >= 0
+            and soft_step - self._catchup_eta_last_log_soft_step
+            < self.follow_data_end_check_every_n
+        ):
+            return
+        self._catchup_eta_last_log_soft_step = soft_step
+
+        if estimate.seconds_to_catchup is not None:
+            assert estimate.estimated_finish_unix_seconds is not None
+            assert total_samples_to_catchup is not None
+            try:
+                finish_utc = datetime.fromtimestamp(
+                    estimate.estimated_finish_unix_seconds, tz=timezone.utc
+                ).strftime("%Y-%m-%d %H:%M UTC")
+            except (OverflowError, OSError, ValueError):
+                finish_utc = "unknown"
+            logger.info(
+                "follow_data_end: finish=%s, eta=%.1fh, speedup=%.2fx, "
+                "offline_rate=%.1fk/s, realtime_rate=%.1fk/s, "
+                "backlog_samples=%.1fM, total_samples_to_catchup=%.1fM",
+                finish_utc,
+                estimate.seconds_to_catchup / 3600.0,
+                estimate.speedup_over_realtime,
+                estimate.offline_samples_per_sec / 1e3,
+                estimate.realtime_samples_per_sec / 1e3,
+                estimate.backlog_samples / 1e6,
+                total_samples_to_catchup / 1e6,
+            )
+        else:
+            logger.info(
+                "follow_data_end: finish=never, speedup=%.2fx, "
+                "offline_rate=%.1fk/s, realtime_rate=%.1fk/s, backlog_samples=%.1fM",
+                estimate.speedup_over_realtime,
+                estimate.offline_samples_per_sec / 1e3,
+                estimate.realtime_samples_per_sec / 1e3,
+                estimate.backlog_samples / 1e6,
+            )
 
     def handle_metrics(
         self, soft_step: int, metrics: dict[str, float | int]
@@ -1386,6 +1750,7 @@ class RecsysTrainer(Trainer):
                 self._reported_unimpressed_drop_totals = (candidates, dropped)
 
         self._report_save_timing(metrics)
+        self._report_catchup_eta(soft_step, metrics)
 
         if isinstance(self.dataset, PhoenixKafkaDataset) and self.dataset.export_metrics:
             report_training_metrics(
@@ -1483,8 +1848,18 @@ class RecsysTrainer(Trainer):
                 needs.append("dataset.path")
             if dataset.is_eval or dataset.continuous:
                 needs.append("a training dataset with continuous=False")
-            if dataset.shuffle_mode != ShuffleMode.BLOCK_SHUFFLE:
+            is_chronological_rust = (
+                isinstance(dataset, RustParquetDataset) and dataset.reads_time_order_on_rust()
+            )
+            if dataset.shuffle_mode != ShuffleMode.BLOCK_SHUFFLE and not is_chronological_rust:
                 needs.append("shuffle_mode=block_shuffle")
+            if is_chronological_rust and isinstance(dataset, RustParquetDataset):
+                if any(root.strip() for root in dataset.copy_roots.split(",")):
+                    needs.append(
+                        "no copy_roots (copy lanes are not extended in chronological mode)"
+                    )
+                if self.data_prefetch_factor <= 0:
+                    needs.append("data_prefetch_factor > 0")
             if (
                 dataset.date_range is not None
                 and parse_date_bound(dataset.date_range[1]) is not None
@@ -1492,6 +1867,11 @@ class RecsysTrainer(Trainer):
                 needs.append("an open-ended date_range (date_range=<start>,none)")
         if needs:
             raise ValueError("follow_data_end needs " + ", ".join(needs))
+
+    def override_model_config(self) -> None:
+        super().override_model_config()
+        if self.follow_data_end:
+            self._prepare_follow_data_end()
 
     def _data_end_step(self, step: int, data_end: int) -> int:
         remaining_batches = data_end - step + 1
@@ -1502,6 +1882,7 @@ class RecsysTrainer(Trainer):
         num_shards: int,
         loader_batch_size: int,
         resume_position: DataPosition | None,
+        skip_rows: int = 0,
     ) -> None:
         from jax._src.distributed import global_state as jax_distributed
 
@@ -1511,28 +1892,93 @@ class RecsysTrainer(Trainer):
         step = self.state.step.item()
         configured_max_steps = self.max_steps
         start_batch_id: int | None = None
+        is_chronological_rust = (
+            isinstance(dataset, RustParquetDataset) and dataset.reads_time_order_on_rust()
+        )
+        committed_end_batch_id: int | None = None
+        committed_batches_per_shard: dict[int, int] = {}
+        last_probed_counts: tuple[int, dict[int, int]] | None = None
 
         def probe(after_end_batch_id: int) -> DataEnd | None:
-            nonlocal start_batch_id
-            end = dataset.available_end_batch_id(after_end_batch_id)
-            if end is None:
+            nonlocal start_batch_id, committed_end_batch_id
+            nonlocal committed_batches_per_shard, last_probed_counts
+
+            if (
+                is_chronological_rust
+                and after_end_batch_id >= 0
+                and last_probed_counts is not None
+                and last_probed_counts[0] == after_end_batch_id
+            ):
+                committed_end_batch_id, committed_batches_per_shard = last_probed_counts
+
+            available_end_batch_id = dataset.available_end_batch_id(after_end_batch_id)
+            if available_end_batch_id is None:
                 return None
             if start_batch_id is None:
                 start_batch_id = dataset.start_batch_id()
-            data_end = dataset.compute_max_steps(
-                num_shards=num_shards,
-                batch_size=loader_batch_size,
-                current_step=step,
-                resume_position=resume_position,
-                end_batch_id=end,
-                start_batch_id=start_batch_id,
-            )
-            if data_end is None:
-                raise RuntimeError(f"could not read the dataset index under {dataset.path}")
-            max_steps = self._data_end_step(step, data_end)
+
+            if is_chronological_rust:
+                assert isinstance(dataset, RustParquetDataset)
+                if committed_end_batch_id is None:
+                    initial_batches_per_shard = dataset.count_time_order_batches_per_shard(
+                        num_shards=num_shards,
+                        batch_size=loader_batch_size,
+                        start_batch_id=start_batch_id,
+                        end_batch_id=available_end_batch_id,
+                        resume_position=resume_position,
+                        skip_rows=skip_rows,
+                    )
+                    if initial_batches_per_shard is None:
+                        raise RuntimeError(f"could not read the dataset index under {dataset.path}")
+                    cumulative_batches_per_shard = initial_batches_per_shard
+                else:
+                    extension_batches_per_shard = dataset.count_time_order_batches_per_shard(
+                        num_shards=num_shards,
+                        batch_size=loader_batch_size,
+                        start_batch_id=committed_end_batch_id,
+                        end_batch_id=available_end_batch_id,
+                        resume_position=None,
+                    )
+                    if extension_batches_per_shard is None:
+                        raise RuntimeError(f"could not read the dataset index under {dataset.path}")
+                    all_shards = set(committed_batches_per_shard) | set(extension_batches_per_shard)
+                    cumulative_batches_per_shard = {
+                        shard: committed_batches_per_shard.get(shard, 0)
+                        + extension_batches_per_shard.get(shard, 0)
+                        for shard in all_shards
+                    }
+                last_probed_counts = (available_end_batch_id, cumulative_batches_per_shard)
+                min_batches_across_shards = min(cumulative_batches_per_shard.values(), default=0)
+                last_data_step = step + min_batches_across_shards - 1
+            else:
+                last_data_step = dataset.compute_max_steps(
+                    num_shards=num_shards,
+                    batch_size=loader_batch_size,
+                    current_step=step,
+                    resume_position=resume_position,
+                    end_batch_id=available_end_batch_id,
+                    start_batch_id=start_batch_id,
+                )
+                if last_data_step is None:
+                    raise RuntimeError(f"could not read the dataset index under {dataset.path}")
+
+            max_steps = self._data_end_step(step, last_data_step)
             if configured_max_steps is not None:
                 max_steps = min(max_steps, configured_max_steps)
-            return DataEnd(end_batch_id=end, max_steps=max_steps)
+
+            assert dataset.path is not None
+            end_batch_timestamp_ms, realtime_samples_per_sec = (
+                _estimate_data_end_timestamp_and_rate(
+                    dataset.path, start_batch_id, available_end_batch_id
+                )
+            )
+            return DataEnd(
+                end_batch_id=available_end_batch_id,
+                max_steps=max_steps,
+                start_batch_id=start_batch_id,
+                end_batch_timestamp_ms=end_batch_timestamp_ms,
+                realtime_samples_per_sec=realtime_samples_per_sec,
+            )
 
         is_process_0 = jax.process_index() == 0
         coordination = KeyValueCoordination(
@@ -1543,21 +1989,46 @@ class RecsysTrainer(Trainer):
             start = probe(-1)
             if start is None:
                 raise ValueError(f"follow_data_end: no readable batch ids under {dataset.path}")
-            return {"end_batch_id": start.end_batch_id, "max_steps": start.max_steps}
+            return start.to_dict()
 
         start = DataEnd(
             **agree(coordination, "follow_data_end/start", 0, first_count if is_process_0 else None)
         )
 
+        if start.start_batch_id is not None and isinstance(dataset, RustParquetDataset):
+            dataset.set_start_batch_id(start.start_batch_id)
         dataset.set_end_batch_id(start.end_batch_id)
         self.max_steps = start.max_steps
+        self._follow_data_end_start_step = step
+        self._catchup_eta_tracker = CatchupEtaTracker(global_batch_size=self.batch_size)
+        self._catchup_eta_tracker.update_data_end(start, now_unix_seconds=time.time())
+        self._catchup_eta_last_log_soft_step = -1
+
+        initial_backlog_samples = max(0, start.max_steps - step + 1) * self.batch_size
+        data_through_suffix = ""
+        if start.end_batch_timestamp_ms is not None:
+            data_through_utc = datetime.fromtimestamp(
+                start.end_batch_timestamp_ms / 1000.0, tz=timezone.utc
+            ).strftime("%Y-%m-%d %H:%M UTC")
+            data_through_suffix = f", data_through={data_through_utc}"
         rank_logger.info(
-            "follow_data_end: starting with the data end at batch_id %d, max_steps=%d; "
-            "looking for new data every %d steps",
+            "follow_data_end: end_batch_id=%d, max_steps=%d, backlog_samples=%.1fM%s, "
+            "check_every_n=%d",
             start.end_batch_id,
             start.max_steps,
+            initial_backlog_samples / 1e6,
+            data_through_suffix,
             self.follow_data_end_check_every_n,
         )
+
+        freeze_at_remaining_steps: int | None = None
+        if is_chronological_rust:
+            in_flight_prefetch_batches = (
+                self.data_prefetch_factor
+                + 1
+                + (2 * self.num_microbatch if self.use_async_emb else 1)
+            )
+            freeze_at_remaining_steps = math.ceil(in_flight_prefetch_batches / self.num_microbatch)
         self._data_end_follower = DataEndFollower(
             data_end=start,
             window=dataset.shuffle_window_time_slices,
@@ -1565,6 +2036,7 @@ class RecsysTrainer(Trainer):
             is_process_0=is_process_0,
             probe=probe,
             coordination=coordination,
+            freeze_at_remaining_steps=freeze_at_remaining_steps,
         )
 
     def stops_at_reader_end(self) -> bool:
@@ -1579,11 +2051,18 @@ class RecsysTrainer(Trainer):
         if follower is None:
             return
         assert isinstance(self.dataset, PhoenixDataset)
-        data_end = follower.check(soft_step, self.dataset.reader_window_start())
+        data_end = follower.check(
+            soft_step,
+            self.dataset.reader_window_start(),
+            current_step=self._follow_data_end_start_step + soft_step,
+        )
         if data_end is None:
             return
         self.dataset.set_end_batch_id(data_end.end_batch_id)
         self.max_steps = data_end.max_steps
+        if self._catchup_eta_tracker is not None:
+            self._catchup_eta_tracker.update_data_end(data_end, now_unix_seconds=time.time())
+            self._catchup_eta_last_log_soft_step = -1
 
     def create_dataset(self, ctx: TrainerContext):
         assert isinstance(self.dataset, PhoenixDataset)
@@ -1636,7 +2115,10 @@ class RecsysTrainer(Trainer):
         skip_rows = 0 if should_reset_data else max(0, elapsed_samples - self.dataloader_offset)
         loader_batch_size = self.read_bsz_per_process // self.num_microbatch
         if self.follow_data_end:
-            self._start_follow_data_end(data_world_size, loader_batch_size, resume_position)
+            self._prepare_follow_data_end()
+            self._start_follow_data_end(
+                data_world_size, loader_batch_size, resume_position, skip_rows=skip_rows
+            )
         train_dataset = self.dataset.make(
             batch_size=loader_batch_size,
             shard_index=data_rank,
@@ -3509,9 +3991,7 @@ class RecsysTrainer(Trainer):
 
     def next_data_batch(self):
         if self._shmem_write_future is not None and self._shmem_write_future.done():
-            self._pending_shmem_ckpt_write_s, self._pending_checksum_s = (
-                self._shmem_write_future.result()
-            )
+            self._consume_shmem_write_result(self._shmem_write_future.result())
             self._shmem_write_future = None
 
         if not self.use_async_emb:
@@ -3611,84 +4091,166 @@ class RecsysTrainer(Trainer):
         prefix: str,
         stub: typing.Any,
         bundle_files: list | None = None,
-    ) -> tuple[float, float]:
+    ) -> _ShmemPublishResult:
         start = time.perf_counter()
         proc_idx = jax.process_index()
         proc_count = jax.process_count()
         has_engine = self._engine is not None
         devices_per_node = self.parallel_config.num_devices_per_node
         use_rdma = os.environ.get("XAI_RECSYS_RDMA") == "1"
-
-        for key, value, arr in write_items:
-            shard = value.addressable_shards[0]
-            sharded = [(x.start, x.stop, x.step) != (None,) * 3 for x in shard.index]
-            path = f"{OUT_PATH}/.{prefix}/{key}/c"
-            if any(sharded):
-                err = NotImplementedError(f"unsupported sharding in tensor {key}: {shard.index}")
-                if sharded not in ([False, True], [True, False]):
-                    raise err
-                i = sharded.index(True)
-                if shard.index[i].step is not None:
-                    raise err
-                delta = shard.index[i].stop - shard.index[i].start
-                if shard.index[i].start % delta != 0 or value.shape[i] % delta != 0:
-                    raise err
-                shard_idx = shard.index[i].start // delta
-                num_shards = value.shape[i] // delta
-                if proc_count % num_shards != 0:
-                    raise err
-                path += (f"/{shard_idx}/0", f"/0/{shard_idx}")[i]
-                tensor_written = proc_idx % (proc_count // num_shards) == 0
-            else:
-                suffix = "/0" * value.ndim
-                path += suffix
-                tensor_written = has_engine
-            if tensor_written:
-                os.makedirs(path[: path.rindex("/")], exist_ok=True)
-                mv = memoryview(np.ndarray(shape=arr.nbytes, dtype=np.uint8, buffer=arr))
-                _write_all_bytes(path, mv)
-                actual_size = os.path.getsize(path)
-                if actual_size != arr.nbytes:
-                    raise RuntimeError(
-                        f"bad checkpoint shard size for {key} at {path}: "
-                        f"wanted {arr.nbytes}, got {actual_size}"
-                    )
-                if use_rdma and any(sharded) and not key.startswith("emb_table_state"):
-                    d = proc_idx * devices_per_node // proc_count
-                    request = copy_pb2.RegisterRequest(
-                        path=f"{OUT_PATH}/.",
-                        name=path[len(OUT_PATH) + 2 :],
-                        rdma_device_indexes=bytes([d]),
-                    )
-                    try:
-                        stub.Register(request)
-                    except Exception as e:
-                        raise RuntimeError(repr(e))
+        check_finite = bool(getattr(self.checkpoint_config, "copy_port_check_finite", True))
 
         from jax._src.distributed import global_state as _jax_dist
 
         client = _jax_dist.client
         assert client is not None, "JAX distributed not initialized"
-        checksum_start = time.perf_counter()
-        checksums, local_parts = _local_checksums(write_items, checksum_replicated=has_engine)
-        checksum_s = time.perf_counter() - checksum_start
-        client.key_value_set(
-            f"{_CHECKSUM_PARTS_KV_DIR}/{proc_idx}",
-            json.dumps([prefix, local_parts]),
-            allow_overwrite=True,
-        )
-        client.wait_at_barrier(f"recsys-save-checkpoint2-{prefix}", timeout_in_ms=300_000)
+
+        replicated_mismatch_count: int | None = None
+        if check_finite:
+            checksum_start = time.perf_counter()
+            checksums, local_parts, local_nonfinite = _local_checksums(
+                write_items,
+                checksum_replicated=has_engine,
+                check_finite=True,
+            )
+            checksum_s = time.perf_counter() - checksum_start
+
+            client.key_value_set(
+                f"{_CHECKSUM_PARTS_KV_DIR}/{proc_idx}",
+                json.dumps([prefix, local_parts]),
+                allow_overwrite=True,
+            )
+            if local_nonfinite:
+                client.key_value_set(
+                    f"{_NONFINITE_KV_DIR}/{proc_idx}",
+                    json.dumps([prefix, local_nonfinite]),
+                    allow_overwrite=True,
+                )
+                self._published_nonfinite_kv = True
+            elif self._published_nonfinite_kv:
+                client.key_value_set(
+                    f"{_NONFINITE_KV_DIR}/{proc_idx}",
+                    json.dumps([prefix, []]),
+                    allow_overwrite=True,
+                )
+                self._published_nonfinite_kv = False
+            if has_engine:
+                replicated_serving = {
+                    k: v for k, v in checksums.items() if _is_serving_weight_key(k)
+                }
+                client.key_value_set(
+                    f"{_REPLICATED_CHECKSUMS_KV_DIR}/{proc_idx}",
+                    json.dumps([prefix, replicated_serving]),
+                    allow_overwrite=True,
+                )
+
+            client.wait_at_barrier(f"recsys-save-checkpoint-verify-{prefix}", timeout_in_ms=300_000)
+
+            nonfinite_by_process = _collect_nonfinite_entries(
+                client.key_value_dir_get(f"{_NONFINITE_KV_DIR}/"), prefix
+            )
+
+            if has_engine or proc_idx == proc_count - 1:
+                replicated_by_process = _collect_replicated_checksums(
+                    client.key_value_dir_get(f"{_REPLICATED_CHECKSUMS_KV_DIR}/"), prefix
+                )
+                replicated_mismatches = _replicated_checksum_mismatches(replicated_by_process)
+                replicated_mismatch_count = len(replicated_mismatches)
+                if replicated_mismatches and (proc_idx == 0 or proc_idx == proc_count - 1):
+                    sample = ", ".join(
+                        f"{k}={v}" for k, v in list(replicated_mismatches.items())[:8]
+                    )
+                    extra = (
+                        f" (+{replicated_mismatch_count - 8} more)"
+                        if replicated_mismatch_count > 8
+                        else ""
+                    )
+                    rank_logger.warning(
+                        "copy_port publish %s: %d replicated serving tensor(s) have differing "
+                        "checksums across copy_port nodes: %s%s",
+                        prefix,
+                        replicated_mismatch_count,
+                        sample,
+                        extra,
+                    )
+
+            if nonfinite_by_process:
+                if has_engine or proc_idx in nonfinite_by_process or proc_idx == proc_count - 1:
+                    summary = ", ".join(
+                        f"rank {p}: {keys[:5]}"
+                        + (f" (+{len(keys) - 5} more)" if len(keys) > 5 else "")
+                        for p, keys in sorted(nonfinite_by_process.items())[:8]
+                    )
+                    extra = (
+                        f" (+{len(nonfinite_by_process) - 8} more ranks)"
+                        if len(nonfinite_by_process) > 8
+                        else ""
+                    )
+                    rank_logger.error(
+                        "copy_port publish %s ABORTED: non-finite (NaN/Inf) values detected in "
+                        "serving weights (%s%s); keeping previous checkpoint on copy_port",
+                        prefix,
+                        summary,
+                        extra,
+                    )
+                client.wait_at_barrier(
+                    f"recsys-save-checkpoint-abort-{prefix}", timeout_in_ms=300_000
+                )
+                return _ShmemPublishResult(
+                    write_s=time.perf_counter() - start,
+                    checksum_s=checksum_s,
+                    aborted_nonfinite=True,
+                    replicated_mismatch_count=replicated_mismatch_count,
+                    checked_finite=True,
+                )
+
+            if has_engine:
+                checksums = _combine_published_checksum_parts(
+                    client, write_items, checksums, prefix, proc_count
+                )
+
+            _write_shmem_tensor_files(
+                write_items,
+                prefix,
+                proc_idx,
+                proc_count,
+                has_engine,
+                devices_per_node,
+                use_rdma,
+                stub,
+            )
+            client.wait_at_barrier(f"recsys-save-checkpoint2-{prefix}", timeout_in_ms=300_000)
+        else:
+            _write_shmem_tensor_files(
+                write_items,
+                prefix,
+                proc_idx,
+                proc_count,
+                has_engine,
+                devices_per_node,
+                use_rdma,
+                stub,
+            )
+            checksum_start = time.perf_counter()
+            checksums, local_parts, _ = _local_checksums(
+                write_items,
+                checksum_replicated=has_engine,
+                check_finite=False,
+            )
+            checksum_s = time.perf_counter() - checksum_start
+            client.key_value_set(
+                f"{_CHECKSUM_PARTS_KV_DIR}/{proc_idx}",
+                json.dumps([prefix, local_parts]),
+                allow_overwrite=True,
+            )
+            client.wait_at_barrier(f"recsys-save-checkpoint2-{prefix}", timeout_in_ms=300_000)
+            if has_engine:
+                checksums = _combine_published_checksum_parts(
+                    client, write_items, checksums, prefix, proc_count
+                )
 
         if has_engine:
-            published = dict(client.key_value_dir_get(f"{_CHECKSUM_PARTS_KV_DIR}/"))
-            parts_by_process = []
-            for process in range(proc_count):
-                published_prefix, process_parts = json.loads(
-                    published[f"{_CHECKSUM_PARTS_KV_DIR}/{process}"]
-                )
-                assert published_prefix == prefix, f"stale checksum parts of process {process}"
-                parts_by_process.append(process_parts)
-            checksums = _combine_checksums(write_items, checksums, parts_by_process)
+            os.makedirs(f"{OUT_PATH}/.{prefix}", exist_ok=True)
             with open(f"{OUT_PATH}/.{prefix}/checksums.0.json", "w") as f:
                 json.dump(
                     {
@@ -3724,7 +4286,13 @@ class RecsysTrainer(Trainer):
                     shutil.rmtree(f"{OUT_PATH}/.{name}/{x}", ignore_errors=True)
             os.rename(f"{OUT_PATH}/.{name}", f"{OUT_PATH}/{name}")
 
-        return time.perf_counter() - start, checksum_s
+        return _ShmemPublishResult(
+            write_s=time.perf_counter() - start,
+            checksum_s=checksum_s,
+            aborted_nonfinite=False,
+            replicated_mismatch_count=replicated_mismatch_count,
+            checked_finite=check_finite,
+        )
 
     def save_checkpoint(self, *args, **kwargs):
         if self.forward_only:
@@ -3846,9 +4414,7 @@ class RecsysTrainer(Trainer):
             prefix = "/".join(checkpoint_path.split("/")[-2:])
             wait_until_finished()
             if self._shmem_write_future is not None:
-                self._pending_shmem_ckpt_write_s, self._pending_checksum_s = (
-                    self._shmem_write_future.result()
-                )
+                self._consume_shmem_write_result(self._shmem_write_future.result())
                 self._shmem_write_future = None
             multihost_utils.sync_global_devices("recsys-save-checkpoint1")
             stub = copy_pb2_grpc.CopyStub(self._copy_port_channel(port))

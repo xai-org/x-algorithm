@@ -20,6 +20,12 @@ class CategoricalFeature(enum.IntEnum):
     webConvTrackingIntegrationSeq = 15
     exactPhraseSeq = 16
     matchedWordFractionBucketSeq = 17
+    postNsfwLabelsSeq = 18
+    isReplySeq = 19
+    hasMediaSeq = 20
+    hasVideoSeq = 21
+    authorHandleExactSeq = 22
+    authorNameOverlapBucketSeq = 23
 
 
 COMPUTED_CATEGORICAL_FEATURE_NAMES: frozenset[str] = frozenset(
@@ -34,12 +40,18 @@ COMPUTED_CATEGORICAL_FEATURE_NAMES: frozenset[str] = frozenset(
         "viewCountBucketSeq",
         "authorIsNsfwSeq",
         "matchedWordFractionBucketSeq",
+        "postNsfwLabelsSeq",
+        "isReplySeq",
+        "authorNameOverlapBucketSeq",
     }
 )
 
 COMPUTED_BOOL_FEATURE_NAMES: frozenset[str] = frozenset({"isStalePost14d"})
 
 AUTHOR_NSFW_BIT = 2
+POST_NSFW_FIRST_BIT = 3
+POST_NSFW_NUM_BITS = 3
+POST_NSFW_LABELS_CARDINALITY = 1 << POST_NSFW_NUM_BITS
 
 
 class BoolFeature(enum.IntEnum):
@@ -53,6 +65,7 @@ WEB_CONV_TRACKING_INTEGRATION_CARDINALITY = 8
 
 class FloatFeature(enum.IntEnum):
     matchedWordFractionSeq = 1
+    authorNameOverlapSeq = 2
 
 
 class Int64Feature(enum.IntEnum):
@@ -206,6 +219,9 @@ OPTIONAL_COLUMNS: list[str] = [
     "authorFollowerCountSeq",
     "inReplyToPostIdSeq",
     "firstVideoDurationMsSeq",
+    "hasMediaSeq",
+    "hasVideoSeq",
+    "unservedCandidateSeq",
     "sample_source",
     "valueLabelValidSeq",
     "valueBaselineMeanUsdSeq",
@@ -240,6 +256,9 @@ OPTIONAL_COLUMNS: list[str] = [
     "lexicalTextSeq",
     "lexicalQuerySeq",
     "lexicalAuthorSeq",
+    "lexicalAuthorNameSeq",
+    "authorHandleExactSeq",
+    "authorNameOverlapSeq",
     "validPageRecord",
     "servedSlotSeq",
     "weightedScoreSeq",

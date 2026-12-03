@@ -2,17 +2,17 @@ use super::LimitedActionsPolicies;
 use crate::metrics::Metrics;
 use crate::models::{
     ClientCapability, ClientSwitch, LimitedEngagementReason, RequestFacts, RequestViewer,
-    VerifyBlurSupport,
+    RuleSwitch, RuleSwitchSet, VerifyBlurSupport,
 };
 use crate::params::limited_actions_copy::LimitedActionsCopy;
 use crate::params::SwitchEngines;
 use crate::rules::{ExperimentSet, RequestExperiments};
 use arc_swap::ArcSwap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use strum::VariantArray;
 use xai_feature_switches::{flavors_for_app_id, ClientFlavors, FeatureSwitchResults, Recipient};
 
-const SOFT_NSFW_NEW_USER_DROP: &str = "soft_nsfw_tweet_label_new_user_rule_enabled";
 const REASON_FIELD: &str = "LimitedEngagementReason";
 
 const fn key(switch: ClientSwitch) -> &'static str {
@@ -41,6 +41,23 @@ const fn age_verification_key(support: VerifyBlurSupport) -> &'static str {
         VerifyBlurSupport::AndroidNeedsUpdate => "age_verification_android_tombstone_rule_enabled",
         VerifyBlurSupport::Supported => "age_verification_blurred_media_interstitial_rule_enabled",
     }
+}
+
+const fn rule_switch_key(switch: RuleSwitch) -> &'static str {
+    match switch {
+        #[cfg(test)]
+        RuleSwitch::TestOff => "rust_vf_test_off_rule_enabled",
+        #[cfg(test)]
+        RuleSwitch::TestOn => "rust_vf_test_on_rule_enabled",
+        RuleSwitch::RegulatedGoodsGambling => "regulated_goods_gambling_rule_enabled",
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RequestedSwitches {
+    pub(crate) client_capability: bool,
+    pub(crate) rule_switches: RuleSwitchSet,
+    pub(crate) experiments: ExperimentSet,
 }
 
 #[derive(Clone)]
@@ -115,50 +132,84 @@ impl ClientSwitches {
         )
     }
 
+    #[cfg(test)]
     pub fn resolve(&self, viewer: &RequestViewer) -> ClientCapability {
-        let default = ClientCapability::DEFAULT;
-        if viewer.context().is_none() {
-            return default;
-        }
-        let results = self.matched(viewer);
-        let on =
-            |key: &str, default_on: bool| results.get_bool_no_impression(key).unwrap_or(default_on);
-        ClientCapability {
-            verify_blur_support: verify_blur_support(|support| {
-                on(
-                    age_verification_key(support),
-                    default.verify_blur_support == Some(support),
-                )
-            }),
-            switches_on: ClientSwitch::VARIANTS
-                .iter()
-                .copied()
-                .filter(|&switch| on(key(switch), default.has(switch)))
-                .collect(),
-        }
-    }
-
-    pub fn soft_nsfw_new_user_drop(&self, viewer: &RequestViewer) -> bool {
-        viewer.id().is_some()
-            && self
-                .matched(viewer)
-                .get_bool(SOFT_NSFW_NEW_USER_DROP)
-                .unwrap_or(false)
-    }
-
-    pub fn experiments(&self, wired: ExperimentSet, viewer: &RequestViewer) -> RequestExperiments {
-        if viewer.id().is_none() || wired.is_empty() {
-            return RequestExperiments::default();
-        }
-        let results = self.matched(viewer);
-        RequestExperiments::resolved(
-            wired
-                .iter()
-                .filter(|experiment| {
-                    experiment.is_on(results.get_bool_no_impression(experiment.key()))
-                })
-                .collect(),
+        self.resolve_facts(
+            viewer.clone(),
+            RequestedSwitches {
+                client_capability: true,
+                ..RequestedSwitches::default()
+            },
         )
+        .client_capability()
+    }
+
+    pub(crate) fn resolve_facts(
+        &self,
+        viewer: RequestViewer,
+        requested: RequestedSwitches,
+    ) -> RequestFacts {
+        let want_client = requested.client_capability && viewer.context().is_some();
+        let want_rule_switches = !requested.rule_switches.is_empty();
+        let want_experiments = !requested.experiments.is_empty() && viewer.id().is_some();
+
+        if !want_client && !want_rule_switches && !want_experiments {
+            return RequestFacts::new(viewer, ClientCapability::DEFAULT);
+        }
+
+        let results = self.matched(&viewer);
+        let client_capability = if want_client {
+            let default = ClientCapability::DEFAULT;
+            let on = |key: &str, default_on: bool| {
+                results.get_bool_no_impression(key).unwrap_or(default_on)
+            };
+            ClientCapability {
+                verify_blur_support: verify_blur_support(|support| {
+                    on(
+                        age_verification_key(support),
+                        default.verify_blur_support == Some(support),
+                    )
+                }),
+                switches_on: ClientSwitch::VARIANTS
+                    .iter()
+                    .copied()
+                    .filter(|&switch| on(key(switch), default.has(switch)))
+                    .collect(),
+            }
+        } else {
+            ClientCapability::DEFAULT
+        };
+        let rule_switches =
+            requested
+                .rule_switches
+                .iter()
+                .fold(RuleSwitchSet::DEFAULT_ON, |set, switch| {
+                    let on = results
+                        .get_bool_no_impression(rule_switch_key(switch))
+                        .unwrap_or(switch.default_on());
+                    if on {
+                        set.with(switch)
+                    } else {
+                        set.without(switch)
+                    }
+                });
+        let experiments = if want_experiments {
+            RequestExperiments::resolved(
+                requested
+                    .experiments
+                    .iter()
+                    .filter(|experiment| {
+                        experiment.is_on(results.get_bool_no_impression(experiment.key()))
+                    })
+                    .collect(),
+            )
+        } else {
+            RequestExperiments::default()
+        };
+
+        RequestFacts::new(viewer, client_capability)
+            .with_rule_switches(rule_switches)
+            .with_experiments(experiments)
     }
 
     pub fn log_exposures(&self, facts: &RequestFacts) {
@@ -203,6 +254,7 @@ pub(super) struct ViewerRecipient<'a> {
     client_app_id: Option<i64>,
     flavors: ClientFlavors,
     reason: Option<&'static str>,
+    user_roles: Option<HashSet<String>>,
 }
 
 impl<'a> ViewerRecipient<'a> {
@@ -215,6 +267,7 @@ impl<'a> ViewerRecipient<'a> {
             client_app_id: None,
             flavors: ClientFlavors::default(),
             reason: None,
+            user_roles: None,
         };
         if let Some(context) = viewer.context() {
             let user_agent = UserAgent::parse(&context.user_agent);
@@ -222,6 +275,8 @@ impl<'a> ViewerRecipient<'a> {
             recipient.flavors = flavors(context.client_application_id, user_agent.as_ref());
             recipient.client_app_id =
                 (context.client_application_id != 0).then_some(context.client_application_id);
+            recipient.user_roles = (!context.user_roles.is_empty())
+                .then(|| context.user_roles.iter().cloned().collect());
         }
         recipient
     }
@@ -277,6 +332,10 @@ impl Recipient for ViewerRecipient<'_> {
 
     fn get_custom_string(&self, field: &str) -> Option<&str> {
         self.reason.filter(|_| field == REASON_FIELD)
+    }
+
+    fn user_roles(&self) -> Option<&HashSet<String>> {
+        self.user_roles.as_ref()
     }
 }
 
@@ -411,44 +470,6 @@ mod tests {
     use xai_feature_switches::FeatureSwitches;
     use xai_twittercontext_proto::TwitterContextViewer;
 
-    const SOFT_NSFW_DDG_FILE: (&str, &str) = (
-        "soft_nsfw.yml",
-        "soft_nsfw:\n  parameters:\n    soft_nsfw_tweet_label_new_user_rule_enabled: {type: boolean, default: false}\n  rules:\n  - query: \"[soft_nsfw_ddg_1 bucket_membership treatment]\"\n    values: {soft_nsfw_tweet_label_new_user_rule_enabled: true}\n",
-    );
-
-    #[test]
-    fn a_viewer_in_the_ddg_treatment_gets_the_switch_and_one_impression() {
-        let impressor = Arc::new(xai_feature_switches::SpyingBucketImpressor::new());
-        let switches = ClientSwitches::in_ddg_arm(
-            "soft_nsfw_ddg_1",
-            "treatment",
-            &[SOFT_NSFW_DDG_FILE],
-            |store| crate::params::Experiments {
-                store: Some(store),
-                impressor: Arc::clone(&impressor) as _,
-            },
-        );
-
-        assert!(switches
-            .soft_nsfw_new_user_drop(&RequestViewer::new(Some(TEST_USER_ID), Some("us".into()))));
-        assert_eq!(impressor.impression_count("soft_nsfw_ddg_1"), 1);
-        assert!(!switches.soft_nsfw_new_user_drop(&RequestViewer::new(None, Some("us".into()))));
-        assert_eq!(impressor.impression_count("soft_nsfw_ddg_1"), 1);
-    }
-
-    #[test]
-    fn outside_prod_a_viewer_in_the_ddg_treatment_still_gets_the_switch() {
-        let switches = ClientSwitches::in_ddg_arm(
-            "soft_nsfw_ddg_1",
-            "treatment",
-            &[SOFT_NSFW_DDG_FILE],
-            |store| crate::params::Experiments::without_impressions(Some(store)),
-        );
-
-        assert!(switches
-            .soft_nsfw_new_user_drop(&RequestViewer::new(Some(TEST_USER_ID), Some("us".into()))));
-    }
-
     #[test]
     fn a_viewer_gets_its_arms_without_an_impression_and_one_per_exposed_experiment() {
         use crate::rules::Experiment::{TestHoldback, TestLaunch};
@@ -466,18 +487,24 @@ mod tests {
             },
         );
         let wired = ExperimentSet::NONE.with(TestLaunch).with(TestHoldback);
+        let requested = RequestedSwitches {
+            experiments: wired,
+            ..RequestedSwitches::default()
+        };
 
-        let facts = RequestFacts::logged_in(TEST_USER_ID);
-        let arms = switches.experiments(wired, facts.viewer());
-        assert!(arms.applies(TestLaunch));
-        assert!(!arms.applies(TestHoldback));
+        let facts = switches.resolve_facts(RequestViewer::new(Some(TEST_USER_ID), None), requested);
+        assert!(facts.experiments().applies(TestLaunch));
+        assert!(!facts.experiments().applies(TestHoldback));
         assert_eq!(impressor.impression_count("test_ddg_1"), 0);
-        arms.expose(TestHoldback);
-        switches.log_exposures(&facts.with_experiments(arms));
+        facts.experiments().expose(TestHoldback);
+        switches.log_exposures(&facts);
         assert_eq!(impressor.impression_count("test_ddg_1"), 1);
 
-        let logged_out = switches.experiments(wired, RequestFacts::default().viewer());
-        assert!(!logged_out.applies(TestLaunch) && logged_out.applies(TestHoldback));
+        let logged_out = switches.resolve_facts(RequestViewer::new(None, None), requested);
+        assert!(
+            !logged_out.experiments().applies(TestLaunch)
+                && logged_out.experiments().applies(TestHoldback)
+        );
     }
 
     const TEST_USER_ID: u64 = 1_000_000_000_000_000_001;
@@ -644,5 +671,130 @@ mod tests {
                 "{on:?}"
             );
         }
+    }
+
+    #[test]
+    fn rule_switches_follow_country_and_roles_for_wired_switches_only() {
+        use RuleSwitch::{TestOff, TestOn};
+        let switches_from = |visibility| {
+            ClientSwitches::new(
+                Arc::new(ArcSwap::from_pointee(SwitchEngines {
+                    visibility,
+                    limited_actions: FeatureSwitches::null().unwrap(),
+                })),
+                LimitedActionsCopy::from_json("[]"),
+            )
+        };
+        let switches = switches_from(
+            FeatureSwitches::load_string(
+                "rust_vf:\n  parameters:\n    rust_vf_test_off_rule_enabled: {type: boolean, default: false}\n    rust_vf_test_on_rule_enabled: {type: boolean, default: true}\n  rules:\n  - query: \"[country eq ID]\"\n    values: {rust_vf_test_off_rule_enabled: true, rust_vf_test_on_rule_enabled: false}\n  - query: \"[user_role contains employee]\"\n    values: {rust_vf_test_off_rule_enabled: true}\n",
+            )
+            .unwrap(),
+        );
+        let both = RuleSwitchSet::NONE.with(TestOff).with(TestOn);
+        let only_off = RuleSwitchSet::NONE.with(TestOff);
+        let with_context = |country: &str, roles: &[&str]| {
+            RequestViewer::with_context(
+                Some(1),
+                Some(TwitterContextViewer {
+                    request_country_code: country.into(),
+                    user_roles: roles.iter().map(|role| (*role).to_string()).collect(),
+                    ..TwitterContextViewer::default()
+                }),
+            )
+        };
+        let resolve = |cs: &ClientSwitches, viewer, wired| {
+            cs.resolve_facts(
+                viewer,
+                RequestedSwitches {
+                    rule_switches: wired,
+                    ..RequestedSwitches::default()
+                },
+            )
+            .rule_switches()
+        };
+
+        for (viewer, wired, expected) in [
+            (with_context("id", &[]), both, only_off),
+            (RequestViewer::new(None, Some("ID".into())), both, only_off),
+            (with_context("us", &["employee"]), both, both),
+            (
+                with_context("us", &["other"]),
+                both,
+                RuleSwitchSet::DEFAULT_ON,
+            ),
+            (
+                RequestViewer::new(Some(1), Some("ID".into())),
+                only_off,
+                both,
+            ),
+            (
+                RequestViewer::new(Some(1), Some("ID".into())),
+                RuleSwitchSet::NONE,
+                RuleSwitchSet::DEFAULT_ON,
+            ),
+        ] {
+            assert_eq!(resolve(&switches, viewer, wired), expected);
+        }
+        let empty = switches_from(FeatureSwitches::null().unwrap());
+        assert_eq!(
+            resolve(&empty, RequestViewer::new(Some(1), Some("ID".into())), both),
+            RuleSwitchSet::DEFAULT_ON
+        );
+    }
+
+    #[test]
+    fn regulated_goods_gambling_follows_country_and_roles() {
+        use RuleSwitch::RegulatedGoodsGambling;
+        let switches = ClientSwitches::new(
+            Arc::new(ArcSwap::from_pointee(SwitchEngines {
+                visibility: FeatureSwitches::load_string(
+                    "regulated_goods_gambling:\n  parameters:\n    regulated_goods_gambling_rule_enabled: {type: boolean, default: false}\n  rules:\n  - query: \"[country eq ID]\"\n    values: {regulated_goods_gambling_rule_enabled: true}\n  - query: \"[user_role contains employee]\"\n    values: {regulated_goods_gambling_rule_enabled: true}\n",
+                )
+                .unwrap(),
+                limited_actions: FeatureSwitches::null().unwrap(),
+            })),
+            LimitedActionsCopy::from_json("[]"),
+        );
+        let wired = RuleSwitchSet::NONE.with(RegulatedGoodsGambling);
+        let on = |viewer| {
+            switches
+                .resolve_facts(
+                    viewer,
+                    RequestedSwitches {
+                        rule_switches: wired,
+                        ..RequestedSwitches::default()
+                    },
+                )
+                .rule_switches()
+                .contains(RegulatedGoodsGambling)
+        };
+        let with_context = |country: &str, roles: &[&str]| {
+            RequestViewer::with_context(
+                Some(1),
+                Some(TwitterContextViewer {
+                    request_country_code: country.into(),
+                    user_roles: roles.iter().map(|role| (*role).to_string()).collect(),
+                    ..TwitterContextViewer::default()
+                }),
+            )
+        };
+
+        assert!(on(with_context("id", &[])));
+        assert!(on(with_context("ID", &[])));
+        assert!(!on(with_context("us", &[])));
+        assert!(on(with_context("us", &["employee"])));
+        assert!(!on(with_context("us", &["other"])));
+        assert!(on(RequestViewer::with_context(
+            None,
+            Some(TwitterContextViewer {
+                request_country_code: "id".into(),
+                ..TwitterContextViewer::default()
+            }),
+        )));
+        assert!(on(RequestViewer::new(None, Some("id".into()))));
+        assert!(on(RequestViewer::new(Some(1), Some("ID".into()))));
+        assert!(!on(RequestViewer::new(Some(1), Some("us".into()))));
+        assert!(!on(RequestViewer::new(Some(1), None)));
     }
 }

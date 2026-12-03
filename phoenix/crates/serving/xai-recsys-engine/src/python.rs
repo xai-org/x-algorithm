@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 X.AI Corp.
 use crate::adler32::{
-    adler32_combine_partials, adler32_combine_py, adler32_parallel, adler32_shard_partial,
+    adler32_combine_partials, adler32_combine_py, adler32_parallel, adler32_parallel_checked,
+    adler32_shard_partial, adler32_shard_partial_checked,
 };
 #[cfg(target_os = "linux")]
 use crate::copy::{CopyService, Sender};
@@ -1029,6 +1030,8 @@ impl RecsysPredictorImpl {
             })?;
         let _in_flight_guard = InFlightGuard::new();
 
+        let mut reply = ReplyMetadata::from_request(&request);
+
         let sequence = request.sequences.pop();
 
         let columnar_sequence_bytes = request.columnar_sequences.pop().filter(|b| !b.is_empty());
@@ -1042,7 +1045,6 @@ impl RecsysPredictorImpl {
             }
         };
 
-        let mut reply = ReplyMetadata::parse(&request.metadata);
         if let Some(reply) = reply.as_mut()
             && let Some(sid_client) = self.sid_client.as_ref()
         {
@@ -3782,8 +3784,10 @@ pub fn xai_recsys_engine(_py: Python<'_>, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(load_arrays_from_storage, m)?)?;
     m.add_function(wrap_pyfunction!(remove_old_from_storage, m)?)?;
     m.add_function(wrap_pyfunction!(adler32_parallel, m)?)?;
+    m.add_function(wrap_pyfunction!(adler32_parallel_checked, m)?)?;
     m.add_function(wrap_pyfunction!(adler32_combine_py, m)?)?;
     m.add_function(wrap_pyfunction!(adler32_shard_partial, m)?)?;
+    m.add_function(wrap_pyfunction!(adler32_shard_partial_checked, m)?)?;
     m.add_function(wrap_pyfunction!(adler32_combine_partials, m)?)?;
     Ok(())
 }

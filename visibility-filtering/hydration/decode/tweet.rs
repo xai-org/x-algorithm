@@ -112,6 +112,7 @@ pub(crate) struct CachedTweetRow {
     latest_edit_tweet_id: Option<NonZeroU64>,
     exclusive_conversation_author_id: Option<NonZeroU64>,
     article_id: Option<NonZeroU64>,
+    quoted_tweet_id: Option<NonZeroU64>,
     sparse: Option<Box<Sparse>>,
 }
 
@@ -146,6 +147,7 @@ impl CachedTweetRow {
             article_id,
             narrowcast_place_id,
             reaction_context,
+            quoted_tweet_id,
         } = tweet;
         let is_sparse = !(geo_allow_list.is_empty()
             && geo_deny_list.is_empty()
@@ -165,6 +167,7 @@ impl CachedTweetRow {
             latest_edit_tweet_id: latest_edit_tweet_id.map(stored_id),
             exclusive_conversation_author_id: exclusive_conversation_author_id.map(stored_id),
             article_id: *article_id,
+            quoted_tweet_id: *quoted_tweet_id,
             sparse: is_sparse.then(|| {
                 Box::new(Sparse {
                     geo_allow_list: geo_allow_list.clone(),
@@ -209,6 +212,7 @@ impl CachedTweetRow {
             article_id: self.article_id,
             narrowcast_place_id,
             reaction_context,
+            quoted_tweet_id: self.quoted_tweet_id,
         }
     }
 }
@@ -301,13 +305,13 @@ mod tests {
     }
 
     #[test]
-    fn a_cached_row_fits_in_56_bytes_and_keeps_a_circle_list_id_of_zero() {
+    fn a_cached_row_fits_in_64_bytes_and_keeps_a_circle_list_id_of_zero() {
         let circle = TweetFeatures {
             trusted_friends_list_id: Some(0),
             ..Default::default()
         };
         assert_eq!(CachedTweetRow::new(&circle).features(), circle);
-        assert_eq!(size_of::<CachedTweetRow>(), 56);
+        assert_eq!(size_of::<CachedTweetRow>(), 64);
     }
 
     #[test]
@@ -370,6 +374,7 @@ mod tests {
                 reacted_to_post_id: 9,
                 reacted_to_user_id: 10,
             }),
+            quoted_tweet_id: NonZeroU64::new(42),
         };
 
         assert_eq!(

@@ -478,6 +478,7 @@ fn drop_reason(reason: &DropReason, level: SafetyLevel) -> Option<action::DropRe
                 NsfwViewerDropReason::LoggedOut => action::DropReason::NsfwLoggedOut(true),
             });
         }
+        DropReason::LocalLawsWithheld => return Some(action::DropReason::LocalLawsWithheld(true)),
     };
     Some(match legacy {
         FilteredReason::AuthorIsProtected => action::DropReason::ProtectedAuthor(true),

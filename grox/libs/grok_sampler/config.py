@@ -19,6 +19,7 @@ class OaiModelConfig(BaseModel):
     timeout: int = 300
     temperature: float = 0.0001
     max_tokens: int = 8092
+    max_retries: int = 0
 
 
 class EapiModelConfig(BaseModel):

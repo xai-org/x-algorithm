@@ -1,5 +1,6 @@
 use rustc_hash::FxHashMap;
 use std::hash::Hash;
+use strum::VariantArray;
 
 use tracing::debug;
 
@@ -7,9 +8,9 @@ use crate::hydration::batch::{Hydrated, HydrationBatch, RawHydrationBatch};
 use crate::hydration::sources::Expired;
 use crate::hydration::tweet_source::TweetState;
 use crate::metrics::families::{
-    FALLBACK_CACHE_KEYS, FALLBACK_CACHE_RESIDENT_KEYS, FLOCK_MISSING_KEYS, HYDRATOR_KEYS,
-    HYDRATOR_LATENCY_MS, HYDRATOR_REQUESTS, HYDRATOR_TWEET_IDS, REQUEST_COUNTRY, TWEET_STATE,
-    VIEWER_COUNTRY,
+    FALLBACK_CACHE_KEYS, FALLBACK_CACHE_RESIDENT_KEYS, FLOCK_MISSING_KEYS, HYDRATOR_CANDIDATES,
+    HYDRATOR_KEYS, HYDRATOR_LATENCY_MS, HYDRATOR_REQUESTS, REQUESTS_BY_COUNTRY, TWEET_STATE_KEYS,
+    VIEWER_COUNTRY_LOOKUPS,
 };
 use crate::metrics::{Metrics, RequestMetrics};
 use crate::params::CountryList;
@@ -23,9 +24,9 @@ pub(crate) enum HydratorOutcome {
     Error,
 }
 
-#[derive(Clone, Copy, strum::IntoStaticStr)]
+#[derive(Clone, Copy, strum::IntoStaticStr, strum::VariantArray)]
 #[strum(serialize_all = "snake_case")]
-enum FallbackCacheResult {
+pub(crate) enum FallbackCacheResult {
     Fresh,
     Stale,
     NotFound,
@@ -35,18 +36,36 @@ enum FallbackCacheResult {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Tally {
+    keys: usize,
+    candidates: usize,
+}
+
+impl Tally {
+    fn add(&mut self, candidates: usize) {
+        self.keys += 1;
+        self.candidates += candidates;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct KeyedResultCounts {
-    success_keys: usize,
-    partial_keys: usize,
-    timeout_keys: usize,
-    error_keys: usize,
-    success_candidates: usize,
-    partial_candidates: usize,
-    timeout_candidates: usize,
-    error_candidates: usize,
+    success: Tally,
+    partial: Tally,
+    timeout: Tally,
+    error: Tally,
 }
 
 impl KeyedResultCounts {
+    fn tally(self, outcome: HydratorOutcome) -> Tally {
+        match outcome {
+            HydratorOutcome::Success => self.success,
+            HydratorOutcome::Partial => self.partial,
+            HydratorOutcome::Timeout => self.timeout,
+            HydratorOutcome::Error => self.error,
+        }
+    }
+
     fn from_batch<K, V>(
         candidate_count_by_claimed_key: &FxHashMap<K, usize>,
         batches: &impl AsRef<[HydrationBatch<K, V>]>,
@@ -60,38 +79,32 @@ impl KeyedResultCounts {
                 .as_ref()
                 .iter()
                 .find_map(|batch| batch.hydrated(key));
-            match hydrated {
-                Some(Hydrated::Found(_) | Hydrated::NotFound) => {
-                    counts.success_keys += 1;
-                    counts.success_candidates += candidate_count;
-                }
-                Some(Hydrated::Partial(_)) => {
-                    counts.partial_keys += 1;
-                    counts.partial_candidates += candidate_count;
-                }
-                Some(Hydrated::Failed | Hydrated::Unanswered) | None => {
-                    counts.error_keys += 1;
-                    counts.error_candidates += candidate_count;
-                }
-            }
+            let tally = match hydrated {
+                Some(Hydrated::Found(_) | Hydrated::NotFound) => &mut counts.success,
+                Some(Hydrated::Partial(_)) => &mut counts.partial,
+                Some(Hydrated::Failed | Hydrated::Unanswered) | None => &mut counts.error,
+            };
+            tally.add(candidate_count);
         }
         counts
     }
 
     fn timed_out<K>(candidate_count_by_claimed_key: &FxHashMap<K, usize>) -> Self {
         Self {
-            timeout_keys: candidate_count_by_claimed_key.len(),
-            timeout_candidates: candidate_count_by_claimed_key.values().sum(),
+            timeout: Tally {
+                keys: candidate_count_by_claimed_key.len(),
+                candidates: candidate_count_by_claimed_key.values().sum(),
+            },
             ..Self::default()
         }
     }
 
     fn outcome(self) -> HydratorOutcome {
-        let answered = self.success_keys + self.partial_keys;
-        let failures = self.timeout_keys + self.error_keys;
+        let answered = self.success.keys + self.partial.keys;
+        let failures = self.timeout.keys + self.error.keys;
         match (answered, failures) {
-            (_, 0) if self.partial_keys == 0 => HydratorOutcome::Success,
-            (0, _) if self.error_keys == 0 => HydratorOutcome::Timeout,
+            (_, 0) if self.partial.keys == 0 => HydratorOutcome::Success,
+            (0, _) if self.error.keys == 0 => HydratorOutcome::Timeout,
             (0, _) => HydratorOutcome::Error,
             _ => HydratorOutcome::Partial,
         }
@@ -118,39 +131,19 @@ pub(crate) fn record_keyed_hydrator_request<K, V>(
             backend,
             call,
             outcome = <&str>::from(outcome),
-            success_keys = counts.success_keys,
-            partial_keys = counts.partial_keys,
-            timeout_keys = counts.timeout_keys,
-            error_keys = counts.error_keys,
+            success_keys = counts.success.keys,
+            partial_keys = counts.partial.keys,
+            timeout_keys = counts.timeout.keys,
+            error_keys = counts.error.keys,
             "Hydrator fail-open"
         );
     }
     metrics.count(&HYDRATOR_REQUESTS, [backend, call, outcome.into()], 1);
-    for (result, keys, candidates) in [
-        (
-            HydratorOutcome::Success,
-            counts.success_keys,
-            counts.success_candidates,
-        ),
-        (
-            HydratorOutcome::Partial,
-            counts.partial_keys,
-            counts.partial_candidates,
-        ),
-        (
-            HydratorOutcome::Timeout,
-            counts.timeout_keys,
-            counts.timeout_candidates,
-        ),
-        (
-            HydratorOutcome::Error,
-            counts.error_keys,
-            counts.error_candidates,
-        ),
-    ] {
+    for &result in HydratorOutcome::VARIANTS {
+        let Tally { keys, candidates } = counts.tally(result);
         let values = [backend, call, result.into()];
         metrics.count(&HYDRATOR_KEYS, values, keys as u64);
-        metrics.count(&HYDRATOR_TWEET_IDS, values, candidates as u64);
+        metrics.count(&HYDRATOR_CANDIDATES, values, candidates as u64);
     }
     metrics
         .plain()
@@ -158,7 +151,7 @@ pub(crate) fn record_keyed_hydrator_request<K, V>(
 }
 
 pub(crate) fn record_viewer_country(metrics: &RequestMetrics, result: &'static str) {
-    metrics.count(&VIEWER_COUNTRY, [result], 1);
+    metrics.count(&VIEWER_COUNTRY_LOOKUPS, [result], 1);
 }
 
 pub(crate) fn record_tweet_states(
@@ -166,18 +159,28 @@ pub(crate) fn record_tweet_states(
     states: RawHydrationBatch<TweetState>,
 ) -> RawHydrationBatch<TweetState> {
     let answers = states.into_hydrated();
-    let mut keys_by_state: FxHashMap<&'static str, u64> = FxHashMap::default();
+    let mut keys_by_state = [0; TweetState::VARIANTS.len()];
+    let mut failed = 0;
     for answer in answers.values() {
         let state = match answer {
-            Hydrated::Found(state) | Hydrated::Partial(state) => (*state).into(),
-            Hydrated::NotFound => TweetState::NotFound.into(),
-            Hydrated::Failed | Hydrated::Unanswered => "failed",
+            Hydrated::Found(state) | Hydrated::Partial(state) => *state,
+            Hydrated::NotFound => TweetState::NotFound,
+            Hydrated::Failed | Hydrated::Unanswered => {
+                failed += 1;
+                continue;
+            }
         };
-        *keys_by_state.entry(state).or_default() += 1;
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "TweetState::VARIANTS sizes the array, so every TweetState indexes it"
+        )]
+        let slot = &mut keys_by_state[state as usize];
+        *slot += 1;
     }
-    for (state, keys) in keys_by_state {
-        metrics.count(&TWEET_STATE, [state], keys);
+    for (&state, keys) in TweetState::VARIANTS.iter().zip(keys_by_state) {
+        metrics.count(&TWEET_STATE_KEYS, [state.into()], keys);
     }
+    metrics.count(&TWEET_STATE_KEYS, ["failed"], failed);
     HydrationBatch::from_hydrated(answers)
 }
 
@@ -201,7 +204,7 @@ fn request_country_label(request_country: Option<&str>) -> &'static str {
 
 pub(crate) fn record_request_country(metrics: &Metrics, request_country: Option<&str>) {
     metrics.count(
-        &REQUEST_COUNTRY,
+        &REQUESTS_BY_COUNTRY,
         [request_country_label(request_country)],
         1,
     );
@@ -218,36 +221,35 @@ pub(crate) fn record_flock_missing_keys(
 
 #[derive(Default)]
 pub(crate) struct FallbackCacheCounts {
-    pub(crate) fresh: usize,
-    pub(crate) stale: usize,
-    pub(crate) not_found: usize,
-    pub(crate) partial: usize,
-    pub(crate) partial_stale: usize,
-    pub(crate) unavailable: usize,
-    pub(crate) resident: usize,
+    keys: [usize; FallbackCacheResult::VARIANTS.len()],
+    resident: usize,
+    absent: usize,
 }
 
 impl FallbackCacheCounts {
+    pub(crate) fn add(&mut self, result: FallbackCacheResult, resident: Option<bool>) {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "FallbackCacheResult::VARIANTS sizes the array, so every result indexes it"
+        )]
+        let slot = &mut self.keys[result as usize];
+        *slot += 1;
+        match resident {
+            Some(true) => self.resident += 1,
+            Some(false) => self.absent += 1,
+            None => {}
+        }
+    }
+
     pub(crate) fn record(&self, metrics: &Metrics, cache: &'static str, column: &'static str) {
-        for (result, count) in [
-            (FallbackCacheResult::Fresh, self.fresh),
-            (FallbackCacheResult::Stale, self.stale),
-            (FallbackCacheResult::NotFound, self.not_found),
-            (FallbackCacheResult::Partial, self.partial),
-            (FallbackCacheResult::PartialStale, self.partial_stale),
-            (FallbackCacheResult::Unavailable, self.unavailable),
-        ] {
+        for (&result, &count) in FallbackCacheResult::VARIANTS.iter().zip(&self.keys) {
             metrics.count(
                 &FALLBACK_CACHE_KEYS,
                 [cache, column, result.into()],
                 count as u64,
             );
         }
-        let live = self.fresh + self.not_found + self.partial + self.partial_stale;
-        for (result, count) in [
-            ("resident", self.resident),
-            ("absent", live - self.resident),
-        ] {
+        for (result, count) in [("resident", self.resident), ("absent", self.absent)] {
             metrics.count(
                 &FALLBACK_CACHE_RESIDENT_KEYS,
                 [cache, column, result],
@@ -315,9 +317,9 @@ mod tests {
         );
         assert_eq!(
             (
-                one_partial.success_keys,
-                one_partial.partial_keys,
-                one_partial.partial_candidates
+                one_partial.success.keys,
+                one_partial.partial.keys,
+                one_partial.partial.candidates
             ),
             (1, 1, 2)
         );
@@ -336,7 +338,7 @@ mod tests {
             HashMap::from([(50, Err::<Option<u8>, _>("gizmoduck unavailable"))]),
         );
         let viewer = KeyedResultCounts::from_batch(&FxHashMap::from_iter([(50, 1)]), &viewer);
-        assert_eq!((viewer.error_keys, viewer.error_candidates), (1, 1));
+        assert_eq!((viewer.error.keys, viewer.error.candidates), (1, 1));
         assert_eq!(viewer.outcome(), HydratorOutcome::Error);
     }
 
@@ -350,10 +352,10 @@ mod tests {
 
         let counts = KeyedResultCounts::from_batch(&expected, &batch);
 
-        assert_eq!(counts.success_keys, 2);
-        assert_eq!(counts.success_candidates, 3);
-        assert_eq!(counts.error_keys, 2);
-        assert_eq!(counts.error_candidates, 7);
+        assert_eq!(counts.success.keys, 2);
+        assert_eq!(counts.success.candidates, 3);
+        assert_eq!(counts.error.keys, 2);
+        assert_eq!(counts.error.candidates, 7);
         assert_eq!(counts.outcome(), HydratorOutcome::Partial);
     }
 
@@ -389,7 +391,7 @@ mod tests {
         let failed: HydrationBatch<u64, bool> =
             HydrationBatch::from_results(call.keys.clone(), HashMap::<_, Result<_, ()>>::new());
         let counts = KeyedResultCounts::from_batch(&call.candidate_count_by_claimed_key, &failed);
-        assert_eq!((counts.error_keys, counts.error_candidates), (1, 1));
+        assert_eq!((counts.error.keys, counts.error.candidates), (1, 1));
         assert_eq!(counts.outcome(), HydratorOutcome::Error);
     }
 
@@ -397,7 +399,7 @@ mod tests {
     fn a_claimed_key_no_candidate_counted_still_counts_its_timeout() {
         let counts = KeyedResultCounts::timed_out(&FxHashMap::from_iter([(40, 0), (41, 3)]));
 
-        assert_eq!((counts.timeout_keys, counts.timeout_candidates), (2, 3));
+        assert_eq!((counts.timeout.keys, counts.timeout.candidates), (2, 3));
         assert_eq!(counts.outcome(), HydratorOutcome::Timeout);
     }
 }

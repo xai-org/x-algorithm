@@ -3,7 +3,6 @@ use crate::clients::socialgraph_client::Graph;
 use crate::filter_tweets::FilterTweetsEndpoint;
 use crate::hydration::sources::Source;
 use crate::hydration::sources::{suspended, InMemorySources};
-use crate::result_label::state_label;
 use crate::rules::WireLevel;
 use crate::scenario::{tweet_data, Wire};
 use vf_pb::tweet_evaluation::Outcome;
@@ -14,16 +13,24 @@ use xai_x_thrift::safety_level::SafetyLevel as ThriftLevel;
 const VIEWER: u64 = 50;
 
 async fn judge(sources: Arc<InMemorySources>, viewer: u64, levels: &[&str]) -> Vec<LevelWhy> {
-    let ask = Ask {
-        viewer: Some(viewer),
-        post: 4,
-        country: "us".to_owned(),
-        client: Client::Web,
-        levels: levels
-            .iter()
-            .map(|name| Route::parse(name).unwrap())
-            .collect(),
-    };
+    judge_ask(
+        sources,
+        Ask {
+            viewer: Some(viewer),
+            post: 4,
+            country: "us".to_owned(),
+            client: Client::Web,
+            levels: levels
+                .iter()
+                .map(|name| Route::parse(name).unwrap())
+                .collect(),
+            quoted_by: None,
+        },
+    )
+    .await
+}
+
+async fn judge_ask(sources: Arc<InMemorySources>, ask: Ask) -> Vec<LevelWhy> {
     let why = Why::new(
         sources,
         FallbackCaches::default(),
@@ -167,6 +174,80 @@ timeline_home (filter_tweets): drop/unspecified_reason
   viewer: logged_out
   failed lookups: author
   fail-open defaults: none
+"
+    );
+}
+
+#[tokio::test]
+async fn quoted_by_traces_the_quote_pass_rule_and_skips_unquoted_outers() {
+    let sources = Arc::new(
+        InMemorySources::default()
+            .tweet(4, 40)
+            .tweet(9, 90)
+            .quote(9, 4, 40)
+            .tweet(10, 90)
+            .tweet(11, 91)
+            .quote(11, 4, 40)
+            .authors(&[40, 90])
+            .user(91, suspended())
+            .viewer(VIEWER, GizmoduckUser::default())
+            .edge(Graph::Blocks, 40, 90)
+            .edge(Graph::Blocks, 40, 91),
+    );
+    let ask = |outer| Ask {
+        viewer: Some(VIEWER),
+        post: 4,
+        country: "us".to_owned(),
+        client: Client::Web,
+        levels: vec![Route::parse("timeline_home_hydration").unwrap()],
+        quoted_by: Some(outer),
+    };
+    let dropped: String = judge_ask(Arc::clone(&sources), ask(9))
+        .await
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        dropped,
+        "\
+timeline_home_hydration (evaluate_tweets): drop/author_block_viewer
+  rule: none
+  viewer: found
+  failed lookups: none
+  fail-open defaults: none
+  quoted by 9: dropped, quote rule: quoted_author_blocks_quoting_author/drop/author_block_viewer
+"
+    );
+    let unquoted: String = judge_ask(Arc::clone(&sources), ask(10))
+        .await
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        unquoted,
+        "\
+timeline_home_hydration (evaluate_tweets): allow/none
+  rule: none
+  viewer: found
+  failed lookups: none
+  fail-open defaults: none
+  quoted by 10: unquoted, quote rule: none
+"
+    );
+    let outer_withheld: String = judge_ask(sources, ask(11))
+        .await
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        outer_withheld,
+        "\
+timeline_home_hydration (evaluate_tweets): allow/none
+  rule: none
+  viewer: found
+  failed lookups: none
+  fail-open defaults: none
+  quoted by 11: outer_withheld, quote rule: none
 "
     );
 }

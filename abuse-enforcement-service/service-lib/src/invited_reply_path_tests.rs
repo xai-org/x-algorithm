@@ -83,6 +83,11 @@ fn parent(prefix: &[i64], typed: &[i64], reply_to: Option<i64>) -> serde_json::V
     })
 }
 
+fn by(author: i64, mut record: serde_json::Value) -> serde_json::Value {
+    record["coreData"]["user"] = author.to_string().into();
+    record
+}
+
 fn info(t: &Trace) -> &BTreeMap<String, String> {
     &t.outcomes.last().expect("one outcome").info
 }
@@ -119,6 +124,16 @@ fn invited_parents() -> Vec<(&'static str, serde_json::Value, &'static str)> {
             parent(&[r], &[r], Some(r)),
             "mentioned",
         ),
+        (
+            "someone else's reply to the replier",
+            parent(&[r], &[], Some(r)),
+            "replied_to",
+        ),
+        (
+            "someone else's reply to the replier, mentioning another account",
+            parent(&[], &[OTHER], Some(r)),
+            "replied_to",
+        ),
     ]
 }
 
@@ -140,12 +155,12 @@ fn not_invited_parents() -> Vec<(&'static str, serde_json::Value)> {
             parent(&[POSTER], &[], Some(POSTER)),
         ),
         (
-            "the parent only replies to the replier",
-            parent(&[r], &[], Some(r)),
+            "the replier's own reply to themselves",
+            by(r, parent(&[], &[], Some(r))),
         ),
         (
-            "the parent replies to the replier and mentions someone else",
-            parent(&[], &[OTHER], Some(r)),
+            "the replier's own reply to themselves, mentioning another account",
+            by(r, parent(&[r], &[OTHER], Some(r))),
         ),
     ]
 }

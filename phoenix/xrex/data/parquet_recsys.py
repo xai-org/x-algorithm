@@ -51,7 +51,7 @@ from xrex.data.recsys import ad_side_ids as ad_side
 from xrex.data.recsys import id_list_features as id_lists
 from xrex.data.recsys import long_term_author_profile as author_profile
 from xrex.data.recsys.array_allocator import ArrayAllocator
-from xrex.data.recsys.constants import CONVERSION_DELAY_NONE
+from xrex.data.recsys.constants import CONVERSION_DELAY_NONE, SEARCH_TEACHER_LOGIT_COLUMNS
 from xrex.data.recsys.recsys_batch import (
     EMBEDDING_CONFIG,
     NUM_ADS_COUNT_FEATURES,
@@ -59,6 +59,7 @@ from xrex.data.recsys.recsys_batch import (
     NUM_USER_INSTALLED_APPS,
     PAGE_RECORD_COLUMNS,
     POST_INT64_FEATURE_SIZE,
+    TEACHER_TARGET_KEYS,
     USER_INT64_FEATURE_SIZE,
     VALUE_LABEL_DTYPES,
     CandidateDropCounts,
@@ -1858,10 +1859,13 @@ def pad_batch(batch_unpadded: RecsysFeaturesBatch, batch_size: int) -> RecsysFea
                 ((0, batch_size - num_rows), (0, 0), (0, 0)),
                 constant_values=CONVERSION_DELAY_NONE,
             )
-        if (probs := post_seq.get("teacher_probs")) is not None:
-            padded["teacher_probs"] = np.pad(
-                probs, ((0, batch_size - num_rows), (0, 0), (0, 0)), constant_values=np.nan
-            )
+        for key in TEACHER_TARGET_KEYS:
+            if (targets := post_seq.get(key)) is not None:
+                padded[key] = np.pad(
+                    targets, ((0, batch_size - num_rows), (0, 0), (0, 0)), constant_values=np.nan
+                )
+        if (candidate_set_key := post_seq.get("candidate_set_key")) is not None:
+            padded["candidate_set_key"] = pad_array(candidate_set_key)
         for key, (_, _, fill) in PAGE_RECORD_COLUMNS.items():
             if (values := post_seq.get(key)) is not None:
                 padded[key] = np.pad(
@@ -1975,6 +1979,8 @@ class PhoenixDataset(Dataset):
     distill_teacher: str = ""
     distill_actions: tuple[int, ...] = ()
     distill_bad_spans_ms: tuple[tuple[int, int], ...] = ()
+    search_distill: bool = False
+    candidate_set_attention: bool = False
 
     candidate_negative_filter: CandidateNegativeFilter | None = None
     candidate_negative_mode: CandidateNegativeMode | None = None
@@ -2644,6 +2650,8 @@ class PhoenixDataset(Dataset):
                         distill_bad_spans_ms=self.distill_bad_spans_ms,
                         drop_unimpressed_candidates=self.drop_unimpressed_candidates,
                         drop_counts=self.unimpressed_drop_counts,
+                        search_distill=self.search_distill,
+                        candidate_set_attention=self.candidate_set_attention,
                     )
 
                     if self.use_conversion_labels and self.emit_conversion_label_keys:
@@ -2822,6 +2830,21 @@ class PhoenixDataset(Dataset):
         shape = (batch_size, candidate_seq_len, len(self.distill_actions))
         return {"teacher_probs": np.full(shape, np.nan, np.float32)}
 
+    def _example_search_teacher_logits(
+        self, batch_size: int, candidate_seq_len: int
+    ) -> dict[str, np.ndarray]:
+        if not self.search_distill:
+            return {}
+        shape = (batch_size, candidate_seq_len, len(SEARCH_TEACHER_LOGIT_COLUMNS))
+        return {"search_teacher_logits": np.zeros(shape, np.float32)}
+
+    def _example_candidate_set_key(
+        self, batch_size: int, candidate_seq_len: int
+    ) -> dict[str, np.ndarray]:
+        if not self.candidate_set_attention:
+            return {}
+        return {"candidate_set_key": np.zeros((batch_size, candidate_seq_len), dtype=np.bool_)}
+
     def example_data(
         self,
         batch_size: int,
@@ -2904,6 +2927,8 @@ class PhoenixDataset(Dataset):
                 },
                 conversion_delay_ms=empty_conversion_delays(batch_size, candidate_seq_len),
                 **self._example_teacher_probs(batch_size, candidate_seq_len),
+                **self._example_search_teacher_logits(batch_size, candidate_seq_len),
+                **self._example_candidate_set_key(batch_size, candidate_seq_len),
                 post_ids=np.zeros((batch_size, candidate_seq_len), dtype=np.int64)
                 if self.include_candidate_post_ids
                 else None,
@@ -3083,6 +3108,8 @@ class PhoenixToyDataset(PhoenixDataset):
                 },
                 conversion_delay_ms=empty_conversion_delays(batch_size, candidate_seq_len),
                 **self._example_teacher_probs(batch_size, candidate_seq_len),
+                **self._example_search_teacher_logits(batch_size, candidate_seq_len),
+                **self._example_candidate_set_key(batch_size, candidate_seq_len),
                 post_ids=candidate_tweet_ids.astype(np.int64)
                 if self.include_candidate_post_ids
                 else None,

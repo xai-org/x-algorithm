@@ -69,7 +69,7 @@ const PLACEMENT_FEATURES: [&str; 6] = [
 ];
 const GROX_SCORE_OFFSET: i64 = 1001;
 
-#[derive(Default, Clone, Copy, Debug)]
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
 pub struct FocalFeatureValues {
     pub fav_count: i64,
     pub reply_count: i64,
@@ -162,7 +162,7 @@ fn derive_author_relations(
     (focal_author_reply, self_reply)
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct ReplyMetadata {
     pub focal_post_id: u64,
     pub focal_author_id: u64,
@@ -180,6 +180,19 @@ fn id_keyed_i64(v: Option<&serde_json::Value>) -> HashMap<u64, i64> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+const SECTION_RANGE: std::ops::RangeInclusive<i64> = 1..=9;
+const AUTHOR_VERIFIED_RANGE: std::ops::RangeInclusive<i64> = 1..=4;
+
+fn encode_grox_score(grox_score_x100: i64) -> i64 {
+    grox_score_x100
+        .saturating_add(GROX_SCORE_OFFSET)
+        .clamp(1, i32::MAX as i64)
+}
+
+fn encode_flag(value: bool) -> i64 {
+    if value { 2 } else { 1 }
 }
 
 fn id_keyed_slot(
@@ -211,28 +224,101 @@ fn parse_extras(metadata: &serde_json::Value) -> ReplyCandidateExtras {
         .and_then(|m| m.as_object())
         .map(|m| {
             m.iter()
-                .filter_map(|(k, v)| {
-                    Some((k.parse::<u64>().ok()?, if v.as_bool()? { 2 } else { 1 }))
-                })
+                .filter_map(|(k, v)| Some((k.parse::<u64>().ok()?, encode_flag(v.as_bool()?))))
                 .collect()
         })
         .unwrap_or_default();
     ReplyCandidateExtras {
         negfb_total_count,
         focal_author_follows,
-        section: id_keyed_slot(cf_key("section"), 1..=9, as_sent),
-        grox_score: id_keyed_slot(cf_key("grox_score_x100"), .., |v| {
-            v.saturating_add(GROX_SCORE_OFFSET)
-                .clamp(1, i32::MAX as i64)
-        }),
-        author_verified: id_keyed_slot(cf_key("author_verified"), 1..=4, as_sent),
+        section: id_keyed_slot(cf_key("section"), SECTION_RANGE, as_sent),
+        grox_score: id_keyed_slot(cf_key("grox_score_x100"), .., encode_grox_score),
+        author_verified: id_keyed_slot(cf_key("author_verified"), AUTHOR_VERIFIED_RANGE, as_sent),
         fav_by_root_author: id_keyed_slot(cf_key("fav_by_root_author"), 1..=2, as_sent),
         focal_author_reply: HashMap::new(),
         self_reply: HashMap::new(),
     }
 }
 
+fn typed_extras(candidates: &[pb::TweetInfo]) -> ReplyCandidateExtras {
+    let mut extras = ReplyCandidateExtras::default();
+    for candidate in candidates {
+        let Some(f) = candidate.reply_candidate_features.as_deref() else {
+            continue;
+        };
+        let insert = |map: &mut HashMap<u64, i64>, value: Option<i64>| {
+            if let Some(value) = value {
+                map.insert(candidate.tweet_id, value);
+            }
+        };
+        let negfb = [
+            f.negfb_report_count,
+            f.negfb_block_count,
+            f.negfb_mute_count,
+        ];
+        let negfb_total = negfb
+            .iter()
+            .any(Option::is_some)
+            .then(|| 1 + negfb.into_iter().flatten().map(|n| n.max(0)).sum::<i64>());
+        insert(&mut extras.negfb_total_count, negfb_total);
+        insert(
+            &mut extras.focal_author_follows,
+            f.focal_author_follows_author.map(encode_flag),
+        );
+        let section = f.section.map(i64::from);
+        insert(
+            &mut extras.section,
+            section.filter(|s| SECTION_RANGE.contains(s)),
+        );
+        insert(
+            &mut extras.grox_score,
+            f.grox_score_x100.map(encode_grox_score),
+        );
+        let author_verified = f.author_verified.map(i64::from);
+        insert(
+            &mut extras.author_verified,
+            author_verified.filter(|v| AUTHOR_VERIFIED_RANGE.contains(v)),
+        );
+        insert(
+            &mut extras.fav_by_root_author,
+            f.fav_by_root_author.map(encode_flag),
+        );
+    }
+    extras
+}
+
 impl ReplyMetadata {
+    pub fn from_request(request: &pb::PredictNextActionsRequest) -> Option<Self> {
+        let Some(context) = request.reply_ranking_context.as_deref() else {
+            return Self::parse(&request.metadata);
+        };
+        if context.focal_post_id == 0 {
+            return None;
+        }
+        let candidates = request
+            .candidate_sets
+            .first()
+            .map_or(&[][..], |set| set.candidates.as_slice());
+        Some(Self {
+            focal_post_id: context.focal_post_id,
+            focal_author_id: context.focal_author_id,
+            focal_semantic_ids: context.focal_semantic_ids.clone(),
+            author_follower_counts: candidates
+                .iter()
+                .filter(|c| c.author_id != 0)
+                .filter_map(|c| Some((c.author_id, c.author_info.as_ref()?.followers?)))
+                .collect(),
+            focal_features: FocalFeatureValues {
+                fav_count: context.focal_fav_count,
+                reply_count: context.focal_reply_count,
+                view_count: context.focal_view_count,
+                author_follower_count: context.focal_author_follower_count,
+                language_code: i64::from(context.focal_language_code),
+            },
+            extras: typed_extras(candidates),
+        })
+    }
+
     pub fn parse(metadata: &str) -> Option<Self> {
         if !metadata.contains("focal_post_id") {
             return None;
@@ -558,6 +644,125 @@ mod tests {
         );
         assert_eq!(e.author_verified, [(11, 1), (12, 4)].into());
         assert_eq!(e.fav_by_root_author, [(11, 2), (12, 1)].into());
+    }
+
+    #[test]
+    fn non_reply_requests_have_no_reply_metadata() {
+        for metadata in ["", "1853000000000000000"] {
+            let request = pb::PredictNextActionsRequest {
+                metadata: metadata.to_string(),
+                candidate_sets: vec![pb::CandidateSet::default()],
+                ..Default::default()
+            };
+            assert_eq!(ReplyMetadata::from_request(&request), None);
+        }
+    }
+
+    #[test]
+    fn typed_context_matches_metadata_json() {
+        let metadata = r#"{"focal_post_id":7,"focal_author_id":9,"focal_semantic_ids":[0,7,255],
+            "focal_features":{"fav_count":3,"reply_count":2,"view_count":40,
+                              "author_follower_count":500,"language_code":12},
+            "author_follower_counts":{"5":100,"6":0},
+            "candidate_features":{
+              "negfb_report":{"11":2,"12":0},
+              "negfb_block":{"11":1},
+              "negfb_mute":{"13":4},
+              "section":{"11":1,"12":9,"13":0},
+              "grox_score_x100":{"11":-250,"12":99999999999},
+              "author_verified":{"11":1,"12":4,"13":5},
+              "fav_by_root_author":{"11":2,"12":1}},
+            "focal_author_follows":{"11":true,"12":false}}"#;
+        let candidate = |tweet_id, author_id, followers: Option<u64>, features| pb::TweetInfo {
+            tweet_id,
+            author_id,
+            author_info: Some(pb::AuthorInfo {
+                author_id,
+                followers,
+                ..Default::default()
+            }),
+            reply_candidate_features: Some(Box::new(features)),
+            ..Default::default()
+        };
+        let candidates = vec![
+            candidate(
+                11,
+                5,
+                Some(100),
+                pb::ReplyCandidateFeatures {
+                    negfb_report_count: Some(2),
+                    negfb_block_count: Some(1),
+                    section: Some(1),
+                    grox_score_x100: Some(-250),
+                    author_verified: Some(1),
+                    fav_by_root_author: Some(true),
+                    focal_author_follows_author: Some(true),
+                    ..Default::default()
+                },
+            ),
+            candidate(
+                12,
+                6,
+                Some(0),
+                pb::ReplyCandidateFeatures {
+                    negfb_report_count: Some(0),
+                    section: Some(9),
+                    grox_score_x100: Some(99999999999),
+                    author_verified: Some(4),
+                    fav_by_root_author: Some(false),
+                    focal_author_follows_author: Some(false),
+                    ..Default::default()
+                },
+            ),
+            candidate(
+                13,
+                8,
+                None,
+                pb::ReplyCandidateFeatures {
+                    negfb_mute_count: Some(4),
+                    section: Some(0),
+                    author_verified: Some(5),
+                    ..Default::default()
+                },
+            ),
+        ];
+        let context = pb::ReplyRankingContext {
+            focal_post_id: 7,
+            focal_author_id: 9,
+            focal_semantic_ids: vec![0, 7, 255],
+            focal_fav_count: 3,
+            focal_reply_count: 2,
+            focal_view_count: 40,
+            focal_author_follower_count: 500,
+            focal_language_code: 12,
+        };
+        let request = |context, metadata: &str| pb::PredictNextActionsRequest {
+            candidate_sets: vec![pb::CandidateSet {
+                candidates: candidates.clone(),
+                ..Default::default()
+            }],
+            reply_ranking_context: context,
+            metadata: metadata.to_string(),
+            ..Default::default()
+        };
+        let expected = ReplyMetadata::parse(metadata);
+        assert!(expected.is_some());
+        assert_eq!(
+            ReplyMetadata::from_request(&request(Some(Box::new(context.clone())), "")),
+            expected
+        );
+        assert_eq!(
+            ReplyMetadata::from_request(&request(None, metadata)),
+            expected
+        );
+        let no_focal_post = pb::ReplyRankingContext {
+            focal_post_id: 0,
+            ..context
+        };
+        assert_eq!(
+            ReplyMetadata::from_request(&request(Some(Box::new(no_focal_post)), metadata)),
+            None
+        );
     }
 
     #[test]

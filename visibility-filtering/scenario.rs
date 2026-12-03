@@ -1,7 +1,9 @@
 use crate::evaluate_tweets::{EntryComparator, EvaluateTweetsEndpoint};
 use crate::hydration::fallback_cache::FallbackCaches;
 use crate::hydration::sources::Sources;
-use crate::hydration::{HydratedTweet, Hydration, HydrationPlan, Hydrators, Unresolved};
+use crate::hydration::{
+    HydratedTweet, Hydration, HydrationPlan, Hydrators, QuoteEntry, Unresolved,
+};
 use crate::metrics::{Endpoint, Metrics, RequestLevel, RequestMetrics, RetweetSources};
 use crate::models::{
     ClientCapability, Evaluation, PlacedCandidate, PostCandidate, RawCandidate, ReactionContext,
@@ -10,7 +12,7 @@ use crate::models::{
 };
 use crate::params::ClientSwitches;
 use crate::post_evaluator::{PostBatch, PostEvaluation, PostEvaluator, PostObserver};
-use crate::quote::{QuotePassMode, QuotePassRunner};
+use crate::quote::QuotePassMode;
 use crate::rules::{NoTrace, RuleEngine, SafetyLevel};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -71,6 +73,7 @@ pub(crate) struct Scenario<S> {
     country_code: Option<String>,
     client_capability: ClientCapability,
     retweet_merge: RetweetMerge,
+    quotes: Vec<QuoteEntry>,
     fallback_caches: Arc<FallbackCaches>,
     metrics: Metrics,
 }
@@ -107,6 +110,7 @@ impl<S: Sources + 'static> Scenario<S> {
             country_code: None,
             client_capability: ClientCapability::default(),
             retweet_merge: RetweetMerge::Unmerged,
+            quotes: Vec::new(),
             fallback_caches: Arc::default(),
             metrics: Metrics::none(),
         }
@@ -129,6 +133,11 @@ impl<S: Sources + 'static> Scenario<S> {
 
     pub(crate) fn retweet_merge(mut self, retweet_merge: RetweetMerge) -> Self {
         self.retweet_merge = retweet_merge;
+        self
+    }
+
+    pub(crate) fn quotes(mut self, quotes: Vec<QuoteEntry>) -> Self {
+        self.quotes = quotes;
         self
     }
 
@@ -157,9 +166,12 @@ impl<S: Sources + 'static> Scenario<S> {
         raw: &[RawCandidate],
     ) -> InRequestOrder {
         let metrics = self.request_metrics();
-        let request = self
+        let mut request = self
             .request(raw)
             .hydration_request(&self.fallback_caches, &metrics);
+        if !self.quotes.is_empty() {
+            request = request.with_quotes(self.quotes.clone());
+        }
         let hydration = plan.hydrate(&*self.sources, request).await;
         InRequestOrder::of(&hydration, raw)
     }
@@ -185,7 +197,7 @@ impl<S: Sources + 'static> Scenario<S> {
         let sources = Arc::clone(&self.sources) as Arc<dyn Sources>;
         let caches = Arc::clone(&self.fallback_caches);
         let post_evaluator = PostEvaluator::new(sources, rule_engine, caches, self.metrics.clone());
-        let (hydrated, outcomes) = post_evaluator
+        let (hydrated, outcomes, _) = post_evaluator
             .run(self.request(raw), &self.request_metrics(), observer)
             .await;
         Evaluated {
@@ -216,6 +228,7 @@ impl<S: Sources + 'static> Scenario<S> {
                 .map(PlacedCandidate::standalone)
                 .collect(),
             retweet_merge: self.retweet_merge,
+            quote_pass: QuotePassMode::Off,
         }
     }
 }
@@ -231,7 +244,7 @@ impl Wire {
             sources,
             FallbackCaches::default(),
             None,
-            QuotePassRunner::new(QuotePassMode::Off),
+            QuotePassMode::Off,
             Metrics::none(),
         )
     }
@@ -240,7 +253,7 @@ impl Wire {
         sources: Arc<dyn Sources>,
         fallback_caches: FallbackCaches,
         comparator: Option<Box<dyn EntryComparator>>,
-        quote_pass: QuotePassRunner,
+        quote_pass: QuotePassMode,
         metrics: Metrics,
     ) -> Self {
         let post_evaluator = Arc::new(PostEvaluator::new(

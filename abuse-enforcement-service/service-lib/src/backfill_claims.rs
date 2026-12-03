@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::hash::Hash;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -232,19 +233,30 @@ impl ClaimStore for PgClaimStore {
     }
 }
 
-#[derive(Default)]
-pub struct KeyLocks {
-    locks: Mutex<HashMap<ClaimKey, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+const KEY_LOCKS_PRUNE_ABOVE: usize = 10_000;
+
+pub struct KeyLocks<K: Eq + Hash + Clone = ClaimKey> {
+    locks: Mutex<HashMap<K, Weak<tokio::sync::Mutex<()>>>>,
 }
 
-impl KeyLocks {
-    pub async fn lock(&self, key: &ClaimKey) -> tokio::sync::OwnedMutexGuard<()> {
+pub type BackfillKeyLocks = KeyLocks<ClaimKey>;
+
+impl<K: Eq + Hash + Clone> Default for KeyLocks<K> {
+    fn default() -> Self {
+        Self {
+            locks: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl<K: Eq + Hash + Clone> KeyLocks<K> {
+    pub async fn lock(&self, key: &K) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = {
             let mut locks = self.locks.lock().unwrap_or_else(|p| p.into_inner());
-            if locks.len() > 10_000 {
+            if locks.len() > KEY_LOCKS_PRUNE_ABOVE {
                 locks.retain(|_, w| w.strong_count() > 0);
             }
-            match locks.get(key).and_then(std::sync::Weak::upgrade) {
+            match locks.get(key).and_then(Weak::upgrade) {
                 Some(l) => l,
                 None => {
                     let l = Arc::new(tokio::sync::Mutex::new(()));
@@ -254,6 +266,11 @@ impl KeyLocks {
             }
         };
         lock.lock_owned().await
+    }
+
+    #[cfg(test)]
+    fn tracked(&self) -> usize {
+        self.locks.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 }
 
@@ -423,6 +440,8 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::test_support::MemClaimStore;
     use super::*;
 
@@ -496,6 +515,81 @@ mod tests {
         assert!(!waiter.is_finished());
         drop(g);
         waiter.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn key_locks_run_one_key_one_task_at_a_time() {
+        let locks: Arc<KeyLocks<(String, String)>> = Arc::new(KeyLocks::default());
+        let inside = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicUsize::new(0));
+        let tasks: Vec<_> = (0..32)
+            .map(|_| {
+                let (locks, inside, most, done) =
+                    (locks.clone(), inside.clone(), most.clone(), done.clone());
+                tokio::spawn(async move {
+                    let _g = locks.lock(&("topic".to_owned(), "post:1".to_owned())).await;
+                    let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    inside.fetch_sub(1, Ordering::SeqCst);
+                    done.fetch_add(1, Ordering::SeqCst);
+                })
+            })
+            .collect();
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert_eq!(done.load(Ordering::SeqCst), 32);
+        assert_eq!(
+            most.load(Ordering::SeqCst),
+            1,
+            "two holders of one key overlapped"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn key_locks_let_different_keys_run_together() {
+        const N: usize = 16;
+        let locks: Arc<KeyLocks<i64>> = Arc::new(KeyLocks::default());
+        let barrier = Arc::new(tokio::sync::Barrier::new(N));
+        let tasks: Vec<_> = (0..N as i64)
+            .map(|id| {
+                let (locks, barrier) = (locks.clone(), barrier.clone());
+                tokio::spawn(async move {
+                    let _g = locks.lock(&id).await;
+                    barrier.wait().await;
+                })
+            })
+            .collect();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for t in tasks {
+                t.await.unwrap();
+            }
+        })
+        .await
+        .expect("different keys serialized against each other");
+    }
+
+    #[tokio::test]
+    async fn key_locks_drop_released_keys_once_the_map_is_large() {
+        let locks: KeyLocks<u64> = KeyLocks::default();
+        let held = locks.lock(&0).await;
+        for id in 1..=KEY_LOCKS_PRUNE_ABOVE as u64 {
+            drop(locks.lock(&id).await);
+        }
+        assert_eq!(locks.tracked(), KEY_LOCKS_PRUNE_ABOVE + 1);
+        let next = locks.lock(&u64::MAX).await;
+        assert_eq!(locks.tracked(), 2, "only the two held keys remain");
+        drop((held, next));
+    }
+
+    #[tokio::test]
+    async fn backfill_key_locks_keep_the_pair_key() {
+        let locks = BackfillKeyLocks::default();
+        let g = locks.lock(&key(1)).await;
+        drop(g);
+        let _again = locks.lock(&key(1)).await;
     }
 
     #[tokio::test]

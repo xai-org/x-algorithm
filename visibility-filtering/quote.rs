@@ -1,23 +1,18 @@
-use crate::hydration::{request_context, Cause, Unresolved};
-use crate::metrics::families::QUOTE_PASS;
+use crate::hydration::{Cause, Hydration, Hydrator, QuoteEntry, Unresolved};
+use crate::metrics::families::QUOTE_PASS_ENTRIES;
 use crate::metrics::{self as ft_metrics, RequestMetrics};
-use crate::models::{
-    Decided, Evaluation, EvaluationKey, PlacedCandidate, Placement, RetweetMerge, Verdict,
-};
-use crate::post_evaluator::{AuthorJudgement, PostBatch, PostEvaluation, PostEvaluator};
-use crate::rules::{NoTrace, QuoteEntries, RerenderReason, RuleId, SafetyLevel};
+use crate::models::{Decided, Evaluation, EvaluationKey, Placement, TweetId, Verdict};
+use crate::post_evaluator::{AuthorJudgement, PostEvaluation};
+use crate::rules::{QuoteEntries, RerenderReason, RuleId, SafetyLevel};
 use std::collections::HashMap;
-use std::sync::Arc;
-use tokio::sync::Semaphore;
-use tokio::time::Instant;
+use std::num::NonZeroU64;
 
-const SHED: &str = "shed";
-const MAX_SHADOW_PASSES_IN_FLIGHT: usize = 32;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub(crate) enum QuotePassMode {
     Off,
     Shadow,
+    Serve,
 }
 
 #[derive(Clone, Debug, PartialEq, strum::IntoStaticStr)]
@@ -25,6 +20,7 @@ pub(crate) enum QuotePassMode {
 pub(crate) enum PassOutcome {
     OuterWithheld,
     OuterAbsent,
+    Unquoted,
     InnerUnresolved,
     FailedOpen,
     NotRerendered,
@@ -38,6 +34,7 @@ impl PassOutcome {
             Self::OuterWithheld => QuoteRendering::Omitted,
             Self::Dropped(rerendered) => QuoteRendering::Rerendered(rerendered),
             Self::OuterAbsent
+            | Self::Unquoted
             | Self::InnerUnresolved
             | Self::FailedOpen
             | Self::NotRerendered
@@ -66,25 +63,28 @@ pub(crate) struct QuotePass {
     pub(crate) author: Option<Evaluation>,
 }
 
-fn quoted_authors(request: &PostBatch) -> Option<PostBatch> {
-    let quotes: Vec<PlacedCandidate> = request
-        .candidates
-        .iter()
-        .filter(|placed| matches!(placed.placement, Placement::InnerQuoted { .. }))
-        .copied()
-        .collect();
-    (!quotes.is_empty()).then(|| PostBatch {
-        facts: request.facts.clone(),
-        safety_level: SafetyLevel::QuotedTweetRules,
-        candidates: quotes,
-        retweet_merge: RetweetMerge::Unmerged,
-    })
+fn is_unquoted(hydration: &Hydration, inner: TweetId, outer: TweetId) -> bool {
+    if !hydration.planned().contains(Hydrator::Tweet) {
+        return false;
+    }
+    let Some(quoted) = outer_quoted_tweet_id(hydration, outer) else {
+        return false;
+    };
+    quoted.map(NonZeroU64::get) != Some(inner.0)
+}
+
+fn outer_quoted_tweet_id(hydration: &Hydration, outer: TweetId) -> Option<Option<NonZeroU64>> {
+    let post = &hydration.tweet(outer)?.candidate()?.post;
+    let carrier = match post.source_tweet_id {
+        Some(source) => &hydration.tweet(TweetId(source))?.candidate()?.post,
+        None => post,
+    };
+    Some(carrier.tweet_features.quoted_tweet_id)
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Passes {
     Skipped,
-    Shed,
     Ran(Vec<QuotePass>),
 }
 
@@ -92,112 +92,29 @@ impl Passes {
     pub(crate) fn ran(&self) -> &[QuotePass] {
         match self {
             Self::Ran(passes) => passes,
-            Self::Skipped | Self::Shed => &[],
+            Self::Skipped => &[],
         }
     }
 }
 
-pub(crate) struct QuotePassRunner {
+pub(crate) fn run_pass(
+    level: SafetyLevel,
     mode: QuotePassMode,
-    permits: Arc<Semaphore>,
-}
-
-pub(crate) struct PendingPass {
-    level: SafetyLevel,
-    authors: Option<PostBatch>,
-    metrics: RequestMetrics,
-}
-
-impl QuotePassRunner {
-    pub(crate) fn new(mode: QuotePassMode) -> Self {
-        Self {
-            mode,
-            permits: Arc::new(Semaphore::new(MAX_SHADOW_PASSES_IN_FLIGHT)),
-        }
-    }
-
-    pub(crate) async fn serve(
-        &self,
-        post_evaluator: &PostEvaluator,
-        request: PostBatch,
-        metrics: &RequestMetrics,
-    ) -> (Vec<PostEvaluation>, PendingPass) {
-        let pending = PendingPass {
-            level: request.safety_level,
-            authors: match (self.mode, request.safety_level.spec().quote_entries()) {
-                (QuotePassMode::Shadow, QuoteEntries::JudgedWithQuotePass { .. }) => {
-                    quoted_authors(&request)
-                }
-                (QuotePassMode::Off, _)
-                | (QuotePassMode::Shadow, QuoteEntries::NotJudged | QuoteEntries::Judged) => None,
-            },
-            metrics: metrics.at_level(SafetyLevel::QuotedTweetRules),
-        };
-        let (_, outcomes) = post_evaluator.run(request, metrics, &mut NoTrace).await;
-        (outcomes, pending)
-    }
-
-    pub(crate) fn finish(
-        &self,
-        post_evaluator: &Arc<PostEvaluator>,
-        pending: PendingPass,
-        outcomes: Vec<PostEvaluation>,
-        then: impl FnOnce(&[PostEvaluation], &Passes) + Send + 'static,
-    ) {
-        let Some(authors) = &pending.authors else {
-            return then(&outcomes, &Passes::Skipped);
-        };
-        let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
-            pending.metrics.count(
-                &QUOTE_PASS,
-                [SHED],
-                u64::try_from(authors.candidates.len()).unwrap_or(u64::MAX),
-            );
-            return then(&outcomes, &Passes::Shed);
-        };
-        let post_evaluator = Arc::clone(post_evaluator);
-        tokio::spawn(async move {
-            let _permit = permit;
-            let passes = request_context(Instant::now(), None)
-                .scope(pending.run(&post_evaluator, &outcomes))
-                .await;
-            then(&outcomes, &passes);
-        });
-    }
-}
-
-impl PendingPass {
-    pub(crate) async fn run(
-        self,
-        post_evaluator: &PostEvaluator,
-        outcomes: &[PostEvaluation],
-    ) -> Passes {
-        match self.authors {
-            None => Passes::Skipped,
-            Some(authors) => Passes::Ran(
-                quote_pass(post_evaluator, self.level, authors, outcomes, &self.metrics).await,
-            ),
-        }
-    }
-}
-
-async fn quote_pass(
-    post_evaluator: &PostEvaluator,
-    level: SafetyLevel,
-    authors: PostBatch,
+    hydration: &Hydration,
     outcomes: &[PostEvaluation],
+    judge_author: impl FnMut(EvaluationKey, QuoteEntry) -> AuthorJudgement,
     metrics: &RequestMetrics,
 ) -> Vec<QuotePass> {
-    let authors = post_evaluator.evaluate_authors(authors, metrics).await;
-    let passes = passes(level, outcomes, &authors);
-    record(metrics, &passes);
+    let passes = passes(level, hydration, outcomes, judge_author);
+    record(metrics, mode, &passes);
     passes
 }
 
 fn passes(
     level: SafetyLevel,
+    hydration: &Hydration,
     outcomes: &[PostEvaluation],
-    authors: &HashMap<EvaluationKey, AuthorJudgement>,
+    mut judge_author: impl FnMut(EvaluationKey, QuoteEntry) -> AuthorJudgement,
 ) -> Vec<QuotePass> {
     let outers: HashMap<_, _> = outcomes
         .iter()
@@ -210,16 +127,27 @@ fn passes(
             let Placement::InnerQuoted { outer } = outcome.placement else {
                 return None;
             };
-            let author = authors.get(&outcome.key());
+            let key = outcome.key();
+            let unquoted = is_unquoted(hydration, outcome.tweet_id, outer);
+            let author = (!unquoted).then(|| {
+                judge_author(
+                    key,
+                    QuoteEntry {
+                        inner: outcome.tweet_id,
+                        outer,
+                    },
+                )
+            });
             Some(QuotePass {
-                key: outcome.key(),
+                key,
                 outcome: pass(
                     level,
                     outers.get(&outer).copied(),
+                    unquoted,
                     &outcome.evaluation,
-                    author,
+                    author.as_ref(),
                 ),
-                author: author.and_then(AuthorJudgement::evaluation),
+                author: author.as_ref().and_then(AuthorJudgement::evaluation),
             })
         })
         .collect()
@@ -228,6 +156,7 @@ fn passes(
 fn pass(
     level: SafetyLevel,
     outer: Option<&Evaluation>,
+    unquoted: bool,
     inner: &Evaluation,
     author: Option<&AuthorJudgement>,
 ) -> PassOutcome {
@@ -247,6 +176,9 @@ fn pass(
             | Evaluation::Deleted(_)
             | Evaluation::Failed(_),
         ) => return PassOutcome::OuterWithheld,
+    }
+    if unquoted {
+        return PassOutcome::Unquoted;
     }
     match (inner, author, judge(level, author)) {
         (
@@ -295,13 +227,13 @@ fn rerender(level: SafetyLevel, by: RuleId) -> Option<Rerendered> {
     Some(Rerendered { by, reason })
 }
 
-fn record(metrics: &RequestMetrics, passes: &[QuotePass]) {
+fn record(metrics: &RequestMetrics, mode: QuotePassMode, passes: &[QuotePass]) {
     let mut counts: HashMap<&'static str, u64> = HashMap::new();
     for pass in passes {
         *counts.entry((&pass.outcome).into()).or_default() += 1;
     }
     for (outcome, count) in counts {
-        metrics.count(&QUOTE_PASS, [outcome], count);
+        metrics.count(&QUOTE_PASS_ENTRIES, [outcome, mode.into()], count);
     }
     ft_metrics::record_verdicts(
         metrics,
@@ -311,6 +243,7 @@ fn record(metrics: &RequestMetrics, passes: &[QuotePass]) {
             }
             PassOutcome::OuterWithheld
             | PassOutcome::OuterAbsent
+            | PassOutcome::Unquoted
             | PassOutcome::InnerUnresolved
             | PassOutcome::FailedOpen
             | PassOutcome::NotRerendered => None,

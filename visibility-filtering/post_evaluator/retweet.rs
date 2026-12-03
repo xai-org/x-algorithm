@@ -3,7 +3,8 @@ use crate::hydration::Hydrators;
 use crate::metrics::families::RETWEET_SOURCES;
 use crate::metrics::RequestMetrics;
 use crate::models::{Evaluation, EvaluationKey, RetweetMerge, TweetId, Verdict};
-use crate::rules::engine::AdmittedPost;
+use crate::quote::Passes;
+use crate::rules::engine::{AdmittedPost, AdmittedUser};
 use crate::rules::PolicyTrace;
 use std::collections::{HashMap, HashSet};
 
@@ -22,6 +23,7 @@ pub enum MergeSelection {
 #[derive(Default)]
 pub(crate) struct Traced {
     pub(crate) policies: HashMap<EvaluationKey, PolicyTrace>,
+    pub(crate) quote_policies: HashMap<EvaluationKey, PolicyTrace>,
     pub(crate) selections: HashMap<EvaluationKey, MergeSelection>,
 }
 
@@ -30,6 +32,13 @@ impl PostObserver for Traced {
         let trace = post.trace();
         let evaluation = trace.evaluation.clone();
         self.policies.insert(key, trace);
+        evaluation
+    }
+
+    fn judge_quote_author(&mut self, key: EvaluationKey, author: &AdmittedUser<'_>) -> Evaluation {
+        let trace = author.trace();
+        let evaluation = trace.evaluation.clone();
+        self.quote_policies.insert(key, trace);
         evaluation
     }
 
@@ -42,14 +51,15 @@ pub(crate) async fn hydrate_and_trace(
     post_evaluator: &PostEvaluator,
     request: PostBatch,
     metrics: &RequestMetrics,
-) -> (HydratedRequest, Vec<PostEvaluation>, Traced) {
+) -> (HydratedRequest, Vec<PostEvaluation>, Passes, Traced) {
     let retweet_merge = request.retweet_merge;
     let mut traced = Traced::default();
-    let (hydrated, evaluations) = post_evaluator.run(request, metrics, &mut traced).await;
+    let (hydrated, evaluations, quote_passes) =
+        post_evaluator.run(request, metrics, &mut traced).await;
     if retweet_merge == RetweetMerge::Merged {
         trace_unmerged_sources(post_evaluator, &hydrated, &mut traced);
     }
-    (hydrated, evaluations, traced)
+    (hydrated, evaluations, quote_passes, traced)
 }
 
 fn trace_unmerged_sources(

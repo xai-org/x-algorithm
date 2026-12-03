@@ -340,6 +340,33 @@ def binary_threshold_loss_compute(
     return loss, gt_binary, pred_prob, loss_mask, per_element_loss
 
 
+def weighted_ce_loss_compute(
+    gt_raw: jax.Array,
+    logit: jax.Array,
+    valid_mask: jax.Array,
+    negative_sample_mask: jax.Array,
+    norm_scale: float,
+    mask_negatives: bool = True,
+    raw_weights: jax.Array | None = None,
+    normalizer: jax.Array | None = None,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    t = jnp.clip(gt_raw.astype(jnp.float32), 0.0, norm_scale)
+    logit = logit.astype(jnp.float32)
+    positive = optax.sigmoid_binary_cross_entropy(logit, jnp.ones_like(logit))
+    negative = optax.sigmoid_binary_cross_entropy(logit, jnp.zeros_like(logit))
+    per_element_loss = t * positive + negative
+
+    loss_mask, weights = continuous_loss_weights(
+        valid_mask, negative_sample_mask, mask_negatives, raw_weights
+    )
+    if normalizer is None:
+        normalizer = jnp.sum(weights)
+    loss = jnp.sum(per_element_loss * weights) / jnp.maximum(normalizer, 1.0)
+
+    pred_in_original_units = jnp.exp(logit)
+    return loss, t, pred_in_original_units, loss_mask, per_element_loss
+
+
 def tweedie_loss_compute(
     gt_raw: jax.Array,
     pred_raw: jax.Array,

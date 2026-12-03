@@ -21,10 +21,10 @@ pub use verdict::{
     Withholding,
 };
 pub use viewer::{
-    ClientCapability, ClientSwitch, NotificationFilters, NotificationMutedKeywords,
+    ClientCapability, ClientSwitch, NotificationFilters, NotificationMutedKeywords, RuleSwitch,
     VerifyBlurSupport, Viewer, ViewerAge, ViewerFeatures, ViewerProfile,
 };
-pub(crate) use viewer::{RequestFacts, RequestViewer};
+pub(crate) use viewer::{RequestFacts, RequestViewer, RuleSwitchSet};
 
 use crate::hydration::{Hydrator, Hydrators};
 pub(crate) use xai_visibility_filtering::notifications::NotificationKind;

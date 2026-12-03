@@ -115,6 +115,7 @@ pub enum InvitedReply {
     #[default]
     NotAReply,
     Mentioned,
+    RepliedTo,
     NotInvited,
     Unknown,
 }
@@ -124,6 +125,7 @@ impl InvitedReply {
         match self {
             Self::NotAReply => "not_a_reply",
             Self::Mentioned => "mentioned",
+            Self::RepliedTo => "replied_to",
             Self::NotInvited => "not_invited",
             Self::Unknown => "unknown",
         }
@@ -132,6 +134,7 @@ impl InvitedReply {
     fn parse(s: &str) -> Self {
         match s {
             "mentioned" => Self::Mentioned,
+            "replied_to" => Self::RepliedTo,
             "not_invited" => Self::NotInvited,
             "unknown" => Self::Unknown,
             _ => Self::NotAReply,
@@ -1175,6 +1178,7 @@ mod tests {
         };
         for invited in [
             InvitedReply::Mentioned,
+            InvitedReply::RepliedTo,
             InvitedReply::NotInvited,
             InvitedReply::Unknown,
             InvitedReply::NotAReply,

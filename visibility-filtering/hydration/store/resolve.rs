@@ -70,14 +70,8 @@ impl Store {
             lookup: Lookup::Tweet,
             cause,
         };
-        match tweet_misses.get(&id) {
-            Some(&Some(Cause::NotFound)) => {
-                self.quotes
-                    .quoted_author(self.request_fetcher::<source::TesQuotedTweet>(), id)
-                    .map_err(tweet)?;
-            }
-            Some(&Some(Cause::Failed)) => return Err(tweet(Cause::Failed)),
-            Some(None) | None => {}
+        if let Some(&Some(cause)) = tweet_misses.get(&id) {
+            return Err(tweet(cause));
         }
         let author_id = row.author.ok_or_else(|| tweet(Cause::Failed))?;
         let (shared_tweet, shared_author) =
@@ -151,7 +145,7 @@ impl Store {
             .min()
     }
 
-    fn author(&self, author_id: AuthorId) -> UserEntity {
+    pub(super) fn author(&self, author_id: AuthorId) -> UserEntity {
         let DecodedAuthor { features, labels } = self
             .request_fetcher::<source::GizmoduckAuthor>()
             .get(author_id.get())

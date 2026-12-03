@@ -12,8 +12,8 @@ use crate::hydration::sources::{
 use crate::hydration::store::{CallRequest, Landing, Store};
 use crate::hydration::{Hydration, HydrationPlan, HydrationRequest, Hydrator};
 use crate::metrics::families::{
-    HYDRATOR_EXPANDED_BATCHES, HYDRATOR_EXPANDED_KEYS, HYDRATOR_LATENCY_MS,
-    VIEWER_NOT_AGE_VERIFIED, VIEWER_STATE,
+    AGE_UNVERIFIED_REQUESTS, HYDRATOR_EXPANDED_BATCHES, HYDRATOR_EXPANDED_KEYS,
+    HYDRATOR_LATENCY_MS, REQUESTS_BY_VIEWER_STATE,
 };
 use crate::metrics::{Metrics, RequestLevel, RequestMetrics};
 use crate::models::{Viewer, ViewerAge};
@@ -92,7 +92,7 @@ fn record_age_verification_prompted(
             hydration.viewer.facts.request_country(),
         )
     {
-        metrics.count(&VIEWER_NOT_AGE_VERIFIED, [country, age.into()], 1);
+        metrics.count(&AGE_UNVERIFIED_REQUESTS, [country, age.into()], 1);
     }
 }
 
@@ -110,7 +110,7 @@ fn record_viewer(metrics: &RequestMetrics, plan: &HydrationPlan, hydration: &Hyd
             .viewer_state
             .map_or(NoViewerState::NotFound.into(), <&str>::from),
     };
-    metrics.count(&VIEWER_STATE, [state], 1);
+    metrics.count(&REQUESTS_BY_VIEWER_STATE, [state], 1);
     record_request_country(metrics.plain(), hydration.viewer.facts.request_country());
 }
 
@@ -299,7 +299,7 @@ pub(super) mod tests {
     use crate::hydration::sources::{Fault, InMemorySources, Source, control, suspended};
     use crate::hydration::{
         BEST_EFFORT_HYDRATION_TIMEOUT, Cause, HYDRATION_TIMEOUT, Hydrator, Hydrators, Lookup,
-        Relation, Unresolved,
+        QuoteEntry, Relation, Unresolved,
     };
     use crate::models::{
         ArticleLifecycle, ClientCapability, ClientSwitch, CommunityModeration, Evaluation,
@@ -881,11 +881,13 @@ pub(super) mod tests {
             )
             .tweet(400, 41)
             .tweet_features(2, reaction_to(200, 42))
-            .authors(&[10, 20, 42])
+            .authors(&[10, 42])
+            .user(20, protected_user(20))
     }
 
     fn flock_label(graphs: impl Iterator<Item = Graph>) -> String {
-        let graphs: Vec<&str> = graphs.map(<&str>::from).collect();
+        let mut graphs: Vec<&str> = graphs.map(<&str>::from).collect();
+        graphs.dedup();
         format!("Flock {}", graphs.join(","))
     }
 
@@ -937,7 +939,18 @@ pub(super) mod tests {
         ];
         let engine = RuleEngine::for_tests();
         let merged = |sources, level| {
-            executor(sources, level, Some(VIEWER)).retweet_merge(RetweetMerge::Merged)
+            executor(sources, level, Some(VIEWER))
+                .retweet_merge(RetweetMerge::Merged)
+                .quotes(vec![
+                    QuoteEntry {
+                        inner: TweetId(2),
+                        outer: TweetId(1),
+                    },
+                    QuoteEntry {
+                        inner: TweetId(5),
+                        outer: TweetId(1),
+                    },
+                ])
         };
         for level in [TimelineHome, TimelineHomeHydration] {
             let healthy = every_source_world();

@@ -1,9 +1,10 @@
 use super::proto::proto_action;
-use super::thrift::thrift_result_state;
+use super::thrift::{rerendered_state, thrift_result_state};
 use crate::hydration::Lookup;
 use crate::models::{Decided, Deletion, Evaluation, Verdict, VerdictAction};
 use crate::params::LimitedActionsPolicies;
 use crate::post_evaluator::PostEvaluation;
+use crate::quote::Rerendered;
 use crate::rules::{RuleId, SafetyLevel};
 use std::sync::Arc;
 use vf_pb::tweet_evaluation::Outcome as TweetEvaluationOutcome;
@@ -61,10 +62,17 @@ pub(crate) fn evaluate_tweets_outcome(
     level: SafetyLevel,
     policies: &LimitedActionsPolicies,
 ) -> TweetEvaluationOutcome {
-    match evaluation
-        .and_then(|evaluation| evaluate_tweets_state(evaluation, level, policies))
-        .map(|state| xai_x_thrift::serialize_compact(&state))
-    {
+    encoded_outcome(
+        evaluation.and_then(|evaluation| evaluate_tweets_state(evaluation, level, policies)),
+    )
+}
+
+pub(crate) fn rerendered_outcome(rerendered: &Rerendered) -> TweetEvaluationOutcome {
+    encoded_outcome(Some(rerendered_state(rerendered.reason)))
+}
+
+fn encoded_outcome(state: Option<TweetFieldsResultState>) -> TweetEvaluationOutcome {
+    match state.map(|state| xai_x_thrift::serialize_compact(&state)) {
         Some(Ok(bytes)) => TweetEvaluationOutcome::ResultStateThriftCompact(bytes.into()),
         Some(Err(_)) | None => TweetEvaluationOutcome::Failed(vf_pb::Failed {}),
     }

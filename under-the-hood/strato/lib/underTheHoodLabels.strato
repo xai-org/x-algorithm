@@ -102,6 +102,22 @@ val postLabels = Map(
     effect =
       "Post hidden from recommendations to non-followers. All users can see a label explaining that the post has limited visibility.",
   },
+  "PROMOTES_REPLIES" -> {
+    about =
+      "Post detected by automated systems as one that may be intended to artificially drive replies.",
+    effect = "Predicted replies are not counted when ranking this post in the Home timeline.",
+  },
+  "PROMOTES_SHARES" -> {
+    about =
+      "Post detected by automated systems as one that may be intended to artificially drive shares.",
+    effect = "Predicted shares are not counted when ranking this post in the Home timeline.",
+  },
+  "PROMOTES_CLICKS" -> {
+    about =
+      "Post detected by automated systems as one that may be intended to artificially drive clicks.",
+    effect =
+      "Predicted clicks into the post and time spent viewing it after clicking are not counted when ranking this post in the Home timeline.",
+  },
   "NSFW_ADMIN" -> {
     about =
       "Post written by an account with an NsfwAdmin user label, where the account was identified in response to a user report as primarily posting content subject to X's Adult Content or Violent Content policies.",

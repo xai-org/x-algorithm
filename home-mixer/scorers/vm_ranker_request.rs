@@ -255,6 +255,7 @@ fn phoenix_scores_proto(s: &PhoenixScores) -> pb::PhoenixScores {
         completion_score: s.completion_score,
         home_video_continuation_secs: s.home_video_continuation_secs,
         home_profile_visit_secs: s.home_profile_visit_secs,
+        continuous_values: s.continuous_values.clone(),
     }
 }
 

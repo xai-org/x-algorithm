@@ -1,4 +1,4 @@
-// mirrored from config feature-switch defaults; last sync 2026-12-01T16:00:28Z
+// mirrored from config feature-switch defaults; last sync 2026-12-02T16:00:30Z
 use xai_feature_switches::param;
 
 param!(
@@ -335,6 +335,12 @@ param!(
     bool,
     "rust_home_mixer_enable_home_excursion_scores",
     true
+);
+param!(
+    VMRankerContinuousIndices,
+    Vec<u64>,
+    "rust_home_mixer_vm_ranker_continuous_indices",
+    vec![]
 );
 param!(
     EnablePageLogging,
@@ -973,6 +979,13 @@ param!(
 );
 
 param!(
+    PhoenixRequestCacheFollowedUsersSize,
+    usize,
+    "rust_home_mixer_phoenix_request_cache_followed_users_size",
+    0
+);
+
+param!(
     EnableUserInstalledAppsV2,
     bool,
     "rust_home_mixer_enable_user_installed_apps_v2",
@@ -1102,6 +1115,12 @@ param!(
     bool,
     "rust_home_mixer_enable_extended_post_engagement_counts",
     true
+);
+param!(
+    EnableImmersiveEngagementCounts,
+    bool,
+    "rust_home_mixer_enable_immersive_engagement_counts",
+    false
 );
 param!(
     EnableSemanticIdHydration,

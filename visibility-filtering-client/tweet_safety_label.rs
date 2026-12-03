@@ -2,12 +2,13 @@ use crate::discovery::{
     build_vf_channel, env_override, visibility_tls_domain, VfChannel, VfChannelError,
     VfChannelParams, VfDiscovery, XdsTarget,
 };
-use crate::metrics::{ClientRpc, RequestMetrics};
-use crate::vf_client::{make_vf_client, within_deadline};
+use crate::metrics::ClientRpc;
+use crate::vf_client::make_vf_client;
+use crate::vf_rpc::RpcCall;
 use anyhow::anyhow;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tonic::codec::CompressionEncoding;
 use tonic::{async_trait, Status};
 use tracing::warn;
@@ -22,9 +23,6 @@ use xai_x_thrift::tweet_safety_label::{
 
 const DEFAULT_TIMEOUT_MS: u64 = 200;
 const DEFAULT_MAX_BATCH_SIZE: NonZeroUsize = NonZeroUsize::new(50).unwrap();
-
-pub const LATENCY_VM_METRIC: &str = "vf_client_get_safety_labels_latency_ms_vm";
-pub const BATCH_LATENCY_VM_METRIC: &str = "vf_client_get_safety_labels_batch_latency_ms_vm";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SafetyLabelFailure {
@@ -241,36 +239,32 @@ impl TweetSafetyLabelClient for ProdTweetSafetyLabelClient {
             return Ok(SafetyLabelsBatch::default());
         }
 
-        let timeout = self.timeout;
-        let mut request_metrics = RequestMetrics::start(&ClientRpc::GET_SAFETY_LABELS);
+        let call = RpcCall::start(&ClientRpc::GET_SAFETY_LABELS, self.timeout);
         let batches = tweet_ids.chunks(self.max_batch_size.get());
         let responses = futures::future::join_all(batches.clone().map(|batch| {
             let mut client = self.client.clone();
+            let call = &call;
             async move {
-                let batch_start = Instant::now();
-                let mut request = tonic::Request::new(vf_pb::GetSafetyLabelsRequest {
+                let request = tonic::Request::new(vf_pb::GetSafetyLabelsRequest {
                     tweet_ids: batch.to_vec(),
                 });
-                request.set_timeout(timeout);
-                let response = within_deadline(timeout, client.get_safety_labels(request)).await;
-                let result = response.map(|response| {
-                    let response = response.into_inner();
-                    let labels = response
-                        .results
-                        .into_iter()
-                        .map(|(id, proto)| (id, proto_to_safety_label_map(proto)))
-                        .collect::<Vec<(u64, SafetyLabelMap)>>();
-                    (labels, response.failed_ids)
-                });
-                (result, batch_start.elapsed())
+                call.send(request, |req| client.get_safety_labels(req))
+                    .await
+                    .map(|response| {
+                        let labels = response
+                            .results
+                            .into_iter()
+                            .map(|(id, proto)| (id, proto_to_safety_label_map(proto)))
+                            .collect::<Vec<(u64, SafetyLabelMap)>>();
+                        (labels, response.failed_ids)
+                    })
             }
         }))
         .await;
 
         let mut labels = HashMap::with_capacity(tweet_ids.len());
         let mut failures = HashMap::new();
-        for (i, (batch, (response, batch_elapsed))) in batches.zip(responses).enumerate() {
-            request_metrics.batch(batch_elapsed, response.as_ref().err());
+        for (i, (batch, response)) in batches.zip(responses).enumerate() {
             match response {
                 Ok((answered, failed_ids)) => {
                     labels.extend(answered);
@@ -292,7 +286,7 @@ impl TweetSafetyLabelClient for ProdTweetSafetyLabelClient {
         }
         failures.retain(|id, _| !labels.contains_key(id));
 
-        request_metrics.answered(failures.len());
+        call.answered(failures.len());
         Ok(SafetyLabelsBatch { labels, failures })
     }
 }
@@ -334,6 +328,7 @@ mod tests {
     struct TestVisibilityFilteringService {
         requests: Arc<Mutex<Vec<Vec<u64>>>>,
         responses: Arc<Mutex<Vec<Result<vf_pb::GetSafetyLabelsResponse, Status>>>>,
+        hang: bool,
     }
 
     #[tonic::async_trait]
@@ -342,6 +337,9 @@ mod tests {
             &self,
             request: Request<vf_pb::GetSafetyLabelsRequest>,
         ) -> Result<Response<vf_pb::GetSafetyLabelsResponse>, Status> {
+            if self.hang {
+                std::future::pending::<()>().await;
+            }
             let tweet_ids = request.into_inner().tweet_ids;
             self.requests.lock().await.push(tweet_ids.clone());
 
@@ -751,6 +749,28 @@ mod tests {
                 .await
                 .expect("the client deadline bounds a batch")
                 .unwrap();
+
+        assert!(result.labels.is_empty());
+        assert_eq!(
+            result.failures,
+            HashMap::from([
+                (1, SafetyLabelFailure::BatchFailed),
+                (2, SafetyLabelFailure::BatchFailed),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn get_safety_labels_marks_batch_failed_when_rpc_exceeds_timeout() {
+        let (addr, handle) = start_test_server(TestVisibilityFilteringService {
+            hang: true,
+            ..Default::default()
+        })
+        .await;
+        let client = test_client(addr).await.with_timeout_ms(50);
+
+        let result = client.get_safety_labels(vec![1, 2]).await.unwrap();
+        handle.abort();
 
         assert!(result.labels.is_empty());
         assert_eq!(

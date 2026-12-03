@@ -118,13 +118,14 @@ fn parse_capacity(value: Option<&str>) -> Option<usize> {
 pub(crate) fn quote_pass() -> QuotePassMode {
     let value = std::env::var(ENV_QUOTE_PASS).ok();
     parse_quote_pass(value.as_deref())
-        .unwrap_or_else(|| panic!("{ENV_QUOTE_PASS}={value:?} is neither off nor shadow"))
+        .unwrap_or_else(|| panic!("{ENV_QUOTE_PASS}={value:?} is none of off, shadow, serve"))
 }
 
 fn parse_quote_pass(value: Option<&str>) -> Option<QuotePassMode> {
     match value {
         None | Some("off") => Some(QuotePassMode::Off),
         Some("shadow") => Some(QuotePassMode::Shadow),
+        Some("serve") => Some(QuotePassMode::Serve),
         Some(_) => None,
     }
 }
@@ -175,11 +176,12 @@ mod tests {
     }
 
     #[test]
-    fn the_quote_pass_is_off_unless_set_to_shadow_and_refuses_any_other_value() {
+    fn the_quote_pass_is_off_unless_set_to_shadow_or_serve_and_refuses_any_other_value() {
         for (value, expected) in [
             (None, Some(QuotePassMode::Off)),
             (Some("off"), Some(QuotePassMode::Off)),
             (Some("shadow"), Some(QuotePassMode::Shadow)),
+            (Some("serve"), Some(QuotePassMode::Serve)),
             (Some(""), None),
             (Some("on"), None),
             (Some("Shadow"), None),

@@ -357,8 +357,8 @@ async fn a_requested_post_tes_reports_missing_sends_its_deletion_state_when_twee
     use crate::hydration::fallback_cache::FallbackCaches;
     use crate::hydration::tweet_source::TweetState;
     use crate::hydration::BEST_EFFORT_HYDRATION_TIMEOUT;
-    use crate::metrics::families::TWEET_STATE;
-    use crate::quote::{QuotePassMode, QuotePassRunner};
+    use crate::metrics::families::TWEET_STATE_KEYS;
+    use crate::quote::QuotePassMode;
     use crate::scenario::{raw, Scenario};
     let world = || {
         InMemorySources::default()
@@ -385,7 +385,7 @@ async fn a_requested_post_tes_reports_missing_sends_its_deletion_state_when_twee
         Arc::<InMemorySources>::clone(&sources),
         FallbackCaches::default(),
         None,
-        QuotePassRunner::new(QuotePassMode::Off),
+        QuotePassMode::Off,
         metrics,
     );
     let sent = wire
@@ -417,7 +417,7 @@ async fn a_requested_post_tes_reports_missing_sends_its_deletion_state_when_twee
         [vec![2, 3, 4, 5, 6, 7]]
     );
     let mut states: Vec<(String, f64)> = recording
-        .take(&TWEET_STATE.family)
+        .take(&TWEET_STATE_KEYS.family)
         .into_iter()
         .map(|sample| (sample.label("state").unwrap().to_owned(), sample.value))
         .collect();
@@ -547,13 +547,14 @@ async fn a_hung_flock_call_fails_a_post_only_through_a_must_have_node_it_carries
                 })
                 .to_vec(),
             retweet_merge,
+            quote_pass: crate::quote::QuotePassMode::Off,
         };
         for (retweet_merge, endpoint) in [
             (RetweetMerge::Unmerged, Endpoint::FilterTweets),
             (RetweetMerge::Merged, Endpoint::EvaluateTweets),
         ] {
             let metrics = Metrics::none().request(endpoint, RequestLevel::Named(level));
-            let (_, outcomes) = post_evaluator
+            let (_, outcomes, _) = post_evaluator
                 .run(request(retweet_merge), &metrics, &mut NoTrace)
                 .await;
             assert!(

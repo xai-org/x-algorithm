@@ -1,11 +1,11 @@
-use super::{PostBatch, PostEvaluator};
-use crate::hydration::fallback_cache::FallbackCaches;
+use super::{PostEvaluator, PostObserver};
 use crate::hydration::{
-    Cause, HydratedTweet, HydratedUser, Hydration, HydrationRequest, Hydrator, Hydrators, Lookup,
+    Cause, HydratedUser, Hydration, HydrationRequest, Hydrator, Hydrators, Lookup, QuoteEntry,
     Unresolved,
 };
 use crate::metrics::RequestMetrics;
 use crate::models::{AuthorId, Evaluation, EvaluationKey, RequestFacts};
+use crate::rules::engine::Admitted;
 use crate::rules::SafetyLevel;
 use std::collections::HashMap;
 
@@ -59,53 +59,26 @@ impl AuthorJudgement {
     }
 }
 
-impl PostEvaluator {
-    pub(crate) async fn evaluate_authors(
-        &self,
-        request: PostBatch,
-        metrics: &RequestMetrics,
-    ) -> HashMap<EvaluationKey, AuthorJudgement> {
-        let level = request.safety_level;
-        let hydration = self
-            .rule_engine
-            .plan(level)
-            .hydrate(
-                &*self.sources,
-                request.hydration_request(&FallbackCaches::default(), metrics),
-            )
-            .await;
-        let admitted = self.rule_engine.admit(level, &hydration);
-        request
-            .candidates
-            .iter()
-            .map(|placed| {
-                let judgement = match hydration.tweet(placed.tweet_id()) {
-                    Some(HydratedTweet::Unresolved { reason, .. }) => {
-                        AuthorJudgement::Unresolved(*reason)
-                    }
-                    Some(HydratedTweet::Resolved { .. }) | None => admitted
-                        .as_ref()
-                        .and_then(|admitted| admitted.author(placed.tweet_id(), placed.placement))
-                        .map_or_else(
-                            || {
-                                AuthorJudgement::Unresolved(Unresolved {
-                                    lookup: Lookup::Tweet,
-                                    cause: Cause::Failed,
-                                })
-                            },
-                            |author| {
-                                AuthorJudgement::judged(
-                                    author.evaluate(),
-                                    author.user_candidate().failed,
-                                )
-                            },
-                        ),
-                };
-                (placed.key(), judgement)
-            })
-            .collect()
+pub(super) fn judge_quoted_author<O: PostObserver>(
+    admitted: Option<&Admitted<'_>>,
+    key: EvaluationKey,
+    entry: QuoteEntry,
+    observer: &mut O,
+) -> AuthorJudgement {
+    match admitted.and_then(|admitted| admitted.quoted_author(entry)) {
+        Some(Ok(author)) => AuthorJudgement::judged(
+            observer.judge_quote_author(key, &author),
+            author.user_candidate().failed,
+        ),
+        Some(Err(reason)) => AuthorJudgement::Unresolved(reason),
+        None => AuthorJudgement::Unresolved(Unresolved {
+            lookup: Lookup::Tweet,
+            cause: Cause::Failed,
+        }),
     }
+}
 
+impl PostEvaluator {
     pub(super) async fn evaluate_users(
         &self,
         level: SafetyLevel,
@@ -148,19 +121,62 @@ impl PostEvaluator {
 mod tests {
     use super::*;
     use crate::clients::socialgraph_client::{EdgeFrom, EdgeQuery, Graph};
+    use crate::hydration::fallback_cache::FallbackCaches;
     use crate::hydration::sources::InMemorySources;
     use crate::hydration::sources::Source;
     use crate::hydration::Hydrator;
     use crate::metrics::{Endpoint, Metrics, RequestLevel};
     use crate::models::{PlacedCandidate, Placement, RequestFacts, RetweetMerge, TweetId};
+    use crate::post_evaluator::PostBatch;
     use crate::rules::fixtures::{allow, dropped};
-    use crate::rules::{RuleEngine, SafetyLevel};
+    use crate::rules::{NoTrace, RuleEngine, SafetyLevel};
     use crate::scenario::raw;
     use std::sync::Arc;
     use xai_core_entities::entities::{
         GizmoduckUser, GizmoduckUserResult, Safety, UserResponseState,
     };
     use xai_visibility_filtering::models::FilteredReason;
+
+    async fn evaluate_authors(
+        post_evaluator: &PostEvaluator,
+        request: PostBatch,
+        metrics: &RequestMetrics,
+    ) -> HashMap<EvaluationKey, AuthorJudgement> {
+        let level = request.safety_level;
+        let hydration = post_evaluator
+            .rule_engine
+            .plan(level)
+            .hydrate(
+                &*post_evaluator.sources,
+                request.hydration_request(&FallbackCaches::default(), metrics),
+            )
+            .await;
+        let admitted = post_evaluator.rule_engine.admit(level, &hydration);
+        request
+            .candidates
+            .iter()
+            .map(|placed| {
+                let judgement = match placed.placement {
+                    Placement::InnerQuoted { outer } => judge_quoted_author(
+                        admitted.as_ref(),
+                        placed.key(),
+                        QuoteEntry {
+                            inner: placed.tweet_id(),
+                            outer,
+                        },
+                        &mut NoTrace,
+                    ),
+                    Placement::Standalone | Placement::RetweetSource => {
+                        AuthorJudgement::Unresolved(Unresolved {
+                            lookup: Lookup::Tweet,
+                            cause: Cause::Failed,
+                        })
+                    }
+                };
+                (placed.key(), judgement)
+            })
+            .collect()
+    }
 
     #[tokio::test]
     async fn the_quote_pass_fetches_a_missing_outer_and_reads_its_pair_edges_logged_out() {
@@ -199,20 +215,21 @@ mod tests {
             candidate: raw(tweet_id, None),
             placement: Placement::InnerQuoted { outer: TweetId(9) },
         };
-        let authors = post_evaluator
-            .evaluate_authors(
-                PostBatch {
-                    facts: RequestFacts::default(),
-                    safety_level: SafetyLevel::QuotedTweetRules,
-                    candidates: [1, 2, 3, 4].map(quoted).into(),
-                    retweet_merge: RetweetMerge::Unmerged,
-                },
-                &Metrics::none().request(
-                    Endpoint::EvaluateTweets,
-                    RequestLevel::Named(SafetyLevel::QuotedTweetRules),
-                ),
-            )
-            .await;
+        let authors = evaluate_authors(
+            &post_evaluator,
+            PostBatch {
+                facts: RequestFacts::default(),
+                safety_level: SafetyLevel::QuotedTweetRules,
+                candidates: [1, 2, 3, 4].map(quoted).into(),
+                retweet_merge: RetweetMerge::Unmerged,
+                quote_pass: crate::quote::QuotePassMode::Off,
+            },
+            &Metrics::none().request(
+                Endpoint::EvaluateTweets,
+                RequestLevel::Named(SafetyLevel::QuotedTweetRules),
+            ),
+        )
+        .await;
         let judged = |verdict| AuthorJudgement::Judged(Evaluation::complete(verdict));
         assert_eq!(
             authors,
@@ -283,16 +300,17 @@ mod tests {
             safety_level: SafetyLevel::QuotedTweetRules,
             candidates: vec![quoted(1, 8), quoted(2, 9)],
             retweet_merge: RetweetMerge::Unmerged,
+            quote_pass: crate::quote::QuotePassMode::Off,
         };
-        let authors = post_evaluator
-            .evaluate_authors(
-                batch(),
-                &Metrics::none().request(
-                    Endpoint::EvaluateTweets,
-                    RequestLevel::Named(SafetyLevel::QuotedTweetRules),
-                ),
-            )
-            .await;
+        let authors = evaluate_authors(
+            &post_evaluator,
+            batch(),
+            &Metrics::none().request(
+                Endpoint::EvaluateTweets,
+                RequestLevel::Named(SafetyLevel::QuotedTweetRules),
+            ),
+        )
+        .await;
         assert_eq!(
             authors[&quoted(1, 8).key()],
             AuthorJudgement::Judged(Evaluation::complete(allow()))
@@ -322,7 +340,13 @@ mod tests {
             .rule_engine
             .admit(SafetyLevel::QuotedTweetRules, &hydration)
             .unwrap();
-        let author = admitted.author(TweetId(2), quoted(2, 9).placement).unwrap();
+        let author = admitted
+            .quoted_author(QuoteEntry {
+                inner: TweetId(2),
+                outer: TweetId(9),
+            })
+            .unwrap()
+            .unwrap();
         assert_eq!(
             author.user_candidate().failed,
             Hydrators::of(Hydrator::AuthorBlocksOuterAuthor)

@@ -3,8 +3,8 @@ use crate::clients::socialgraph_client::Graph;
 use crate::hydration::sources::Source;
 use crate::hydration::sources::{found_user, suspended, Fault, InMemorySources};
 use crate::metrics::families::{
-    EVALUATED_CANDIDATES, NOTIFICATION_RESULTS, REQUESTS, REQUESTS_BY_CALLER, UNRESOLVED_TWEETS,
-    VERDICTS, VERDICTS_BY_RULE,
+    EVALUATED_CANDIDATES, NOTIFICATIONS, REQUESTS, REQUESTS_BY_CALLER, UNRESOLVED_TWEETS, VERDICTS,
+    VERDICTS_BY_RULE,
 };
 use crate::metrics::{Metrics, Recording};
 use crate::params::ClientSwitches;
@@ -757,7 +757,7 @@ async fn each_user_notification_counts_under_its_kind() {
 
 fn notification_results(recording: &Recording) -> Vec<(String, String, String, f64)> {
     let mut recorded: Vec<_> = recording
-        .take(&NOTIFICATION_RESULTS.family)
+        .take(&NOTIFICATIONS.family)
         .into_iter()
         .map(|sample| {
             let label = |name| sample.label(name).unwrap().to_owned();

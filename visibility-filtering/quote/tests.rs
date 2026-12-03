@@ -6,14 +6,16 @@ use crate::hydration::sources::Source;
 use crate::hydration::sources::{suspended, Fault, InMemorySources};
 use crate::hydration::tweet_fallback_cache;
 use crate::hydration::Relation;
-use crate::metrics::families::PHASE_MS;
+use crate::metrics::families::{PHASE_LATENCY_MS, VERDICTS};
 use crate::metrics::{Metrics, Recording};
 use crate::models::{RequestViewer, TweetId};
 use crate::rules::RuleEngine;
 use crate::scenario::{tweet_data, Wire};
+use crate::treatment;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
-use tokio::time::timeout;
+use tokio::time::{timeout, Instant};
 use vf_pb::tweet_evaluation::Outcome;
 use xai_core_entities::entities::{GizmoduckUser, GizmoduckUserResult, Safety, UserResponseState};
 use xai_visibility_filtering_proto as vf_pb;
@@ -49,11 +51,7 @@ struct Served {
 }
 
 impl Served {
-    fn new(
-        world: Arc<InMemorySources>,
-        caches: FallbackCaches,
-        quote_pass: QuotePassRunner,
-    ) -> Self {
+    fn new(world: Arc<InMemorySources>, caches: FallbackCaches, quote_pass: QuotePassMode) -> Self {
         let (captured, compared) = unbounded_channel();
         let (metrics, recording) = Metrics::recording();
         let wire = Wire::serving(
@@ -121,6 +119,10 @@ fn protected() -> GizmoduckUserResult {
 }
 
 fn world() -> InMemorySources {
+    outer_that_quotes_no_post().quote(OUTER, INNER, QUOTED_AUTHOR)
+}
+
+fn outer_that_quotes_no_post() -> InMemorySources {
     InMemorySources::default()
         .tweet(INNER, QUOTED_AUTHOR)
         .tweet(OUTER, QUOTING_AUTHOR)
@@ -138,6 +140,7 @@ fn live_inner_of_a_not_found_author() -> InMemorySources {
     InMemorySources::default()
         .tweet(INNER, QUOTED_AUTHOR)
         .tweet(OUTER, QUOTING_AUTHOR)
+        .quote(OUTER, INNER, QUOTED_AUTHOR)
         .authors(&[QUOTING_AUTHOR])
 }
 
@@ -151,16 +154,9 @@ async fn serve(
     viewer_id: Option<u64>,
     tweets: Vec<vf_pb::TweetData>,
 ) -> (Vec<Outcome>, Vec<QuotePass>) {
-    Served::new(world, FallbackCaches::default(), QuotePassRunner::new(mode))
+    Served::new(world, FallbackCaches::default(), mode)
         .serve(viewer_id, tweets)
         .await
-}
-
-fn one_permit() -> QuotePassRunner {
-    QuotePassRunner {
-        mode: QuotePassMode::Shadow,
-        permits: Arc::new(Semaphore::new(1)),
-    }
 }
 
 fn dropped(rule: &str, reason: RerenderReason) -> PassOutcome {
@@ -271,9 +267,31 @@ fn pass_cases() -> Vec<PassCase> {
                 .tweet(INNER, QUOTED_AUTHOR)
                 .retweet(OUTER, QUOTING_AUTHOR, 3, None)
                 .tweet(3, 40)
+                .quote(3, INNER, QUOTED_AUTHOR)
                 .authors(&[QUOTED_AUTHOR, QUOTING_AUTHOR, 40])
                 .edge(Graph::Blocks, QUOTED_AUTHOR, QUOTING_AUTHOR),
             PassOutcome::FailedOpen,
+        ),
+        case(
+            "retweet of a quote drops when the quoted author is suspended",
+            InMemorySources::default()
+                .tweet(INNER, QUOTED_AUTHOR)
+                .retweet(OUTER, QUOTING_AUTHOR, 3, Some(40))
+                .tweet(3, 40)
+                .quote(3, INNER, QUOTED_AUTHOR)
+                .authors(&[QUOTING_AUTHOR, 40])
+                .user(QUOTED_AUTHOR, suspended()),
+            dropped("suspended_author/drop", RerenderReason::AuthorSuspended),
+        ),
+        case(
+            "retweet of a note tweet whose source quotes no post",
+            InMemorySources::default()
+                .tweet(INNER, QUOTED_AUTHOR)
+                .retweet(OUTER, QUOTING_AUTHOR, 3, Some(40))
+                .tweet(3, 40)
+                .authors(&[QUOTING_AUTHOR, 40])
+                .user(QUOTED_AUTHOR, suspended()),
+            PassOutcome::Unquoted,
         ),
         case(
             "outer withheld",
@@ -301,9 +319,28 @@ fn pass_cases() -> Vec<PassCase> {
             )
         },
         case(
+            "outer quotes no post, as a note tweet's outer does",
+            outer_that_quotes_no_post().user(QUOTED_AUTHOR, suspended()),
+            PassOutcome::Unquoted,
+        ),
+        case(
+            "outer quotes another post",
+            outer_that_quotes_no_post()
+                .quote(OUTER, INNER + 1, QUOTED_AUTHOR)
+                .user(QUOTED_AUTHOR, suspended()),
+            PassOutcome::Unquoted,
+        ),
+        case(
             "inner deleted",
             InMemorySources::default()
                 .tweet(OUTER, QUOTING_AUTHOR)
+                .tweet_features(
+                    OUTER,
+                    crate::models::TweetFeatures {
+                        quoted_tweet_id: NonZeroU64::new(INNER),
+                        ..Default::default()
+                    },
+                )
                 .authors(&[QUOTING_AUTHOR]),
             PassOutcome::InnerUnresolved,
         ),
@@ -397,7 +434,7 @@ fn pass_cases() -> Vec<PassCase> {
 }
 
 #[tokio::test]
-async fn the_shadow_pass_judges_outer_then_quoted_author_by_every_wired_rule_serving_as_off() {
+async fn the_pass_judges_outer_then_quoted_author_by_every_wired_rule_and_serve_sends_its_drops() {
     let quote = || EvaluationKey {
         tweet_id: TweetId(INNER),
         placement: Placement::InnerQuoted {
@@ -424,7 +461,13 @@ async fn the_shadow_pass_judges_outer_then_quoted_author_by_every_wired_rule_ser
         assert!(no_passes.is_empty(), "{name}");
         assert!(world.starts(QUOTE_PAIRS).is_empty(), "{name}");
         assert!(!world.calls().contains(&Source::TesQuotedTweet), "{name}");
-        let (shadow, passes) = serve(world, QuotePassMode::Shadow, viewer_id, tweets).await;
+        let (shadow, passes) = serve(
+            Arc::clone(&world),
+            QuotePassMode::Shadow,
+            viewer_id,
+            tweets.clone(),
+        )
+        .await;
         assert_eq!(
             shadow, off,
             "{name}: shadow serves the inner-quoted verdict"
@@ -436,6 +479,17 @@ async fn the_shadow_pass_judges_outer_then_quoted_author_by_every_wired_rule_ser
                 .collect::<Vec<_>>(),
             [(quote(), &outcome)],
             "{name}"
+        );
+        let (served, served_passes) = serve(world, QuotePassMode::Serve, viewer_id, tweets).await;
+        assert_eq!(served_passes, passes, "{name}");
+        let mut expected = off.clone();
+        if let (PassOutcome::Dropped(dropped), Some(quote_entry)) = (&outcome, expected.last_mut())
+        {
+            *quote_entry = treatment::rerendered_outcome(dropped);
+        }
+        assert_eq!(
+            served, expected,
+            "{name}: serve sends a drop's re-rendered state, else the inner-quoted verdict"
         );
         if let PassOutcome::Dropped(Rerendered { by, .. }) = outcome {
             rerendered.push(by);
@@ -455,21 +509,29 @@ async fn the_shadow_pass_judges_outer_then_quoted_author_by_every_wired_rule_ser
 #[tokio::test]
 async fn a_level_124_quote_entry_keeps_its_own_verdict_and_runs_no_pass() {
     let world = Arc::new(world().user(QUOTED_AUTHOR, protected()));
-    let mut served = Served::new(
-        Arc::clone(&world),
-        FallbackCaches::default(),
-        QuotePassRunner::new(QuotePassMode::Shadow),
-    );
-    served.level = ThriftLevel::TIMELINE_HOME_PROMOTED_HYDRATION;
-    let outcomes = served.outcomes(Some(VIEWER), quote_with_outer()).await;
-    assert!(
-        outcomes
-            .iter()
-            .all(|outcome| matches!(outcome, Outcome::ResultStateThriftCompact(_))),
-        "{outcomes:?}"
-    );
-    assert_eq!(served.compared().await, Passes::Skipped);
+    let mut served_by_mode = vec![];
+    for mode in [
+        QuotePassMode::Off,
+        QuotePassMode::Shadow,
+        QuotePassMode::Serve,
+    ] {
+        let mut served = Served::new(Arc::clone(&world), FallbackCaches::default(), mode);
+        served.level = ThriftLevel::TIMELINE_HOME_PROMOTED_HYDRATION;
+        let outcomes = served.outcomes(Some(VIEWER), quote_with_outer()).await;
+        assert!(
+            outcomes
+                .iter()
+                .all(|outcome| matches!(outcome, Outcome::ResultStateThriftCompact(_))),
+            "{mode:?}: {outcomes:?}"
+        );
+        assert_eq!(served.compared().await, Passes::Skipped, "{mode:?}");
+        served_by_mode.push(outcomes);
+    }
     assert!(world.starts(QUOTE_PAIRS).is_empty());
+    assert!(
+        served_by_mode.windows(2).all(|pair| pair[0] == pair[1]),
+        "{served_by_mode:?}"
+    );
 }
 
 #[test]
@@ -522,6 +584,7 @@ async fn a_deleted_inner_drops_for_a_protected_author_a_live_quote_already_hydra
     let world = deleted_inner()
         .tweet(LIVE_INNER, QUOTED_AUTHOR)
         .tweet(LIVE_OUTER, LIVE_QUOTING_AUTHOR)
+        .quote(LIVE_OUTER, LIVE_INNER, QUOTED_AUTHOR)
         .authors(&[LIVE_QUOTING_AUTHOR])
         .user(QUOTED_AUTHOR, protected())
         .latency(Source::TesQuotedTweet, Duration::from_millis(10));
@@ -549,6 +612,13 @@ async fn a_deleted_inner_resolves_by_any_outer_that_names_its_author() {
     const NAMING_OUTER: u64 = 12;
     let world = InMemorySources::default()
         .tweet(OUTER, QUOTING_AUTHOR)
+        .tweet_features(
+            OUTER,
+            crate::models::TweetFeatures {
+                quoted_tweet_id: NonZeroU64::new(INNER),
+                ..Default::default()
+            },
+        )
         .tweet(NAMING_OUTER, QUOTING_AUTHOR)
         .quote(NAMING_OUTER, INNER, QUOTED_AUTHOR)
         .authors(&[QUOTING_AUTHOR])
@@ -578,6 +648,67 @@ async fn a_deleted_inner_resolves_by_any_outer_that_names_its_author() {
 }
 
 #[tokio::test]
+async fn a_post_quoted_by_two_outers_is_unquoted_only_under_the_outer_that_quotes_no_post() {
+    const NOTE_OUTER: u64 = OUTER + 1;
+    let world = world()
+        .tweet(NOTE_OUTER, QUOTING_AUTHOR)
+        .user(QUOTED_AUTHOR, suspended());
+    let mut tweets = quote_with_outer();
+    tweets.extend([
+        tweet_data(NOTE_OUTER, None),
+        tweet_data(INNER, Some(NOTE_OUTER)),
+    ]);
+    let (_, passes) = serve(Arc::new(world), QuotePassMode::Serve, Some(VIEWER), tweets).await;
+    let under = |outer| Placement::InnerQuoted {
+        outer: TweetId(outer),
+    };
+    assert_eq!(
+        passes
+            .iter()
+            .map(|pass| (pass.key.placement, &pass.outcome))
+            .collect::<Vec<_>>(),
+        [
+            (
+                under(OUTER),
+                &dropped("suspended_author/drop", RerenderReason::AuthorSuspended)
+            ),
+            (under(NOTE_OUTER), &PassOutcome::Unquoted),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_unquoted_entry_records_unquoted_and_skips_level_65_verdicts() {
+    for mode in [QuotePassMode::Shadow, QuotePassMode::Serve] {
+        let world = Arc::new(outer_that_quotes_no_post().user(QUOTED_AUTHOR, suspended()));
+        let mut served = Served::new(Arc::clone(&world), FallbackCaches::default(), mode);
+        let (_, passes) = served.serve(Some(VIEWER), quote_with_outer()).await;
+        assert_eq!(
+            passes.iter().map(|pass| &pass.outcome).collect::<Vec<_>>(),
+            [&PassOutcome::Unquoted],
+            "{mode:?}"
+        );
+        let expected_mode: &'static str = mode.into();
+        let quote_pass = served.recording.take(&QUOTE_PASS_ENTRIES.family);
+        assert!(
+            quote_pass.iter().any(|sample| {
+                sample.label("outcome") == Some("unquoted")
+                    && sample.label("mode") == Some(expected_mode)
+                    && sample.value == 1.0
+            }),
+            "{mode:?}: {quote_pass:?}"
+        );
+        let level_65_verdicts = served
+            .recording
+            .take(&VERDICTS.family)
+            .into_iter()
+            .filter(|sample| sample.label("safety_level") == Some("quoted_tweet_rules"))
+            .count();
+        assert_eq!(level_65_verdicts, 0, "{mode:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_viewer_who_quotes_a_protected_author_asks_the_follow_as_viewer_and_as_quoting_author() {
     let world = Arc::new(world().user(QUOTED_AUTHOR, protected()).edge(
         Graph::Follows,
@@ -595,17 +726,41 @@ async fn a_viewer_who_quotes_a_protected_author_asks_the_follow_as_viewer_and_as
         passes.iter().map(|pass| &pass.outcome).collect::<Vec<_>>(),
         [&PassOutcome::Passed]
     );
-    let follows_quoted_author = |from| EdgeQuery {
-        from,
-        ..EdgeQuery::forward(Graph::Follows, vec![QUOTED_AUTHOR])
-    };
     let queries: Vec<EdgeQuery> = world.selects().into_iter().flatten().collect();
-    assert!(queries.contains(&follows_quoted_author(EdgeFrom::Viewer)));
-    assert!(queries.contains(&follows_quoted_author(EdgeFrom::User(QUOTING_AUTHOR))));
+    assert!(
+        queries.iter().any(|query| {
+            query.from == EdgeFrom::Viewer
+                && query.graph == Graph::Follows
+                && query.destination_ids.contains(&QUOTED_AUTHOR)
+        }),
+        "shared Follows query reuses the viewer's follow lookup for the quoted author: {queries:?}"
+    );
+    assert!(
+        queries.contains(&EdgeQuery {
+            from: EdgeFrom::User(QUOTING_AUTHOR),
+            ..EdgeQuery::forward(Graph::Follows, vec![QUOTED_AUTHOR])
+        }),
+        "{queries:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_standalone_batch_emits_no_quote_only_backend_calls() {
+    for mode in [QuotePassMode::Shadow, QuotePassMode::Serve] {
+        let world = Arc::new(world());
+        let mut served = Served::new(Arc::clone(&world), FallbackCaches::default(), mode);
+        let outcomes = served
+            .outcomes(Some(VIEWER), vec![tweet_data(OUTER, None)])
+            .await;
+        assert_eq!(outcomes.len(), 1, "{mode:?}");
+        assert_eq!(served.compared().await, Passes::Skipped, "{mode:?}");
+        assert!(world.starts(QUOTE_PAIRS).is_empty(), "{mode:?}");
+        assert!(!world.calls().contains(&Source::TesQuotedTweet), "{mode:?}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_hung_quote_pass_source_does_not_delay_the_served_response() {
+async fn a_hung_quote_only_source_caps_at_best_effort_and_fails_open_without_failing_level_82() {
     let world = Arc::new(world().fault(QUOTE_PAIRS, Fault::Hangs));
     let (off, _) = serve(
         Arc::clone(&world),
@@ -614,109 +769,88 @@ async fn a_hung_quote_pass_source_does_not_delay_the_served_response() {
         quote_with_outer(),
     )
     .await;
-    let mut shadow = Served::new(
-        world,
-        FallbackCaches::default(),
-        QuotePassRunner::new(QuotePassMode::Shadow),
-    );
-    let started = Instant::now();
-    let served = shadow.outcomes(Some(VIEWER), quote_with_outer()).await;
-    assert_eq!(started.elapsed(), Duration::ZERO);
-    assert_eq!(served, off);
-    let passes = shadow.compared().await.ran().to_vec();
-    assert!(
-        started.elapsed() > Duration::ZERO,
-        "the pass waited out the hung source"
-    );
-    assert_eq!(
-        passes.iter().map(|pass| &pass.outcome).collect::<Vec<_>>(),
-        [&PassOutcome::FailedOpen]
-    );
-}
-
-#[tokio::test]
-async fn a_finished_pass_frees_its_permit_for_the_next_request() {
-    let mut served = Served::new(Arc::new(world()), FallbackCaches::default(), one_permit());
-    for request in ["first", "second"] {
-        let (_, passes) = served.serve(Some(VIEWER), quote_with_outer()).await;
+    for mode in [QuotePassMode::Shadow, QuotePassMode::Serve] {
+        let mut served = Served::new(Arc::clone(&world), FallbackCaches::default(), mode);
+        let started = Instant::now();
+        let (outcomes, passes) = timeout(
+            Duration::from_secs(5),
+            served.serve(Some(VIEWER), quote_with_outer()),
+        )
+        .await
+        .expect("best-effort timeout ends the hang");
+        assert_eq!(
+            started.elapsed(),
+            crate::hydration::BEST_EFFORT_HYDRATION_TIMEOUT,
+            "{mode:?}: quote-only calls cap at the best-effort timeout"
+        );
+        assert_eq!(
+            outcomes, off,
+            "{mode:?}: quote-only failure leaves level 82 complete and serves the inner-quoted verdict"
+        );
         assert_eq!(
             passes.iter().map(|pass| &pass.outcome).collect::<Vec<_>>(),
-            [&PassOutcome::Passed],
-            "{request}"
+            [&PassOutcome::FailedOpen],
+            "{mode:?}"
+        );
+        let expected_mode: &'static str = mode.into();
+        let quote_pass = served.recording.take(&QUOTE_PASS_ENTRIES.family);
+        assert!(
+            quote_pass.iter().all(|sample| {
+                sample.label("rpc") == Some("evaluate_tweets")
+                    && sample.label("safety_level") == Some("quoted_tweet_rules")
+                    && sample.label("outcome") == Some("failed_open")
+                    && sample.label("mode") == Some(expected_mode)
+            }),
+            "{mode:?}: {quote_pass:?}"
         );
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_running_pass_holds_its_permit_until_it_ends() {
-    let world = Arc::new(world().fault(QUOTE_PAIRS, Fault::Hangs));
-    let mut served = Served::new(Arc::clone(&world), FallbackCaches::default(), one_permit());
-    served.outcomes(Some(VIEWER), quote_with_outer()).await;
-    served.outcomes(Some(VIEWER), quote_with_outer()).await;
+#[tokio::test]
+async fn a_deleted_inner_under_a_note_tweet_outer_is_unquoted() {
+    let world = Arc::new(
+        InMemorySources::default()
+            .tweet(OUTER, QUOTING_AUTHOR)
+            .authors(&[QUOTING_AUTHOR])
+            .user(QUOTED_AUTHOR, suspended()),
+    );
+    let mut served = Served::new(
+        Arc::clone(&world),
+        FallbackCaches::default(),
+        QuotePassMode::Serve,
+    );
+    let (_, passes) = served.serve(Some(VIEWER), quote_with_outer()).await;
     assert_eq!(
-        served.compared().await,
-        Passes::Shed,
-        "the second pass is shed"
+        passes.iter().map(|pass| &pass.outcome).collect::<Vec<_>>(),
+        [&PassOutcome::Unquoted]
     );
-    assert_eq!(
-        served
-            .compared()
-            .await
-            .ran()
-            .iter()
-            .map(|pass| &pass.outcome)
-            .collect::<Vec<_>>(),
-        [&PassOutcome::FailedOpen]
-    );
-    assert_eq!(
-        world.keys(QUOTE_PAIRS).len(),
-        1,
-        "the shed pass fetches nothing"
-    );
-    let quote_pass = served.recording.take(&QUOTE_PASS.family);
-    assert!(
-        quote_pass.iter().all(|sample| {
-            sample.label("rpc") == Some("evaluate_tweets")
-                && sample.label("safety_level") == Some("quoted_tweet_rules")
-        }),
-        "{quote_pass:?}"
-    );
-    let shed = quote_pass
-        .iter()
-        .filter(|sample| sample.label("outcome") == Some(SHED))
-        .map(|sample| sample.value)
-        .sum::<f64>();
-    assert_eq!(shed, 1.0);
 }
 
 #[tokio::test]
-async fn the_quote_pass_fills_no_fallback_cache_the_served_hydration_reads() {
-    let world = Arc::new(world());
+async fn a_fallback_cache_hit_preserves_quoted_tweet_id_for_the_quote_pass() {
+    let world = Arc::new(world().user(QUOTED_AUTHOR, suspended()));
     let caches = FallbackCaches {
         tweets: Some(tweet_fallback_cache(8)),
         authors: None,
     };
-    let mut served = Served::new(
-        Arc::clone(&world),
-        caches,
-        QuotePassRunner::new(QuotePassMode::Shadow),
+    let mut served = Served::new(Arc::clone(&world), caches, QuotePassMode::Serve);
+    let (_, first) = served.serve(Some(VIEWER), quote_with_outer()).await;
+    assert_eq!(
+        first.iter().map(|pass| &pass.outcome).collect::<Vec<_>>(),
+        [&dropped(
+            "suspended_author/drop",
+            RerenderReason::AuthorSuspended
+        )]
     );
-    let (_, passes) = served
-        .serve(Some(VIEWER), vec![tweet_data(INNER, Some(OUTER))])
-        .await;
-    assert_eq!(passes[0].outcome, PassOutcome::OuterAbsent);
-    assert!(
-        world
-            .keys(Source::TesPureCoreData)
-            .concat()
-            .contains(&OUTER),
-        "the pass fetched the outer's pure core"
+    world.break_source(Source::TesTweetForVisibility, Fault::Fails);
+    let (_, cached) = served.serve(Some(VIEWER), quote_with_outer()).await;
+    assert_eq!(
+        cached.iter().map(|pass| &pass.outcome).collect::<Vec<_>>(),
+        [&dropped(
+            "suspended_author/drop",
+            RerenderReason::AuthorSuspended
+        )]
     );
-    world.break_source(Source::TesPureCoreData, Fault::Fails);
-    let (outer, _) = served
-        .serve(Some(VIEWER), vec![tweet_data(OUTER, None)])
-        .await;
-    assert_eq!(outer, [Outcome::Failed(vf_pb::Failed {})]);
 }
 
 #[tokio::test]
@@ -724,12 +858,12 @@ async fn a_shadow_request_records_one_hydration_phase_sample() {
     let mut served = Served::new(
         Arc::new(world()),
         FallbackCaches::default(),
-        QuotePassRunner::new(QuotePassMode::Shadow),
+        QuotePassMode::Shadow,
     );
     let (_, passes) = served.serve(Some(VIEWER), quote_with_outer()).await;
     let hydrations: Vec<Option<String>> = served
         .recording
-        .take(&PHASE_MS.family)
+        .take(&PHASE_LATENCY_MS.family)
         .iter()
         .filter(|sample| sample.label("stage") == Some("hydration"))
         .map(|sample| sample.label("rpc").map(str::to_owned))

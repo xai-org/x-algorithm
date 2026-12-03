@@ -3,8 +3,8 @@ use crate::metrics::{self as ft_metrics, Endpoint, RequestLevel, RequestMetrics}
 use crate::models::{Evaluation, RequestViewer};
 use crate::params::ClientSwitches;
 use crate::post_evaluator::{PostEvaluation, PostEvaluator};
-use crate::quote::{Passes, QuotePassRunner};
-use crate::rules::{SafetyLevel, WireLevel};
+use crate::quote::{Passes, QuotePassMode, QuoteRendering, Rerendered};
+use crate::rules::{NoTrace, SafetyLevel, WireLevel};
 use crate::treatment;
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
@@ -26,7 +26,7 @@ pub struct EvaluateTweetsEndpoint {
     post_evaluator: Arc<PostEvaluator>,
     client_switches: ClientSwitches,
     comparator: Option<Arc<dyn EntryComparator>>,
-    quote_pass: QuotePassRunner,
+    quote_pass: QuotePassMode,
 }
 
 impl EvaluateTweetsEndpoint {
@@ -34,7 +34,7 @@ impl EvaluateTweetsEndpoint {
         post_evaluator: Arc<PostEvaluator>,
         client_switches: ClientSwitches,
         comparator: Option<Box<dyn EntryComparator>>,
-        quote_pass: QuotePassRunner,
+        quote_pass: QuotePassMode,
     ) -> Self {
         Self {
             post_evaluator,
@@ -92,16 +92,24 @@ impl EvaluateTweetsEndpoint {
                 Entry::NotJudged => None,
             })
             .collect();
-        let request = ingress::evaluate_tweets_batch(
+        let mut request = ingress::evaluate_tweets_batch(
+            self.post_evaluator.rule_engine(),
             &self.client_switches,
             viewer.clone(),
             safety_level,
             candidates,
         );
-        let (outcomes, pending) = self
-            .quote_pass
-            .serve(&self.post_evaluator, request, metrics)
+        request.quote_pass = self.quote_pass;
+        let (_, outcomes, quote_passes) = self
+            .post_evaluator
+            .run(request, metrics, &mut NoTrace)
             .await;
+        let mut rerendered = match self.quote_pass {
+            QuotePassMode::Serve => quote_passes.ran(),
+            QuotePassMode::Off | QuotePassMode::Shadow => &[],
+        }
+        .iter()
+        .peekable();
         let mut evaluated = outcomes.iter().peekable();
         let answers: Vec<Answer> = entries
             .iter()
@@ -109,7 +117,15 @@ impl EvaluateTweetsEndpoint {
                 Entry::NotJudged => Answer::NotJudged,
                 Entry::Judged(candidate) => {
                     match evaluated.next_if(|outcome| outcome.key() == candidate.key()) {
-                        Some(outcome) => Answer::Evaluated(&outcome.evaluation),
+                        Some(outcome) => {
+                            let rerendered = rerendered
+                                .next_if(|pass| pass.key == outcome.key())
+                                .and_then(|pass| match pass.outcome.rendering() {
+                                    QuoteRendering::Rerendered(rerendered) => Some(rerendered),
+                                    QuoteRendering::Served | QuoteRendering::Omitted => None,
+                                });
+                            Answer::Evaluated(&outcome.evaluation, rerendered)
+                        }
                         None => Answer::Unpaired,
                     }
                 }
@@ -117,7 +133,7 @@ impl EvaluateTweetsEndpoint {
             .collect();
         let evaluations = || {
             answers.iter().filter_map(|answer| match answer {
-                Answer::Evaluated(evaluation) => Some(*evaluation),
+                Answer::Evaluated(evaluation, _) => Some(*evaluation),
                 Answer::NotJudged | Answer::Unpaired => None,
             })
         };
@@ -139,11 +155,14 @@ impl EvaluateTweetsEndpoint {
             .map(|answer| {
                 let outcome = match answer {
                     Answer::NotJudged => Outcome::NotEvaluated(vf_pb::NotEvaluated {}),
-                    Answer::Evaluated(evaluation) => treatment::evaluate_tweets_outcome(
+                    Answer::Evaluated(evaluation, None) => treatment::evaluate_tweets_outcome(
                         Some(evaluation),
                         safety_level,
                         &policies,
                     ),
+                    Answer::Evaluated(_, Some(rerendered)) => {
+                        treatment::rerendered_outcome(rerendered)
+                    }
                     Answer::Unpaired => {
                         treatment::evaluate_tweets_outcome(None, safety_level, &policies)
                     }
@@ -153,17 +172,9 @@ impl EvaluateTweetsEndpoint {
                 }
             })
             .collect();
-        let comparator = self.comparator.clone();
-        self.quote_pass.finish(
-            &self.post_evaluator,
-            pending,
-            outcomes,
-            move |outcomes, quote_passes| {
-                if let Some(comparator) = comparator {
-                    comparator.compare(&viewer, safety_level, outcomes, quote_passes);
-                }
-            },
-        );
+        if let Some(comparator) = &self.comparator {
+            comparator.compare(&viewer, safety_level, &outcomes, &quote_passes);
+        }
         Ok(vf_pb::EvaluateTweetsResponse { results })
     }
 }
@@ -171,7 +182,7 @@ impl EvaluateTweetsEndpoint {
 enum Answer<'a> {
     NotJudged,
     Unpaired,
-    Evaluated(&'a Evaluation),
+    Evaluated(&'a Evaluation, Option<&'a Rerendered>),
 }
 
 #[cfg(test)]

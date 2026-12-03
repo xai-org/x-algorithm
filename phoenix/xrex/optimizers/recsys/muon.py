@@ -116,13 +116,17 @@ def _split_block_dim(path, split_spec: dict[str, int]):
     return None
 
 
+def _mock_gpu_client() -> bool:
+    return int(jax.config.values.get("mock_num_gpu_processes", 0) or 0) > 0
+
+
 def _shard_groups(mesh: Mesh, group_size: int) -> list[list[int]]:
     assert mesh.size % group_size == 0, (
         f"muon_ns_shard_group_size={group_size} must divide the mesh {dict(mesh.shape)}"
     )
     devices = mesh.devices.reshape(-1, group_size)
     host = lambda d: getattr(d, "slice_index", d.process_index)
-    assert all(len({host(d) for d in row}) == 1 for row in devices), (
+    assert _mock_gpu_client() or all(len({host(d) for d in row}) == 1 for row in devices), (
         "a Newton-Schulz shard group must be one host (its NVLink domain)"
     )
     return np.arange(mesh.size).reshape(-1, group_size).tolist()

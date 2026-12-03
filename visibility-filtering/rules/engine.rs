@@ -1,7 +1,10 @@
-use crate::hydration::{Hydration, HydrationPlan, Hydrator, Hydrators, RequestRows};
+use crate::hydration::{
+    Hydration, HydrationPlan, Hydrator, Hydrators, QuoteEntry, RequestRows, Unresolved,
+};
 use crate::models::{
     AuthorId, Decided, Evaluation, LabelInterstitial, LimitedEngagement, MediaRestriction,
-    NotificationKind, Placement, PostCandidate, TweetId, UserCandidate, Verdict, ViewerFeatures,
+    NotificationKind, Placement, PostCandidate, RuleSwitchSet, TweetId, UserCandidate, Verdict,
+    ViewerFeatures,
 };
 use crate::params::CountryLists;
 use crate::rules::action_kind::{ActionKind, Filled};
@@ -17,6 +20,7 @@ use crate::rules::rule_spec::rule::{self, Rule};
 use crate::rules::rule_spec::{Contribution, RuleAction, RuleId, Truth, rule_name};
 #[cfg(test)]
 use crate::rules::safety_level::Judging;
+use crate::rules::safety_level::QuoteEntries;
 use crate::rules::{Predicate, RequestLeaf, RuleContext, SafetyLevel};
 use std::cmp::Reverse;
 use std::sync::Arc;
@@ -75,12 +79,20 @@ impl<E: Fold> Policy<E> {
             .collect()
     }
 
-    fn reads(&self, leaf: Predicate) -> bool {
+    fn rule_switches(&self) -> RuleSwitchSet {
         let mut read = Vec::new();
         for (_, rule, _) in &self.rules {
             rule.leaves(&mut read);
         }
-        read.contains(&leaf)
+        read.into_iter()
+            .filter_map(|leaf| {
+                if let Predicate::Request(RequestLeaf::RuleSwitchEnabled(switch)) = leaf {
+                    Some(switch)
+                } else {
+                    None
+                }
+            })
+            .fold(RuleSwitchSet::NONE, RuleSwitchSet::with)
     }
 
     #[cfg(test)]
@@ -352,6 +364,10 @@ impl PostPolicy {
         }
     }
 
+    fn rule_switches(&self) -> RuleSwitchSet {
+        self.user.rule_switches().union(self.post.rule_switches())
+    }
+
     #[inline]
     fn fold_user<O: Observer<UserEngine>>(
         &self,
@@ -387,7 +403,7 @@ impl PostPolicy {
 struct Level {
     policy: PostPolicy,
     plan: HydrationPlan,
-    reads_soft_nsfw_new_user_drop: bool,
+    rule_switches: RuleSwitchSet,
     experiments: ExperimentSet,
     post_kinds: Option<PostKinds>,
     recipient_posts: Option<RecipientPosts>,
@@ -407,11 +423,8 @@ pub(crate) struct RecipientPosts {
 impl Level {
     fn new(level: SafetyLevel, policy: PostPolicy) -> Self {
         let plan = HydrationPlan::new(level, policy.hydrators);
-        let soft_nsfw_new_user_drop =
-            Predicate::Request(RequestLeaf::RequestHasSoftNsfwNewUserDrop);
         Self {
-            reads_soft_nsfw_new_user_drop: policy.user.reads(soft_nsfw_new_user_drop)
-                || policy.post.reads(soft_nsfw_new_user_drop),
+            rule_switches: policy.rule_switches(),
             experiments: policy.post.experiments(),
             policy,
             plan,
@@ -544,19 +557,25 @@ struct AdmittedLevel<'a> {
 impl<'a> Admitted<'a> {
     pub(crate) fn post(&self, tweet_id: TweetId, placement: Placement) -> Option<AdmittedPost<'a>> {
         let candidate = self.hydration.tweet(tweet_id)?.candidate()?;
-        let author = self.author(tweet_id, placement)?;
-        Some(AdmittedPost { author, candidate })
+        let author = self
+            .hydration
+            .post_author(tweet_id, self.level.policy.user.hydrators)?;
+        Some(AdmittedPost {
+            author: self.level.admit_user(author, placement),
+            candidate,
+        })
     }
 
-    pub(crate) fn author(
+    pub(crate) fn quoted_author(
         &self,
-        tweet_id: TweetId,
-        placement: Placement,
-    ) -> Option<AdmittedUser<'a>> {
-        let author =
+        entry: QuoteEntry,
+    ) -> Option<Result<AdmittedUser<'a>, Unresolved>> {
+        let placement = Placement::InnerQuoted { outer: entry.outer };
+        Some(
             self.hydration
-                .author(tweet_id, placement, self.level.policy.user.hydrators)?;
-        Some(self.level.admit_user(author, placement))
+                .quoted_author(entry, self.level.policy.user.hydrators)?
+                .map(|author| self.level.admit_user(author, placement)),
+        )
     }
 
     pub(crate) fn user(&self, id: AuthorId) -> Option<AdmittedUser<'a>> {
@@ -609,6 +628,16 @@ impl AdmittedUser<'_> {
         self.level.policy.user.evaluate(&self.user_context())
     }
 
+    pub(crate) fn trace(&self) -> PolicyTrace {
+        let mut total = Total::default();
+        let evaluation = fold(
+            &self.level.policy.user.rules,
+            &self.user_context(),
+            &mut total,
+        );
+        total.into_trace(evaluation)
+    }
+
     fn context<'c>(&'c self, candidate: &'c PostCandidate) -> RuleContext<'c> {
         let AdmittedLevel {
             viewer,
@@ -654,7 +683,7 @@ impl RuleEngine {
 
                             pub fn with_country_lists(country_lists: Arc<CountryLists>) -> Self {
         let mut names = Vec::new();
-        let levels = SafetyLevel::VARIANTS
+        let mut levels: Vec<Level> = SafetyLevel::VARIANTS
             .iter()
             .map(|&level| {
                 let policy = named_policy(&mut names, &level.spec().rules().lists());
@@ -670,6 +699,12 @@ impl RuleEngine {
                         plans_from_its_rows(&post_kinds.plan),
                         "{level:?} plans keys its actor post rows cannot give"
                     );
+                    entry.rule_switches = post_kinds
+                        .policies
+                        .iter()
+                        .fold(entry.rule_switches, |switches, (_, policy)| {
+                            switches.union(policy.rule_switches())
+                        });
                     entry.experiments = post_kinds
                         .policies
                         .iter()
@@ -680,6 +715,7 @@ impl RuleEngine {
                 }
                 if let Some(rules) = level.retweet_source_rules() {
                     let policy = named_policy(&mut names, &rules.lists());
+                    entry.rule_switches = entry.rule_switches.union(policy.rule_switches());
                     entry.experiments = entry.experiments.union(policy.post.experiments());
                     let recipient_posts = RecipientPosts::new(level, policy);
                     assert!(
@@ -691,6 +727,25 @@ impl RuleEngine {
                 entry
             })
             .collect();
+        let (quoted_switches, quoted_hydrators) = levels
+            .get(SafetyLevel::QuotedTweetRules as usize)
+            .map_or((RuleSwitchSet::NONE, Hydrators::empty()), |entry| {
+                (entry.rule_switches, entry.policy.hydrators)
+            });
+        for (&level, entry) in SafetyLevel::VARIANTS.iter().zip(&mut levels) {
+            if matches!(
+                level.spec().quote_entries(),
+                QuoteEntries::JudgedWithQuotePass { .. }
+            ) {
+                entry.rule_switches = entry.rule_switches.union(quoted_switches);
+                entry.plan =
+                    HydrationPlan::with_quote_pass(level, entry.policy.hydrators, quoted_hydrators);
+                assert!(
+                    plans_from_its_rows(&entry.plan),
+                    "{level:?} plans keys its request rows cannot give"
+                );
+            }
+        }
         Self {
             country_lists,
             levels,
@@ -876,8 +931,8 @@ impl RuleEngine {
         self.admit_under(&posts.retweet_source, posts.plan.level(), hydration)
     }
 
-        pub(crate) fn reads_soft_nsfw_new_user_drop(&self, level: SafetyLevel) -> bool {
-        self.level(level).reads_soft_nsfw_new_user_drop
+            pub(crate) fn rule_switches(&self, level: SafetyLevel) -> RuleSwitchSet {
+        self.level(level).rule_switches
     }
 
             pub(crate) fn experiments(&self, level: SafetyLevel) -> ExperimentSet {
@@ -1431,6 +1486,45 @@ country_specific_nsfw_content_gating:
                 facts: RequestFacts::default().with_experiments(RequestExperiments::resolved(on)),
                 ..ViewerFeatures::default()
             }
+        }
+
+        #[test]
+        fn a_policy_derives_its_rule_switches_and_reads_them_without_hydrators() {
+            use crate::models::{RequestFacts, RuleSwitch, RuleSwitchSet};
+
+            const WHEN: RuleCond = all![RequestLeaf::RuleSwitchEnabled(RuleSwitch::TestOff)];
+            let policy = Policy::new(vec![("switched", rule(WHEN, DROP_SUSPENDED))]);
+            assert_eq!(
+                policy.rule_switches(),
+                RuleSwitchSet::NONE.with(RuleSwitch::TestOff)
+            );
+            assert!(policy.hydrators.is_empty());
+
+            let candidate = candidate().build();
+            let with_switches = |switches| ViewerFeatures {
+                facts: RequestFacts::default().with_rule_switches(switches),
+                ..viewer(VIEWER_ID)
+            };
+            assert!(matches!(
+                policy.evaluate(&test_context(
+                    &with_switches(RuleSwitchSet::DEFAULT_ON),
+                    &candidate
+                )),
+                Evaluation::Complete {
+                    verdict: Verdict::Shown { .. },
+                    ..
+                }
+            ));
+            assert!(matches!(
+                policy.evaluate(&test_context(
+                    &with_switches(RuleSwitchSet::DEFAULT_ON.with(RuleSwitch::TestOff)),
+                    &candidate
+                )),
+                Evaluation::Complete {
+                    verdict: Verdict::Withheld(_),
+                    ..
+                }
+            ));
         }
 
         #[test]

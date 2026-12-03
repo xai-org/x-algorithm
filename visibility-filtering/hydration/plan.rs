@@ -1,7 +1,7 @@
 use crate::clients::socialgraph_client::{EdgeDirection, Graph};
 use crate::hydration::fetcher::{AskedFields, FetcherId};
 use crate::hydration::hydrator::{Edge, Part, RequestRows};
-use crate::hydration::inventory::Stake;
+use crate::hydration::inventory::{Stake, Tier};
 use crate::hydration::relation::{Joins, Relation};
 use crate::hydration::{Hydrator, Hydrators, BEST_EFFORT_HYDRATION_TIMEOUT, HYDRATION_TIMEOUT};
 use crate::rules::{Rpc, SafetyLevel};
@@ -17,6 +17,7 @@ pub(crate) struct HydrationPlan {
     groups: Vec<Group>,
     edge_ceilings: Vec<(FetcherId, Edge, Duration)>,
     nodes: Hydrators,
+    quote_only: Hydrators,
     logged_out_nodes: Hydrators,
     deciding_existence: Hydrators,
 }
@@ -27,6 +28,7 @@ pub(super) struct Group {
     pub(super) input: Option<Hydrator>,
     pub(super) nodes: Hydrators,
     label: (&'static str, &'static str),
+    ceiling: Duration,
     edges: Vec<(Edge, Graph, EdgeDirection, Hydrators)>,
     fields: Vec<QueryFields>,
     readers: Vec<usize>,
@@ -35,21 +37,40 @@ pub(super) struct Group {
 impl HydrationPlan {
     pub(crate) fn new(level: SafetyLevel, hydrators: Hydrators) -> Self {
         let rows = level.spec().rows();
-        let asks_tweet_state = level.is_carried_by(Rpc::EvaluateTweets)
-            && hydrators.closed(rows).contains(Hydrator::Tweet);
-        let hydrators = if asks_tweet_state {
-            hydrators.with(Hydrator::TweetState)
-        } else {
-            hydrators
-        };
-        Self::with_rows(level, rows, hydrators)
+        Self::build(
+            level,
+            rows,
+            with_tweet_state(level, rows, hydrators),
+            Hydrators::empty(),
+        )
+    }
+
+    pub(crate) fn with_quote_pass(
+        level: SafetyLevel,
+        hydrators: Hydrators,
+        quote_hydrators: Hydrators,
+    ) -> Self {
+        let rows = level.spec().rows();
+        let level_closed = with_tweet_state(level, rows, hydrators).closed(rows);
+        let quote_closed = quote_hydrators.closed(rows);
+        let quote_only = quote_closed.difference(level_closed);
+        Self::build(level, rows, level_closed.union(quote_closed), quote_only)
     }
 
     pub(crate) fn with_rows(level: SafetyLevel, rows: RequestRows, hydrators: Hydrators) -> Self {
+        Self::build(level, rows, hydrators, Hydrators::empty())
+    }
+
+    fn build(
+        level: SafetyLevel,
+        rows: RequestRows,
+        hydrators: Hydrators,
+        quote_only: Hydrators,
+    ) -> Self {
         let nodes = hydrators.closed(rows);
         let mut groups: Vec<Group> = Vec::new();
         for node in nodes.iter() {
-            let spec = node.spec_at(rows);
+            let spec = node.spec_for(rows, quote_only);
             let input = node.input_at(rows);
             match groups
                 .iter_mut()
@@ -64,11 +85,23 @@ impl HydrationPlan {
                     input,
                     nodes: Hydrators::of(node),
                     label: spec.label(),
+                    ceiling: BEST_EFFORT_HYDRATION_TIMEOUT,
                     edges: Vec::new(),
                     fields: Vec::new(),
                     readers: Vec::new(),
                 }),
             }
+        }
+        for group in &mut groups {
+            let has_must_have = group
+                .nodes
+                .iter()
+                .any(|node| node.spec_for(rows, quote_only).stake().tier() == Tier::MustHave);
+            group.ceiling = if has_must_have {
+                HYDRATION_TIMEOUT
+            } else {
+                BEST_EFFORT_HYDRATION_TIMEOUT
+            };
         }
         let reads: Vec<Hydrators> = groups
             .iter()
@@ -104,7 +137,7 @@ impl HydrationPlan {
         }
         for (group, readers) in groups.iter_mut().zip(readers) {
             group.edges = edges(group.nodes);
-            group.fields = fields(group.fetcher, group.nodes, rows);
+            group.fields = fields(group.fetcher, group.nodes, rows, quote_only);
             group.readers = readers;
         }
         Self {
@@ -113,10 +146,11 @@ impl HydrationPlan {
             groups,
             edge_ceilings,
             nodes,
+            quote_only,
             logged_out_nodes: nodes.without_viewer(),
             deciding_existence: nodes
                 .iter()
-                .filter(|node| node.spec_at(rows).stake() == Stake::Exists)
+                .filter(|node| node.spec_for(rows, quote_only).stake() == Stake::Exists)
                 .fold(Hydrators::empty(), Hydrators::with),
         }
     }
@@ -158,6 +192,10 @@ impl HydrationPlan {
 
     pub(super) fn deciding_existence(&self) -> Hydrators {
         self.deciding_existence
+    }
+
+    pub(super) fn quote_only(&self) -> Hydrators {
+        self.quote_only
     }
 
     pub(super) fn groups(&self) -> impl Iterator<Item = &Group> {
@@ -202,11 +240,7 @@ impl HydrationPlan {
 
 impl Group {
     pub(super) fn ceiling(&self) -> Duration {
-        if self.nodes.has_must_have() {
-            HYDRATION_TIMEOUT
-        } else {
-            BEST_EFFORT_HYDRATION_TIMEOUT
-        }
+        self.ceiling
     }
 
     pub(super) fn label(&self) -> (&'static str, &'static str) {
@@ -222,12 +256,27 @@ impl Group {
     }
 }
 
-fn fields(fetcher: FetcherId, nodes: Hydrators, rows: RequestRows) -> Vec<QueryFields> {
+fn with_tweet_state(level: SafetyLevel, rows: RequestRows, hydrators: Hydrators) -> Hydrators {
+    let asks_tweet_state = level.is_carried_by(Rpc::EvaluateTweets)
+        && hydrators.closed(rows).contains(Hydrator::Tweet);
+    if asks_tweet_state {
+        hydrators.with(Hydrator::TweetState)
+    } else {
+        hydrators
+    }
+}
+
+fn fields(
+    fetcher: FetcherId,
+    nodes: Hydrators,
+    rows: RequestRows,
+    quote_only: Hydrators,
+) -> Vec<QueryFields> {
     let nodes = match fetcher.asked_fields() {
         AskedFields::EveryLevel => Hydrator::VARIANTS
             .iter()
             .copied()
-            .filter(|node| node.spec_at(rows).fetcher() == fetcher)
+            .filter(|node| node.spec_for(rows, quote_only).fetcher() == fetcher)
             .fold(Hydrators::empty(), Hydrators::with),
         AskedFields::Planned => nodes,
     };
@@ -299,7 +348,7 @@ impl fmt::Display for HydrationPlan {
                 let direction = direction_label(direction);
                 let keys: Vec<String> = nodes
                     .iter()
-                    .map(|node| node.key_at(self.rows).to_string())
+                    .map(|node| node.key_for(self.rows, self.quote_only).to_string())
                     .collect();
                 write!(
                     f,
@@ -384,15 +433,24 @@ mod tests {
                 }
             }
         }
+        let engine = RuleEngine::for_tests();
+        for &level in SafetyLevel::VARIANTS {
+            for plan in level_plans(&engine, level) {
+                for group in plan.groups() {
+                    for node in group.nodes.iter() {
+                        assert_eq!(
+                            node.spec_for(plan.rows, plan.quote_only).label(),
+                            group.label(),
+                            "{level:?} {node:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
     fn no_two_calls_of_a_level_share_a_label() {
-        const SHARED: &[(SafetyLevel, (&str, &str), &str)] = &[(
-            SafetyLevel::QuotedTweetRules,
-            ("socialgraph", "quote_author_edges"),
-            "the must-have block select and the best-effort follow select ask one quote pair",
-        )];
         let engine = RuleEngine::for_tests();
         let mut shared = Vec::new();
         for &level in SafetyLevel::VARIANTS {
@@ -405,11 +463,7 @@ mod tests {
                 }
             }
         }
-        let listed: Vec<(SafetyLevel, (&str, &str))> = SHARED
-            .iter()
-            .map(|&(level, label, _)| (level, label))
-            .collect();
-        assert_eq!(shared, listed);
+        assert!(shared.is_empty(), "{shared:?}");
     }
 
     #[test]

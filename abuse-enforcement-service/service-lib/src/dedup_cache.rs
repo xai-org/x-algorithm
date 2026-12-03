@@ -202,6 +202,13 @@ enum SlotView {
         Unknown,
 }
 
+enum ClaimReread {
+        Ours,
+        Taken(StoredEntry),
+    Vacant,
+        Unreadable,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DedupCheck {
         New { claim_nonce: Option<u64> },
@@ -224,6 +231,12 @@ pub enum SlotHolder {
 struct StoredEntry {
     bytes: Vec<u8>,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+fn held_exp_secs(entry: &StoredEntry) -> Option<u64> {
+    entry
+        .expires_at
+        .and_then(|d| u64::try_from(d.timestamp()).ok())
 }
 
 #[async_trait::async_trait]
@@ -296,61 +309,139 @@ impl ManhattanDedupCache {
         }
     }
 
-                                                            pub async fn try_insert(&self, key: &DedupKey, incoming_class: u8) -> DedupCheck {
+                                                                    pub async fn try_insert(&self, key: &DedupKey, incoming_class: u8) -> DedupCheck {
         let pkey = key.pkey();
         match self.store.get(&pkey).await {
             Ok(Some(entry)) => {
-                let held_exp_secs = entry
-                    .expires_at
-                    .and_then(|d| u64::try_from(d.timestamp()).ok());
-                let raw = entry.bytes;
-                let meta = held_entry_meta(&raw);
-                if is_duplicate(incoming_class, &meta) {
-                    return DedupCheck::Duplicate;
-                }
-                let displaced = match meta.kind {
-                    HeldKind::Outcome if meta.class > CLASS_NONE => {
-                        let exp = held_exp_secs.unwrap_or_else(|| now_secs() + self.ttl_secs);
-                        Some((raw.as_slice(), exp))
+                let exp = held_exp_secs(&entry);
+                self.claim_over_held(&pkey, incoming_class, entry.bytes, exp)
+                    .await
+            }
+            Ok(None) => match self.claim(&pkey, incoming_class, None).await {
+                None => DedupCheck::New { claim_nonce: None },
+                Some(nonce) => match self.verify_claim(&pkey, nonce).await {
+                    ClaimReread::Ours | ClaimReread::Vacant | ClaimReread::Unreadable => {
+                        DedupCheck::New {
+                            claim_nonce: Some(nonce),
+                        }
                     }
-                    HeldKind::Placeholder => {
-                        meta.displaced.as_ref().map(|(b, e)| (b.as_slice(), *e))
-                    }
-                    _ => None,
-                };
-                let held_in_flight = meta.kind == HeldKind::Placeholder;
-                match self.claim(&pkey, incoming_class, displaced).await {
-                    None => DedupCheck::ClassBypass {
-                        held_class: meta.class,
-                        held_in_flight,
-                        claim_nonce: None,
-                    },
-                    Some(nonce) => {
-                        if self.verify_claim(&pkey, nonce).await {
-                            DedupCheck::ClassBypass {
-                                held_class: meta.class,
-                                held_in_flight,
-                                claim_nonce: Some(nonce),
-                            }
+                    ClaimReread::Taken(rival) => {
+                        if is_duplicate(incoming_class, &held_entry_meta(&rival.bytes)) {
+                            info!(
+                                pkey,
+                                incoming_class,
+                                "dedup: empty-slot claim lost to a concurrent claimant; deduping"
+                            );
+                            crate::metrics::DEDUP_EMPTY_CLAIM_LOST_TOTAL.inc();
+                            DedupCheck::Duplicate
                         } else {
                             info!(
                                 pkey,
                                 incoming_class,
-                                "dedup: bypass claim lost to a concurrent claimant; deduping"
+                                "dedup: a weaker concurrent claim took the empty slot; claiming over it"
                             );
-                            crate::metrics::DEDUP_BYPASS_CLAIM_LOST_TOTAL.inc();
-                            DedupCheck::Duplicate
+                            self.claim_over_weaker(&pkey, incoming_class, nonce, rival)
+                                .await
                         }
                     }
-                }
-            }
-            Ok(None) => DedupCheck::New {
-                claim_nonce: self.claim(&pkey, incoming_class, None).await,
+                },
             },
             Err(e) => {
                 error!("Manhattan dedup get failed: {e}; allowing enforcement");
                 crate::metrics::MANHATTAN_ERRORS_TOTAL.inc();
                 DedupCheck::New { claim_nonce: None }
+            }
+        }
+    }
+
+                async fn claim_over_held(
+        &self,
+        pkey: &str,
+        incoming_class: u8,
+        raw: Vec<u8>,
+        held_exp_secs: Option<u64>,
+    ) -> DedupCheck {
+        let meta = held_entry_meta(&raw);
+        if is_duplicate(incoming_class, &meta) {
+            return DedupCheck::Duplicate;
+        }
+        let displaced = self.carry(&meta, &raw, held_exp_secs);
+        let held_in_flight = meta.kind == HeldKind::Placeholder;
+        match self.claim(pkey, incoming_class, displaced).await {
+            None => DedupCheck::ClassBypass {
+                held_class: meta.class,
+                held_in_flight,
+                claim_nonce: None,
+            },
+            Some(nonce) => match self.verify_claim(pkey, nonce).await {
+                ClaimReread::Ours | ClaimReread::Unreadable => DedupCheck::ClassBypass {
+                    held_class: meta.class,
+                    held_in_flight,
+                    claim_nonce: Some(nonce),
+                },
+                ClaimReread::Taken(_) | ClaimReread::Vacant => {
+                    info!(
+                        pkey,
+                        incoming_class,
+                        "dedup: bypass claim lost to a concurrent claimant; deduping"
+                    );
+                    crate::metrics::DEDUP_BYPASS_CLAIM_LOST_TOTAL.inc();
+                    DedupCheck::Duplicate
+                }
+            },
+        }
+    }
+
+                            fn carry<'a>(
+        &self,
+        meta: &'a HeldMeta,
+        raw: &'a [u8],
+        held_exp_secs: Option<u64>,
+    ) -> Option<(&'a [u8], u64)> {
+        match meta.kind {
+            HeldKind::Outcome if meta.class > CLASS_NONE => {
+                let exp = held_exp_secs.unwrap_or_else(|| now_secs() + self.ttl_secs);
+                Some((raw, exp))
+            }
+            HeldKind::Placeholder => meta.displaced.as_ref().map(|(b, e)| (b.as_slice(), *e)),
+            _ => None,
+        }
+    }
+
+                                async fn claim_over_weaker(
+        &self,
+        pkey: &str,
+        incoming_class: u8,
+        first_nonce: u64,
+        rival: StoredEntry,
+    ) -> DedupCheck {
+        let meta = held_entry_meta(&rival.bytes);
+        let displaced = self.carry(&meta, &rival.bytes, held_exp_secs(&rival));
+        let bypass = |claim_nonce| DedupCheck::ClassBypass {
+            held_class: meta.class,
+            held_in_flight: meta.kind == HeldKind::Placeholder,
+            claim_nonce,
+        };
+        let Some(nonce) = self.claim(pkey, incoming_class, displaced).await else {
+            return bypass(None);
+        };
+        match self.verify_claim(pkey, nonce).await {
+            ClaimReread::Taken(now) => {
+                let now = held_entry_meta(&now.bytes);
+                if now.nonce != Some(first_nonce) && is_duplicate(incoming_class, &now) {
+                    info!(
+                        pkey,
+                        incoming_class,
+                        "dedup: empty-slot claim lost to a concurrent claimant; deduping"
+                    );
+                    crate::metrics::DEDUP_EMPTY_CLAIM_LOST_TOTAL.inc();
+                    DedupCheck::Duplicate
+                } else {
+                    bypass(Some(nonce))
+                }
+            }
+            ClaimReread::Ours | ClaimReread::Vacant | ClaimReread::Unreadable => {
+                bypass(Some(nonce))
             }
         }
     }
@@ -387,14 +478,17 @@ impl ManhattanDedupCache {
         }
     }
 
-                                async fn verify_claim(&self, pkey: &str, nonce: u64) -> bool {
+                                    async fn verify_claim(&self, pkey: &str, nonce: u64) -> ClaimReread {
         match self.store.get(pkey).await {
-            Ok(Some(entry)) => held_entry_meta(&entry.bytes).nonce == Some(nonce),
-            Ok(None) => false,
+            Ok(Some(entry)) if held_entry_meta(&entry.bytes).nonce == Some(nonce) => {
+                ClaimReread::Ours
+            }
+            Ok(Some(entry)) => ClaimReread::Taken(entry),
+            Ok(None) => ClaimReread::Vacant,
             Err(e) => {
                 warn!("Manhattan dedup verify get failed: {e}; allowing enforcement");
                 crate::metrics::MANHATTAN_ERRORS_TOTAL.inc();
-                true
+                ClaimReread::Unreadable
             }
         }
     }
@@ -810,6 +904,8 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use super::*;
 
     fn zstd_json(v: serde_json::Value) -> Vec<u8> {
@@ -1064,11 +1160,23 @@ mod tests {
         );
     }
 
-            #[derive(Default)]
+                    #[derive(Default)]
     struct MemStore {
         rows: std::sync::Mutex<std::collections::HashMap<String, (Vec<u8>, i64)>>,
         puts: std::sync::Mutex<Vec<(String, Vec<u8>, i64)>>,
         fail_puts: std::sync::atomic::AtomicBool,
+                rival_after_put: std::sync::Mutex<Option<Vec<u8>>>,
+                vanish_after_put: std::sync::atomic::AtomicBool,
+                after_second_put: std::sync::Mutex<Option<AfterSecondPut>>,
+        gets: std::sync::atomic::AtomicUsize,
+                fail_get_number: std::sync::atomic::AtomicUsize,
+                        step_barrier: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    }
+
+    enum AfterSecondPut {
+                Write(Vec<u8>),
+                Vanish,
+                FirstPut,
     }
 
     impl MemStore {
@@ -1086,12 +1194,23 @@ mod tests {
         fn take_puts(&self) -> Vec<(String, Vec<u8>, i64)> {
             std::mem::take(&mut *self.puts.lock().unwrap())
         }
+
+        async fn step(&self) {
+            let barrier = self.step_barrier.lock().unwrap().clone();
+            if let Some(b) = barrier {
+                b.wait().await;
+            }
+        }
     }
 
     #[async_trait::async_trait]
     impl DedupStore for MemStore {
         async fn get(&self, pkey: &str) -> anyhow::Result<Option<StoredEntry>> {
-            Ok(self
+            let number = self.gets.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.fail_get_number.load(Ordering::SeqCst) == number {
+                anyhow::bail!("get refused");
+            }
+            let entry = self
                 .rows
                 .lock()
                 .unwrap()
@@ -1099,7 +1218,9 @@ mod tests {
                 .map(|(bytes, deadline)| StoredEntry {
                     bytes: bytes.clone(),
                     expires_at: Some(chrono::DateTime::from_timestamp_nanos(*deadline)),
-                }))
+                });
+            self.step().await;
+            Ok(entry)
         }
 
         async fn put_with_ttl(
@@ -1116,6 +1237,28 @@ mod tests {
                 anyhow::bail!("put refused");
             }
             self.set(pkey, value, ttl_nanos);
+            if let Some(rival) = self.rival_after_put.lock().unwrap().take() {
+                self.set(pkey, rival, ttl_nanos);
+            }
+            if self.vanish_after_put.swap(false, Ordering::SeqCst) {
+                self.rows.lock().unwrap().remove(pkey);
+            }
+            let first_put = {
+                let puts = self.puts.lock().unwrap();
+                (puts.len() == 2).then(|| puts[0].1.clone())
+            };
+            if let Some(first_put) = first_put
+                && let Some(after) = self.after_second_put.lock().unwrap().take()
+            {
+                match after {
+                    AfterSecondPut::Write(bytes) => self.set(pkey, bytes, ttl_nanos),
+                    AfterSecondPut::Vanish => {
+                        self.rows.lock().unwrap().remove(pkey);
+                    }
+                    AfterSecondPut::FirstPut => self.set(pkey, first_put, ttl_nanos),
+                }
+            }
+            self.step().await;
             Ok(())
         }
 
@@ -1384,5 +1527,289 @@ mod tests {
             cache.holder(&key, temp).await,
             Some(SlotHolder::Outcome(CLASS_SUSPEND_PERMANENT))
         );
+    }
+
+    fn empty_cache() -> (Arc<MemStore>, ManhattanDedupCache) {
+        let store = Arc::new(MemStore::default());
+        let cache = ManhattanDedupCache::with_store(store.clone(), TTL, SKIP_TTL);
+        (store, cache)
+    }
+
+    fn user_key() -> DedupKey {
+        DedupKey::entity(EntityType::User, USER)
+    }
+
+        fn rival_claim(class: u8, nonce: u64) -> Vec<u8> {
+        serde_json::json!({ "ts": now_secs(), "acted_class": class, "nonce": nonce })
+            .to_string()
+            .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn an_empty_slot_claim_a_rival_overwrote_backs_off_and_is_counted() {
+        let _serial = crate::overturn_hold::tests::METRICS_LOCK.lock().await;
+        let rival_outcome =
+            zstd_json(serde_json::json!({ "status": "success", "acted_class": CLASS_LABEL }));
+        for rival in [rival_claim(CLASS_LABEL, 999), rival_outcome] {
+            let (store, cache) = empty_cache();
+            *store.rival_after_put.lock().unwrap() = Some(rival.clone());
+            let lost = crate::metrics::DEDUP_EMPTY_CLAIM_LOST_TOTAL.get();
+            let bypass_lost = crate::metrics::DEDUP_BYPASS_CLAIM_LOST_TOTAL.get();
+
+            assert_eq!(
+                cache.try_insert(&user_key(), CLASS_LABEL).await,
+                DedupCheck::Duplicate
+            );
+            assert_eq!(crate::metrics::DEDUP_EMPTY_CLAIM_LOST_TOTAL.get(), lost + 1);
+            assert_eq!(
+                crate::metrics::DEDUP_BYPASS_CLAIM_LOST_TOTAL.get(),
+                bypass_lost,
+                "the bypass counter is for held slots only"
+            );
+            assert_eq!(store.take_puts().len(), 1, "our claim only, nothing after");
+            assert_eq!(store.bytes("7").unwrap(), rival, "the rival keeps the slot");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_equal_or_stronger_rival_on_an_empty_slot_still_wins() {
+        let _serial = crate::overturn_hold::tests::METRICS_LOCK.lock().await;
+        for (ours, rival_class) in [
+            (CLASS_SUSPEND_PERMANENT, CLASS_SUSPEND_PERMANENT),
+            (CLASS_LABEL, CLASS_SUSPEND_CSE),
+        ] {
+            let (store, cache) = empty_cache();
+            let rival = rival_claim(rival_class, 999);
+            *store.rival_after_put.lock().unwrap() = Some(rival.clone());
+            let lost = crate::metrics::DEDUP_EMPTY_CLAIM_LOST_TOTAL.get();
+            assert_eq!(
+                cache.try_insert(&user_key(), ours).await,
+                DedupCheck::Duplicate,
+                "ours {ours}, rival {rival_class}"
+            );
+            assert_eq!(crate::metrics::DEDUP_EMPTY_CLAIM_LOST_TOTAL.get(), lost + 1);
+            assert_eq!(store.bytes("7").unwrap(), rival, "the rival keeps the slot");
+        }
+    }
+
+                #[tokio::test]
+    async fn a_weaker_rival_on_an_empty_slot_does_not_drop_a_stronger_decision() {
+        let _serial = crate::overturn_hold::tests::METRICS_LOCK.lock().await;
+        let label_outcome =
+            zstd_json(serde_json::json!({ "status": "success", "acted_class": CLASS_LABEL }));
+        for (ours, rival, rival_in_flight) in [
+            (CLASS_SUSPEND_PERMANENT, rival_claim(CLASS_LABEL, 999), true),
+            (CLASS_SUSPEND_CSE, rival_claim(CLASS_CHALLENGE, 998), true),
+            (CLASS_SUSPEND_CSE, label_outcome.clone(), false),
+        ] {
+            let (store, cache) = empty_cache();
+            *store.rival_after_put.lock().unwrap() = Some(rival.clone());
+            let lost = crate::metrics::DEDUP_EMPTY_CLAIM_LOST_TOTAL.get();
+            let held = held_entry_meta(&rival).class;
+            let DedupCheck::ClassBypass {
+                held_class,
+                held_in_flight,
+                claim_nonce: Some(nonce),
+            } = cache.try_insert(&user_key(), ours).await
+            else {
+                panic!("class {ours} claims over a weaker rival");
+            };
+            assert_eq!((held_class, held_in_flight), (held, rival_in_flight));
+            let meta = held_entry_meta(&store.bytes("7").unwrap());
+            assert_eq!(
+                (meta.class, meta.kind, meta.nonce),
+                (ours, HeldKind::Placeholder, Some(nonce)),
+                "our claim holds the slot"
+            );
+            if !rival_in_flight {
+                assert_eq!(
+                    meta.displaced.map(|(bytes, _)| bytes),
+                    Some(label_outcome.clone()),
+                    "the displaced outcome is carried for restore-on-skip"
+                );
+            }
+            assert_eq!(crate::metrics::DEDUP_EMPTY_CLAIM_LOST_TOTAL.get(), lost);
+            assert_eq!(
+                store.take_puts().len(),
+                2,
+                "the first claim and the one over the rival"
+            );
+        }
+    }
+
+                    #[tokio::test]
+    async fn a_claim_over_a_weaker_rival_survives_replica_lag() {
+        let _serial = crate::overturn_hold::tests::METRICS_LOCK.lock().await;
+        let ours = CLASS_SUSPEND_PERMANENT;
+        let cases = [
+            ("our first claim", AfterSecondPut::FirstPut, false, false),
+            ("empty", AfterSecondPut::Vanish, false, false),
+            ("read fails", AfterSecondPut::Vanish, true, false),
+            (
+                "the weaker rival",
+                AfterSecondPut::Write(rival_claim(CLASS_LABEL, 999)),
+                false,
+                false,
+            ),
+            (
+                "another weaker claim",
+                AfterSecondPut::Write(rival_claim(CLASS_SUSPEND, 997)),
+                false,
+                false,
+            ),
+            (
+                "an equal claim",
+                AfterSecondPut::Write(rival_claim(CLASS_SUSPEND_PERMANENT, 996)),
+                false,
+                true,
+            ),
+            (
+                "a stronger claim",
+                AfterSecondPut::Write(rival_claim(CLASS_SUSPEND_CSE, 995)),
+                false,
+                true,
+            ),
+        ];
+        for (reread, after, fail_reread, backs_off) in cases {
+            let (store, cache) = empty_cache();
+            *store.rival_after_put.lock().unwrap() = Some(rival_claim(CLASS_LABEL, 999));
+            *store.after_second_put.lock().unwrap() = Some(after);
+            if fail_reread {
+                store.fail_get_number.store(3, Ordering::SeqCst);
+            }
+            let lost = crate::metrics::DEDUP_EMPTY_CLAIM_LOST_TOTAL.get();
+            let got = cache.try_insert(&user_key(), ours).await;
+            if backs_off {
+                assert_eq!(got, DedupCheck::Duplicate, "re-read shows {reread}");
+                assert_eq!(crate::metrics::DEDUP_EMPTY_CLAIM_LOST_TOTAL.get(), lost + 1);
+            } else {
+                assert!(
+                    matches!(
+                        got,
+                        DedupCheck::ClassBypass {
+                            held_class: CLASS_LABEL,
+                            held_in_flight: true,
+                            claim_nonce: Some(_),
+                        }
+                    ),
+                    "re-read shows {reread}: {got:?}"
+                );
+                assert_eq!(crate::metrics::DEDUP_EMPTY_CLAIM_LOST_TOTAL.get(), lost);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_slot_claim_that_survives_proceeds_with_its_nonce() {
+        let _serial = crate::overturn_hold::tests::METRICS_LOCK.lock().await;
+        let (store, cache) = empty_cache();
+        let lost = crate::metrics::DEDUP_EMPTY_CLAIM_LOST_TOTAL.get();
+        let DedupCheck::New {
+            claim_nonce: Some(nonce),
+        } = cache.try_insert(&user_key(), CLASS_SUSPEND).await
+        else {
+            panic!("an empty slot is claimed");
+        };
+        let meta = held_entry_meta(&store.bytes("7").unwrap());
+        assert_eq!(
+            (meta.class, meta.kind, meta.nonce),
+            (CLASS_SUSPEND, HeldKind::Placeholder, Some(nonce))
+        );
+        assert_eq!(
+            store.gets.load(Ordering::SeqCst),
+            2,
+            "the read and the re-read"
+        );
+        assert_eq!(crate::metrics::DEDUP_EMPTY_CLAIM_LOST_TOTAL.get(), lost);
+    }
+
+    #[tokio::test]
+    async fn an_empty_slot_claim_proceeds_when_the_reread_fails_or_reads_empty() {
+        let _serial = crate::overturn_hold::tests::METRICS_LOCK.lock().await;
+
+        let (store, cache) = empty_cache();
+        store.fail_get_number.store(2, Ordering::SeqCst);
+        let errors = crate::metrics::MANHATTAN_ERRORS_TOTAL.get();
+        let lost = crate::metrics::DEDUP_EMPTY_CLAIM_LOST_TOTAL.get();
+        assert!(matches!(
+            cache.try_insert(&user_key(), CLASS_LABEL).await,
+            DedupCheck::New {
+                claim_nonce: Some(_)
+            }
+        ));
+        assert!(crate::metrics::MANHATTAN_ERRORS_TOTAL.get() > errors);
+
+        let (store, cache) = empty_cache();
+        store.vanish_after_put.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            cache.try_insert(&user_key(), CLASS_LABEL).await,
+            DedupCheck::New {
+                claim_nonce: Some(_)
+            }
+        ));
+        assert_eq!(crate::metrics::DEDUP_EMPTY_CLAIM_LOST_TOTAL.get(), lost);
+    }
+
+    #[tokio::test]
+    async fn an_empty_slot_claim_whose_put_fails_proceeds_without_a_reread() {
+        let _serial = crate::overturn_hold::tests::METRICS_LOCK.lock().await;
+        let (store, cache) = empty_cache();
+        store.fail_puts.store(true, Ordering::SeqCst);
+        assert_eq!(
+            cache.try_insert(&user_key(), CLASS_LABEL).await,
+            DedupCheck::New { claim_nonce: None }
+        );
+        assert_eq!(store.gets.load(Ordering::SeqCst), 1);
+    }
+
+                #[tokio::test]
+    async fn two_rows_claiming_one_empty_slot_at_once_leave_one_winner() {
+        let _serial = crate::overturn_hold::tests::METRICS_LOCK.lock().await;
+        let (store, cache) = empty_cache();
+        *store.step_barrier.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(2)));
+        let lost = crate::metrics::DEDUP_EMPTY_CLAIM_LOST_TOTAL.get();
+        let key = DedupKey::entity(EntityType::Post, 11);
+
+        let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                cache.try_insert(&key, CLASS_LABEL),
+                cache.try_insert(&key, CLASS_LABEL)
+            )
+        })
+        .await
+        .expect("both rows finish");
+
+        let winners: Vec<u64> = [a, b]
+            .iter()
+            .filter_map(|c| match c {
+                DedupCheck::New { claim_nonce } => *claim_nonce,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(winners.len(), 1, "{a:?} {b:?}");
+        assert!(a == DedupCheck::Duplicate || b == DedupCheck::Duplicate);
+        assert_eq!(
+            held_entry_meta(&store.bytes("post:11").unwrap()).nonce,
+            Some(winners[0])
+        );
+        assert_eq!(crate::metrics::DEDUP_EMPTY_CLAIM_LOST_TOTAL.get(), lost + 1);
+    }
+
+    #[tokio::test]
+    async fn a_bypass_claim_still_backs_off_when_its_reread_reads_empty() {
+        let _serial = crate::overturn_hold::tests::METRICS_LOCK.lock().await;
+        let (store, cache, _, _) = cache_holding_a_label();
+        store.vanish_after_put.store(true, Ordering::SeqCst);
+        let bypass_lost = crate::metrics::DEDUP_BYPASS_CLAIM_LOST_TOTAL.get();
+        let lost = crate::metrics::DEDUP_EMPTY_CLAIM_LOST_TOTAL.get();
+        assert_eq!(
+            cache.try_insert(&user_key(), CLASS_SUSPEND).await,
+            DedupCheck::Duplicate
+        );
+        assert_eq!(
+            crate::metrics::DEDUP_BYPASS_CLAIM_LOST_TOTAL.get(),
+            bypass_lost + 1
+        );
+        assert_eq!(crate::metrics::DEDUP_EMPTY_CLAIM_LOST_TOTAL.get(), lost);
     }
 }
