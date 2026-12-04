@@ -82,6 +82,7 @@ message ClientContext {
   optional bool video_muted = 28;
   optional double volume_level = 29;
   optional string audio_route = 30;
+  optional uint32 session_served_count = 31;
 }
 
 enum DeviceOrientation {
@@ -222,6 +223,8 @@ message PredictNextActionsRequest {
   optional int64 request_timestamp_ms = 32;
 
   ReplyRankingContext reply_ranking_context = 33;
+
+  bool returnTeacherembExport = 34;
 }
 
 message ReplyRankingContext {
@@ -562,6 +565,8 @@ message NextActionDistribution {
   repeated float backboneContinuousValues = 11;
 
   repeated float requestedActionLogits = 12;
+
+  bytes teacherembExport = 13;
 }
 
 message RewardOutputs {
@@ -793,6 +798,14 @@ enum ContinuousActionName {
   ADS_WEB_CT_PURCHASE_VALUE = 5;
   ADS_VIDEO_WATCH_TIME_SECS = 6;
   ADS_VIDEO_LENGTH_SECS = 7;
+}
+
+enum AdsContinuousActionName {
+  ADS_SLOT_DWELL_TIME_SECS = 0;
+  ADS_SLOT_CLICK_DWELL_TIME_SECS = 2;
+  ADS_SLOT_PURCHASE_VALUE = 5;
+  ADS_SLOT_VIDEO_WATCH_TIME_SECS = 6;
+  ADS_SLOT_VIDEO_LENGTH_SECS = 7;
 }
 
 enum AppConversionLabelEvent {
@@ -1890,6 +1903,18 @@ message AdInfo {
   int64 advertiser_first_delivery_ms = 30;
 
   EngagementCounts viewer_ad_engagement_counts = 31;
+
+  EngagementCounts campaign_engagement_counts = 32;
+
+  EngagementCounts line_item_engagement_counts = 33;
+
+  EngagementCounts viewer_advertiser_store_engagement_counts = 35;
+
+  EngagementCounts viewer_ad_store_engagement_counts = 36;
+
+  EngagementCounts advertiser_engagement_counts = 37;
+
+  optional float app_purchase_value_mean_usd = 38;
 }
 
 message AdTargeting {

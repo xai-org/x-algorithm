@@ -358,7 +358,6 @@ async fn a_requested_post_tes_reports_missing_sends_its_deletion_state_when_twee
     use crate::hydration::tweet_source::TweetState;
     use crate::hydration::BEST_EFFORT_HYDRATION_TIMEOUT;
     use crate::metrics::families::TWEET_STATE_KEYS;
-    use crate::quote::QuotePassMode;
     use crate::scenario::{raw, Scenario};
     let world = || {
         InMemorySources::default()
@@ -385,7 +384,6 @@ async fn a_requested_post_tes_reports_missing_sends_its_deletion_state_when_twee
         Arc::<InMemorySources>::clone(&sources),
         FallbackCaches::default(),
         None,
-        QuotePassMode::Off,
         metrics,
     );
     let sent = wire
@@ -547,7 +545,6 @@ async fn a_hung_flock_call_fails_a_post_only_through_a_must_have_node_it_carries
                 })
                 .to_vec(),
             retweet_merge,
-            quote_pass: crate::quote::QuotePassMode::Off,
         };
         for (retweet_merge, endpoint) in [
             (RetweetMerge::Unmerged, Endpoint::FilterTweets),

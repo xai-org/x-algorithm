@@ -1026,7 +1026,7 @@ pub fn maybe_load_fully_replicated_tensors<'py>(
     let mut entry_names = Vec::with_capacity(tensors.len());
     for tuple in tensors {
         let tuple = tuple
-            .downcast::<PyTuple>()
+            .cast::<PyTuple>()
             .map_err(|_| PyTypeError::new_err("type mismatch"))?;
         if tuple.len() != 2 {
             return Err(PyTypeError::new_err("type mismatch"));
@@ -1605,7 +1605,7 @@ pub fn load_tensor<'py>(
     for t in shard_sources.iter() {
         let err0 =
             || PyTypeError::new_err("shard_sources entry must be (name, fname, offset, size)");
-        let tuple = t.downcast::<PyTuple>().map_err(|_| err0())?;
+        let tuple = t.cast::<PyTuple>().map_err(|_| err0())?;
         if tuple.len() != 4 {
             return Err(err0());
         }

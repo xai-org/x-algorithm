@@ -201,7 +201,6 @@
   "rust_home_mixer_topic_filtering_overrides": "",
   "rust_home_mixer_tweet_mixer_max_results": 0,
   "rust_home_mixer_uas_source_data_type": "",
-  "rust_home_mixer_use_xds_for_uas": false,
   "rust_home_mixer_user_actions_cluster_id": "",
   "rust_home_mixer_video_carousel_embedding_dedupe_threshold": 0,
   "rust_home_mixer_video_carousel_embedding_version": "",

@@ -238,6 +238,38 @@ mod tests {
     }
 
     #[test]
+    fn ads_slots_alias_the_continuous_action_slots_they_name() {
+        let pairs = [
+            (
+                AdsContinuousActionName::AdsSlotDwellTimeSecs,
+                ContinuousActionName::HomeProfileVisitSecs,
+            ),
+            (
+                AdsContinuousActionName::AdsSlotClickDwellTimeSecs,
+                ContinuousActionName::ClickDwellTime,
+            ),
+            (
+                AdsContinuousActionName::AdsSlotPurchaseValue,
+                ContinuousActionName::AdsWebCtPurchaseValue,
+            ),
+            (
+                AdsContinuousActionName::AdsSlotVideoWatchTimeSecs,
+                ContinuousActionName::AdsVideoWatchTimeSecs,
+            ),
+            (
+                AdsContinuousActionName::AdsSlotVideoLengthSecs,
+                ContinuousActionName::AdsVideoLengthSecs,
+            ),
+        ];
+        for (ads_slot, continuous_slot) in pairs {
+            assert_eq!(
+                ads_slot as i32, continuous_slot as i32,
+                "{ads_slot:?} must stay on the same slot as {continuous_slot:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_country_code_string_to_enum() {
         assert_eq!(country_code_string_to_enum("US"), CountryCode::CountryUs);
         assert_eq!(country_code_string_to_enum("GB"), CountryCode::CountryGb);

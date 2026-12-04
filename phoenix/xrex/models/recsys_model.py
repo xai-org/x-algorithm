@@ -13,6 +13,7 @@ from typing import Any, Callable, Literal, NamedTuple
 import haiku as hk
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.sharding import PartitionSpec as P
 from numpy import typing as npt
 
@@ -199,6 +200,24 @@ _CLAMP_eps = 1e-7
 _INITIAL_AUC_THRESHOLD = 1e-5
 _CALIB_POS_BASE = 1e-4
 _NUM_AUC_THRESHOLDS = 256
+
+TEACHEREMB_EXPORT_PROJ_DIM = 64
+TEACHEREMB_EXPORT_SEED = 1
+TEACHEREMB_EXPORT = "teacheremb_export"
+
+
+@functools.cache
+def teacheremb_projection(dim: int) -> np.ndarray:
+    with jax.ensure_compile_time_eval(), jax.threefry_partitionable(True):
+        key = jax.random.PRNGKey(TEACHEREMB_EXPORT_SEED)
+        p = jax.random.normal(key, (dim, TEACHEREMB_EXPORT_PROJ_DIM), jnp.float32)
+        return np.asarray(p / jnp.sqrt(TEACHEREMB_EXPORT_PROJ_DIM))
+
+
+def teacheremb_export_quantize(x: jax.Array, scale: float) -> jax.Array:
+    x = jnp.nan_to_num(x.astype(jnp.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    return jnp.clip(jnp.round(127.0 * jnp.tanh(x / scale)), -127, 127).astype(jnp.int8)
+
 
 IOS_CLIENT_APP_IDS = (
     129032,
@@ -1713,6 +1732,8 @@ class RecsysAggregatedModelConfig(Config):
 
     ads_late_window_heads: bool = False
     serve_late_window_composed: bool = False
+    serve_teacheremb_export_dim: int = 0
+    serve_teacheremb_export_scale: float = 0.0
 
     mact_in_app_loss_weight: float = 1.0
 
@@ -1789,6 +1810,17 @@ class RecsysAggregatedModelConfig(Config):
         self.validate_recent_positive()
         self.validate_search_distill()
         self.validate_candidate_set_attention()
+        dim = self.serve_teacheremb_export_dim
+        if not 0 <= dim <= TEACHEREMB_EXPORT_PROJ_DIM or dim % 4:
+            raise ValueError(
+                f"serve_teacheremb_export_dim={dim} must be a multiple of 4 in "
+                f"[0, {TEACHEREMB_EXPORT_PROJ_DIM}] (the inference service copies it in 4-byte rows)"
+            )
+        if self.serve_teacheremb_export_dim and self.serve_teacheremb_export_scale <= 0:
+            raise ValueError(
+                "serve_teacheremb_export_dim needs serve_teacheremb_export_scale, the offline index's "
+                "quant_v2.json export_hidden_overarch"
+            )
         if (
             not (self.pad_candidates_to_128 or self.use_seqpack)
             and self.model_config.attn_config.attn_impl != "cutedsl_ranker_attn"
@@ -3907,6 +3939,14 @@ class RecsysAggregatedModel(hk.Module):
     def readout_inputs(self, out_embeddings: jax.Array) -> jax.Array:
         return out_embeddings
 
+    def _teacheremb_export(self, readout: jax.Array) -> jax.Array:
+        config = self.config
+        dim = config.serve_teacheremb_export_dim
+        proj = jnp.asarray(teacheremb_projection(readout.shape[-1])[:, :dim])
+        x = (readout.astype(jnp.float32) @ proj).astype(jnp.bfloat16)
+        q = teacheremb_export_quantize(x, config.serve_teacheremb_export_scale)
+        return with_sharding_constraint_unless_manual(q, P(self.data_axis, ("seq", "model")))
+
     @hk.transparent
     def decode(self, inputs: jax.Array) -> jax.Array:
         unembeddings = self._get_unembedding()
@@ -5364,6 +5404,11 @@ class RecsysAggregatedModel(hk.Module):
             readout, product_surface, purchase_value_features, cread_decode=cread_decode
         )
         aux_value_logits = self.decode_aux_value_heads(readout) if with_aux_value_heads else {}
+        if config.serve_teacheremb_export_dim and not is_training:
+            aux_value_logits = {
+                **aux_value_logits,
+                TEACHEREMB_EXPORT: self._teacheremb_export(readout),
+            }
 
         if not return_candidate_embeddings:
             return logits, continuous_predictions, head_logits_by_index, aux_value_logits
@@ -6862,6 +6907,7 @@ class RecsysAggregatedModel(hk.Module):
             self.config.continuous_action_losses,
             product_surface,
         )
+        export = (outputs[3][TEACHEREMB_EXPORT],) if self.config.serve_teacheremb_export_dim else ()
 
         noop = (
             ()
@@ -6869,7 +6915,7 @@ class RecsysAggregatedModel(hk.Module):
             else page_decode_noop_outputs(self.config.page_rl, page_decode)
         )
         if not (decode or serve_debias):
-            return candidate_logits, candidate_continuous_predictions, *noop
+            return candidate_logits, candidate_continuous_predictions, *noop, *export
         candidate_embeddings, user_embeddings = outputs[4:]
         per_user = [
             candidate_logits,
@@ -6896,7 +6942,7 @@ class RecsysAggregatedModel(hk.Module):
                 candidate_continuous_predictions.shape
             )
         if page_decode is None or not run_decoder:
-            return candidate_logits, candidate_continuous_predictions, *noop
+            return candidate_logits, candidate_continuous_predictions, *noop, *export
         decoded = run_page_decode(
             self.config.page_rl,
             logits_u,
@@ -6907,4 +6953,4 @@ class RecsysAggregatedModel(hk.Module):
             auth_u,
             sids_u,
         )
-        return candidate_logits, candidate_continuous_predictions, *decoded
+        return candidate_logits, candidate_continuous_predictions, *decoded, *export

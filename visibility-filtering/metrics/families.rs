@@ -160,8 +160,8 @@ pub(crate) const NOTIFICATIONS: Counter<3, ByRequest> = Counter::by_request(
 pub(crate) const RETWEET_SOURCES: Counter<1, ByRequest> =
     Counter::by_request("vf_retweet_sources", &["outcome"]);
 
-pub(crate) const QUOTE_PASS_ENTRIES: Counter<2, ByRequest> =
-    Counter::by_request("vf_quote_pass_entries", &["outcome", "mode"]);
+pub(crate) const QUOTE_PASS_ENTRIES: Counter<1, ByRequest> =
+    Counter::by_request("vf_quote_pass_entries", &["outcome"]);
 
 pub(crate) const HYDRATOR_REQUESTS: Counter<3, ByRequest> =
     Counter::by_request("vf_hydrator_requests", &["backend", "call", "outcome"]);

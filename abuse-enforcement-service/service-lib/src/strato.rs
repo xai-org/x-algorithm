@@ -135,6 +135,7 @@ pub fn compose_cred(hpr: HighPageRankUser, is_grey_badge: bool) -> CredFacts {
     let is_high_page_rank = hpr.is_high_page_rank_user.unwrap_or(false);
     CredFacts {
         is_high: Some(is_grey_badge || is_high_page_rank),
+        is_grey_badge: Some(is_grey_badge),
         verified_type: None,
         score: hpr.user_cred_score,
         follower_count: hpr.follower_count,
@@ -157,7 +158,10 @@ async fn fetch_grey_column(strato: &Strato, user_id: i64) -> Result<bool> {
     )
 }
 
-#[tracing::instrument(skip(clients), fields(is_high, verified_type, score, follower_count))]
+#[tracing::instrument(
+    skip(clients),
+    fields(is_high, is_grey_badge, verified_type, score, follower_count)
+)]
 pub async fn fetch_cred(clients: &CredClients, user_id: i64) -> Result<CredFacts> {
     let (hpr_res, grey_res) = tokio::join!(
         fetch_hpr_column(&clients.high_page_rank, user_id),
@@ -167,6 +171,7 @@ pub async fn fetch_cred(clients: &CredClients, user_id: i64) -> Result<CredFacts
 
     let span = tracing::Span::current();
     span.record("is_high", tracing::field::debug(&facts.is_high));
+    span.record("is_grey_badge", tracing::field::debug(&facts.is_grey_badge));
     span.record("verified_type", tracing::field::debug(&facts.verified_type));
     span.record("score", tracing::field::debug(&facts.score));
     span.record(
@@ -176,6 +181,7 @@ pub async fn fetch_cred(clients: &CredClients, user_id: i64) -> Result<CredFacts
 
     info!(
         ?facts.is_high,
+        ?facts.is_grey_badge,
         ?facts.verified_type,
         follower_count = ?facts.follower_count,
         score = ?facts.score,
@@ -229,6 +235,7 @@ mod tests {
         };
         let f = compose_cred(hpr, true);
         assert_eq!(f.is_high, Some(true));
+        assert_eq!(f.is_grey_badge, Some(true));
         assert_eq!(f.score, Some(12.0));
         assert_eq!(f.follower_count, Some(100));
         assert_eq!(f.verified_type, None);
@@ -243,6 +250,7 @@ mod tests {
         };
         let f = compose_cred(hpr, false);
         assert_eq!(f.is_high, Some(true));
+        assert_eq!(f.is_grey_badge, Some(false));
         assert_eq!(f.score, Some(60.0));
         assert_eq!(f.follower_count, Some(50_000));
     }
@@ -256,6 +264,7 @@ mod tests {
         };
         let f = compose_cred(hpr, false);
         assert_eq!(f.is_high, Some(false));
+        assert_eq!(f.is_grey_badge, Some(false));
         assert_eq!(f.score, None);
         assert_eq!(f.follower_count, Some(10));
     }
@@ -265,6 +274,7 @@ mod tests {
         let hpr = HighPageRankUser::default();
         let f = compose_cred(hpr, false);
         assert_eq!(f.is_high, Some(false));
+        assert_eq!(f.is_grey_badge, Some(false));
     }
 
     #[test]

@@ -4,8 +4,7 @@ use crate::clients::user_action_aggregation_client::{
 use crate::models::query::{RequestType, ScoredPostsQuery};
 use crate::params::{
     self as p, EnableScoringSequenceHydration, HistoryTopicsEnabled, HistoryTopicsWindowDays,
-    MaxSeqLengthScoring, PhoenixAggregationType, UasSourceDataType, UseXdsForUas,
-    UserActionsClusterId,
+    MaxSeqLengthScoring, PhoenixAggregationType, UasSourceDataType, UserActionsClusterId,
 };
 use crate::util::viewer_history::engaged_history_topics;
 use bytes::Bytes;
@@ -109,7 +108,6 @@ pub async fn fetch_scoring_sequence(
             source_data_type,
             ResponseFormat::Arrow,
             request_id,
-            query.params.get(UseXdsForUas),
             UaasModelType::Ranking,
         )
         .await

@@ -1947,7 +1947,9 @@ async fn build_kafka_producers(cfg: &Config, boot_config: &serde_json::Value) ->
             topic.clone(),
             Some(zone),
         ) {
-            Ok(builder) => builder.build(),
+            Ok(builder) => builder
+                .with_enable_idempotence(true)
+                .build(),
             Err(e) => {
                 error!("kafka producer '{name}' mTLS config failed; skipping: {e}");
                 continue;
@@ -4719,6 +4721,7 @@ mod dedup_retention_tests {
             "very_high_follower_count",
             "high_follower_count",
             "pagerank_skipped",
+            "grey_badge_skipped",
             "gizmoduck_skipped",
             "user_not_found",
             "test_user_skipped",

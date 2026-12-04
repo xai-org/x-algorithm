@@ -3,5 +3,5 @@
 pub mod base_client;
 mod o2_client_builder;
 
-pub use base_client::BaseO2Client;
-pub use o2_client_builder::O2ClientBuilder;
+pub use base_client::{BaseO2Client, GetOptions, O2ByteStream};
+pub use o2_client_builder::{DnsResolver, O2ClientBuilder};

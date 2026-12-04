@@ -1,6 +1,6 @@
 use crate::params::{
     ShadowTrafficDefaultPercent, ShadowTrafficPhoenixClusterAggregationTypes,
-    ShadowTrafficPhoenixClusterRates,
+    ShadowTrafficPhoenixClusterFollowedUsersSizes, ShadowTrafficPhoenixClusterRates,
 };
 use strum::VariantArray;
 use xai_candidate_pipeline::component_library::clients::phoenix_prediction_client::{
@@ -42,6 +42,22 @@ pub fn shadow_aggregation_type_for_cluster(
         let (name, aggregation_type) = entry.split_once(':')?;
         if name.trim() == cluster_name {
             UserActionAggregationType::from_str_name(aggregation_type.trim())
+        } else {
+            None
+        }
+    })
+}
+
+pub fn shadow_followed_users_size_for_cluster(
+    params: &Params,
+    cluster: PhoenixCluster,
+) -> Option<usize> {
+    let cluster_name = format!("{cluster:?}");
+    let overrides: Vec<String> = params.get(ShadowTrafficPhoenixClusterFollowedUsersSizes);
+    overrides.iter().find_map(|entry| {
+        let (name, size) = entry.split_once(':')?;
+        if name.trim() == cluster_name {
+            size.trim().parse::<usize>().ok()
         } else {
             None
         }

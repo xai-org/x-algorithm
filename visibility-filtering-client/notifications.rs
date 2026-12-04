@@ -299,8 +299,7 @@ mod tests {
         VisibilityFilteringService, VisibilityFilteringServiceServer,
     };
     use xai_x_rpc::balanced_channel::{LbPolicy, LoadBalancedChannel};
-    use xai_x_rpc::endpoint_source::EndpointSource;
-    use xai_x_rpc::endpoint_weights::{uniform_weights, EndpointWeights};
+    use xai_x_rpc::endpoint_source::{Endpoint, EndpointSource};
 
     const RECIPIENT: u64 = 7;
 
@@ -343,10 +342,10 @@ mod tests {
 
     impl VisibilityFilteringService for UnimplementedStub {}
 
-    struct FixedEndpoints(watch::Receiver<EndpointWeights>);
+    struct FixedEndpoints(watch::Receiver<Vec<Endpoint>>);
 
     impl EndpointSource for FixedEndpoints {
-        fn watch(self) -> watch::Receiver<EndpointWeights> {
+        fn watch(self) -> watch::Receiver<Vec<Endpoint>> {
             self.0
         }
     }
@@ -369,7 +368,7 @@ mod tests {
                 )
                 .serve_with_incoming(TcpListenerStream::new(listener)),
         );
-        let (_endpoints, rx) = watch::channel(uniform_weights([addr]));
+        let (_endpoints, rx) = watch::channel(vec![Endpoint::single(addr, 1.0)]);
         let channel = LoadBalancedChannel::builder(FixedEndpoints(rx))
             .lb_policy(LbPolicy::least_request())
             .channel()

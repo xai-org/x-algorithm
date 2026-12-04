@@ -33,6 +33,7 @@ from jax.extend.backend import backend_xla_version, get_backend
 from jax.stages import Compiled, Lowered, Traced, Wrapped
 from jaxlib.mlir import ir
 
+from xrex.utils import aot_precompile_status
 from xrex.utils.profiler import read_fdo_profile
 
 logger = logging.getLogger(__name__)
@@ -62,6 +63,8 @@ class AOTInfo:
     elapsed_compile: float | None = None
     elapsed_replicate: float = 0.0
     elapsed_load: float = 0.0
+    read_by_each_rank: bool = False
+    waited_for_precompile: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -445,14 +448,18 @@ def get_cache_key(lowered: Lowered, extra_info: list[str] = None, add_loc: bool 
     )
 
 
-def _replicate(array):
+def _replicate(array, dtype=np.uint8):
     devices = np.array(jax.devices()).reshape(jax.process_count(), jax.local_device_count())
     global_mesh = jax.sharding.Mesh(devices, ("processes", "local_devices"))
     pspec = jax.sharding.PartitionSpec("processes")
     array = multihost_utils.host_local_array_to_global_array(
         jnp.expand_dims(array, axis=0), global_mesh, pspec
     )
-    return np.array(jnp.sum(array, axis=0, dtype=np.uint8))
+    return np.array(jnp.sum(array, axis=0, dtype=dtype))
+
+
+def ranks_where(flag: bool) -> int:
+    return int(_replicate(np.array([flag], dtype=np.uint32), dtype=np.uint32)[0])
 
 
 def replicate(source: np.ndarray | None = None) -> np.ndarray:
@@ -470,6 +477,24 @@ def replicate(source: np.ndarray | None = None) -> np.ndarray:
         assert source.dtype == np.uint8
         buf = source
     return _replicate(buf)
+
+
+def entry_digest(buf) -> bytes:
+    return hashlib.sha256(buf).digest()
+
+
+def read_entry(cache_path: Path, size: int, digest: bytes, timeout_s: float) -> np.ndarray | None:
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            buf = np.fromfile(cache_path, dtype=np.uint8)
+        except OSError:
+            buf = None
+        if buf is not None and buf.size == size:
+            return buf if entry_digest(buf) == digest else None
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.5)
 
 
 @contextmanager
@@ -524,6 +549,11 @@ def compile_or_load_all_traced(
     aot_dump: bool = False,
     devices: Sequence[xc.Device] | None = None,
     summaries: Dict[str, Dict[str, Any]] | None = None,
+    each_rank_reads: bool = True,
+    rank_read_timeout_s: float = 5.0,
+    precompile_run: str | None = None,
+    precompile_wait_s: float = 240.0,
+    precompile_stale_s: float = 120.0,
 ) -> tuple[Dict[str, Compiled], Dict[str, Dict[str, float]]]:
     if devices is None:
         devices = []
@@ -545,6 +575,19 @@ def compile_or_load_all_traced(
 
     if rank == 0:
         aot_cache_dir.mkdir(parents=True, exist_ok=True)
+
+    def every_rank_read(this_rank_did: bool) -> bool:
+        nonlocal each_rank_reads
+        could_not = ranks_where(not this_rank_did)
+        if could_not:
+            each_rank_reads = False
+            if rank == 0:
+                logger.warning(
+                    f"{could_not} of {jax.process_count()} ranks could not read an AOT entry "
+                    f"from {aot_cache_dir} themselves, so rank 0 broadcasts the entries. A "
+                    "cache directory every rank's node mounts saves that broadcast."
+                )
+        return not could_not
 
     def _compile_or_load(name, traced_with_options, metrics: Dict[str, Dict[str, float]]):
         profile = read_fdo_profile(name, fdo_profile_dir)
@@ -601,6 +644,16 @@ def compile_or_load_all_traced(
             cache_key_buf = np.frombuffer(cache_key.encode("utf-8"), dtype=np.uint8)
             replicate(source=cache_key_buf)
 
+            waited_for_precompile = 0.0
+            if precompile_run and precompile_wait_s > 0 and not cache_path.is_file():
+                waited_for_precompile = aot_precompile_status.wait(
+                    aot_cache_dir,
+                    precompile_run,
+                    name,
+                    cache_path,
+                    wait_s=precompile_wait_s,
+                    stale_s=precompile_stale_s,
+                )
             is_hit = cache_path.is_file()
 
             if not is_hit:
@@ -650,16 +703,23 @@ def compile_or_load_all_traced(
                     except Exception:
                         pass
 
-            buf = np.memmap(cache_path, mode="r")
-
             s = time.perf_counter()
-            buf = replicate(source=buf)
+            buf = np.fromfile(cache_path, dtype=np.uint8)
+            read_by_each_rank = each_rank_reads
+            if each_rank_reads:
+                announced = struct.pack("<Q", buf.size) + entry_digest(buf)
+                replicate(source=np.frombuffer(announced, dtype=np.uint8))
+                read_by_each_rank = every_rank_read(True)
+            if not read_by_each_rank:
+                buf = replicate(source=buf)
             elapsed = time.perf_counter() - s
             aot_info = AOTInfo(
                 cache_hit=is_hit,
                 buffer_size=buf.size,
                 elapsed_replicate=elapsed,
                 elapsed_compile=elapsed_compile,
+                read_by_each_rank=read_by_each_rank,
+                waited_for_precompile=waited_for_precompile,
             )
         else:
             other_key = replicate()
@@ -668,7 +728,15 @@ def compile_or_load_all_traced(
                 f"AOT cache key mismatch within JAX runtime: rank #0 had {cache_key}, while other rank has {other_key}"
             )
 
-            buf = replicate()
+            buf = None
+            if each_rank_reads:
+                announced = replicate().tobytes()
+                (size,) = struct.unpack("<Q", announced[:8])
+                buf = read_entry(cache_path, size, announced[8:], rank_read_timeout_s)
+                if not every_rank_read(buf is not None):
+                    buf = None
+            if buf is None:
+                buf = replicate()
 
         try:
             s = time.perf_counter()
@@ -707,6 +775,9 @@ def compile_or_load_all_traced(
             aot_info.elapsed_load = elapsed
             aot_summary["cache_hit"] = aot_info.cache_hit
             aot_summary["size"] = aot_info.buffer_size
+            aot_summary["read_by_each_rank"] = aot_info.read_by_each_rank
+            if aot_info.waited_for_precompile:
+                aot_summary["waited_for_precompile"] = format_secs(aot_info.waited_for_precompile)
             aot_summary["replicate_time"] = format_secs(aot_info.elapsed_replicate)
             aot_summary["load_time"] = format_secs(aot_info.elapsed_load)
             aot_summary["compile_time"] = (

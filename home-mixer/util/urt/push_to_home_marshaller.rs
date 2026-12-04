@@ -81,6 +81,7 @@ pub(super) fn marshal_push_to_home(post: &PushToHomePost, sort_index: i64) -> Ti
                 vertical_metadata: None,
                 pill_group_metadata: None,
                 bento_metadata: None,
+                classifier: None,
             }),
             show_more_behavior: None,
         }),

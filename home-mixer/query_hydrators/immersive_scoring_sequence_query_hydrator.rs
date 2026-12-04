@@ -3,7 +3,7 @@ use crate::clients::user_action_aggregation_client::{
 };
 use crate::models::query::ScoredPostsQuery;
 use crate::params::{
-    self as p, MaxSeqLengthScoring, UasSourceDataType, UseXdsForUas, UserActionsClusterId,
+    self as p, MaxSeqLengthScoring, UasSourceDataType, UserActionsClusterId,
     VideoCarouselImmersiveAggregationType,
 };
 use crate::util::video_carousel;
@@ -53,7 +53,6 @@ impl QueryHydrator<ScoredPostsQuery> for ImmersiveScoringSequenceQueryHydrator {
                 .unwrap_or(UserActionSequenceSourceDataType::Arrow),
                 ResponseFormat::Arrow,
                 None,
-                query.params.get(UseXdsForUas),
                 UaasModelType::Ranking,
             )
             .await

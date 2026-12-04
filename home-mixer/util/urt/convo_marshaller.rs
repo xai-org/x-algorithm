@@ -105,6 +105,7 @@ pub(super) fn marshal_conversation_module(
                 vertical_metadata: None,
                 pill_group_metadata: None,
                 bento_metadata: None,
+                classifier: None,
             }),
             show_more_behavior: None,
         }),

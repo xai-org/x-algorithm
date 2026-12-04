@@ -1,6 +1,7 @@
 import logging
 import traceback
 
+from grox.config.config import grox_config
 from grox.core.data_loaders.asr_processor import ASRProcessor
 from grox.core.data_loaders.data_types import Post, Video
 from grox.core.schedules.types import TaskContext
@@ -80,15 +81,29 @@ class TaskASRTranscription(TaskWithPost):
                     video.convo_video.asr_transcript = transcript
                 continue
 
+            if grox_config.asr.max_workers <= 0:
+                Metrics.counter("task.asr_transcription.skipped.count").add(
+                    1, attributes={"reason": "asr_disabled"}
+                )
+                continue
+
             Metrics.counter("asr_proc.total.count").add(1)
             transcript, error = await ASRProcessor.process(
                 post.id, video_url, media_id=media_id
             )
 
             if error:
+                if error == "no_audio_stream":
+                    if video.convo_video is not None:
+                        video.convo_video.asr_transcript = ""
+                    if media_id:
+                        await _save_transcript(media_id, "", post.id)
                 if _is_input_error(error):
+                    metric_reason = (
+                        "ffmpeg_error" if error.startswith("ffmpeg_error:") else error
+                    )
                     Metrics.counter("task.asr_transcription.skipped.count").add(
-                        1, attributes={"reason": error}
+                        1, attributes={"reason": metric_reason}
                     )
                     logger.debug(
                         f"ASR skipped for post {post.id} video {video.id}: {error}"
@@ -112,6 +127,8 @@ class TaskASRTranscription(TaskWithPost):
                     await _save_transcript(media_id, transcript, post.id)
             else:
                 Metrics.counter("asr_proc.success.count").add(1)
+                if video.convo_video is not None:
+                    video.convo_video.asr_transcript = ""
                 Metrics.counter("task.asr_transcription.success.count").add(1)
                 Metrics.counter("task.asr_transcription.empty_transcript.count").add(1)
                 logger.info(

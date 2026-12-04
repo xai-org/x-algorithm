@@ -6,18 +6,9 @@ import jax
 import jax.numpy as jnp
 from jax.ad_checkpoint import checkpoint_name
 
+from xrex.cutedsl import cutedsl_arch, cutedsl_call, cutedsl_compile_options
+
 _FA4_KERNEL_CACHE = {}
-
-
-def cutedsl_arch():
-    major = int(str(jax.devices()[0].compute_capability).split(".")[0])
-    if major == 8:
-        return 80
-    if major == 9:
-        return 90
-    if major in (10, 11):
-        return 100
-    raise NotImplementedError(f"cutedsl ranker attention: unsupported compute capability {major}.x")
 
 
 def attention_delta(out, grad_out, padded_len):
@@ -265,7 +256,6 @@ def ranker_attention_fa4(
     import cuda.bindings.driver as cuda_driver
     import cutlass
     import cutlass.cute as cute
-    from cutlass.jax import cutlass_call
 
     from xrex.cutedsl.ranker_attention_varlen_fa4 import zeros_after
     from xrex.cutedsl.ranker_fa4.block_sparsity import BlockSparseTensors
@@ -274,6 +264,7 @@ def ranker_attention_fa4(
     from xrex.cutedsl.ranker_fa4.utils import create_cap_scoremods
 
     arch = cutedsl_arch()
+    cutlass_call = cutedsl_call
     centered_stats = arch in (90, 100)
     score_mod, score_mod_bwd = create_cap_scoremods(cap, cap_method)
     cap_key = (float(cap), cap_method) if score_mod is not None else None
@@ -318,6 +309,7 @@ def ranker_attention_fa4(
 
     cache_key = (
         arch,
+        cutedsl_compile_options(),
         head_dim,
         num_q_heads,
         num_kv_heads,

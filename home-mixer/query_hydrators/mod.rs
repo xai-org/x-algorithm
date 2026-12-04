@@ -25,6 +25,7 @@ pub mod understood_languages_query_hydrator;
 pub mod user_demographics_query_hydrator;
 pub mod user_inferred_gender_query_hydrator;
 pub mod user_installed_apps_query_hydrator;
+pub mod user_nsfw_consumption_query_hydrator;
 pub mod video_carousel_ctr_model_query_hydrator;
 pub mod video_carousel_see_less_often_query_hydrator;
 pub mod video_carousel_seen_query_hydrator;

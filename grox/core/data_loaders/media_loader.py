@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import random
 import traceback
 from urllib.parse import urlparse
 
@@ -40,11 +41,11 @@ logger = logging.getLogger(__name__)
 
 _VIDEO_EXTENSIONS = (".mp4", ".mov", ".webm")
 _VIDEO_DURATION_LIMIT_MINUTES = 360
-_VIDEO_PREVIEW_MIN_DURATION_MS = 30_000
 _VIDEO_MAX_ESTIMATED_BYTES = int(2 * 1024**3)
 _MAX_URL_VIDEOS_PER_POST = 7
 _COMBINED_VIEW_MIN_IMAGES = 5
 _COMBINED_VIEW_MAX_ASPECT = 3
+_ARTICLE_MEDIA_COUNT_BUCKETS = (1.0, 2.0, 4.0, 8.0, 16.0, 25.0, 40.0, 60.0, 80.0, 100.0)
 
 
 def _create_descendant_id_provider() -> DescendantIdProvider | None:
@@ -337,6 +338,38 @@ class MediaLoader:
         return video_urls
 
     @classmethod
+    def _sample_article_media(
+        cls, post_id: str, media: list[Image | Video]
+    ) -> list[Image | Video]:
+        total = len(media)
+        attrs = cls._metrics_attributes()
+        Metrics.histogram(
+            "media_loader.article_media.count",
+            explicit_bucket_boundaries_advisory=_ARTICLE_MEDIA_COUNT_BUCKETS,
+        ).record(total, attributes=attrs)
+
+        limit = grox_config.media_hydration.max_article_media
+        if limit is None or total <= limit:
+            return media
+
+        sampled = (
+            []
+            if limit <= 0
+            else [media[i] for i in sorted(random.sample(range(total), limit))]
+        )
+        dropped = total - len(sampled)
+        Metrics.counter("media_loader.article_media_sampled.count").add(
+            1, attributes=attrs
+        )
+        Metrics.counter("media_loader.article_media_dropped.count").add(
+            dropped, attributes=attrs
+        )
+        logger.info(
+            f"Post {post_id}: randomly sampled {len(sampled)}/{total} article media items"
+        )
+        return sampled
+
+    @classmethod
     async def hydrate_media(
         cls, post: Post, is_main_post: bool = False, is_high_fav: bool = False
     ) -> None:
@@ -401,11 +434,14 @@ class MediaLoader:
                             elif isinstance(unified_card.media, Video):
                                 tasks.append(
                                     cls.hydrate_video(
-                                        unified_card.media, is_main_post, False
+                                        unified_card.media, is_main_post, is_high_fav
                                     )
                                 )
         if post.article_metadata and is_high_fav:
             if post.article_metadata.media:
+                post.article_metadata.media = cls._sample_article_media(
+                    post.id, post.article_metadata.media
+                )
                 for medium in post.article_metadata.media:
                     if isinstance(medium, Image):
                         tasks.append(cls.hydrate_image(medium, False, False))
@@ -603,17 +639,16 @@ class MediaLoader:
                 1, attributes=cls._metrics_attributes()
             )
             raise
-        if grox_config.media_hydration.enable_video_preview_image:
-            await cls.hydrate_video_preview(video, is_main_post and is_high_fav)
+        if (
+            grox_config.media_hydration.enable_video_preview_image
+            and is_main_post
+            and is_high_fav
+        ):
+            await cls.hydrate_video_preview(video, is_deluxe=True)
 
     @classmethod
     async def hydrate_video_preview(cls, video: Video, is_deluxe: bool) -> None:
-        if (
-            video.convo_video is None
-            or not video.url
-            or not video.videoInfo
-            or (video.videoInfo.durationMillis or 0) <= _VIDEO_PREVIEW_MIN_DURATION_MS
-        ):
+        if video.convo_video is None or not video.url or not video.videoInfo:
             return
         tile_size = (
             grox_config.media_hydration.deluxe_image_tile_size

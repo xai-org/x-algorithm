@@ -7,14 +7,6 @@ use crate::rules::{QuoteEntries, RerenderReason, RuleId, SafetyLevel};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr)]
-#[strum(serialize_all = "snake_case")]
-pub(crate) enum QuotePassMode {
-    Off,
-    Shadow,
-    Serve,
-}
-
 #[derive(Clone, Debug, PartialEq, strum::IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
 pub(crate) enum PassOutcome {
@@ -99,14 +91,13 @@ impl Passes {
 
 pub(crate) fn run_pass(
     level: SafetyLevel,
-    mode: QuotePassMode,
     hydration: &Hydration,
     outcomes: &[PostEvaluation],
     judge_author: impl FnMut(EvaluationKey, QuoteEntry) -> AuthorJudgement,
     metrics: &RequestMetrics,
 ) -> Vec<QuotePass> {
     let passes = passes(level, hydration, outcomes, judge_author);
-    record(metrics, mode, &passes);
+    record(metrics, &passes);
     passes
 }
 
@@ -227,13 +218,13 @@ fn rerender(level: SafetyLevel, by: RuleId) -> Option<Rerendered> {
     Some(Rerendered { by, reason })
 }
 
-fn record(metrics: &RequestMetrics, mode: QuotePassMode, passes: &[QuotePass]) {
+fn record(metrics: &RequestMetrics, passes: &[QuotePass]) {
     let mut counts: HashMap<&'static str, u64> = HashMap::new();
     for pass in passes {
         *counts.entry((&pass.outcome).into()).or_default() += 1;
     }
     for (outcome, count) in counts {
-        metrics.count(&QUOTE_PASS_ENTRIES, [outcome, mode.into()], count);
+        metrics.count(&QUOTE_PASS_ENTRIES, [outcome], count);
     }
     ft_metrics::record_verdicts(
         metrics,

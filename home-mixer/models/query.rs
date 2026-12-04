@@ -17,6 +17,7 @@ use xai_recsys_proto::gender_prediction::InferredGenderLabel;
 use xai_recsys_proto::{DeviceNetworkType, RecentSearchQueries, Timezone};
 use xai_twittercontext_proto::{GetTwitterContextViewer, TwitterContextViewer};
 use xai_urt_thrift::cursor::UrtOrderedCursor;
+use xai_x_thrift::content_understanding::NsfwConsumptionLevel;
 use xai_x_thrift::non_polling_timestamps::NonPollingTimestamps;
 use xai_x_thrift::served_history::ServedHistory;
 
@@ -129,6 +130,8 @@ pub struct ScoredPostsQuery {
     #[serde(serialize_with = "serialize_debug")]
     pub user_inferred_gender: Option<InferredGenderLabel>,
     pub user_inferred_gender_score: Option<f32>,
+    #[serde(serialize_with = "serialize_debug")]
+    pub viewer_nsfw_consumption: Option<NsfwConsumptionLevel>,
     pub understood_languages: Option<Vec<String>>,
     pub followed_grok_topics: Option<[bool; 32]>,
     pub followed_starter_packs: Option<[bool; 20]>,
@@ -272,6 +275,7 @@ impl ScoredPostsQuery {
             fs_recipient_inputs: None,
             user_inferred_gender: None,
             user_inferred_gender_score: None,
+            viewer_nsfw_consumption: None,
             understood_languages: None,
             followed_grok_topics: None,
             followed_starter_packs: None,

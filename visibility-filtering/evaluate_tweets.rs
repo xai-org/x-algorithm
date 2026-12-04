@@ -3,7 +3,7 @@ use crate::metrics::{self as ft_metrics, Endpoint, RequestLevel, RequestMetrics}
 use crate::models::{Evaluation, RequestViewer};
 use crate::params::ClientSwitches;
 use crate::post_evaluator::{PostEvaluation, PostEvaluator};
-use crate::quote::{Passes, QuotePassMode, QuoteRendering, Rerendered};
+use crate::quote::{Passes, QuoteRendering, Rerendered};
 use crate::rules::{NoTrace, SafetyLevel, WireLevel};
 use crate::treatment;
 use std::sync::Arc;
@@ -26,7 +26,6 @@ pub struct EvaluateTweetsEndpoint {
     post_evaluator: Arc<PostEvaluator>,
     client_switches: ClientSwitches,
     comparator: Option<Arc<dyn EntryComparator>>,
-    quote_pass: QuotePassMode,
 }
 
 impl EvaluateTweetsEndpoint {
@@ -34,13 +33,11 @@ impl EvaluateTweetsEndpoint {
         post_evaluator: Arc<PostEvaluator>,
         client_switches: ClientSwitches,
         comparator: Option<Box<dyn EntryComparator>>,
-        quote_pass: QuotePassMode,
     ) -> Self {
         Self {
             post_evaluator,
             client_switches,
             comparator: comparator.map(Arc::from),
-            quote_pass,
         }
     }
 
@@ -92,24 +89,18 @@ impl EvaluateTweetsEndpoint {
                 Entry::NotJudged => None,
             })
             .collect();
-        let mut request = ingress::evaluate_tweets_batch(
+        let request = ingress::evaluate_tweets_batch(
             self.post_evaluator.rule_engine(),
             &self.client_switches,
             viewer.clone(),
             safety_level,
             candidates,
         );
-        request.quote_pass = self.quote_pass;
         let (_, outcomes, quote_passes) = self
             .post_evaluator
             .run(request, metrics, &mut NoTrace)
             .await;
-        let mut rerendered = match self.quote_pass {
-            QuotePassMode::Serve => quote_passes.ran(),
-            QuotePassMode::Off | QuotePassMode::Shadow => &[],
-        }
-        .iter()
-        .peekable();
+        let mut rerendered = quote_passes.ran().iter().peekable();
         let mut evaluated = outcomes.iter().peekable();
         let answers: Vec<Answer> = entries
             .iter()

@@ -206,6 +206,10 @@ class Trainer(Config):
     aot_dump_loc: bool = False
     dump_all_hlos: bool = False
     aot_cache_dir: str = "/tmp/jax_aot_cache/"
+    aot_each_rank_reads: bool = True
+    aot_rank_read_timeout_s: float = 5.0
+    aot_precompile_wait_s: float = 240.0
+    aot_precompile_stale_s: float = 120.0
     aot_metrics: dict[str, dict[str, float]] | None = None
 
     xla_flag_overrides: dict[str, str] = field(default_factory=dict)
@@ -892,6 +896,11 @@ class Trainer(Config):
             aot_dump=self.aot_dump,
             devices=self.mesh.devices,
             summaries=aot_summaries,
+            each_rank_reads=self.aot_each_rank_reads,
+            rank_read_timeout_s=self.aot_rank_read_timeout_s,
+            precompile_run=self.name,
+            precompile_wait_s=self.aot_precompile_wait_s,
+            precompile_stale_s=self.aot_precompile_stale_s,
         )
         self.aot_metrics = {**(self.aot_metrics or {}), **aot_metrics}
         for name, c in all_compiled.items():

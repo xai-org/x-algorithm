@@ -294,6 +294,8 @@ pub enum EmailConfirmedState {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CredFacts {
     pub is_high: Option<bool>,
+    #[serde(default)]
+    pub is_grey_badge: Option<bool>,
     pub verified_type: Option<String>,
     pub score: Option<f64>,
     pub follower_count: Option<i64>,
@@ -410,6 +412,12 @@ fn emit_user_signals(m: &mut BTreeMap<String, String>, s: &UserFacts) {
     }
 
     m.insert("cred_is_high".into(), fmt_opt_dbg(s.cred.is_high.as_ref()));
+    if s.cred.is_grey_badge == Some(true) {
+        m.insert(
+            "cred_is_grey_badge".into(),
+            fmt_opt_dbg(s.cred.is_grey_badge.as_ref()),
+        );
+    }
     m.insert(
         "cred_verified_type".into(),
         fmt_opt_dbg(s.cred.verified_type.as_deref()),
@@ -515,6 +523,7 @@ fn reconstruct_user_signals(map: &BTreeMap<String, String>) -> UserFacts {
 
     let cred = CredFacts {
         is_high: parse_dbg_opt_bool(map.get("cred_is_high")),
+        is_grey_badge: parse_dbg_opt_bool(map.get("cred_is_grey_badge")),
         verified_type: parse_dbg_opt_string(map.get("cred_verified_type")),
         score: parse_dbg_opt_f64(map.get("cred_score")),
         follower_count: parse_dbg_opt_i64(map.get("cred_follower_count")),
@@ -858,6 +867,7 @@ mod tests {
                 },
                 cred: CredFacts {
                     is_high: Some(false),
+                    is_grey_badge: None,
                     verified_type: None,
                     score: Some(32.5),
                     follower_count: Some(320),
@@ -1207,5 +1217,94 @@ mod tests {
             };
             assert_eq!(p.invited, invited);
         }
+    }
+
+    #[test]
+    fn cred_is_grey_badge_round_trips_and_old_maps_parse_as_none() {
+        let user_score = ScoreResult {
+            user_id: 42,
+            ..Default::default()
+        };
+        let post_score = ScoreResult {
+            user_id: 42,
+            entity_type: xai_abuse_proto::enforcement::EntityType::Post as i32,
+            entity_id: 420,
+            ..Default::default()
+        };
+        for (entity, score) in [
+            (EntityType::User, &user_score),
+            (EntityType::Post, &post_score),
+        ] {
+            let make = |is_grey_badge: Option<bool>| {
+                let account = UserFacts {
+                    user: GizmoduckFacts {
+                        present: true,
+                        ..Default::default()
+                    },
+                    cred: CredFacts {
+                        is_high: is_grey_badge,
+                        is_grey_badge,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                Facts {
+                    entity_type: entity,
+                    entity_id: if entity == EntityType::Post { 420 } else { 42 },
+                    user_id: 42,
+                    topic: "t".into(),
+                    score: ScoreFacts::from_score(score),
+                    entity: match entity {
+                        EntityType::User => EntityFacts::User(account),
+                        EntityType::Post => EntityFacts::Post(PostFacts {
+                            author_id: 42,
+                            author: account,
+                            ..Default::default()
+                        }),
+                    },
+                    uas: None,
+                }
+            };
+
+            let grey = make(Some(true));
+            let m = grey.to_additional_info_map();
+            assert_eq!(
+                m.get("cred_is_grey_badge").map(String::as_str),
+                Some("Some(true)")
+            );
+            let back = Facts::from_additional_info_map(&m, score, "t").unwrap();
+            assert_eq!(back.cred().is_grey_badge, Some(true), "{entity:?}");
+            assert_eq!(back.cred().is_high, Some(true), "{entity:?}");
+
+            for absent in [Some(false), None] {
+                let m = make(absent).to_additional_info_map();
+                assert!(
+                    !m.contains_key("cred_is_grey_badge"),
+                    "{entity:?} {absent:?}"
+                );
+                let back = Facts::from_additional_info_map(&m, score, "t").unwrap();
+                assert_eq!(back.cred().is_grey_badge, None, "{entity:?} {absent:?}");
+            }
+        }
+
+        let mut legacy = BTreeMap::new();
+        legacy.insert("cred_is_high".into(), "Some(true)".into());
+        legacy.insert("cred_verified_type".into(), "None".into());
+        legacy.insert("cred_score".into(), "Some(60.0)".into());
+        legacy.insert("cred_follower_count".into(), "Some(483)".into());
+        let parsed = Facts::from_additional_info_map(&legacy, &user_score, "t").unwrap();
+        assert_eq!(parsed.cred().is_high, Some(true));
+        assert_eq!(parsed.cred().is_grey_badge, None);
+
+        legacy.insert("cred_is_grey_badge".into(), "Some(false)".into());
+        let parsed = Facts::from_additional_info_map(&legacy, &user_score, "t").unwrap();
+        assert_eq!(parsed.cred().is_grey_badge, Some(false));
+
+        let old: CredFacts = serde_json::from_str(
+            r#"{"is_high":true,"verified_type":null,"score":60.0,"follower_count":483}"#,
+        )
+        .unwrap();
+        assert_eq!(old.is_high, Some(true));
+        assert_eq!(old.is_grey_badge, None);
     }
 }

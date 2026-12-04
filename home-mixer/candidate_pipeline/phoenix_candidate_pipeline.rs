@@ -15,11 +15,11 @@ use crate::candidate_hydrators::in_network_candidate_hydrator::InNetworkCandidat
 use crate::candidate_hydrators::language_code_hydrator::LanguageCodeHydrator;
 use crate::candidate_hydrators::media_info_hydrator::MediaInfoHydrator;
 use crate::candidate_hydrators::mutual_follow_jaccard_hydrator::MutualFollowJaccardHydrator;
-use crate::candidate_hydrators::new_user_soft_nsfw_label_hydrator::NewUserSoftNsfwLabelHydrator;
 use crate::candidate_hydrators::phoenix_reply_ancestors_hydrator::PhoenixReplyAncestorsHydrator;
 use crate::candidate_hydrators::post_engagers_hydrator::PostEngagersHydrator;
 use crate::candidate_hydrators::quote_hydrator::QuoteHydrator;
 use crate::candidate_hydrators::semantic_id_hydrator::SemanticIdHydrator;
+use crate::candidate_hydrators::soft_nsfw_label_hydrator::SoftNsfwLabelHydrator;
 use crate::candidate_hydrators::subscription_hydrator::SubscriptionHydrator;
 use crate::candidate_hydrators::topic_feedback_context_hydrator::TopicFeedbackContextHydrator;
 use crate::candidate_hydrators::tweet_type_metrics_hydrator::TweetTypeMetricsHydrator;
@@ -70,6 +70,9 @@ use crate::clients::tweet_entity_service_client::{MockTESClient, ProdTESClient, 
 use crate::clients::user_action_aggregation_client::{
     MockUserActionAggregationClient, ProdUserActionAggregationClient, UserActionAggregationClient,
 };
+use crate::clients::user_history_labels_client::{
+    ManhattanUserHistoryLabelsClient, NoopUserHistoryLabelsClient, UserHistoryLabelsClient,
+};
 use crate::clients::vm_ranker_client::{MockVMRankerClient, ProdVMRankerClient, VMRankerClient};
 use crate::filters::age_filter::AgeFilter;
 use crate::filters::ancestor_video_filter::AncestorVideoFilter;
@@ -84,6 +87,7 @@ use crate::filters::ineligible_subscription_filter::IneligibleSubscriptionFilter
 use crate::filters::inventory_holdout_filter::InventoryHoldoutFilter;
 use crate::filters::new_user_min_engagement_filter::NewUserMinEngagementFilter;
 use crate::filters::new_user_soft_nsfw_filter::NewUserSoftNsfwFilter;
+use crate::filters::non_nsfw_consumer_soft_nsfw_filter::NonNsfwConsumerSoftNsfwFilter;
 use crate::filters::oon_nsfw_simclusters_filter::OONNsfwSimclustersFilter;
 use crate::filters::oon_retweet_reply_filter::OONRetweetReplyFilter;
 use crate::filters::previously_seen_posts_backup_filter::PreviouslySeenPostsBackupFilter;
@@ -122,6 +126,7 @@ use crate::query_hydrators::understood_languages_query_hydrator::UnderstoodLangu
 use crate::query_hydrators::user_demographics_query_hydrator::UserDemographicsQueryHydrator;
 use crate::query_hydrators::user_inferred_gender_query_hydrator::UserInferredGenderQueryHydrator;
 use crate::query_hydrators::user_installed_apps_query_hydrator::UserInstalledAppsQueryHydrator;
+use crate::query_hydrators::user_nsfw_consumption_query_hydrator::UserNsfwConsumptionQueryHydrator;
 use crate::query_hydrators::video_carousel_ctr_model_query_hydrator::VideoCarouselCtrModelQueryHydrator;
 use crate::query_hydrators::video_carousel_see_less_often_query_hydrator::VideoCarouselSeeLessOftenQueryHydrator;
 use crate::query_hydrators::video_carousel_seen_query_hydrator::VideoCarouselSeenQueryHydrator;
@@ -295,6 +300,7 @@ impl PhoenixCandidatePipeline {
         author_brand_safety_client: Arc<dyn AuthorBrandSafetyClient>,
         post_v8_search_embedding_client: Arc<dyn PostV8SearchEmbeddingClient>,
         video_carousel_seen_redis_client: Arc<dyn RedisClient + Send + Sync>,
+        user_history_labels_client: Arc<dyn UserHistoryLabelsClient>,
     ) -> PhoenixCandidatePipeline {
         let query_hydrators: Vec<Box<dyn QueryHydrator<ScoredPostsQuery>>> = vec![
             Box::new(ScoringSequenceQueryHydrator::new(
@@ -369,6 +375,9 @@ impl PhoenixCandidatePipeline {
                 user_inferred_gender_store_client,
                 user_inferred_gender_grpc_client,
             )),
+            Box::new(UserNsfwConsumptionQueryHydrator {
+                client: user_history_labels_client,
+            }),
         ];
 
         let _impressed_posts_hydrator = ImpressedPostsQueryHydrator {
@@ -445,7 +454,7 @@ impl PhoenixCandidatePipeline {
             )),
             Box::new(SemanticIdHydrator::new(sid_client.clone())),
             Box::new(PostEngagersHydrator::new(post_engagers_client)),
-            Box::new(NewUserSoftNsfwLabelHydrator {
+            Box::new(SoftNsfwLabelHydrator {
                 client: vf_safety_labels_client.clone(),
             }),
             Box::new(InNetworkCandidateHydrator),
@@ -462,6 +471,7 @@ impl PhoenixCandidatePipeline {
             }),
             Box::new(CoreDataHydrationFilter),
             Box::new(NewUserSoftNsfwFilter),
+            Box::new(NonNsfwConsumerSoftNsfwFilter),
             Box::new(AgeFilter::new(Duration::from_secs(params::MAX_POST_AGE))),
             Box::new(SelfTweetFilter),
             Box::new(OONRetweetReplyFilter),
@@ -989,6 +999,17 @@ impl PhoenixCandidatePipeline {
                     Arc::new(NoopRedisClient)
                 }
             };
+        let user_history_labels_client: Arc<dyn UserHistoryLabelsClient> =
+            match ManhattanUserHistoryLabelsClient::new(datacenter).await {
+                Ok(client) => Arc::new(client),
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        "user history labels Manhattan client unavailable; every viewer is unlabelled"
+                    );
+                    Arc::new(NoopUserHistoryLabelsClient)
+                }
+            };
 
         PhoenixCandidatePipeline::build_with_clients(
             user_action_aggregation_client,
@@ -1039,6 +1060,7 @@ impl PhoenixCandidatePipeline {
             author_brand_safety_client,
             post_v8_search_embedding_client,
             video_carousel_seen_redis_client,
+            user_history_labels_client,
         )
         .await
     }
@@ -1158,6 +1180,7 @@ impl PhoenixCandidatePipeline {
             Arc::new(MockAuthorBrandSafetyClient::default()) as Arc<dyn AuthorBrandSafetyClient>,
             Arc::new(NoopPostV8SearchEmbeddingClient) as Arc<dyn PostV8SearchEmbeddingClient>,
             Arc::new(MockRedisClient::default()),
+            Arc::new(NoopUserHistoryLabelsClient) as Arc<dyn UserHistoryLabelsClient>,
         )
         .await
     }

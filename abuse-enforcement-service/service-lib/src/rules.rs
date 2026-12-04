@@ -231,6 +231,7 @@ struct UserCel<'a> {
 #[derive(Serialize)]
 struct CredCel<'a> {
     is_high: bool,
+    is_grey_badge: bool,
     verified_type: &'a str,
     follower_count: i64,
     score: f64,
@@ -269,6 +270,7 @@ fn project_user(user: &GizmoduckFacts) -> UserCel<'_> {
 fn project_cred(cred: &CredFacts) -> CredCel<'_> {
     CredCel {
         is_high: cred.is_high.unwrap_or(false),
+        is_grey_badge: cred.is_grey_badge.unwrap_or(false),
         verified_type: cred.verified_type.as_deref().unwrap_or(""),
         follower_count: cred.follower_count.unwrap_or(0),
         score: cred.score.unwrap_or(0.0),
@@ -293,10 +295,12 @@ pub fn decide_with_id(
     facts: &Facts,
 ) -> Result<(Decision, String), EvalError> {
     use crate::safety_checks::{
-        FOLLOWER_CEILING, PRE_CEILING, ceiling_stops, invited_reply_stop, test_account_stop,
+        FOLLOWER_CEILING, PRE_CEILING, ceiling_stops, grey_badge_stop, invited_reply_stop,
+        test_account_stop,
     };
     let decided = decide_by_rules(rules, facts);
     let stop = test_account_stop(facts)
+        .or_else(|| grey_badge_stop(facts))
         .or_else(|| ceiling_stops(facts, false).then_some(&FOLLOWER_CEILING));
     let Some(check) = stop else {
         return match decided {
@@ -1071,6 +1075,7 @@ rules:
         .collect();
         let cred = CredFacts {
             is_high: Some(true),
+            is_grey_badge: None,
             verified_type: Some("SomeType".into()),
             score: Some(60.0),
             follower_count: Some(1234),

@@ -4472,6 +4472,8 @@ class RankingModelRunner(
                 )
             model = self.model_config.make(sharding_context=make_legacy_sharding_context(self.mesh))
             outputs = model.forward(batch, recsys_embeddings, page_decode, run_decoder=run_decoder)
+            if self.model_config.serve_teacheremb_export_dim:
+                outputs = outputs[:-1]
             log_probs = jax.nn.log_sigmoid(outputs[0]).astype(jnp.float32)
             if self.model_config.serve_late_window_composed:
                 log_probs = compose_late_engagement_log_probs(log_probs)

@@ -185,6 +185,12 @@ pub const TEST_ACCOUNT: SafetyCheck = SafetyCheck {
     when: "the account matches the service's test-account policy",
 };
 
+pub const GREY_BADGE: SafetyCheck = SafetyCheck {
+    id: "grey_badge_skipped",
+    reason: "grey_badge_skipped",
+    when: "the account is grey-badge (Government verified)",
+};
+
 pub const INVITED_REPLY: SafetyCheck = SafetyCheck {
     id: "invited_reply",
     reason: "invited_reply_skipped",
@@ -201,9 +207,16 @@ const SERVICE_ONLY: &[&str] = &[
     FOLLOWER_CEILING.id,
     GIZMODUCK_TEST_USER.id,
     TEST_ACCOUNT.id,
+    GREY_BADGE.id,
     INVITED_REPLY.id,
     INVITED_REPLY_UNKNOWN.id,
 ];
+
+pub fn grey_badge_stop(facts: &Facts) -> Option<&'static SafetyCheck> {
+    let is_grey = facts.cred().is_grey_badge == Some(true)
+        || facts.user().verified_type.as_deref() == Some("Government");
+    is_grey.then_some(&GREY_BADGE)
+}
 
 pub fn invited_reply_stop(facts: &Facts) -> Option<&'static SafetyCheck> {
     let EntityFacts::Post(post) = &facts.entity else {
@@ -537,6 +550,9 @@ pub fn first_page_stop(
         return listed;
     }
     if let Some(check) = test_account_stop(facts) {
+        return Ok(Some(check));
+    }
+    if let Some(check) = grey_badge_stop(facts) {
         return Ok(Some(check));
     }
     if stops_at(facts, true, skips.follower_ceiling()) {
@@ -1786,6 +1802,7 @@ mod tests {
         for check in [
             GIZMODUCK_TEST_USER,
             TEST_ACCOUNT,
+            GREY_BADGE,
             INVITED_REPLY,
             INVITED_REPLY_UNKNOWN,
         ] {
@@ -1807,5 +1824,240 @@ mod tests {
                     .any(|c| c.id == check.id)
             );
         }
+    }
+
+    #[test]
+    fn grey_badge_always_skips_even_when_high_credibility_skip_is_off() {
+        let head_skips = skips(Some(15_000), Some(false));
+        let make_facts = |entity: EntityType,
+                          followers: Option<i64>,
+                          is_grey_badge: Option<bool>,
+                          is_high_pagerank: bool,
+                          score: Option<f64>,
+                          verified_type: Option<&str>,
+                          is_blue_verified: bool,
+                          is_affiliate: bool,
+                          waived: bool| {
+            let mut f = author_facts(
+                entity,
+                Author {
+                    followers,
+                    high_cred: is_grey_badge == Some(true) || is_high_pagerank,
+                    waived,
+                    allowlisted: false,
+                },
+                &[],
+            );
+            f.cred_mut().is_grey_badge = is_grey_badge;
+            f.cred_mut().score = score;
+            f.user_mut().verified_type = verified_type.map(str::to_owned);
+            f.user_mut().is_blue_verified = is_blue_verified;
+            f.user_mut().is_affiliate = is_affiliate;
+            f
+        };
+
+        let f = make_facts(
+            EntityType::User,
+            Some(483),
+            Some(true),
+            false,
+            Some(12.0),
+            None,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            first_page_stop(EntityType::User, &f, head_skips)
+                .unwrap()
+                .map(|c| c.reason),
+            Some("grey_badge_skipped")
+        );
+
+        let f = make_facts(
+            EntityType::User,
+            Some(483),
+            Some(false),
+            false,
+            Some(12.0),
+            Some("Government"),
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            first_page_stop(EntityType::User, &f, head_skips)
+                .unwrap()
+                .map(|c| c.reason),
+            Some("grey_badge_skipped")
+        );
+
+        for (vtype, blue, affiliate) in [
+            (Some("Business"), false, false),
+            (Some("Notable"), false, false),
+            (Some("User"), true, false),
+            (None, true, true),
+            (Some("Business"), true, true),
+        ] {
+            let f = make_facts(
+                EntityType::User,
+                Some(483),
+                Some(false),
+                false,
+                Some(12.0),
+                vtype,
+                blue,
+                affiliate,
+                false,
+            );
+            assert_eq!(
+                first_page_stop(EntityType::User, &f, head_skips).unwrap(),
+                None,
+                "vtype={vtype:?} blue={blue} affiliate={affiliate} must not skip"
+            );
+        }
+
+        let f = make_facts(
+            EntityType::User,
+            Some(483),
+            Some(false),
+            true,
+            Some(80.0),
+            None,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            first_page_stop(EntityType::User, &f, head_skips).unwrap(),
+            None
+        );
+
+        for (grey_col, vtype) in [(Some(true), None), (Some(false), Some("Government"))] {
+            let f = make_facts(
+                EntityType::Post,
+                Some(483),
+                grey_col,
+                false,
+                Some(12.0),
+                vtype,
+                false,
+                false,
+                true,
+            );
+            assert_eq!(
+                first_page_stop(EntityType::Post, &f, head_skips)
+                    .unwrap()
+                    .map(|c| c.reason),
+                Some("grey_badge_skipped"),
+                "post grey_col={grey_col:?} vtype={vtype:?}"
+            );
+        }
+
+        let f = make_facts(
+            EntityType::Post,
+            Some(483),
+            Some(false),
+            true,
+            Some(80.0),
+            Some("Business"),
+            true,
+            true,
+            true,
+        );
+        assert_eq!(
+            first_page_stop(EntityType::Post, &f, head_skips).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn grey_badge_ordering_and_rules_path() {
+        let c = follower_ceiling() as i64;
+        let off = skips(Some(0), Some(false));
+
+        for entity in BOTH {
+            let mut grey_above_ceiling = author_facts(entity, with_followers(c + 50), &[]);
+            grey_above_ceiling.cred_mut().is_grey_badge = Some(true);
+            assert_eq!(
+                first_page_stop(entity, &grey_above_ceiling, off)
+                    .unwrap()
+                    .map(|ch| ch.reason),
+                Some("grey_badge_skipped"),
+                "{entity:?}: grey badge reports ahead of follower ceiling"
+            );
+
+            let mut grey_and_test = grey_above_ceiling.clone();
+            grey_and_test.user_mut().test_user_status = Some("Temporary".into());
+            assert_eq!(
+                first_page_stop(entity, &grey_and_test, off)
+                    .unwrap()
+                    .map(|ch| ch.id),
+                Some("gizmoduck_test_user"),
+                "{entity:?}: test account beats grey badge"
+            );
+
+            let mut grey_and_not_found = grey_above_ceiling.clone();
+            grey_and_not_found.user_mut().present = false;
+            assert_eq!(
+                first_page_stop(entity, &grey_and_not_found, off)
+                    .unwrap()
+                    .map(|ch| ch.reason),
+                Some("user_not_found"),
+                "{entity:?}: user_not_found beats grey badge"
+            );
+
+            let mut grey_and_allowlisted = grey_above_ceiling.clone();
+            grey_and_allowlisted.user_allowlist_mut().is_allowlisted = true;
+            assert_eq!(
+                first_page_stop(entity, &grey_and_allowlisted, off)
+                    .unwrap()
+                    .map(|ch| ch.reason),
+                Some("user_in_allowlist"),
+                "{entity:?}: allowlist beats grey badge"
+            );
+        }
+
+        let user_rules = compiled(BAKED_USER);
+        let mut uf = author_facts(
+            EntityType::User,
+            with_followers(483),
+            &["anchor_campaign_suspend"],
+        );
+        uf.cred_mut().is_grey_badge = Some(true);
+        assert_eq!(
+            crate::rules::decide_with_id(&user_rules, &uf).unwrap(),
+            (
+                crate::decision::Decision::Skip("grey_badge_skipped".into()),
+                "grey_badge_skipped".into()
+            )
+        );
+
+        let post_rules = compiled(BAKED_POST);
+        let mut pf = author_facts(
+            EntityType::Post,
+            Author {
+                followers: Some(483),
+                high_cred: true,
+                waived: true,
+                allowlisted: false,
+            },
+            &["cse_reports_embedding_v2"],
+        );
+        pf.cred_mut().is_grey_badge = Some(true);
+        assert_eq!(
+            crate::rules::decide_with_id(&post_rules, &pf).unwrap(),
+            (
+                crate::decision::Decision::Skip("grey_badge_skipped".into()),
+                "grey_badge_skipped".into()
+            )
+        );
+
+        pf.cred_mut().is_grey_badge = Some(false);
+        pf.user_mut().verified_type = Some("Business".into());
+        assert!(matches!(
+            crate::rules::decide_with_id(&post_rules, &pf).unwrap().0,
+            crate::decision::Decision::Act(_)
+        ));
     }
 }

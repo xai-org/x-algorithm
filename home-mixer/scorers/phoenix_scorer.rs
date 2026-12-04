@@ -4,9 +4,9 @@ use crate::models::candidate::{PostCandidate, RankerVmRank};
 use crate::models::query::ScoredPostsQuery;
 use crate::params::{
     EnableHomeExcursionScores, EnablePageDecodeRerank, EnableRankerVmRank, PageDecodeEta,
-    PageDecodePriorTau, PhoenixInferenceClusterId, PhoenixRankerNewUserHistoryThreshold,
-    PhoenixRankerNewUserInferenceClusterId, RerankerHeadTag, VMRankerClusterId,
-    VMRankerContinuousIndices,
+    PageDecodePriorTau, PhoenixInferenceClusterId, PhoenixRankerFollowedUsersSize,
+    PhoenixRankerNewUserHistoryThreshold, PhoenixRankerNewUserInferenceClusterId, RerankerHeadTag,
+    VMRankerClusterId, VMRankerContinuousIndices,
 };
 use crate::scorers::page_decode_rerank_scorer::{
     page_decode_params, record_decode_picks_returned, record_decode_request_sent,
@@ -116,6 +116,17 @@ impl Scorer<ScoredPostsQuery, PostCandidate> for PhoenixScorer {
         let mut request =
             build_prediction_request(query, candidates, product_surface, serve_time_ms);
         record_sent_post_engagers(candidates, &request.candidate_sets[0].candidates);
+        if query.params.get(PhoenixRankerFollowedUsersSize) > 0 {
+            let followed_users = request
+                .user_context
+                .as_ref()
+                .and_then(|context| context.followed_users.as_ref());
+            record_ranker_followed_users(match followed_users {
+                Some(followed_users) if followed_users.user_ids.is_empty() => "empty",
+                Some(_) => "sent",
+                None => "unknown",
+            });
+        }
         if query.params.get(EnablePageDecodeRerank) {
             request.page_decode = Some(page_decode_params(query));
             record_decode_request_sent();
@@ -236,6 +247,16 @@ fn ranked_by_ranker(predictions: &PredictNextActions) -> Option<Arc<RankerVmRank
             record_ranker_vm_rank("decode_error");
             None
         }
+    }
+}
+
+fn record_ranker_followed_users(outcome: &str) {
+    if let Some(receiver) = global_stats_receiver() {
+        receiver.incr(
+            "PhoenixScorer.ranker_followed_users",
+            &[("outcome", outcome)],
+            1,
+        );
     }
 }
 

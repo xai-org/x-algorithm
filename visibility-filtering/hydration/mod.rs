@@ -36,7 +36,7 @@ use xai_visibility_filtering_proto as vf_pb;
 
 pub(crate) const HYDRATION_TIMEOUT: Duration = Duration::from_secs(1);
 pub(crate) const BEST_EFFORT_HYDRATION_TIMEOUT: Duration = Duration::from_millis(100);
-pub(crate) const INBOUND_ALLOWANCE: Duration = Duration::from_millis(10);
+pub(crate) const INBOUND_ALLOWANCE: Duration = Duration::from_millis(5);
 
 pub(crate) fn request_context(
     entered: tokio::time::Instant,

@@ -295,6 +295,7 @@ pub(crate) fn top_videos_by_carousel_score<'a>(
 
 pub(crate) fn is_carousel_video(candidate: &PostCandidate) -> bool {
     candidate.has_video == Some(true)
+        && candidate.media_count.is_none_or(|count| count <= 1)
         && candidate.in_reply_to_tweet_id.is_none()
         && candidate.phoenix_scores.video_open_score.is_some()
 }
@@ -375,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_vertical_videos_ranked_by_video_open() {
+    fn keeps_vertical_single_media_videos_ranked_by_video_open() {
         let candidates = vec![
             video(1, 0.5625, 0.1),
             video(2, 1.7778, 0.9),
@@ -385,6 +386,14 @@ mod tests {
             PostCandidate {
                 in_reply_to_tweet_id: Some(9),
                 ..video(6, 0.5625, 0.7)
+            },
+            PostCandidate {
+                media_count: Some(6),
+                ..video(7, 0.5625, 0.95)
+            },
+            PostCandidate {
+                media_count: Some(1),
+                ..video(8, 0.5625, 0.6)
             },
         ];
 
@@ -397,7 +406,7 @@ mod tests {
                 0,
                 None
             )),
-            vec![4, 5, 1]
+            vec![8, 4, 5, 1]
         );
     }
 

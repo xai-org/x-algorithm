@@ -13,6 +13,7 @@ path = "src/bin/checkpoint_server.rs"
 rdma-tests = []
 
 [dependencies]
+anyhow = { workspace = true }
 arrow = { workspace = true }
 async-trait = { workspace = true }
 autometrics = { workspace = true }

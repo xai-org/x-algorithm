@@ -69,7 +69,11 @@ def _extract_wav_from_url(
         cmd.append(wav_path)
         result = subprocess.run(cmd, capture_output=True, timeout=180)
         if result.returncode != 0:
-            if not os.path.exists(wav_path):
+            stderr_text = (result.stderr or b"").decode("utf-8", errors="replace")
+            if (
+                "does not contain any stream" in stderr_text
+                or "matches no streams" in stderr_text
+            ):
                 return None
             raise subprocess.CalledProcessError(
                 result.returncode, cmd, result.stdout, result.stderr
@@ -203,7 +207,9 @@ class _ASRWorker:
                 )
                 self._resp_queue.put(result(error="ffmpeg_timeout"))
             except subprocess.CalledProcessError as e:
-                error_msg = e.stderr.decode() if e.stderr else str(e)
+                error_msg = (
+                    e.stderr.decode("utf-8", errors="replace") if e.stderr else str(e)
+                )
                 logger.warning(f"FFmpeg error for post {request.post_id}: {error_msg}")
                 self._resp_queue.put(result(error=f"ffmpeg_error: {error_msg}"))
             except asyncio.TimeoutError:

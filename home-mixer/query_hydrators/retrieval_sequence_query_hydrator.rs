@@ -4,7 +4,7 @@ use crate::clients::user_action_aggregation_client::{
 use crate::models::query::ScoredPostsQuery;
 use crate::params::{
     self as p, EnableRetrievalSequenceHydration, MaxSeqLengthRetrieval,
-    PhoenixRetrievalAggregationType, UasSourceDataType, UseXdsForUas, UserActionsClusterId,
+    PhoenixRetrievalAggregationType, UasSourceDataType, UserActionsClusterId,
 };
 use std::sync::Arc;
 use tonic::async_trait;
@@ -39,7 +39,6 @@ impl QueryHydrator<ScoredPostsQuery> for RetrievalSequenceQueryHydrator {
         let source_data_type =
             UserActionSequenceSourceDataType::from_str_name(&query.params.get(UasSourceDataType))
                 .unwrap_or(UserActionSequenceSourceDataType::Arrow);
-        let use_xds: bool = query.params.get(UseXdsForUas);
         let result = self
             .user_action_aggregation_client
             .fetch_aggregated_sequence(
@@ -54,7 +53,6 @@ impl QueryHydrator<ScoredPostsQuery> for RetrievalSequenceQueryHydrator {
                 source_data_type,
                 ResponseFormat::Arrow,
                 None,
-                use_xds,
                 UaasModelType::Retrieval,
             )
             .await

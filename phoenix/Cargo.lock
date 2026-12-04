@@ -5221,6 +5221,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bytes",
+ "futures",
 ]
 
 [[package]]
@@ -5242,6 +5243,7 @@ dependencies = [
 name = "xai-recsys-engine"
 version = "0.2.0"
 dependencies = [
+ "anyhow",
  "arrow",
  "async-trait",
  "autometrics",

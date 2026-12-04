@@ -1,9 +1,5 @@
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::LazyLock;
 use std::time::Duration;
 use std::time::Instant;
-use strum::{EnumString, VariantArray};
 use tonic::codec::CompressionEncoding;
 use tonic::{async_trait, Status};
 use tracing::info;
@@ -20,39 +16,73 @@ use xai_x_rpc::grpc_client::{ChannelBuilder, TlsMode};
 use xai_x_rpc::xds_endpoint_source::XdsEndpointSource;
 use xai_xds_client::{StartFrom, XdsClient};
 
-use super::rotating_channel::RotatingChannel;
-
 pub struct AggregatedSequenceResult {
     pub sequence: UserActionSequence,
     pub columnar_bytes: Option<bytes::Bytes>,
 }
 
 const TIMEOUT_MS: u64 = 200;
-const MAX_RETRIES: u32 = 2;
+const MAX_RETRIES: u32 = 1;
 const METRIC_NAME: &str = "UserActionAggregationClient.fetch";
 
 const UAS_XDS_LISTENER: &str = "recsys-user-action-aggregation.prod.recsys-infra:grpc";
 const UAS_XDS_APERTURE_SIZE: usize = 16;
-const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+const XDS_BUILD_TIMEOUT: Duration = Duration::from_secs(30);
 
-static SR_ROUTER: LazyLock<SuccessRateRouter<UserActionsCluster>> =
-    LazyLock::new(|| SuccessRateRouter::new(UserActionsCluster::Fou, UserActionsCluster::Amp));
+type XdsUasClient = UserActionAggregationServiceClient<LoadBalancedChannel>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::Display, EnumString, VariantArray)]
-#[strum(serialize_all = "lowercase", ascii_case_insensitive)]
+fn uas_xds_eds_resource(dc: &str) -> String {
+    format!(
+        "xdstp://discovery-{dc}/envoy.config.endpoint.v3.ClusterLoadAssignment/{UAS_XDS_LISTENER}"
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UserActionsCluster {
-    Fou,
-    Amp,
+    Atla,
+    Pdxa,
 }
 
 impl UserActionsCluster {
-    pub fn endpoint(&self) -> String {
-        let dc = self.to_string();
-        format!("https://xai-recsys-user-action-aggregation-proxy.prod.{dc}.twitter.biz:443")
+    pub const ALL: &[UserActionsCluster] = &[Self::Atla, Self::Pdxa];
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|c| c.dc().eq_ignore_ascii_case(s))
     }
 
-    pub fn parse(s: &str) -> Self {
-        s.parse().unwrap_or(Self::VARIANTS[0])
+    pub fn dc(&self) -> &'static str {
+        match self {
+            Self::Atla => "atla",
+            Self::Pdxa => "pdxa",
+        }
+    }
+
+    pub fn peer(&self) -> Self {
+        match self {
+            Self::Atla => Self::Pdxa,
+            Self::Pdxa => Self::Atla,
+        }
+    }
+}
+
+struct XdsClients {
+    local_cluster: UserActionsCluster,
+    local: XdsUasClient,
+    remote: XdsUasClient,
+    router: SuccessRateRouter<UserActionsCluster>,
+}
+
+impl XdsClients {
+    fn pick(&self, requested: Option<UserActionsCluster>) -> (UserActionsCluster, &XdsUasClient) {
+        let target = self.router.route(requested.unwrap_or(self.local_cluster));
+        if target == self.local_cluster {
+            (target, &self.local)
+        } else {
+            (target, &self.remote)
+        }
     }
 }
 
@@ -60,7 +90,7 @@ impl UserActionsCluster {
 pub trait UserActionAggregationClient {
     async fn fetch_aggregated_sequence(
         &self,
-        cluster: UserActionsCluster,
+        cluster: Option<UserActionsCluster>,
         user_id: u64,
         window_time_ms: u32,
         max_sequence_length: u32,
@@ -68,51 +98,54 @@ pub trait UserActionAggregationClient {
         source_data_type: UserActionSequenceSourceDataType,
         response_format: ResponseFormat,
         request_id: Option<i64>,
-        use_xds: bool,
         model_type: UaasModelType,
     ) -> Result<AggregatedSequenceResult, Status>;
 }
 
 pub struct ProdUserActionAggregationClient {
-    envoy_channels: HashMap<UserActionsCluster, Arc<RotatingChannel>>,
-    xds_client: UserActionAggregationServiceClient<LoadBalancedChannel>,
+    xds: XdsClients,
 }
 
 impl ProdUserActionAggregationClient {
     pub async fn new() -> Result<Self, Status> {
-        let (envoy_channels, xds_client) =
-            tokio::try_join!(Self::build_envoy_channels(), Self::build_xds_client())?;
+        let dc = std::env::var("DATACENTER").unwrap_or_default();
+        let local_cluster = UserActionsCluster::parse(&dc).ok_or_else(|| {
+            Status::failed_precondition(format!(
+                "UAS client: DATACENTER must be atla or pdxa, got {dc:?}"
+            ))
+        })?;
+        let (local, remote) = tokio::try_join!(
+            Self::build_xds_client(StartFrom::Lds(UAS_XDS_LISTENER.to_string())),
+            Self::build_xds_client(StartFrom::Eds(uas_xds_eds_resource(
+                local_cluster.peer().dc()
+            ))),
+        )?;
 
         Ok(Self {
-            envoy_channels,
-            xds_client,
+            xds: XdsClients {
+                local_cluster,
+                local,
+                remote,
+                router: SuccessRateRouter::new(local_cluster, local_cluster.peer()),
+            },
         })
     }
 
-    async fn build_envoy_channels(
-    ) -> Result<HashMap<UserActionsCluster, Arc<RotatingChannel>>, Status> {
-        info!("UAS client: building envoy proxy channels");
-        let builds = UserActionsCluster::VARIANTS
-            .iter()
-            .map(|&cluster| async move {
-                let ch = RotatingChannel::new(
-                    cluster.endpoint(),
-                    Duration::from_millis(TIMEOUT_MS),
-                    REFRESH_INTERVAL,
-                )
-                .await?;
-                Ok::<_, Status>((cluster, ch))
-            });
-        futures::future::join_all(builds)
+    async fn build_xds_client(start_from: StartFrom) -> Result<XdsUasClient, Status> {
+        let resource = start_from.resource_name().to_string();
+        tokio::time::timeout(XDS_BUILD_TIMEOUT, Self::build_xds_channel(start_from))
             .await
-            .into_iter()
-            .collect()
+            .map_err(|_| {
+                Status::deadline_exceeded(format!(
+                    "UAS XDS: {resource} not ready after {XDS_BUILD_TIMEOUT:?}"
+                ))
+            })?
     }
 
-    async fn build_xds_client(
-    ) -> Result<UserActionAggregationServiceClient<LoadBalancedChannel>, Status> {
+    async fn build_xds_channel(start_from: StartFrom) -> Result<XdsUasClient, Status> {
+        let resource = start_from.resource_name().to_string();
         info!(
-            xds_listener = UAS_XDS_LISTENER,
+            %resource,
             aperture_size = UAS_XDS_APERTURE_SIZE,
             lb_policy = "penalized_peak_ewma",
             "UAS client: building XDS channel"
@@ -122,7 +155,7 @@ impl ProdUserActionAggregationClient {
             .map_err(|e| {
                 Status::failed_precondition(format!("UAS XDS: bootstrap not available: {e}"))
             })?
-            .start_from(StartFrom::Lds(UAS_XDS_LISTENER.to_string()))
+            .start_from(start_from)
             .build()
             .await
             .map_err(|e| {
@@ -146,11 +179,11 @@ impl ProdUserActionAggregationClient {
             .accept_compressed(CompressionEncoding::Zstd);
 
         Self::warm_connection(&client).await;
-        info!("UAS XDS: channel ready");
+        info!(%resource, "UAS XDS: channel ready");
         Ok(client)
     }
 
-    async fn warm_connection(client: &UserActionAggregationServiceClient<LoadBalancedChannel>) {
+    async fn warm_connection(client: &XdsUasClient) {
         let request = FetchAggregatedUserActionRequests {
             requests: vec![FetchAggregatedUserActionRequest {
                 user_id: 0,
@@ -186,8 +219,6 @@ impl ProdUserActionAggregationClient {
     }
 
     fn record_stats(cluster: UserActionsCluster, success: bool, latency_ms: f64) {
-        SR_ROUTER.record(cluster, success);
-
         if let Some(receiver) = global_stats_receiver() {
             let cluster_label = format!("{:?}", cluster);
             let result_label = if success { "success" } else { "failure" };
@@ -210,7 +241,7 @@ impl ProdUserActionAggregationClient {
 impl UserActionAggregationClient for ProdUserActionAggregationClient {
     async fn fetch_aggregated_sequence(
         &self,
-        cluster: UserActionsCluster,
+        cluster: Option<UserActionsCluster>,
         user_id: u64,
         window_time_ms: u32,
         max_sequence_length: u32,
@@ -218,23 +249,9 @@ impl UserActionAggregationClient for ProdUserActionAggregationClient {
         source_data_type: UserActionSequenceSourceDataType,
         response_format: ResponseFormat,
         request_id: Option<i64>,
-        use_xds: bool,
         model_type: UaasModelType,
     ) -> Result<AggregatedSequenceResult, Status> {
-        let (envoy_client, cluster) = if use_xds {
-            (None, cluster)
-        } else {
-            let routed = SR_ROUTER.route(cluster);
-            let ch = self
-                .envoy_channels
-                .get(&routed)
-                .ok_or_else(|| Status::not_found(format!("No channel for cluster: {routed:?}")))?;
-            let channel = ch.next();
-            let c = UserActionAggregationServiceClient::new((*channel).clone())
-                .send_compressed(CompressionEncoding::Zstd)
-                .accept_compressed(CompressionEncoding::Zstd);
-            (Some(c), routed)
-        };
+        let (cluster, client) = self.xds.pick(cluster);
 
         let request = FetchAggregatedUserActionRequests {
             requests: vec![FetchAggregatedUserActionRequest {
@@ -256,22 +273,14 @@ impl UserActionAggregationClient for ProdUserActionAggregationClient {
         let mut last_err = None;
         for attempt in 0..=MAX_RETRIES {
             let start = Instant::now();
-            let result = if use_xds {
-                self.xds_client
-                    .clone()
-                    .fetch_aggregated_user_actions(request.clone())
-                    .await
-            } else {
-                envoy_client
-                    .as_ref()
-                    .expect("envoy client set when !use_xds")
-                    .clone()
-                    .fetch_aggregated_user_actions(request.clone())
-                    .await
-            }
-            .map(|response| response.into_inner());
+            let result = client
+                .clone()
+                .fetch_aggregated_user_actions(request.clone())
+                .await
+                .map(|response| response.into_inner());
             let latency_ms = start.elapsed().as_millis() as f64;
 
+            self.xds.router.record(cluster, result.is_ok());
             Self::record_stats(cluster, result.is_ok(), latency_ms);
 
             match result {
@@ -311,7 +320,7 @@ pub struct MockUserActionAggregationClient;
 impl UserActionAggregationClient for MockUserActionAggregationClient {
     async fn fetch_aggregated_sequence(
         &self,
-        _cluster: UserActionsCluster,
+        _cluster: Option<UserActionsCluster>,
         _user_id: u64,
         _window_time_ms: u32,
         _max_sequence_length: u32,
@@ -319,12 +328,40 @@ impl UserActionAggregationClient for MockUserActionAggregationClient {
         _source_data_type: UserActionSequenceSourceDataType,
         _response_format: ResponseFormat,
         _request_id: Option<i64>,
-        _use_xds: bool,
         _model_type: UaasModelType,
     ) -> Result<AggregatedSequenceResult, Status> {
         Ok(AggregatedSequenceResult {
             sequence: UserActionSequence::default(),
             columnar_bytes: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clusters_parse_from_dc_names() {
+        assert_eq!(
+            UserActionsCluster::parse("atla"),
+            Some(UserActionsCluster::Atla)
+        );
+        assert_eq!(
+            UserActionsCluster::parse("PDXA"),
+            Some(UserActionsCluster::Pdxa)
+        );
+        assert_eq!(UserActionsCluster::parse("sjc"), None);
+        assert_eq!(UserActionsCluster::parse(""), None);
+        assert_eq!(UserActionsCluster::Atla.peer().dc(), "pdxa");
+        assert_eq!(UserActionsCluster::Pdxa.peer().dc(), "atla");
+    }
+
+    #[test]
+    fn remote_eds_resource_names_the_peer_authority() {
+        assert_eq!(
+            uas_xds_eds_resource("pdxa"),
+            "xdstp://discovery-pdxa/envoy.config.endpoint.v3.ClusterLoadAssignment/recsys-user-action-aggregation.prod.recsys-infra:grpc"
+        );
     }
 }

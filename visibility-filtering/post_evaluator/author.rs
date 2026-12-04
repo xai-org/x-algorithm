@@ -222,7 +222,6 @@ mod tests {
                 safety_level: SafetyLevel::QuotedTweetRules,
                 candidates: [1, 2, 3, 4].map(quoted).into(),
                 retweet_merge: RetweetMerge::Unmerged,
-                quote_pass: crate::quote::QuotePassMode::Off,
             },
             &Metrics::none().request(
                 Endpoint::EvaluateTweets,
@@ -300,7 +299,6 @@ mod tests {
             safety_level: SafetyLevel::QuotedTweetRules,
             candidates: vec![quoted(1, 8), quoted(2, 9)],
             retweet_merge: RetweetMerge::Unmerged,
-            quote_pass: crate::quote::QuotePassMode::Off,
         };
         let authors = evaluate_authors(
             &post_evaluator,

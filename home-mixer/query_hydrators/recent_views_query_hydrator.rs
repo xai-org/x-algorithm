@@ -4,7 +4,7 @@ use crate::clients::user_action_aggregation_client::{
 use crate::models::query::ScoredPostsQuery;
 use crate::params::{
     self as p, PostTopicsTimeoutMs, RecentViewsRows, RecentViewsSequenceLength, UasSourceDataType,
-    UseXdsForUas, UserActionsClusterId, VMRankerSendPostTopics,
+    UserActionsClusterId, VMRankerSendPostTopics,
 };
 use crate::util::post_annotations::fetch_post_topics;
 use arrow::array::{Array, BooleanArray, FixedSizeListArray, Int32Array, Int64Array};
@@ -103,7 +103,6 @@ impl QueryHydrator<ScoredPostsQuery> for RecentViewsQueryHydrator {
                 source_data_type,
                 ResponseFormat::Arrow,
                 None,
-                query.params.get(UseXdsForUas),
                 UaasModelType::Ranking,
             )
             .await

@@ -6,7 +6,7 @@ use crate::query_hydrators::scoring_sequence_query_hydrator::fetch_scoring_seque
 use crate::side_effects::redis_post_candidate_cache_side_effect::{
     RedisPostCandidateCacheSideEffect, REDIS_TTL_SECONDS,
 };
-use crate::util::phoenix_request::build_prediction_request;
+use crate::util::phoenix_request::{build_prediction_request, set_shadow_followed_users};
 use crate::util::shadow::{
     is_shadow_sampled_for_cluster, is_shadow_traffic, shadow_aggregation_type_for_cluster,
 };
@@ -152,13 +152,15 @@ impl PhoenixExperimentsSideEffect {
         let futures = sampled_clusters
             .iter()
             .filter_map(|&cluster_id| {
-                let request = match shadow_aggregation_type_for_cluster(&query.params, cluster_id)
-                    .and_then(|t| override_requests.get(&t))
-                {
-                    Some(Some(request)) => request.clone(),
-                    Some(None) => return None,
-                    None => base_request.clone(),
-                };
+                let mut request =
+                    match shadow_aggregation_type_for_cluster(&query.params, cluster_id)
+                        .and_then(|t| override_requests.get(&t))
+                    {
+                        Some(Some(request)) => request.clone(),
+                        Some(None) => return None,
+                        None => base_request.clone(),
+                    };
+                set_shadow_followed_users(&mut request, query, cluster_id);
                 Some((cluster_id, request))
             })
             .map(|(cluster_id, request)| {

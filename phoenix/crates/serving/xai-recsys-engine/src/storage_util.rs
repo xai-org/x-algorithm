@@ -2,27 +2,19 @@
 // Copyright 2026 X.AI Corp.
 use bytes::Bytes;
 use futures::future::join_all;
-use futures::{StreamExt, TryStreamExt};
 use google_cloud_storage::client::{Storage, StorageControl};
 
-use crate::checkpoint_store::{get_checkpoint_store, get_store};
+use crate::checkpoint_store::{Store, get_store, is_o2_url, sanitize_path_for_o2};
 use log::{debug, error, info};
 use numpy::PyReadwriteArray1;
-use object_store::aws::AmazonS3Builder;
-use object_store::chunked::ChunkedStore;
 use object_store::path::Path as ObjectPath;
-use object_store::{
-    ClientOptions, ObjectStore, ObjectStoreExt, PutPayload, RetryConfig, WriteMultipart,
-};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 use std::collections::HashSet;
-use std::env;
 use std::fs;
 use std::mem;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 use tokio::runtime::Runtime;
 use tokio::task;
 
@@ -53,155 +45,16 @@ fn get_o2_runtime() -> &'static Runtime {
 
 const MAX_CONCURRENT_UPLOADS: usize = 16;
 
-const MULTIPART_THRESHOLD: usize = 100 * 1024 * 1024;
-
-const MULTIPART_PART_SIZE: usize = 16 * 1024 * 1024;
-
-fn o2_store_from_url(
-    url: &str,
-) -> Result<(Arc<dyn ObjectStore>, ObjectPath), Box<dyn std::error::Error + Send + Sync>> {
-    let parsed = url::Url::parse(url)?;
-    let bucket = parsed
-        .host_str()
-        .ok_or_else(|| format!("No bucket in URL: {}", url))?;
-    let path = parsed.path().trim_start_matches('/');
-
-    let client_options = ClientOptions::default()
-        .with_connect_timeout(Duration::from_secs(30))
-        .with_timeout(Duration::from_secs(300))
-        .with_allow_http(true);
-
-    let retry_config = RetryConfig {
-        max_retries: 0,
-        ..Default::default()
-    };
-
-    let endpoint = env::var("O2_ENDPOINT_URL").map_err(|_| {
-        "O2 endpoint not set: set XAI_O2_ENDPOINT_URL or O2_ENDPOINT_URL".to_string()
-    })?;
-    let access_key = env::var("O2_ACCESS_KEY_ID").unwrap_or_else(|_| "anonymous".to_string());
-    let secret_key = env::var("O2_SECRET_ACCESS_KEY").unwrap_or_else(|_| "anonymous".to_string());
-
-    let builder = AmazonS3Builder::new()
-        .with_region("global")
-        .with_virtual_hosted_style_request(false)
-        .with_endpoint(endpoint)
-        .with_bucket_name(bucket)
-        .with_client_options(client_options)
-        .with_retry(retry_config);
-    let skip_signature = access_key == "anonymous" && secret_key == "anonymous";
-    let builder = builder
-        .with_access_key_id(access_key)
-        .with_secret_access_key(secret_key)
-        .with_skip_signature(skip_signature);
-
-    let store = builder.build()?;
-
-    let chunk_size = env::var("O2_CHUNK_SIZE_BYTES")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
-    let store: Arc<dyn ObjectStore> = if chunk_size > 0 {
-        Arc::new(ChunkedStore::new(Arc::new(store), chunk_size))
+fn join_object_path(base: &str, key: &str) -> ObjectPath {
+    let base = base.trim_matches('/');
+    let key = key.trim_start_matches('/');
+    if base.is_empty() {
+        ObjectPath::from(key)
+    } else if key.is_empty() {
+        ObjectPath::from(base)
     } else {
-        Arc::new(store)
-    };
-
-    Ok((store, ObjectPath::from(path)))
-}
-
-fn o2_shared_store(
-    url: &str,
-) -> Result<(Arc<dyn ObjectStore>, String), Box<dyn std::error::Error + Send + Sync>> {
-    let (store, base_path) = o2_store_from_url(url)?;
-    Ok((store, base_path.as_ref().to_string()))
-}
-
-async fn upload_with_retry(
-    store: &Arc<dyn ObjectStore>,
-    object_path: &ObjectPath,
-    data: Bytes,
-    label: &str,
-    max_retries: usize,
-) -> Result<(), String> {
-    let use_multipart = data.len() >= MULTIPART_THRESHOLD;
-    let mut last_error: Option<String> = None;
-
-    for attempt in 1..=max_retries {
-        let result = if use_multipart {
-            async {
-                let upload = store.put_multipart(object_path).await?;
-                let mut writer = WriteMultipart::new_with_chunk_size(upload, MULTIPART_PART_SIZE);
-                for chunk in data.chunks(MULTIPART_PART_SIZE) {
-                    writer.wait_for_capacity(MAX_CONCURRENT_UPLOADS).await?;
-                    writer.write(chunk);
-                }
-                writer.finish().await.map(|_| ())
-            }
-            .await
-        } else {
-            store
-                .put(object_path, PutPayload::from_bytes(data.clone()))
-                .await
-                .map(|_| ())
-        };
-
-        match result {
-            Ok(()) => {
-                if attempt > 1 {
-                    info!("Successfully uploaded {} after {} attempts", label, attempt);
-                }
-                debug!("Uploaded {}", label);
-                return Ok(());
-            }
-            Err(e) => {
-                last_error = Some(format!("{}", e));
-                if attempt < max_retries {
-                    let backoff = Duration::from_millis(1000 * (1 << (attempt - 1)));
-                    error!(
-                        "Failed to upload {} (attempt {}/{}): {}. Retrying in {:?}",
-                        label, attempt, max_retries, e, backoff
-                    );
-                    tokio::time::sleep(backoff).await;
-                }
-            }
-        }
+        ObjectPath::from(format!("{}/{}", base, key))
     }
-
-    Err(format!(
-        "Failed to upload {} after {} attempts. Last error: {}",
-        label,
-        max_retries,
-        last_error.unwrap_or_else(|| "unknown".to_string())
-    ))
-}
-
-fn is_o2_url(url: &str) -> bool {
-    url.starts_with("s3-o2://") || url.starts_with("s3://")
-}
-
-fn sanitize_path_for_o2(path: &str) -> String {
-    path.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric()
-                || c == '-'
-                || c == '_'
-                || c == '='
-                || c == ' '
-                || c == '.'
-                || c == '@'
-                || c == '+'
-                || c == '('
-                || c == ')'
-                || c == '!'
-                || c == '/'
-            {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
 }
 
 #[pyfunction]
@@ -242,35 +95,17 @@ pub fn upload_files_to_storage(
                 handles.push(upload_runtime.spawn(async move {
                     let local_path =
                         format!("{}/{}", base_dir.trim_end_matches('/'), relative_path);
-                    let contents = match task::spawn_blocking({
-                        let path = local_path.clone();
-                        move || fs::read(&path)
-                    })
-                    .await
-                    {
-                        Ok(Ok(c)) => c,
-                        Ok(Err(e)) => {
-                            error!("[checkpoint-store] read {} failed: {}", local_path, e);
-                            errors.fetch_add(1, Ordering::Relaxed);
-                            finished.fetch_add(1, Ordering::Relaxed);
-                            return;
-                        }
-                        Err(e) => {
-                            error!("[checkpoint-store] spawn read {} failed: {}", local_path, e);
-                            errors.fetch_add(1, Ordering::Relaxed);
-                            finished.fetch_add(1, Ordering::Relaxed);
-                            return;
-                        }
-                    };
-                    let buf = Bytes::from(contents);
                     let key = if is_o2 {
                         sanitize_path_for_o2(&relative_path)
                     } else {
                         relative_path.clone()
                     };
-                    let path = ObjectPath::from(format!("{}/{}", base, key));
+                    let path = join_object_path(&base, &key);
 
-                    if let Err(e) = store.put(&path, buf, &relative_path).await {
+                    if let Err(e) = store
+                        .put_file(&path, std::path::Path::new(&local_path), &relative_path)
+                        .await
+                    {
                         error!(
                             "[checkpoint-store] upload failed for {}: {}",
                             relative_path, e
@@ -355,7 +190,7 @@ async fn download_prefix_to_local_async(
 ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
     let start = std::time::Instant::now();
 
-    let (store, base_path) = get_checkpoint_store(storage_url, None)?;
+    let (store, base_path) = get_store(storage_url, None)?;
     let base_prefix = {
         let s = base_path.as_ref().to_string();
         if !s.is_empty() && !s.ends_with('/') {
@@ -492,7 +327,7 @@ async fn download_files_from_storage_async(
     let start = std::time::Instant::now();
     let num_files = relative_paths.len();
 
-    let (store, base_path) = get_checkpoint_store(storage_url, None)?;
+    let (store, base_path) = get_store(storage_url, None)?;
     let base_prefix = {
         let s = base_path.as_ref().to_string();
         if !s.is_empty() && !s.ends_with('/') {
@@ -569,7 +404,7 @@ pub fn list_storage_objects(storage_url: String) -> PyResult<Vec<String>> {
 async fn list_storage_objects_async(
     storage_url: &str,
 ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
-    let (store, base_path) = get_checkpoint_store(storage_url, None)?;
+    let (store, base_path) = get_store(storage_url, None)?;
     let base_prefix = {
         let s = base_path.as_ref().to_string();
         if !s.is_empty() && !s.ends_with('/') {
@@ -603,10 +438,11 @@ pub fn find_latest_storage_checkpoint(
     name_size_pairs: Vec<(String, u64)>,
     fixed_prefix: Option<String>,
 ) -> PyResult<Option<(String, usize)>> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{}", e)))?;
+    let runtime = if is_o2_url(&base_url) {
+        get_o2_runtime()
+    } else {
+        get_runtime()
+    };
     runtime.block_on(async {
         find_latest_storage_checkpoint_async(&base_url, &name_size_pairs, fixed_prefix.as_deref())
             .await
@@ -620,7 +456,7 @@ async fn find_latest_storage_checkpoint_async(
     fixed_prefix: Option<&str>,
 ) -> Result<Option<(String, usize)>, Box<dyn std::error::Error + Send + Sync>> {
     let (all_objects, base_prefix) = if is_o2_url(base_url) {
-        let (store, base_path) = o2_store_from_url(base_url)?;
+        let (store, base_path) = get_store(base_url, None)?;
         let base_prefix = {
             let s = base_path.to_string();
             if !s.is_empty() && !s.ends_with('/') {
@@ -637,8 +473,11 @@ async fn find_latest_storage_checkpoint_async(
             base_prefix.clone()
         };
 
-        let list_prefix = object_store::path::Path::from(search_prefix.trim_end_matches('/'));
-        let objects: Vec<_> = store.list(Some(&list_prefix)).try_collect().await?;
+        let list_prefix = ObjectPath::from(search_prefix.trim_end_matches('/'));
+        let objects = store
+            .list(&list_prefix, base_url)
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
         let all_objects: Vec<(String, u64)> = objects
             .into_iter()
             .map(|meta| (meta.location.to_string(), meta.size))
@@ -814,7 +653,7 @@ pub fn load_arrays_from_storage<'py>(
 
     for item in name_array_pairs.iter() {
         let tuple = item
-            .downcast::<PyTuple>()
+            .cast::<PyTuple>()
             .map_err(|_| pyo3::exceptions::PyTypeError::new_err("expected tuple (name, array)"))?;
         if tuple.len() != 2 {
             return Err(pyo3::exceptions::PyTypeError::new_err(
@@ -904,7 +743,7 @@ async fn remove_old_from_storage_async(
     }
 
     let (all_objects_with_size, base_prefix, storage_context) = if is_o2_url(storage_url) {
-        let (store, base_path) = o2_store_from_url(storage_url)?;
+        let (store, base_path) = get_store(storage_url, None)?;
         let base_prefix = {
             let s = base_path.to_string();
             if !s.is_empty() && !s.ends_with('/') {
@@ -914,15 +753,11 @@ async fn remove_old_from_storage_async(
             }
         };
 
-        let list_prefix = if base_prefix.is_empty() {
-            None
-        } else {
-            Some(object_store::path::Path::from(
-                base_prefix.trim_end_matches('/'),
-            ))
-        };
-
-        let objects: Vec<_> = store.list(list_prefix.as_ref()).try_collect().await?;
+        let list_prefix = ObjectPath::from(base_prefix.trim_end_matches('/'));
+        let objects = store
+            .list(&list_prefix, storage_url)
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
         let all_objects: Vec<(String, u64)> = objects
             .into_iter()
             .map(|meta| (meta.location.to_string(), meta.size))
@@ -1159,8 +994,8 @@ async fn remove_old_from_storage_async(
             for object_name in objects_to_remove {
                 let store_clone = store.clone();
                 runtime.spawn(async move {
-                    let path = object_store::path::Path::from(object_name.as_str());
-                    if let Err(e) = store_clone.delete(&path).await {
+                    let path = ObjectPath::from(object_name.as_str());
+                    if let Err(e) = store_clone.delete(&path, &object_name).await {
                         error!("Failed to delete {}: {:?}", object_name, e);
                     } else {
                         debug!("Deleted {}", object_name);
@@ -1185,7 +1020,7 @@ async fn remove_old_from_storage_async(
 }
 
 enum StorageContext {
-    O2(Arc<dyn ObjectStore>),
+    O2(Store),
     Gcs(String),
 }
 
@@ -1211,162 +1046,12 @@ async fn load_single_array(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let bytes_read = if is_o2_url(storage_url) {
         let sanitized_name = sanitize_path_for_o2(name);
-        let full_url = format!("{}/{}", storage_url.trim_end_matches('/'), sanitized_name);
-        let (store, object_path) = o2_store_from_url(&full_url)?;
-
-        let max_retries = 6;
-        let mut last_error: Option<String> = None;
-
-        for attempt in 1..=max_retries {
-            let result = match store.get(&object_path).await {
-                Ok(r) => r,
-                Err(e) => {
-                    last_error = Some(format!("GET request failed: {}", e));
-                    if attempt < max_retries {
-                        let backoff = Duration::from_millis(1000 * (1 << (attempt - 1)));
-                        error!(
-                            "Failed to GET {} (attempt {}/{}): {}. Retrying in {:?}",
-                            name, attempt, max_retries, e, backoff
-                        );
-                        tokio::time::sleep(backoff).await;
-                    }
-                    continue;
-                }
-            };
-
-            let etag = result.meta.e_tag.clone();
-
-            let mut stream = result.into_stream();
-
-            let mut offset = 0;
-            let mut crc32c_value: u32 = 0;
-            let mut stream_error: Option<String> = None;
-
-            while let Some(chunk_result) = stream.next().await {
-                match chunk_result {
-                    Ok(chunk) => {
-                        if offset + chunk.len() > buf.len() {
-                            return Err(format!(
-                                "Size mismatch for {}: buffer size is {}, but received at least {} bytes",
-                                name,
-                                buf.len(),
-                                offset + chunk.len()
-                            )
-                            .into());
-                        }
-                        crc32c_value = crc32c::crc32c_append(crc32c_value, &chunk);
-                        buf[offset..offset + chunk.len()].copy_from_slice(&chunk);
-                        offset += chunk.len();
-                    }
-                    Err(e) => {
-                        stream_error = Some(format!("Stream error at offset {}: {}", offset, e));
-                        break;
-                    }
-                }
-            }
-
-            if let Some(err) = stream_error {
-                last_error = Some(err.clone());
-                if attempt < max_retries {
-                    let backoff = Duration::from_millis(1000 * (1 << (attempt - 1)));
-                    error!(
-                        "{} (attempt {}/{}). Retrying entire download in {:?}",
-                        err, attempt, max_retries, backoff
-                    );
-                    tokio::time::sleep(backoff).await;
-                }
-                continue;
-            }
-
-            let crc_ok = if let Some(etag_value) = &etag {
-                let etag_clean = etag_value.trim_matches('"');
-                if let Some((checksum_hex, _size_str)) = etag_clean.split_once('-') {
-                    if checksum_hex.len() == 8 {
-                        let computed_crc32c = format!("{:08x}", crc32c_value);
-                        if computed_crc32c != checksum_hex {
-                            last_error = Some(format!(
-                                "CRC32C mismatch for {}: expected {} (from ETag), computed {}",
-                                name, checksum_hex, computed_crc32c
-                            ));
-                            false
-                        } else {
-                            debug!("CRC32C verified for {} ({})", name, computed_crc32c);
-                            true
-                        }
-                    } else {
-                        debug!(
-                            "Skipping checksum verification for {} (unrecognized ETag format: {})",
-                            name, etag_clean
-                        );
-                        true
-                    }
-                } else if etag_clean.len() == 32 {
-                    let computed_md5 = format!("{:x}", md5::compute(&buf[..offset]));
-                    if computed_md5 != etag_clean {
-                        last_error = Some(format!(
-                            "MD5 mismatch for {}: expected {} (from ETag), computed {}",
-                            name, etag_clean, computed_md5
-                        ));
-                        false
-                    } else {
-                        debug!("MD5 verified for {} ({})", name, computed_md5);
-                        true
-                    }
-                } else {
-                    debug!(
-                        "Skipping checksum verification for {} (unrecognized ETag format: {})",
-                        name, etag_clean
-                    );
-                    true
-                }
-            } else {
-                debug!(
-                    "No ETag available for {}, skipping checksum verification",
-                    name
-                );
-                true
-            };
-
-            if crc_ok {
-                if name != "checksums.0.json" && offset != buf.len() {
-                    return Err(format!(
-                        "Size mismatch for {}: expected {}, got {}",
-                        name,
-                        buf.len(),
-                        offset
-                    )
-                    .into());
-                }
-
-                if attempt > 1 {
-                    info!("Successfully loaded {} after {} attempts", name, attempt);
-                }
-
-                debug!("Loaded {} ({} bytes) from {}", name, offset, storage_url);
-                return Ok(());
-            }
-
-            if attempt < max_retries {
-                let backoff = Duration::from_millis(1000 * (1 << (attempt - 1)));
-                error!(
-                    "Checksum verification failed for {} (attempt {}/{}): {}. Retrying in {:?}",
-                    name,
-                    attempt,
-                    max_retries,
-                    last_error.as_ref().unwrap(),
-                    backoff
-                );
-                tokio::time::sleep(backoff).await;
-            }
-        }
-
-        return Err(format!(
-            "Failed to load {} after {} attempts. Last error: {}",
-            name,
-            max_retries,
-            last_error.unwrap_or_else(|| "unknown".to_string())
-        )
-        .into());
+        let (store, base_path) = get_store(storage_url, None)?;
+        let object_path = join_object_path(base_path.as_ref(), &sanitized_name);
+        store
+            .get_into_slice(&object_path, buf, true, name == "checksums.0.json", name)
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?
     } else {
         let gcs_path = storage_url.strip_prefix("gs://").unwrap_or(storage_url);
         let (bucket_name, gcs_prefix) = match gcs_path.split_once('/') {
@@ -1544,59 +1229,24 @@ pub fn reshard_col_to_row_and_upload(
     );
 
     let runtime = get_o2_runtime();
+    let (store, base_path) = get_store(&output_url, Some(runtime))
+        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{}", e)))?;
+    let base_prefix = base_path.as_ref().to_string();
     let upload_results: Vec<Result<(), String>> = runtime.block_on(async {
         let futures: Vec<_> = row_shards
             .into_iter()
             .enumerate()
             .map(|(shard_idx, shard_data)| {
-                let url = output_url.clone();
+                let store = store.clone();
+                let base_prefix = base_prefix.clone();
                 let name = tensor_name.clone();
                 task::spawn(async move {
                     let object_key = format!("{}/c/{}/0", name, shard_idx);
                     let sanitized_key = sanitize_path_for_o2(&object_key);
-                    let full_url = format!("{}/{}", url.trim_end_matches('/'), sanitized_key);
-                    let (store, object_path) = o2_store_from_url(&full_url)
-                        .map_err(|e| format!("Failed to create store for {}: {}", full_url, e))?;
-
-                    let buf = Bytes::from(shard_data);
-                    let max_retries = 6;
-                    let mut last_error: Option<String> = None;
-
-                    for attempt in 1..=max_retries {
-                        match store
-                            .put(&object_path, PutPayload::from_bytes(buf.clone()))
-                            .await
-                        {
-                            Ok(_) => {
-                                if attempt > 1 {
-                                    info!(
-                                        "Successfully uploaded shard {} after {} attempts",
-                                        shard_idx, attempt
-                                    );
-                                }
-                                debug!("Uploaded row shard {} to {}", shard_idx, full_url);
-                                return Ok(());
-                            }
-                            Err(e) => {
-                                last_error = Some(format!("{}", e));
-                                if attempt < max_retries {
-                                    let backoff = Duration::from_millis(1000 * (1 << (attempt - 1)));
-                                    error!(
-                                        "Failed to upload shard {} (attempt {}/{}): {}. Retrying in {:?}",
-                                        shard_idx, attempt, max_retries, e, backoff
-                                    );
-                                    tokio::time::sleep(backoff).await;
-                                }
-                            }
-                        }
-                    }
-
-                    Err(format!(
-                        "Failed to upload shard {} after {} attempts. Last error: {}",
-                        shard_idx,
-                        max_retries,
-                        last_error.unwrap_or_else(|| "unknown".to_string())
-                    ))
+                    let object_path = join_object_path(&base_prefix, &sanitized_key);
+                    store
+                        .put(&object_path, Bytes::from(shard_data), &object_key)
+                        .await
                 })
             })
             .collect();
@@ -1604,7 +1254,10 @@ pub fn reshard_col_to_row_and_upload(
         join_all(futures)
             .await
             .into_iter()
-            .map(|r| r.map_err(|e| format!("Task join error: {}", e)).and_then(|r| r))
+            .map(|r| {
+                r.map_err(|e| format!("Task join error: {}", e))
+                    .and_then(|r| r)
+            })
             .collect()
     });
 
@@ -1680,51 +1333,19 @@ pub fn copy_chunks_to_storage(
     info!("Uploading {} chunks to {}...", num_chunks, output_url);
 
     let runtime = get_o2_runtime();
+    let (store, base_path) = get_store(&output_url, Some(runtime))
+        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{}", e)))?;
+    let base_prefix = base_path.as_ref().to_string();
     let upload_results: Vec<Result<(), String>> = runtime.block_on(async {
         let futures: Vec<_> = chunk_data
             .into_iter()
             .map(|(data, dest_key)| {
-                let url = output_url.clone();
+                let store = store.clone();
+                let base_prefix = base_prefix.clone();
                 task::spawn(async move {
                     let sanitized_key = sanitize_path_for_o2(&dest_key);
-                    let full_url = format!("{}/{}", url.trim_end_matches('/'), sanitized_key);
-                    let (store, object_path) = o2_store_from_url(&full_url)
-                        .map_err(|e| format!("Failed to create store for {}: {}", full_url, e))?;
-
-                    let buf = Bytes::from(data);
-                    let max_retries = 6;
-                    let mut last_error: Option<String> = None;
-
-                    for attempt in 1..=max_retries {
-                        match store
-                            .put(&object_path, PutPayload::from_bytes(buf.clone()))
-                            .await
-                        {
-                            Ok(_) => {
-                                debug!("Uploaded chunk to {}", full_url);
-                                return Ok(());
-                            }
-                            Err(e) => {
-                                last_error = Some(format!("{}", e));
-                                if attempt < max_retries {
-                                    let backoff =
-                                        Duration::from_millis(1000 * (1 << (attempt - 1)));
-                                    error!(
-                                        "Failed to upload {} (attempt {}/{}): {}. Retrying in {:?}",
-                                        dest_key, attempt, max_retries, e, backoff
-                                    );
-                                    tokio::time::sleep(backoff).await;
-                                }
-                            }
-                        }
-                    }
-
-                    Err(format!(
-                        "Failed to upload {} after {} attempts. Last error: {}",
-                        dest_key,
-                        max_retries,
-                        last_error.unwrap_or_else(|| "unknown".to_string())
-                    ))
+                    let object_path = join_object_path(&base_prefix, &sanitized_key);
+                    store.put(&object_path, Bytes::from(data), &dest_key).await
                 })
             })
             .collect();
@@ -1783,26 +1404,26 @@ pub fn upload_inline_data_to_storage(
         return Ok(());
     }
 
-    let (store, base_path) = o2_shared_store(&output_url)
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{}", e)))?;
-
     let runtime = get_o2_runtime();
+    let (store, base_path) = get_store(&output_url, Some(runtime))
+        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{}", e)))?;
+    let base_prefix = base_path.as_ref().to_string();
     let upload_results: Vec<Result<(), String>> = runtime.block_on(async {
         let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_UPLOADS));
         let mut handles = Vec::with_capacity(num_entries);
         for (dest_key, data) in data_entries {
             let store = store.clone();
             let sem = sem.clone();
-            let base = base_path.clone();
+            let base = base_prefix.clone();
             handles.push(task::spawn(async move {
                 let _permit = sem
                     .acquire()
                     .await
                     .map_err(|e| format!("Semaphore error: {}", e))?;
                 let sanitized = sanitize_path_for_o2(&dest_key);
-                let path = ObjectPath::from(format!("{}/{}", base, sanitized));
+                let path = join_object_path(&base, &sanitized);
                 let buf = Bytes::from(data);
-                upload_with_retry(&store, &path, buf, &dest_key, 6).await
+                store.put(&path, buf, &dest_key).await
             }));
         }
         join_all(handles)
@@ -1860,7 +1481,7 @@ pub fn load_reshard_row_to_col(
     use std::io::Write;
 
     let num_row_shards = shard_keys.len();
-    let is_s3 = base_path.starts_with("s3://");
+    let is_s3 = is_o2_url(&base_path);
 
     info!(
         "load_reshard_row_to_col: {} row shards -> {} col shards for '{}' ({} rows, {} bytes/row, source={})",
@@ -1927,48 +1548,26 @@ pub fn load_reshard_row_to_col(
         num_row_shards, num_threads
     );
 
+    let shared_s3 = if is_s3 {
+        let runtime = get_o2_runtime();
+        let (store, base_prefix) = get_store(&base_path, Some(runtime))
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{}", e)))?;
+        Some((runtime, store, base_prefix.as_ref().to_string()))
+    } else {
+        None
+    };
+
     for (shard_pos, (_row_idx, rel_key)) in shard_keys.iter().enumerate() {
-        let row_shard: Vec<u8> = if is_s3 {
-            let runtime = get_o2_runtime();
-            let full_url = format!("{}/{}", base_path.trim_end_matches('/'), rel_key);
+        let row_shard: Vec<u8> = if let Some((runtime, store, base_prefix)) = &shared_s3 {
+            let object_path = join_object_path(base_prefix, &sanitize_path_for_o2(rel_key));
             runtime
                 .block_on(async {
-                    let (store, object_path) = o2_store_from_url(&full_url)
-                        .map_err(|e| format!("Failed to create store for {}: {}", full_url, e))?;
-
-                    let max_retries = 6;
-                    let mut last_error: Option<String> = None;
-                    for attempt in 1..=max_retries {
-                        match store.get(&object_path).await {
-                            Ok(result) => {
-                                return Ok(result
-                                    .bytes()
-                                    .await
-                                    .map_err(|e| format!("{}", e))?
-                                    .to_vec());
-                            }
-                            Err(e) => {
-                                last_error = Some(format!("{}", e));
-                                if attempt < max_retries {
-                                    let backoff =
-                                        Duration::from_millis(1000 * (1 << (attempt - 1)));
-                                    error!(
-                                        "Failed to download shard {} (attempt {}/{}): {}. Retrying in {:?}",
-                                        shard_pos, attempt, max_retries, e, backoff
-                                    );
-                                    tokio::time::sleep(backoff).await;
-                                }
-                            }
-                        }
-                    }
-                    Err(format!(
-                        "Failed to download shard {} after {} attempts: {}",
-                        shard_pos,
-                        max_retries,
-                        last_error.unwrap_or_else(|| "unknown".to_string())
-                    ))
+                    store
+                        .get(&object_path, rel_key)
+                        .await
+                        .map(|bytes| bytes.to_vec())
                 })
-                .map_err(|e: String| pyo3::exceptions::PyRuntimeError::new_err(e))?
+                .map_err(pyo3::exceptions::PyRuntimeError::new_err)?
         } else {
             let full_path = format!("{}/{}", base_path.trim_end_matches('/'), rel_key);
             fs::read(&full_path).map_err(|e| {

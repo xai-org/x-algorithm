@@ -340,7 +340,7 @@ param!(
     ExcludeIneligibleEngagementHeads,
     bool,
     "rust_home_mixer_vm_ranker_exclude_ineligible_engagement_heads",
-    false
+    true
 );
 param!(
     ContentDedupEnabled,

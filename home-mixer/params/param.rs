@@ -1,4 +1,4 @@
-// mirrored from config feature-switch defaults; last sync 2026-12-02T16:00:30Z
+// mirrored from config feature-switch defaults; last sync 2026-12-03T16:00:37Z
 use xai_feature_switches::param;
 
 param!(
@@ -114,7 +114,7 @@ param!(
         "Experiment9Memy04:0.3".to_string(),
         "Experiment20Fou:0.3".to_string(),
         "Experiment21Fou:0.3".to_string(),
-        "Experiment4Fou:0".to_string(),
+        "Experiment4Fou:0.3".to_string(),
         "Experiment13Fou:0".to_string()
     ]
 );
@@ -123,6 +123,12 @@ param!(
     Vec<String>,
     "rust_home_mixer_shadow_traffic_phoenix_cluster_aggregation_types",
     vec!["Experiment16Fou:DENSE_WITH_LONG_DWELL_HOME_EXCURSION".to_string()]
+);
+param!(
+    ShadowTrafficPhoenixClusterFollowedUsersSizes,
+    Vec<String>,
+    "rust_home_mixer_shadow_traffic_phoenix_cluster_followed_users_sizes",
+    vec![]
 );
 param!(
     ShadowTrafficDefaultPercent,
@@ -182,7 +188,7 @@ param!(
     UserActionsClusterId,
     String,
     "rust_home_mixer_user_actions_cluster_id",
-    "Fou"
+    ""
 );
 param!(
     PhoenixAggregationType,
@@ -986,6 +992,13 @@ param!(
 );
 
 param!(
+    PhoenixRankerFollowedUsersSize,
+    usize,
+    "rust_home_mixer_phoenix_ranker_followed_users_size",
+    0
+);
+
+param!(
     EnableUserInstalledAppsV2,
     bool,
     "rust_home_mixer_enable_user_installed_apps_v2",
@@ -1085,6 +1098,12 @@ param!(
     u64,
     "rust_home_mixer_new_user_soft_nsfw_filter_max_scoring_seq_length",
     100
+);
+param!(
+    EnableNonNsfwConsumerSoftNsfwFilter,
+    bool,
+    "rust_home_mixer_enable_non_nsfw_consumer_soft_nsfw_filter",
+    false
 );
 param!(
     NewUserMinEngagementFilterMaxResurrectionAgeSecs,
@@ -1279,7 +1298,6 @@ param!(
     "rust_home_mixer_ads_only_timeline_viewer_ids",
     vec![]
 );
-param!(UseXdsForUas, bool, "rust_home_mixer_use_xds_for_uas", true);
 param!(
     UasSourceDataType,
     String,

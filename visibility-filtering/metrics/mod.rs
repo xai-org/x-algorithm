@@ -719,11 +719,11 @@ mod tests {
         let deadline = Some(Duration::from_millis(400));
         let of = |outcome, ms| DeadlineOutcome::of(outcome, deadline, Duration::from_millis(ms));
         assert_eq!(
-            of(RequestOutcome::Cancelled, 389),
+            of(RequestOutcome::Cancelled, 394),
             Some(DeadlineOutcome::CancelledEarly)
         );
         assert_eq!(
-            of(RequestOutcome::Cancelled, 390),
+            of(RequestOutcome::Cancelled, 395),
             Some(DeadlineOutcome::CancelledAtDeadline)
         );
         assert_eq!(

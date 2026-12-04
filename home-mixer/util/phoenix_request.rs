@@ -1,15 +1,18 @@
 use crate::models::candidate::{CandidateHelpers, PostCandidate, RetrievalSource};
 use crate::models::query::ScoredPostsQuery;
 use crate::params::{
-    EnableUserSignupTime, PhoenixExperimentOverrides, PhoenixRequestCacheFollowedUsersSize,
-    PhoenixScoresResultSize, RerankerHeadTag,
+    EnableUserSignupTime, PhoenixExperimentOverrides, PhoenixRankerFollowedUsersSize,
+    PhoenixRequestCacheFollowedUsersSize, PhoenixScoresResultSize, RerankerHeadTag,
 };
 use crate::util::post_engagers::set_post_engagers;
+use crate::util::shadow::shadow_followed_users_size_for_cluster;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, RwLock};
 use tracing::warn;
-use xai_candidate_pipeline::component_library::clients::phoenix_prediction_client::TOP_LOG_PROBS_NUM;
+use xai_candidate_pipeline::component_library::clients::phoenix_prediction_client::{
+    PhoenixCluster, TOP_LOG_PROBS_NUM,
+};
 use xai_candidate_pipeline::component_library::clients::phoenix_retrieval_client::PhoenixRetrievalCluster;
 use xai_candidate_pipeline::component_library::utils::client_utils::{
     feed_cursor_direction, RequestContext,
@@ -228,7 +231,30 @@ fn sample_followed_users(
 }
 
 pub fn request_cache_followed_users(query: &ScoredPostsQuery) -> Option<FollowedUsers> {
-    let size = query.params.get(PhoenixRequestCacheFollowedUsersSize);
+    followed_users_of_size(
+        query,
+        query.params.get(PhoenixRequestCacheFollowedUsersSize),
+    )
+}
+
+fn ranker_followed_users(query: &ScoredPostsQuery) -> Option<FollowedUsers> {
+    followed_users_of_size(query, query.params.get(PhoenixRankerFollowedUsersSize))
+}
+
+pub fn set_shadow_followed_users(
+    request: &mut PredictNextActionsRequest,
+    query: &ScoredPostsQuery,
+    cluster: PhoenixCluster,
+) {
+    let Some(size) = shadow_followed_users_size_for_cluster(&query.params, cluster) else {
+        return;
+    };
+    if let Some(user_context) = request.user_context.as_mut() {
+        user_context.followed_users = followed_users_of_size(query, size);
+    }
+}
+
+fn followed_users_of_size(query: &ScoredPostsQuery, size: usize) -> Option<FollowedUsers> {
     let followed = &query.user_features.followed_user_ids;
     let known = query.followed_user_ids_hydrated || !followed.is_empty();
     if size == 0 || !known {
@@ -377,6 +403,9 @@ pub fn build_prediction_request(
 ) -> PredictNextActionsRequest {
     let mut request = build_request_without_sequence_and_candidates(query, product_surface);
     request.return_candidate_tweet_id_only = true;
+    if let Some(user_context) = request.user_context.as_mut() {
+        user_context.followed_users = ranker_followed_users(query);
+    }
     request.candidate_sets[0].candidates = build_tweet_infos(query, candidates, serve_time_ms);
     let mut sequence = query.scoring_sequence.clone().unwrap_or_default();
     sequence.reranker_head_tag = Some(query.params.get(RerankerHeadTag) as u32);
@@ -517,18 +546,32 @@ mod tests {
         }
     }
 
+    const REQUEST_CACHE_SIZE: &str = "rust_home_mixer_phoenix_request_cache_followed_users_size";
+    const RANKER_SIZE: &str = "rust_home_mixer_phoenix_ranker_followed_users_size";
+
     fn query_following(
         size: &str,
+        followed_user_ids: Vec<i64>,
+        followed_user_ids_hydrated: bool,
+    ) -> ScoredPostsQuery {
+        query_following_sized(
+            &[(REQUEST_CACHE_SIZE, size), (RANKER_SIZE, "0")],
+            followed_user_ids,
+            followed_user_ids_hydrated,
+        )
+    }
+
+    fn query_following_sized(
+        sizes: &[(&str, &str)],
         followed_user_ids: Vec<i64>,
         followed_user_ids_hydrated: bool,
     ) -> ScoredPostsQuery {
         let fs = xai_feature_switches::FeatureSwitches::new(vec![]).unwrap();
         let mut results =
             fs.match_recipient(&xai_feature_switches::RecipientBuilder::new().build());
-        results.override_fs(
-            "rust_home_mixer_phoenix_request_cache_followed_users_size".to_string(),
-            size,
-        );
+        for (name, size) in sizes {
+            results.override_fs(name.to_string(), size);
+        }
         ScoredPostsQuery {
             user_features: crate::models::user_features::UserFeatures {
                 followed_user_ids,
@@ -614,8 +657,12 @@ mod tests {
     }
 
     #[test]
-    fn ranker_request_never_carries_the_followed_users() {
-        let query = query_following("2", vec![7, 8, 9], true);
+    fn request_without_sequence_and_candidates_never_carries_the_followed_users() {
+        let query = query_following_sized(
+            &[(REQUEST_CACHE_SIZE, "2"), (RANKER_SIZE, "2")],
+            vec![7, 8, 9],
+            true,
+        );
         for product_surface in [
             ProductSurface::HomeTimelineRanking,
             ProductSurface::HomeTimelineRankedFollowing,
@@ -623,6 +670,80 @@ mod tests {
             let request = build_request_without_sequence_and_candidates(&query, product_surface);
             assert_eq!(request.user_context.unwrap().followed_users, None);
         }
+    }
+
+    #[test]
+    fn ranking_request_carries_the_followed_users_only_when_the_ranker_param_sizes_them() {
+        let sent = |cache_size: &str, ranker_size: &str, followed: Vec<i64>, hydrated: bool| {
+            let query = query_following_sized(
+                &[(REQUEST_CACHE_SIZE, cache_size), (RANKER_SIZE, ranker_size)],
+                followed,
+                hydrated,
+            );
+            build_prediction_request(
+                &query,
+                &[candidate(1)],
+                ProductSurface::HomeTimelineRanking,
+                0,
+            )
+            .user_context
+            .unwrap()
+            .followed_users
+        };
+        let followed = vec![7, 42, 8, 0, 9];
+        assert_eq!(sent("2", "0", followed.clone(), true), None);
+        let expected = sample_followed_users([7, 8, 9], 2, 42);
+        assert_eq!(expected.total, 3);
+        assert_eq!(sent("0", "2", followed.clone(), true), Some(expected));
+        let cached = request_cache_followed_users(&query_following_sized(
+            &[(REQUEST_CACHE_SIZE, "3"), (RANKER_SIZE, "2")],
+            followed.clone(),
+            true,
+        ))
+        .unwrap();
+        let ranked = sent("3", "2", followed, true).unwrap();
+        assert_eq!(ranked.user_ids, cached.user_ids[..2]);
+        assert_eq!(ranked.total, cached.total);
+        assert_eq!(sent("0", "2", vec![], true), Some(FollowedUsers::default()));
+        assert_eq!(sent("0", "2", vec![], false), None);
+    }
+
+    #[test]
+    fn shadow_request_carries_the_followed_users_its_cluster_is_sized_for() {
+        let fs = xai_feature_switches::FeatureSwitches::new(vec![]).unwrap();
+        let mut results =
+            fs.match_recipient(&xai_feature_switches::RecipientBuilder::new().build());
+        results.override_fs(RANKER_SIZE.to_string(), "0");
+        results.override_value(
+            "rust_home_mixer_shadow_traffic_phoenix_cluster_followed_users_sizes".to_string(),
+            xai_feature_switches::Value::Array(vec![xai_feature_switches::Value::from(
+                "Experiment29Fou:2",
+            )]),
+        );
+        let query = ScoredPostsQuery {
+            user_features: crate::models::user_features::UserFeatures {
+                followed_user_ids: vec![7, 8, 9],
+                ..Default::default()
+            },
+            followed_user_ids_hydrated: true,
+            params: results.into(),
+            ..query()
+        };
+        let sent = |cluster| {
+            let mut request = build_prediction_request(
+                &query,
+                &[candidate(1)],
+                ProductSurface::HomeTimelineRanking,
+                0,
+            );
+            set_shadow_followed_users(&mut request, &query, cluster);
+            request.user_context.unwrap().followed_users
+        };
+        assert_eq!(
+            sent(PhoenixCluster::Experiment29Fou),
+            Some(sample_followed_users([7, 8, 9], 2, 42))
+        );
+        assert_eq!(sent(PhoenixCluster::Experiment28Fou), None);
     }
 
     #[test]

@@ -235,7 +235,6 @@ pub(crate) fn filter_tweets_batch(
         safety_level,
         candidates,
         retweet_merge: RetweetMerge::Unmerged,
-        quote_pass: crate::quote::QuotePassMode::Off,
     }
 }
 
@@ -259,7 +258,6 @@ pub(crate) fn evaluate_tweets_batch(
         safety_level,
         candidates,
         retweet_merge: RetweetMerge::Merged,
-        quote_pass: crate::quote::QuotePassMode::Off,
     }
 }
 

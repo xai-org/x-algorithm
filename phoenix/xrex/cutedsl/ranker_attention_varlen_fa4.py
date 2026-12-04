@@ -337,9 +337,9 @@ def varlen_kernels(
     import cuda.bindings.driver as cuda_driver
     import cutlass
     import cutlass.cute as cute
-    from cutlass.jax import cutlass_call
 
-    from xrex.cutedsl.ranker_attention_fa4 import cutedsl_arch
+    from xrex.cutedsl import cutedsl_arch, cutedsl_compile_options
+    from xrex.cutedsl import cutedsl_call as cutlass_call
     from xrex.cutedsl.ranker_fa4.block_sparsity import BlockSparseTensors
     from xrex.cutedsl.ranker_fa4.flash_bwd_postprocess import FlashAttentionBackwardPostprocess
     from xrex.cutedsl.ranker_fa4.utils import create_cap_scoremods
@@ -392,6 +392,7 @@ def varlen_kernels(
     cache_key = (
         "packed",
         arch,
+        cutedsl_compile_options(),
         head_dim,
         num_q_heads,
         num_kv_heads,

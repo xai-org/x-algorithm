@@ -47,6 +47,17 @@ MOL_SIDE_TABLE_KEY = "post_embeddings.mol_side_table"
 TOPIC_QUERY_KEY = "topic_query"
 TOPIC_FILTER_MODES = 6
 DECODE_OUTPUT_NAMES = ("picked_idx", "picked_prob", "picked_score")
+TEACHEREMB_EXPORT_OUTPUT = "teacheremb_export"
+
+
+def _ranking_output_names(model_config: Any) -> tuple[str, ...]:
+    export = (
+        (TEACHEREMB_EXPORT_OUTPUT,)
+        if getattr(model_config, "serve_teacheremb_export_dim", 0)
+        else ()
+    )
+    return ("log_probs", "cont_preds", "has_nan", *export)
+
 
 _SM80_INT8_SCORE_PAD_ROWS = 64
 
@@ -777,12 +788,16 @@ def _make_forward_fn(
         )
         model = model_config.make(sharding_context=make_legacy_sharding_context(mesh))
         outputs = model.forward(batch, recsys_embeddings, page_decode)
+        export = ()
+        if getattr(model_config, "serve_teacheremb_export_dim", 0):
+            *outputs, last = outputs
+            export = (last,)
         log_probs = jax.nn.log_sigmoid(outputs[0]).astype(jnp.bfloat16).astype(jnp.float32)
         if getattr(model_config, "serve_late_window_composed", False):
             log_probs = compose_late_engagement_log_probs(log_probs)
         cont_preds = outputs[1].astype(jnp.bfloat16).astype(jnp.float32)
         has_nan = jnp.any(jnp.isnan(log_probs), axis=tuple(range(1, log_probs.ndim)))
-        return log_probs, cont_preds, has_nan, *outputs[2:]
+        return log_probs, cont_preds, has_nan, *export, *outputs[2:]
 
     return forward_fn
 
@@ -1294,7 +1309,7 @@ def build_bundle(
     rng_aval = jax.ShapeDtypeStruct((2,), np.uint32)
 
     output_names = (
-        ("log_probs", "cont_preds", "has_nan") if retrieval is None else retrieval.output_names
+        _ranking_output_names(model_config) if retrieval is None else retrieval.output_names
     )
 
     files: list[BundleFile] = []

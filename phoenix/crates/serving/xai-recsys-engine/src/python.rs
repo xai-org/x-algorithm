@@ -1615,7 +1615,7 @@ impl PrepareBatch<PredictRequestBatch> for RankingBatchPrep {
         let mut candidate_embeddings_arrays = Vec::new();
         if let Some(tuple) = &candidate_embeddings_tuple {
             for item in tuple.iter() {
-                let arr: &Bound<'_, PyArray1<f16>> = item.downcast()?;
+                let arr: &Bound<'_, PyArray1<f16>> = item.cast()?;
                 candidate_embeddings_arrays.push(arr.readwrite());
             }
         }

@@ -117,6 +117,7 @@ class MediaHydrationConfig(BaseModel):
     enable_screenshot: bool = True
     enable_combined_view: bool = False
     enable_url_videos: bool = True
+    max_article_media: int | None = 10
     highest_video_bitrate: bool = False
     enable_self_replies: bool = False
     deluxe_min_fav_count_threshold: int = 32

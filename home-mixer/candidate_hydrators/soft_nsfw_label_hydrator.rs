@@ -1,4 +1,5 @@
 use crate::filters::new_user_soft_nsfw_filter::new_user_soft_nsfw_filter_enabled;
+use crate::filters::non_nsfw_consumer_soft_nsfw_filter::non_nsfw_consumer_soft_nsfw_filter_enabled;
 use crate::models::candidate::PostCandidate;
 use crate::models::query::ScoredPostsQuery;
 use std::collections::HashSet;
@@ -8,7 +9,7 @@ use xai_candidate_pipeline::hydrator::TwoPhaseHydrator;
 use xai_visibility_filtering::tweet_safety_label::TweetSafetyLabelClient;
 use xai_x_thrift::tweet_safety_label::SafetyLabelType;
 
-pub struct NewUserSoftNsfwLabelHydrator {
+pub struct SoftNsfwLabelHydrator {
     pub client: Arc<dyn TweetSafetyLabelClient>,
 }
 
@@ -23,11 +24,12 @@ fn followed_or_self(query: &ScoredPostsQuery) -> HashSet<u64> {
 }
 
 #[async_trait]
-impl TwoPhaseHydrator<ScoredPostsQuery, PostCandidate> for NewUserSoftNsfwLabelHydrator {
+impl TwoPhaseHydrator<ScoredPostsQuery, PostCandidate> for SoftNsfwLabelHydrator {
     type Fetched = Vec<Option<bool>>;
 
     fn enable(&self, query: &ScoredPostsQuery) -> bool {
         new_user_soft_nsfw_filter_enabled(query)
+            || non_nsfw_consumer_soft_nsfw_filter_enabled(query)
     }
 
     async fn fetch(
@@ -52,7 +54,7 @@ impl TwoPhaseHydrator<ScoredPostsQuery, PostCandidate> for NewUserSoftNsfwLabelH
             .client
             .get_safety_labels(tweet_ids)
             .await
-            .map_err(|e| format!("new user SoftNsfw label lookup failed: {e}"))?;
+            .map_err(|e| format!("SoftNsfw label lookup failed: {e}"))?;
 
         Ok(candidates
             .iter()
@@ -148,8 +150,8 @@ mod tests {
         }
     }
 
-    fn hydrator(client: Arc<FakeVfClient>) -> NewUserSoftNsfwLabelHydrator {
-        NewUserSoftNsfwLabelHydrator { client }
+    fn hydrator(client: Arc<FakeVfClient>) -> SoftNsfwLabelHydrator {
+        SoftNsfwLabelHydrator { client }
     }
 
     async fn hydrate_then_filter(

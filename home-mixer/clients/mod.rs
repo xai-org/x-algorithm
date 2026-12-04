@@ -23,5 +23,6 @@ pub mod tweet_entity_service_client;
 
 pub mod uas_fetcher;
 pub mod user_action_aggregation_client;
+pub mod user_history_labels_client;
 pub mod vm_ranker_client;
 pub mod who_to_follow_client;

@@ -9,7 +9,7 @@ use crate::models::{
 };
 use crate::params::{ClientSwitches, CountryLists, Experiments};
 use crate::post_evaluator::{self, MergeSelection, PostEvaluator};
-use crate::quote::{PassOutcome, QuotePassMode, QuoteRendering};
+use crate::quote::{PassOutcome, QuoteRendering};
 use crate::result_label::{
     evaluate_tweets_label, filter_label, label, state_label, Class, Label, NONE,
 };
@@ -175,7 +175,7 @@ impl Why {
                         (post, vec![post])
                     }
                 };
-                let mut batch = ingress::evaluate_tweets_batch(
+                let batch = ingress::evaluate_tweets_batch(
                     self.post_evaluator.rule_engine(),
                     &self.client_switches,
                     RequestViewer::with_context(
@@ -185,9 +185,6 @@ impl Why {
                     level,
                     candidates,
                 );
-                if ask.quoted_by.is_some() {
-                    batch.quote_pass = QuotePassMode::Serve;
-                }
                 (requested, batch, Endpoint::EvaluateTweets)
             }
         };

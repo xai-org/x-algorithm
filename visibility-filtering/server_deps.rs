@@ -17,7 +17,6 @@ use crate::models::{
 use crate::params::limited_actions_copy::LimitedActionsCopy;
 use crate::params::{ClientSwitches, CountryLists};
 use crate::post_evaluator::{PostBatch, PostEvaluation, PostEvaluator};
-use crate::quote::QuotePassMode;
 use crate::rules::{NoTrace, SafetyLevel};
 use crate::server::VFServer;
 use anyhow::Context;
@@ -235,7 +234,6 @@ impl ServerDeps {
                 Arc::clone(&self.post_evaluator),
                 self.client_switches.clone(),
                 comparator,
-                crate::config::quote_pass(),
             ),
             filter_notifications: FilterNotificationsEndpoint::new(
                 Arc::clone(&self.post_evaluator),
@@ -489,7 +487,6 @@ fn warm_filter_tweets_request() -> PostBatch {
             request_author_id: None,
         })],
         retweet_merge: RetweetMerge::Unmerged,
-        quote_pass: QuotePassMode::Off,
     }
 }
 

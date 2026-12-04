@@ -12,7 +12,6 @@ use crate::models::{
 };
 use crate::params::ClientSwitches;
 use crate::post_evaluator::{PostBatch, PostEvaluation, PostEvaluator, PostObserver};
-use crate::quote::QuotePassMode;
 use crate::rules::{NoTrace, RuleEngine, SafetyLevel};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -228,7 +227,6 @@ impl<S: Sources + 'static> Scenario<S> {
                 .map(PlacedCandidate::standalone)
                 .collect(),
             retweet_merge: self.retweet_merge,
-            quote_pass: QuotePassMode::Off,
         }
     }
 }
@@ -240,20 +238,13 @@ pub(crate) struct Wire {
 
 impl Wire {
     pub(crate) fn new(sources: Arc<dyn Sources>) -> Self {
-        Self::serving(
-            sources,
-            FallbackCaches::default(),
-            None,
-            QuotePassMode::Off,
-            Metrics::none(),
-        )
+        Self::serving(sources, FallbackCaches::default(), None, Metrics::none())
     }
 
     pub(crate) fn serving(
         sources: Arc<dyn Sources>,
         fallback_caches: FallbackCaches,
         comparator: Option<Box<dyn EntryComparator>>,
-        quote_pass: QuotePassMode,
         metrics: Metrics,
     ) -> Self {
         let post_evaluator = Arc::new(PostEvaluator::new(
@@ -266,7 +257,6 @@ impl Wire {
             Arc::clone(&post_evaluator),
             ClientSwitches::for_tests(),
             comparator,
-            quote_pass,
         );
         Self {
             post_evaluator,

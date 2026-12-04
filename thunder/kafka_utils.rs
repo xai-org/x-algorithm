@@ -140,6 +140,7 @@ pub async fn start_kafka(
                     Some(zone),
                 )
                 .context("Failed to build Phoenix mTLS Kafka producer config")?
+                .with_enable_idempotence(true)
                 .with_compression_type_opt(None)
                 .build()
             }
@@ -147,6 +148,7 @@ pub async fn start_kafka(
                 IN_NETWORK_EVENTS_DEST.to_string(),
                 IN_NETWORK_EVENTS_TOPIC.to_string(),
             )
+            .with_enable_idempotence(true)
             .with_wily_config(WilyConfig::default())
             .with_ssl(SslConfig {
                 security_protocol: args.security_protocol.clone(),
