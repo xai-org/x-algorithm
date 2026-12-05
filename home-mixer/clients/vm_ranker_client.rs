@@ -69,7 +69,7 @@ impl VMRankerCluster {
         let slot = parts.first().copied().unwrap_or("");
         let dc = parts.get(2).copied().unwrap_or("");
         format!(
-            "xdstp://discovery-{authority}/envoy.config.endpoint.v3.ClusterLoadAssignment/{dc}-xai-vm-ranker-{slot}.prod.prod:grpc-tls"
+            "xdstp://discovery-{authority}/envoy.config.endpoint.v3.ClusterLoadAssignment/{dc}-xai-vm-ranker-{slot}.prod.prod.xai:grpc-tls"
         )
     }
 
@@ -401,7 +401,7 @@ mod tests {
     fn xds_eds_resource_matches_deployed_registration() {
         assert_eq!(
             VMRankerCluster::Experiment1.xds_eds_resource("atla"),
-            "xdstp://discovery-atla/envoy.config.endpoint.v3.ClusterLoadAssignment/fou-xai-vm-ranker-experiment-1.prod.prod:grpc-tls"
+            "xdstp://discovery-atla/envoy.config.endpoint.v3.ClusterLoadAssignment/fou-xai-vm-ranker-experiment-1.prod.prod.xai:grpc-tls"
         );
     }
 
@@ -416,7 +416,7 @@ mod tests {
     fn experiment_2_eds_and_gate_name() {
         assert_eq!(
             VMRankerCluster::Experiment2.xds_eds_resource("atla"),
-            "xdstp://discovery-atla/envoy.config.endpoint.v3.ClusterLoadAssignment/fou-xai-vm-ranker-experiment-2.prod.prod:grpc-tls"
+            "xdstp://discovery-atla/envoy.config.endpoint.v3.ClusterLoadAssignment/fou-xai-vm-ranker-experiment-2.prod.prod.xai:grpc-tls"
         );
         let name = VMRankerCluster::Experiment2.gate_name();
         assert_eq!(name, "Experiment2");
@@ -427,7 +427,7 @@ mod tests {
     fn experiment_3_eds_and_gate_name() {
         assert_eq!(
             VMRankerCluster::Experiment3.xds_eds_resource("atla"),
-            "xdstp://discovery-atla/envoy.config.endpoint.v3.ClusterLoadAssignment/fou-xai-vm-ranker-experiment-3.prod.prod:grpc-tls"
+            "xdstp://discovery-atla/envoy.config.endpoint.v3.ClusterLoadAssignment/fou-xai-vm-ranker-experiment-3.prod.prod.xai:grpc-tls"
         );
         let name = VMRankerCluster::Experiment3.gate_name();
         assert_eq!(name, "Experiment3");

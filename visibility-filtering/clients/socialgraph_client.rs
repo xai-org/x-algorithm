@@ -1,7 +1,11 @@
 use anyhow::Context;
 use std::collections::HashSet;
+use std::pin::pin;
+use std::time::Duration;
+use tokio::time::sleep;
 use tonic::async_trait;
 use tonic::metadata::MetadataMap;
+use tower::retry::budget::{Budget, TpsBudget};
 use tracing::warn;
 use xai_flock_client::{FlockClient, FlockClientConfig, FlockTlsConfig};
 use xai_flock_proto::{
@@ -9,10 +13,23 @@ use xai_flock_proto::{
     SelectQuery, SelectRequest,
 };
 use xai_x_rpc::balanced_channel::LbPolicy;
+use xai_x_rpc::retry::is_retryable_error;
 
 const REVERSE_EDGE_CHUNK_SIZE: usize = 500;
 
 const FLOCK_APERTURE_SIZE: usize = 12;
+const HEDGE_DELAY: Duration = Duration::from_millis(20);
+const HEDGE_BUDGET_TTL: Duration = Duration::from_secs(10);
+const HEDGE_BUDGET_MIN_PER_SEC: u32 = 0;
+const HEDGE_BUDGET_RATIO: f32 = 0.05;
+
+fn hedge_budget() -> TpsBudget {
+    TpsBudget::new(
+        HEDGE_BUDGET_TTL,
+        HEDGE_BUDGET_MIN_PER_SEC,
+        HEDGE_BUDGET_RATIO,
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, strum::IntoStaticStr, strum::VariantArray)]
 #[strum(serialize_all = "snake_case")]
@@ -166,9 +183,57 @@ fn decode_edge_sets(counts: &[usize], results: Vec<Results>) -> Vec<Option<HashS
         .collect()
 }
 
+async fn run_hedged<T, F, Fut>(budget: &TpsBudget, mut call: F) -> Result<T, tonic::Status>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, tonic::Status>>,
+{
+    enum FirstFinished<T> {
+        Primary(Result<T, tonic::Status>),
+        Hedge(Result<T, tonic::Status>),
+    }
+
+    let result = {
+        let mut primary = pin!(call());
+        let mut timer = pin!(sleep(HEDGE_DELAY));
+
+        let early = tokio::select! {
+            biased;
+            result = &mut primary => Some(result),
+            () = &mut timer => None,
+        };
+
+        if let Some(result) = early {
+            match result {
+                Err(status) if is_retryable_error(&status) && budget.withdraw() => call().await,
+                other => other,
+            }
+        } else if !budget.withdraw() {
+            primary.await
+        } else {
+            let mut hedge = pin!(call());
+            let first = tokio::select! {
+                biased;
+                result = &mut primary => FirstFinished::Primary(result),
+                result = &mut hedge => FirstFinished::Hedge(result),
+            };
+            match first {
+                FirstFinished::Primary(Ok(resp)) | FirstFinished::Hedge(Ok(resp)) => Ok(resp),
+                FirstFinished::Primary(Err(_)) => hedge.await,
+                FirstFinished::Hedge(Err(_)) => primary.await,
+            }
+        }
+    };
+    if result.is_ok() {
+        budget.deposit();
+    }
+    result
+}
+
 pub struct ProdSocialgraphClient {
     flock_client: FlockClient,
     metadata: Option<MetadataMap>,
+    hedge_budget: TpsBudget,
 }
 
 impl ProdSocialgraphClient {
@@ -195,13 +260,14 @@ impl ProdSocialgraphClient {
             num_endpoints: usize::MAX,
             aperture_size: Some(FLOCK_APERTURE_SIZE),
             deterministic_aperture,
-            lb_policy: Some(LbPolicy::least_request()),
+            lb_policy: Some(LbPolicy::penalized_peak_ewma()),
             ..Default::default()
         };
         let flock_client = FlockClient::with_config(wilyns, config).await?;
         Ok(Self {
             flock_client,
             metadata,
+            hedge_budget: hedge_budget(),
         })
     }
 }
@@ -214,12 +280,26 @@ impl SocialgraphClient for ProdSocialgraphClient {
         queries: &[EdgeQuery],
     ) -> Result<Vec<Option<HashSet<u64>>>, tonic::Status> {
         let (request, counts) = select_request(viewer_id, queries)?;
-        let mut request = tonic::Request::new(request);
-        if let Some(metadata) = &self.metadata {
-            *request.metadata_mut() = metadata.clone();
-        }
-        xai_x_rpc::apply_call_deadline(&mut request);
-        match self.flock_client.inner().clone().select(request).await {
+        let mut first_request = Some(request);
+        let metadata = self.metadata.as_ref();
+        let response = run_hedged(&self.hedge_budget, || {
+            let body = first_request.take();
+            let mut client = self.flock_client.inner().clone();
+            async move {
+                let body = match body {
+                    Some(body) => body,
+                    None => select_request(viewer_id, queries)?.0,
+                };
+                let mut request = tonic::Request::new(body);
+                if let Some(metadata) = metadata {
+                    *request.metadata_mut() = metadata.clone();
+                }
+                xai_x_rpc::apply_call_deadline(&mut request);
+                client.select(request).await
+            }
+        })
+        .await;
+        match response {
             Ok(resp) => Ok(decode_edge_sets(&counts, resp.into_inner().results)),
             Err(e) => {
                 let graphs: Vec<Graph> = queries.iter().map(|query| query.graph).collect();
@@ -233,6 +313,28 @@ impl SocialgraphClient for ProdSocialgraphClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::pending;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::time::{timeout, Instant};
+
+    const DEPOSITS_PER_HEDGE: usize = (1.0 / HEDGE_BUDGET_RATIO) as usize;
+
+    struct DropCounter(Arc<AtomicUsize>);
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn funded_hedge_budget(tokens: usize) -> TpsBudget {
+        let budget = hedge_budget();
+        for _ in 0..(tokens * DEPOSITS_PER_HEDGE) {
+            budget.deposit();
+        }
+        budget
+    }
 
     fn pack(ids: &[i64]) -> Results {
         Results {
@@ -334,5 +436,227 @@ mod tests {
             decode_edge_sets(&[1, 2], vec![pack(&[4]), pack(&[5])]),
             vec![Some(HashSet::from([4])), None]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fast_primary_issues_one_call_and_funds_budget() {
+        let budget = hedge_budget();
+        assert!(!budget.withdraw());
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        for expected in 1..=DEPOSITS_PER_HEDGE {
+            let calls_ref = Arc::clone(&calls);
+            let value = run_hedged(&budget, || {
+                let n = calls_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    sleep(Duration::from_millis(5)).await;
+                    Ok(n)
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(value, expected);
+        }
+
+        assert_eq!(calls.load(Ordering::SeqCst), DEPOSITS_PER_HEDGE);
+        assert!(budget.withdraw());
+        assert!(!budget.withdraw());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_primary_triggers_hedge_and_fast_hedge_wins_dropping_primary() {
+        let budget = funded_hedge_budget(1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let primary_completed = Arc::new(AtomicBool::new(false));
+        let primary_drop_count = Arc::new(AtomicUsize::new(0));
+        let start = Instant::now();
+
+        let result = run_hedged(&budget, || {
+            let attempt = calls.fetch_add(1, Ordering::SeqCst);
+            let drop_count = Arc::clone(&primary_drop_count);
+            let completed_flag = Arc::clone(&primary_completed);
+            async move {
+                if attempt == 0 {
+                    let _guard = DropCounter(drop_count);
+                    sleep(Duration::from_millis(100)).await;
+                    completed_flag.store(true, Ordering::SeqCst);
+                    Ok("primary")
+                } else {
+                    sleep(Duration::from_millis(5)).await;
+                    Ok("hedge")
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(result.unwrap(), "hedge");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(start.elapsed(), HEDGE_DELAY + Duration::from_millis(5));
+        assert_eq!(primary_drop_count.load(Ordering::SeqCst), 1);
+        assert!(!primary_completed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exhausted_budget_suppresses_hedge() {
+        let budget = hedge_budget();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let start = Instant::now();
+
+        let result = run_hedged(&budget, || {
+            let calls_ref = Arc::clone(&calls);
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            async {
+                sleep(Duration::from_millis(50)).await;
+                Ok("primary")
+            }
+        })
+        .await;
+
+        assert_eq!(result.unwrap(), "primary");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(start.elapsed(), Duration::from_millis(50));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn early_retryable_error_retries_immediately_and_succeeds() {
+        let budget = funded_hedge_budget(1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let start = Instant::now();
+
+        let result = run_hedged(&budget, || {
+            let attempt = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt == 0 {
+                    sleep(Duration::from_millis(5)).await;
+                    Err(tonic::Status::unavailable("connection reset"))
+                } else {
+                    sleep(Duration::from_millis(3)).await;
+                    Ok("retry")
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(result.unwrap(), "retry");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(start.elapsed(), Duration::from_millis(8));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_failure_waits_for_remaining_in_flight_attempt() {
+        let budget = funded_hedge_budget(3);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let start = Instant::now();
+
+        let result = run_hedged(&budget, || {
+            let attempt = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt == 0 {
+                    sleep(Duration::from_millis(25)).await;
+                    Err(tonic::Status::unavailable("primary failed"))
+                } else {
+                    sleep(Duration::from_millis(15)).await;
+                    Ok("hedge")
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(result.unwrap(), "hedge");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(start.elapsed(), HEDGE_DELAY + Duration::from_millis(15));
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let result = run_hedged(&budget, || {
+            let attempt = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt == 0 {
+                    sleep(Duration::from_millis(35)).await;
+                    Ok("primary")
+                } else {
+                    sleep(Duration::from_millis(5)).await;
+                    Err(tonic::Status::unavailable("hedge failed"))
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(result.unwrap(), "primary");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let err = run_hedged(&budget, || {
+            let attempt = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt == 0 {
+                    sleep(Duration::from_millis(25)).await;
+                    Err::<(), _>(tonic::Status::unavailable("primary failed"))
+                } else {
+                    sleep(Duration::from_millis(15)).await;
+                    Err(tonic::Status::internal("hedge also failed"))
+                }
+            }
+        })
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::Internal);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn early_deadline_and_cancel_errors_do_not_retry() {
+        let non_retryable = [
+            tonic::Status::deadline_exceeded("deadline"),
+            tonic::Status::cancelled("cancelled"),
+            tonic::Status::from_error(Box::new(tonic::TimeoutExpired(()))),
+        ];
+
+        for status in non_retryable {
+            let budget = funded_hedge_budget(1);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let expected_code = status.code();
+            let mut status = Some(status);
+            let err = run_hedged(&budget, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let err = status
+                    .take()
+                    .unwrap_or_else(|| tonic::Status::internal("unexpected retry"));
+                async move {
+                    sleep(Duration::from_millis(5)).await;
+                    Err::<(), _>(err)
+                }
+            })
+            .await
+            .unwrap_err();
+
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(err.code(), expected_code);
+            assert!(budget.withdraw());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_outer_future_drops_both_in_flight_attempts() {
+        let budget = funded_hedge_budget(1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+
+        let result = timeout(
+            HEDGE_DELAY + Duration::from_millis(5),
+            run_hedged(&budget, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let dropped_ref = Arc::clone(&dropped);
+                async move {
+                    let _guard = DropCounter(dropped_ref);
+                    pending::<Result<(), tonic::Status>>().await
+                }
+            }),
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(dropped.load(Ordering::SeqCst), 2);
     }
 }

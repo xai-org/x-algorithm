@@ -237,16 +237,8 @@ impl Store {
                     )
                     .copied()
                     .unwrap_or_default(),
-                article_has_media_entities: self
-                    .read::<source::ArticleMediaEntities>(
-                        Hydrator::ArticleMediaEntities,
-                        row,
-                        position,
-                    )
-                    .copied()
-                    .unwrap_or_default(),
-                article_has_cover_media: self
-                    .read::<source::ArticleCoverMedia>(Hydrator::ArticleCoverMedia, row, position)
+                article_has_media: self
+                    .read::<source::ArticleMedia>(Hydrator::ArticleMedia, row, position)
                     .copied()
                     .unwrap_or_default(),
                 article_lifecycle: self

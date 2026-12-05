@@ -660,8 +660,7 @@ fn held() -> InMemorySources {
             )
             .moderator_of(COMMUNITY)
             .removed_from(COMMUNITY)
-            .article_media_entities(ARTICLE, true)
-            .article_cover_media(ARTICLE, true)
+            .article_media(ARTICLE, true)
             .lifecycle(ARTICLE, ArticleLifecycle::SoftDeleted)
             .trusted_friend(CIRCLE, VIEWER)
             .located_in(PLACE),
@@ -912,16 +911,9 @@ async fn fetch_shown(
                 fetched_by::<source::CommunityViewerRemoved>(sources, input(fetcher, &keys)).await;
             shown(unanswered, &removals, &keys)
         }
-        Source::ArticleMediaEntities => {
+        Source::ArticleMedia => {
             let keys = [ARTICLE, MISSING, FAILED];
-            let rows =
-                fetched_by::<source::ArticleMediaEntities>(sources, input(fetcher, &keys)).await;
-            shown(unanswered, &rows, &keys)
-        }
-        Source::ArticleCoverMedia => {
-            let keys = [ARTICLE, MISSING, FAILED];
-            let rows =
-                fetched_by::<source::ArticleCoverMedia>(sources, input(fetcher, &keys)).await;
+            let rows = fetched_by::<source::ArticleMedia>(sources, input(fetcher, &keys)).await;
             shown(unanswered, &rows, &keys)
         }
         Source::ArticleLifecycle => {
@@ -1022,4 +1014,132 @@ async fn a_safety_label_answered_from_its_expired_entry_counts_as_its_lookups_fa
         let landed = source::SafetyLabels::fall_back(&context, reply);
         assert_eq!(recorded(&landed), Some(Hydrated::Found(Arc::clone(&stale))));
     }
+}
+
+#[tokio::test]
+async fn article_media_batches_both_columns_and_merges_partial_failures() {
+    use std::sync::Mutex;
+    use Thrift::{Set, Struct, I64};
+
+    const BODY_COL: &str = "article/fields/mediaEntities.ArticleEntity";
+    const COVER_COL: &str = "article/fields/coverMedia.ArticleEntity";
+
+    struct RecordedBatch {
+        calls: Vec<(String, Vec<u8>)>,
+        metadata_len: usize,
+    }
+    type ArticleAnswers = HashMap<(&'static str, Vec<u8>), Option<Vec<u8>>>;
+
+    struct ArticleMediaStrato {
+        batches: Arc<Mutex<Vec<RecordedBatch>>>,
+        answers: ArticleAnswers,
+    }
+
+    #[tonic::async_trait]
+    impl Rpc for ArticleMediaStrato {
+        async fn issue3(&self, request: Request<Issue3>) -> Result<Response<ResultList>, Status> {
+            let metadata_len = request.metadata().len();
+            let calls = request
+                .get_ref()
+                .calls
+                .iter()
+                .map(|call| (call.path.clone(), call.args[0].to_vec()))
+                .collect();
+            self.batches.lock().unwrap().push(RecordedBatch {
+                calls,
+                metadata_len,
+            });
+            let results = request
+                .get_ref()
+                .calls
+                .iter()
+                .map(|call| {
+                    let key = (call.path.as_str(), call.args[0].to_vec());
+                    let result_type = match self.answers.get(&key) {
+                        Some(Some(bytes)) => result::ResultType::Ok(bytes.clone().into()),
+                        Some(None) => result::ResultType::Err(xai_strato::strato_proto::Error {
+                            code: 5,
+                            message: "fails".to_owned(),
+                        }),
+                        None => return Err(Status::not_found(call.path.clone())),
+                    };
+                    Ok(xai_strato::strato_proto::Result {
+                        result_type: Some(result_type),
+                    })
+                })
+                .collect::<Result<_, _>>()?;
+            Ok(Response::new(ResultList { results }))
+        }
+    }
+
+    let media_key = || Struct(vec![(1, Struct(vec![(1, I64(7)), (2, I64(0))]))]);
+    let body_true = || Some(found(Set(TType::Struct, vec![media_key()])));
+    let body_false = || Some(found(Set(TType::Struct, vec![])));
+    let cover_true = || Some(found(media_key()));
+    let missing = || Some(no_row());
+    let fail = || None;
+    let encode_id = |id: u64| xai_strato::encode(&(id.cast_signed(), ()));
+
+    let cases = [
+        (101, body_true(), fail(), Hydrated::Found(true)),
+        (102, fail(), cover_true(), Hydrated::Found(true)),
+        (103, body_false(), fail(), Hydrated::Failed),
+        (104, fail(), missing(), Hydrated::Failed),
+        (105, fail(), fail(), Hydrated::Failed),
+        (106, body_false(), missing(), Hydrated::Found(false)),
+        (107, missing(), missing(), Hydrated::NotFound),
+        (108, body_true(), missing(), Hydrated::Found(true)),
+        (109, missing(), cover_true(), Hydrated::Found(true)),
+    ];
+    let mut answers = HashMap::new();
+    for (id, body, cover, _) in &cases {
+        let encoded = encode_id(*id);
+        answers.insert((BODY_COL, encoded.clone()), body.clone());
+        answers.insert((COVER_COL, encoded), cover.clone());
+    }
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    let strato = StratoGrpc::from_boxed_service(BoxCloneSyncService::new(ServiceExt::<
+        tonic::codegen::http::Request<tonic::body::Body>,
+    >::map_err(
+        RpcServer::new(ArticleMediaStrato {
+            batches: Arc::clone(&batches),
+            answers,
+        }),
+        |never| match never {},
+    )));
+    let prod = ProdSources::new(Backends {
+        strato,
+        ..prod_sources().backends
+    });
+
+    let keys: Vec<u64> = cases.iter().map(|&(id, ..)| id).collect();
+    let with_viewer = fetched_by::<source::ArticleMedia>(
+        &prod,
+        input(FetcherId::from(Source::ArticleMedia), &keys),
+    )
+    .await;
+    for (id, _, _, expected) in &cases {
+        assert_eq!(with_viewer.hydrated(id), Some(expected), "article {id}");
+    }
+
+    let expected_calls: Vec<(String, Vec<u8>)> = keys
+        .iter()
+        .flat_map(|&id| {
+            let encoded = encode_id(id);
+            [
+                (BODY_COL.to_owned(), encoded.clone()),
+                (COVER_COL.to_owned(), encoded),
+            ]
+        })
+        .collect();
+    let without_viewer_input = Input {
+        viewer_id: None,
+        ..input(FetcherId::from(Source::ArticleMedia), &[101])
+    };
+    let _ = fetched_by::<source::ArticleMedia>(&prod, without_viewer_input).await;
+
+    let recorded = batches.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].calls, expected_calls);
+    assert!(recorded[0].metadata_len > recorded[1].metadata_len);
 }

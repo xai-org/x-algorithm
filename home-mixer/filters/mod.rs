@@ -18,6 +18,7 @@ pub mod new_user_soft_nsfw_filter;
 pub mod non_nsfw_consumer_soft_nsfw_filter;
 pub mod oon_nsfw_simclusters_filter;
 pub mod oon_retweet_reply_filter;
+pub mod organic_same_author_ad_filter;
 pub mod previously_seen_posts_backup_filter;
 pub mod previously_seen_posts_filter;
 pub mod previously_served_posts_filter;

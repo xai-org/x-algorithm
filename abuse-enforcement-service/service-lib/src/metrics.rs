@@ -128,7 +128,7 @@ lazy_static! {
             pub static ref INVITED_REPLY_TOTAL: IntCounterVec =
         register_int_counter_vec!(
             "abuse_enforcement_invited_reply_total",
-            "Post decisions on replies, by whether the parent post invited the reply.",
+            "Post and evidence-backed account decisions on replies, by whether the parent post invited the reply.",
             &["answer"])
             .unwrap();
 

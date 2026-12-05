@@ -93,6 +93,26 @@ pub struct UserFacts {
     pub allowlist: AllowlistFacts,
     pub user: GizmoduckFacts,
     pub cred: CredFacts,
+    #[serde(default)]
+    pub invited_evidence: UserInvitedEvidence,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserInvitedEvidence {
+    #[serde(default)]
+    pub verdict: InvitedReply,
+    #[serde(default)]
+    pub checked: u32,
+    #[serde(default)]
+    pub verified_parents: u32,
+    #[serde(default)]
+    pub unknown: u32,
+    #[serde(default)]
+    pub matched_post_id: Option<i64>,
+    #[serde(default)]
+    pub matched_parent_id: Option<i64>,
+    #[serde(default)]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -116,6 +136,8 @@ pub enum InvitedReply {
     NotAReply,
     Mentioned,
     RepliedTo,
+    Quoted,
+    ThreadOwner,
     NotInvited,
     Unknown,
 }
@@ -126,18 +148,44 @@ impl InvitedReply {
             Self::NotAReply => "not_a_reply",
             Self::Mentioned => "mentioned",
             Self::RepliedTo => "replied_to",
+            Self::Quoted => "quoted",
+            Self::ThreadOwner => "thread_owner",
             Self::NotInvited => "not_invited",
             Self::Unknown => "unknown",
         }
+    }
+
+    pub fn is_invited(self) -> bool {
+        matches!(
+            self,
+            Self::Mentioned | Self::RepliedTo | Self::Quoted | Self::ThreadOwner
+        )
     }
 
     fn parse(s: &str) -> Self {
         match s {
             "mentioned" => Self::Mentioned,
             "replied_to" => Self::RepliedTo,
+            "quoted" => Self::Quoted,
+            "thread_owner" => Self::ThreadOwner,
             "not_invited" => Self::NotInvited,
             "unknown" => Self::Unknown,
             _ => Self::NotAReply,
+        }
+    }
+}
+
+impl From<xai_abuse_invited_core::InvitedVerdict> for InvitedReply {
+    fn from(verdict: xai_abuse_invited_core::InvitedVerdict) -> Self {
+        use xai_abuse_invited_core::{InvitedReason, InvitedVerdict};
+        match verdict {
+            InvitedVerdict::NotAReply => Self::NotAReply,
+            InvitedVerdict::Invited(InvitedReason::TypedMention) => Self::Mentioned,
+            InvitedVerdict::Invited(InvitedReason::RepliedTo) => Self::RepliedTo,
+            InvitedVerdict::Invited(InvitedReason::Quoted) => Self::Quoted,
+            InvitedVerdict::Invited(InvitedReason::ThreadOwner) => Self::ThreadOwner,
+            InvitedVerdict::NotInvited => Self::NotInvited,
+            InvitedVerdict::Unknown(_) => Self::Unknown,
         }
     }
 }
@@ -427,6 +475,34 @@ fn emit_user_signals(m: &mut BTreeMap<String, String>, s: &UserFacts) {
         "cred_follower_count".into(),
         fmt_opt_dbg(s.cred.follower_count.as_ref()),
     );
+
+    if s.invited_evidence.verdict != InvitedReply::NotAReply {
+        m.insert(
+            "user_invited_reply".into(),
+            s.invited_evidence.verdict.as_str().into(),
+        );
+        m.insert(
+            "user_invited_checked".into(),
+            s.invited_evidence.checked.to_string(),
+        );
+        m.insert(
+            "user_invited_verified_parents".into(),
+            s.invited_evidence.verified_parents.to_string(),
+        );
+        m.insert(
+            "user_invited_unknown".into(),
+            s.invited_evidence.unknown.to_string(),
+        );
+        if let Some(pid) = s.invited_evidence.matched_post_id {
+            m.insert("user_invited_matched_post_id".into(), pid.to_string());
+        }
+        if let Some(ppid) = s.invited_evidence.matched_parent_id {
+            m.insert("user_invited_matched_parent_id".into(), ppid.to_string());
+        }
+        if let Some(detail) = &s.invited_evidence.detail {
+            m.insert("user_invited_detail".into(), detail.clone());
+        }
+    }
 }
 
 fn emit_post_facts(m: &mut BTreeMap<String, String>, p: &PostFacts) {
@@ -529,10 +605,37 @@ fn reconstruct_user_signals(map: &BTreeMap<String, String>) -> UserFacts {
         follower_count: parse_dbg_opt_i64(map.get("cred_follower_count")),
     };
 
+    let invited_evidence = match map.get("user_invited_reply") {
+        Some(v) => UserInvitedEvidence {
+            verdict: InvitedReply::parse(v),
+            checked: map
+                .get("user_invited_checked")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            verified_parents: map
+                .get("user_invited_verified_parents")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            unknown: map
+                .get("user_invited_unknown")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            matched_post_id: map
+                .get("user_invited_matched_post_id")
+                .and_then(|s| s.parse().ok()),
+            matched_parent_id: map
+                .get("user_invited_matched_parent_id")
+                .and_then(|s| s.parse().ok()),
+            detail: map.get("user_invited_detail").cloned(),
+        },
+        None => UserInvitedEvidence::default(),
+    };
+
     UserFacts {
         allowlist,
         user,
         cred,
+        invited_evidence,
     }
 }
 
@@ -688,6 +791,7 @@ mod tests {
                 allowlist: AllowlistFacts::default(),
                 user: GizmoduckFacts::default(),
                 cred: CredFacts::default(),
+                ..Default::default()
             }),
             uas: None,
         };
@@ -827,6 +931,7 @@ mod tests {
                     is_high: Some(false),
                     ..Default::default()
                 },
+                ..Default::default()
             }),
             uas: None,
         };
@@ -872,6 +977,7 @@ mod tests {
                     score: Some(32.5),
                     follower_count: Some(320),
                 },
+                ..Default::default()
             }),
             uas: Some(r#"{"foo":"bar"}"#.into()),
         };
@@ -918,6 +1024,7 @@ mod tests {
                     score: Some(32.26),
                     ..Default::default()
                 },
+                ..Default::default()
             }),
             uas: None,
         };
@@ -1189,6 +1296,8 @@ mod tests {
         for invited in [
             InvitedReply::Mentioned,
             InvitedReply::RepliedTo,
+            InvitedReply::Quoted,
+            InvitedReply::ThreadOwner,
             InvitedReply::NotInvited,
             InvitedReply::Unknown,
             InvitedReply::NotAReply,
@@ -1306,5 +1415,58 @@ mod tests {
         .unwrap();
         assert_eq!(old.is_high, Some(true));
         assert_eq!(old.is_grey_badge, None);
+    }
+
+    #[test]
+    fn user_invited_evidence_round_trips_and_default_emits_no_keys() {
+        let score = ScoreResult {
+            user_id: 55,
+            ..Default::default()
+        };
+        let plain = Facts {
+            entity_type: EntityType::User,
+            entity_id: 55,
+            user_id: 55,
+            topic: "t".into(),
+            score: ScoreFacts::from_score(&score),
+            entity: EntityFacts::User(UserFacts::default()),
+            uas: None,
+        };
+        let plain_map = plain.to_additional_info_map();
+        assert!(!plain_map.contains_key("user_invited_reply"));
+
+        let evidence = UserInvitedEvidence {
+            verdict: InvitedReply::Quoted,
+            checked: 8,
+            verified_parents: 6,
+            unknown: 1,
+            matched_post_id: Some(700),
+            matched_parent_id: Some(800),
+            detail: None,
+        };
+        let with_evidence = Facts {
+            entity_type: EntityType::User,
+            entity_id: 55,
+            user_id: 55,
+            topic: "t".into(),
+            score: ScoreFacts::from_score(&score),
+            entity: EntityFacts::User(UserFacts {
+                invited_evidence: evidence.clone(),
+                ..Default::default()
+            }),
+            uas: None,
+        };
+        let map = with_evidence.to_additional_info_map();
+        assert_eq!(map["user_invited_reply"], "quoted");
+        assert_eq!(map["user_invited_checked"], "8");
+        assert_eq!(map["user_invited_verified_parents"], "6");
+        assert_eq!(map["user_invited_unknown"], "1");
+        assert_eq!(map["user_invited_matched_post_id"], "700");
+        assert_eq!(map["user_invited_matched_parent_id"], "800");
+        let parsed = Facts::from_additional_info_map(&map, &score, "t").unwrap();
+        let EntityFacts::User(u) = parsed.entity else {
+            panic!("expected User");
+        };
+        assert_eq!(u.invited_evidence, evidence);
     }
 }

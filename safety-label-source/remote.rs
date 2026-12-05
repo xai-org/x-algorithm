@@ -7,13 +7,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use tonic::async_trait;
-use tracing::warn;
 use xai_cache::{CacheClient, KVCacheError, Key, Value};
 use xai_visibility_filtering_proto as vf_pb;
 
 use super::decode::{self, CachedLabels, RawSafetyLabel};
 use super::dragonfly::{
-    DragonflySource, EntryRead, Fill, FillJob, FillLabels, LabelCacheSwitches, ReadContext,
+    DragonflySource, EntryRead, Fill, FillJob, FillLabels, LabelCachePolicy, RampSwitches,
+    ReadContext, ServingMode, ShadowComparator, maybe_log_replay,
 };
 use super::metrics::{
     self, CacheKeyCounts, CacheTier, LabelMetrics, ManhattanResult, OutageResult, SourceOutcome,
@@ -103,7 +103,8 @@ pub(crate) trait RemoteLabels: Send + Sync {
         answer_by: Option<tokio::time::Instant>,
     ) -> LookupResults;
 
-    fn set_switches(&self, switches: LabelCacheSwitches);
+    fn set_policy(&self, policy: LabelCachePolicy);
+    fn set_ramp(&self, switches: RampSwitches);
 }
 
 pub(crate) type CacheOpResult<T> = std::result::Result<T, KVCacheError>;
@@ -142,19 +143,37 @@ impl CacheWrite for CacheClient {
 
 pub(crate) type NowMs = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-#[derive(Clone, Copy, strum::IntoStaticStr)]
-#[strum(serialize_all = "snake_case")]
-enum ReplayOutcome {
-    Found,
-    NotFound,
-    Failed,
+struct LabelCache {
+    source: Arc<DragonflySource>,
+    serving: ServingState,
+}
+
+enum ServingState {
+    EveryPost,
+    Ramp {
+        switches: ArcSwap<RampSwitches>,
+        shadow: Arc<ShadowComparator>,
+    },
+}
+
+impl LabelCache {
+    fn new(source: Arc<DragonflySource>, serving_mode: ServingMode) -> Self {
+        let serving = match serving_mode {
+            ServingMode::EveryPost => ServingState::EveryPost,
+            ServingMode::Ramp(switches) => ServingState::Ramp {
+                switches: ArcSwap::from_pointee(switches),
+                shadow: ShadowComparator::new(),
+            },
+        };
+        Self { source, serving }
+    }
 }
 
 pub(crate) struct RemoteSource {
         twemcache: Option<TwemcacheSource>,
     manhattan: ManhattanSource,
-    dragonfly: Option<Arc<DragonflySource>>,
-    switches: ArcSwap<LabelCacheSwitches>,
+    dragonfly: Option<LabelCache>,
+    policy: ArcSwap<LabelCachePolicy>,
     now_ms: NowMs,
     metrics: LabelMetrics,
 }
@@ -177,18 +196,19 @@ impl RemoteSource {
                 metrics: metrics.clone(),
             },
             dragonfly: None,
-            switches: ArcSwap::from_pointee(LabelCacheSwitches::default()),
+            policy: ArcSwap::from_pointee(LabelCachePolicy::default()),
             now_ms: Arc::new(|| system_unix_ms().cast_unsigned()),
             metrics,
         }
     }
 
-    pub(crate) fn with_dragonfly(mut self, cache: Arc<dyn CacheWrite>) -> Self {
-        self.dragonfly = Some(DragonflySource::spawn(
-            cache,
-            self.manhattan.clone(),
-            self.metrics.clone(),
-        ));
+    pub(crate) fn with_dragonfly(
+        mut self,
+        cache: Arc<dyn CacheWrite>,
+        serving_mode: ServingMode,
+    ) -> Self {
+        let source = DragonflySource::spawn(cache, self.manhattan.clone(), self.metrics.clone());
+        self.dragonfly = Some(LabelCache::new(source, serving_mode));
         self
     }
 
@@ -196,11 +216,17 @@ impl RemoteSource {
     pub(crate) fn with_test_dragonfly(
         mut self,
         dragonfly: Arc<DragonflySource>,
+        serving_mode: ServingMode,
         now_ms: NowMs,
-    ) -> Self {
-        self.dragonfly = Some(dragonfly);
+    ) -> (Self, Option<Arc<ShadowComparator>>) {
+        let label_cache = LabelCache::new(dragonfly, serving_mode);
+        let shadow = match &label_cache.serving {
+            ServingState::EveryPost => None,
+            ServingState::Ramp { shadow, .. } => Some(Arc::clone(shadow)),
+        };
+        self.dragonfly = Some(label_cache);
         self.now_ms = now_ms;
-        self
+        (self, shadow)
     }
 
     #[cfg(test)]
@@ -219,18 +245,37 @@ impl RemoteLabels for RemoteSource {
     ) -> LookupResults {
         let context = ReadContext {
             now_ms: (self.now_ms)(),
-            switches: **self.switches.load(),
+            policy: **self.policy.load(),
         };
-        let dragonfly = self
-            .dragonfly
-            .as_ref()
-            .filter(|_| context.switches.serve_buckets > 0);
-        let (served, unserved): (Vec<u64>, Cow<'_, [u64]>) = match dragonfly {
-            Some(_) => {
-                let (served, unserved) = ids.iter().partition(|&&id| context.switches.serves(id));
-                (served, Cow::Owned(unserved))
+        let (dragonfly, ramp, served, unserved) = match &self.dragonfly {
+            Some(LabelCache {
+                source,
+                serving: ServingState::EveryPost,
+            }) => (
+                Some(source),
+                None,
+                Cow::Borrowed(ids),
+                Cow::Borrowed(&[][..]),
+            ),
+            Some(LabelCache {
+                source,
+                serving: ServingState::Ramp { switches, shadow },
+            }) => {
+                let switches = **switches.load();
+                let (served_source, served, unserved) = if switches.serve_buckets > 0 {
+                    let (served, unserved) = ids.iter().partition(|&&id| switches.serves(id));
+                    (Some(source), Cow::Owned(served), Cow::Owned(unserved))
+                } else {
+                    (None, Cow::Borrowed(&[][..]), Cow::Borrowed(ids))
+                };
+                (
+                    served_source,
+                    Some((source, switches, shadow)),
+                    served,
+                    unserved,
+                )
             }
-            None => (Vec::new(), Cow::Borrowed(ids)),
+            None => (None, None, Cow::Borrowed(&[][..]), Cow::Borrowed(ids)),
         };
         let served_reads = async {
             match dragonfly {
@@ -345,50 +390,25 @@ impl RemoteLabels for RemoteSource {
             dragonfly.fill(fills);
         }
 
-        if let Some(dragonfly) = &self.dragonfly
-            && context.switches.shadow_buckets > context.switches.serve_buckets
-        {
-            let mut shadowed: Vec<(u64, &vf_pb::SafetyLabelMap)> = unserved
-                .iter()
-                .filter(|&&id| context.switches.shadows(id))
-                .filter_map(|&id| match results.get(&id) {
-                    Some(Ok(labels)) => Some((id, labels)),
-                    _ => None,
-                })
-                .collect();
-            shadowed.sort_unstable_by_key(|&(id, _)| id);
-            shadowed.dedup_by_key(|&mut (id, _)| id);
-            if !shadowed.is_empty() {
-                dragonfly.shadow(shadowed, context);
-            }
-        }
-
-        if self.dragonfly.is_some() && context.switches.replay_bucket.is_some() {
-            log_replay(ids, &context, &results);
+        if let Some((source, switches, shadow)) = ramp {
+            shadow.maybe_shadow(source, &unserved, &results, context, switches);
+            maybe_log_replay(ids, context.now_ms, &switches, &results);
         }
         results
     }
 
-    fn set_switches(&self, switches: LabelCacheSwitches) {
-        self.switches.store(Arc::new(switches));
+    fn set_policy(&self, policy: LabelCachePolicy) {
+        self.policy.store(Arc::new(policy));
     }
-}
 
-fn log_replay(ids: &[u64], context: &ReadContext, results: &LookupResults) {
-    let reads: Vec<(u64, &'static str)> = ids
-        .iter()
-        .filter(|&&id| context.switches.replays(id))
-        .map(|&id| {
-            let outcome = match results.get(&id) {
-                Some(Ok(labels)) if labels.labels.is_empty() => ReplayOutcome::NotFound,
-                Some(Ok(_)) => ReplayOutcome::Found,
-                Some(Err(_)) | None => ReplayOutcome::Failed,
-            };
-            (id, outcome.into())
-        })
-        .collect();
-    if !reads.is_empty() {
-        warn!(time_ms = context.now_ms, ?reads, "label cache replay reads");
+    fn set_ramp(&self, switches: RampSwitches) {
+        if let Some(LabelCache {
+            serving: ServingState::Ramp { switches: slot, .. },
+            ..
+        }) = &self.dragonfly
+        {
+            slot.store(Arc::new(switches));
+        }
     }
 }
 

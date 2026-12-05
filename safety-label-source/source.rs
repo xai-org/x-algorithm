@@ -1,14 +1,15 @@
 use enum_map::EnumMap;
 use quanta::Clock;
-use quick_cache::sync::Cache;
-use rustc_hash::FxHashMap;
+use quick_cache::UnitWeighter;
+use quick_cache::sync::{Cache, DefaultLifecycle};
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 use tracing::info;
 use xai_visibility_filtering_proto as vf_pb;
 
-use super::dragonfly::LabelCacheSwitches;
+use super::dragonfly::{LabelCachePolicy, RampSwitches};
 use super::metrics::{self, CacheKeyCounts, CacheTier, LabelMetrics, OutageResult};
 use super::remote::{FailureKind, LookupError, LookupResults, RemoteLabels, StaleEntries};
 
@@ -56,10 +57,26 @@ pub(crate) fn drop_expired_labels(
     }
 }
 
+fn empty_labels() -> Arc<vf_pb::SafetyLabelMap> {
+    thread_local! {
+        static EMPTY: Arc<vf_pb::SafetyLabelMap> = Arc::new(vf_pb::SafetyLabelMap::default());
+    }
+    EMPTY.with(Arc::clone)
+}
+
 #[derive(Clone)]
 struct Entry {
-    labels: Arc<vf_pb::SafetyLabelMap>,
+    labels: Option<Arc<vf_pb::SafetyLabelMap>>,
     expires_at: quanta::Instant,
+}
+
+impl Entry {
+    fn labels(&self) -> Arc<vf_pb::SafetyLabelMap> {
+        match &self.labels {
+            Some(labels) => Arc::clone(labels),
+            None => empty_labels(),
+        }
+    }
 }
 
 pub struct LabelResults {
@@ -68,7 +85,7 @@ pub struct LabelResults {
 }
 
 pub struct SafetyLabelSource {
-        cache: Option<Cache<u64, Entry>>,
+        cache: Option<Cache<u64, Entry, UnitWeighter, FxBuildHasher>>,
     clock: Clock,
     remote: Arc<dyn RemoteLabels>,
     now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
@@ -99,7 +116,13 @@ impl SafetyLabelSource {
         );
         Self {
             cache: cache_capacity.map(|capacity| {
-                let cache = Cache::new(capacity);
+                let cache = Cache::with(
+                    capacity,
+                    u64::try_from(capacity).unwrap_or(u64::MAX),
+                    UnitWeighter,
+                    FxBuildHasher,
+                    DefaultLifecycle::default(),
+                );
                 cache.reserve(capacity);
                 cache
             }),
@@ -157,7 +180,11 @@ impl SafetyLabelSource {
             {
                 let live = drop_expired_labels(map, now_ms);
                 dropped += map.labels.len() - live.labels.len();
-                *map = Arc::new(live);
+                *map = if live.labels.is_empty() {
+                    empty_labels()
+                } else {
+                    Arc::new(live)
+                };
             }
         }
         metrics::record_expired_labels(&self.metrics, dropped);
@@ -171,12 +198,17 @@ impl SafetyLabelSource {
     pub(crate) fn hold_expired(&self, tweet_id: u64, labels: Arc<vf_pb::SafetyLabelMap>) {
         if let Some(cache) = &self.cache {
             let expires_at = self.clock.now();
+            let labels = (!labels.labels.is_empty()).then_some(labels);
             cache.insert(tweet_id, Entry { labels, expires_at });
         }
     }
 
-        pub fn set_label_cache_switches(&self, switches: LabelCacheSwitches) {
-        self.remote.set_switches(switches);
+        pub fn set_label_cache_policy(&self, policy: LabelCachePolicy) {
+        self.remote.set_policy(policy);
+    }
+
+            pub fn set_label_cache_ramp(&self, switches: RampSwitches) {
+        self.remote.set_ramp(switches);
     }
 
     fn serve_stale(
@@ -191,7 +223,7 @@ impl SafetyLabelSource {
                 .cache
                 .as_ref()
                 .and_then(|cache| cache.peek(&tweet_id))
-                .map(|entry| entry.labels)
+                .map(|entry| entry.labels())
                 .or_else(|| stale.remove(&tweet_id));
             let (answered, unanswered) = &mut counts[kind];
             match labels {
@@ -223,10 +255,10 @@ impl SafetyLabelSource {
         for &tweet_id in ids {
             match cache.get(&tweet_id) {
                 Some(entry) if now < entry.expires_at => {
-                    results.insert(tweet_id, Ok(entry.labels));
+                    results.insert(tweet_id, Ok(entry.labels()));
                 }
                 Some(entry) => {
-                    stale.insert(tweet_id, entry.labels);
+                    stale.insert(tweet_id, entry.labels());
                     misses.push(tweet_id);
                 }
                 None => misses.push(tweet_id),
@@ -247,15 +279,22 @@ impl SafetyLabelSource {
             if let Err(failure) = &result {
                 failed.push((id, failure.kind));
             }
-            let result = result.map(Arc::new);
+            let result = result.map(|map| {
+                if map.labels.is_empty() {
+                    empty_labels()
+                } else {
+                    Arc::new(map)
+                }
+            });
             if let Some(cache) = &self.cache
                 && let Ok(label_map) = &result
                 && !is_future_dated(id, wall_now)
             {
+                let labels = (!label_map.labels.is_empty()).then(|| Arc::clone(label_map));
                 cache.insert(
                     id,
                     Entry {
-                        labels: Arc::clone(label_map),
+                        labels,
                         expires_at: *expires_at.get_or_insert_with(|| self.clock.now() + TTL),
                     },
                 );
@@ -318,7 +357,9 @@ mod tests {
                 .collect()
         }
 
-        fn set_switches(&self, _switches: LabelCacheSwitches) {}
+        fn set_policy(&self, _policy: LabelCachePolicy) {}
+
+        fn set_ramp(&self, _switches: RampSwitches) {}
     }
 
     fn proto_label(expires_at_msec: Option<i64>) -> vf_pb::SafetyLabel {
@@ -473,7 +514,7 @@ mod tests {
         source.cache.as_ref().unwrap().insert(
             1,
             Entry {
-                labels: Arc::clone(&stale),
+                labels: Some(Arc::clone(&stale)),
                 expires_at: source.clock.now(),
             },
         );
@@ -567,5 +608,64 @@ mod tests {
             vec![1, 2, 3]
         );
         assert_eq!(remote.fetched_keys(), 1);
+    }
+
+    #[tokio::test]
+    async fn empty_label_maps_share_static_storage_across_refetches() {
+        let (clock, mock) = Clock::mock();
+        let tweet_id = tweet_id_created_at(SystemTime::now() - Duration::from_secs(60));
+        let remote = FakeRemote::new(HashMap::from([(
+            tweet_id,
+            Ok(vf_pb::SafetyLabelMap::default()),
+        )]));
+        let source = SafetyLabelSource::with_clocks(
+            Arc::<FakeRemote>::clone(&remote),
+            Some(16),
+            clock,
+            Arc::new(system_unix_ms),
+            LabelMetrics::default(),
+        );
+
+        let first = Arc::clone(
+            source.get(&[tweet_id], None).await[&tweet_id]
+                .as_ref()
+                .unwrap(),
+        );
+        let hit = Arc::clone(
+            source.get(&[tweet_id], None).await[&tweet_id]
+                .as_ref()
+                .unwrap(),
+        );
+        mock.increment(TTL);
+        let refetched = Arc::clone(
+            source.get(&[tweet_id], None).await[&tweet_id]
+                .as_ref()
+                .unwrap(),
+        );
+
+        assert!(first.labels.is_empty());
+        assert!(Arc::ptr_eq(&first, &hit));
+        assert!(Arc::ptr_eq(&first, &refetched));
+        assert_eq!(remote.fetched_keys(), 2);
+
+        let failing_id = tweet_id + (1 << 22);
+        let outage_source = SafetyLabelSource::with_clocks(
+            FakeRemote::new(HashMap::from([(
+                failing_id,
+                Err(LookupError::new(FailureKind::ManhattanFetch, "down")),
+            )])),
+            Some(16),
+            Clock::new(),
+            Arc::new(system_unix_ms),
+            LabelMetrics::default(),
+        );
+        outage_source.hold_expired(failing_id, empty_labels());
+        let stale_empty = Arc::clone(
+            outage_source.get(&[failing_id], None).await[&failing_id]
+                .as_ref()
+                .unwrap(),
+        );
+        assert!(stale_empty.labels.is_empty());
+        assert!(Arc::ptr_eq(&first, &stale_empty));
     }
 }

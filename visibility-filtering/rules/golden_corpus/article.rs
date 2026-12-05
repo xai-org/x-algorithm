@@ -75,18 +75,15 @@ pub(super) fn rows() -> Vec<Row> {
             at: vec![],
         },
     ];
-    for (name, body, cover, flagged, restricts) in [
-        ("nsfw_article_cover", false, true, true, true),
-        ("nsfw_article_body", true, false, true, true),
-        ("nsfw_article_without_media", false, false, true, false),
-        ("unflagged_article_cover", false, true, false, false),
-        ("unflagged_article_body", true, false, false, false),
+    for (name, has_media, flagged, restricts) in [
+        ("nsfw_article_with_media", true, true, true),
+        ("nsfw_article_without_media", false, true, false),
+        ("unflagged_article_with_media", true, false, false),
     ] {
         let mut post = article_post(Some(ArticleLifecycle::Published));
         post.author.features.is_nsfw_user = flagged;
         post.post.tweet_features.nsfw.user = flagged;
-        post.post.article_has_media_entities = body;
-        post.post.article_has_cover_media = cover;
+        post.post.article_has_media = has_media;
         let underage = || Role::As("underage", viewer_with_age(ViewerAge::Known(17)));
         let no_stated_age = || {
             Role::As(
@@ -170,53 +167,51 @@ pub(super) fn rows() -> Vec<Row> {
                 ),
             ]);
         }
-        if !body {
-            at.extend([
-                (
-                    TimelineHomeHydration,
-                    Role::As(
-                        "author_sensitive_opt_in",
-                        on_client("web", "us", author_sensitive_opt_in.clone()),
-                    ),
-                    allow(),
+        at.extend([
+            (
+                TimelineHomeHydration,
+                Role::As(
+                    "author_sensitive_opt_in",
+                    on_client("web", "us", author_sensitive_opt_in.clone()),
                 ),
-                (
-                    TimelineHomeHydration,
-                    Role::As(
-                        "author_sensitive_off",
-                        on_client("web", "us", author_viewer()),
-                    ),
-                    sensitive_user_blur(),
+                allow(),
+            ),
+            (
+                TimelineHomeHydration,
+                Role::As(
+                    "author_sensitive_off",
+                    on_client("web", "us", author_viewer()),
                 ),
-                (
-                    TimelineHome,
-                    Role::As("adult_sensitive_off", viewer_with_age(ViewerAge::Known(18))),
-                    sensitive_user_blur(),
-                ),
-                (
-                    TimelineHome,
-                    Role::As("sensitive_opt_in", sensitive_opt_in_viewer()),
-                    allow(),
-                ),
-                (TimelineHome, Role::Author, allow()),
-                (
-                    TimelineHomeRecommendations,
-                    Role::NonFollower,
-                    author_dropped("nsfw_user_author/drop/nsfw_media"),
-                ),
-                (
-                    ImmersiveExpandedRecommendations,
-                    Role::NonFollower,
-                    author_dropped("nsfw_sensitive_viewer_user/drop/nsfw_media"),
-                ),
-                (
-                    ImmersiveExpandedRecommendations,
-                    Role::As("sensitive_opt_in", sensitive_opt_in_viewer()),
-                    allow(),
-                ),
-                (ImmersiveExpandedRecommendations, Role::Author, allow()),
-            ]);
-        }
+                sensitive_user_blur(),
+            ),
+            (
+                TimelineHome,
+                Role::As("adult_sensitive_off", viewer_with_age(ViewerAge::Known(18))),
+                sensitive_user_blur(),
+            ),
+            (
+                TimelineHome,
+                Role::As("sensitive_opt_in", sensitive_opt_in_viewer()),
+                allow(),
+            ),
+            (TimelineHome, Role::Author, allow()),
+            (
+                TimelineHomeRecommendations,
+                Role::NonFollower,
+                author_dropped("nsfw_user_author/drop/nsfw_media"),
+            ),
+            (
+                ImmersiveExpandedRecommendations,
+                Role::NonFollower,
+                author_dropped("nsfw_sensitive_viewer_user/drop/nsfw_media"),
+            ),
+            (
+                ImmersiveExpandedRecommendations,
+                Role::As("sensitive_opt_in", sensitive_opt_in_viewer()),
+                allow(),
+            ),
+            (ImmersiveExpandedRecommendations, Role::Author, allow()),
+        ]);
         rows.push(Row {
             name,
             subject: Subject::Post(post),
@@ -231,9 +226,9 @@ pub(super) fn rows() -> Vec<Row> {
     creator.post.tweet_features.article_id = NonZeroU64::new(1);
     creator.post.tweet_features.exclusive_conversation_author_id = Some(42);
     creator.post.article_lifecycle = Some(ArticleLifecycle::Published);
-    creator.post.article_has_media_entities = true;
+    creator.post.article_has_media = true;
     rows.push(Row {
-        name: "exclusive_nsfw_article_body_super_followed",
+        name: "exclusive_nsfw_article_media_super_followed",
         subject: Subject::Post(creator),
         expect: vec![
             (

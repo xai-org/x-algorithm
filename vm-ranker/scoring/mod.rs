@@ -213,9 +213,30 @@ rust_home_mixer:
     rust_home_mixer_reply_weight:
       type: double
       default: 4.0
+    rust_home_mixer_retweet_weight:
+      type: double
+      default: 1.0
     rust_home_mixer_report_weight:
       type: double
       default: -100.0
+    rust_home_mixer_video_continuation_weight:
+      type: double
+      default: 0.0
+    rust_home_mixer_completion_weight:
+      type: double
+      default: 0.0
+    rust_home_mixer_completion_min_video_duration_ms:
+      type: integer
+      default: 30000
+    rust_home_mixer_enable_author_diversity:
+      type: boolean
+      default: true
+    rust_home_mixer_author_diversity_decay:
+      type: double
+      default: 0.5
+    rust_home_mixer_author_diversity_floor:
+      type: double
+      default: 0.25
     rust_home_mixer_oon_weight_factor:
       type: double
       default: 0.75
@@ -234,6 +255,15 @@ rust_home_mixer:
     rust_home_mixer_in_network_dwell_time_weight_factor:
       type: double
       default: -1.0
+    rust_home_mixer_vm_ranker_compute_value_model:
+      type: boolean
+      default: false
+    rust_home_mixer_vm_ranker_dpp_enabled:
+      type: boolean
+      default: true
+    rust_home_mixer_vm_ranker_topic_dpp_enabled:
+      type: boolean
+      default: false
     rust_home_mixer_vm_ranker_user_debias_enabled:
       type: boolean
       default: false
@@ -243,6 +273,9 @@ rust_home_mixer:
     rust_home_mixer_vm_ranker_user_debias_clip_logit:
       type: double
       default: 2.0
+    rust_home_mixer_vm_ranker_user_debias_heads:
+      type: string
+      default: ""
   rules:
     - description: "debias arm"
       query: "[country eq DE]"
@@ -567,6 +600,8 @@ rust_home_mixer_author_exploration:
             min_video_duration_ms,
             phoenix_scores: Some(PhoenixScores {
                 favorite_score: Some(0.5),
+                video_open_score: Some(0.4),
+                home_video_continuation_secs: Some(20.0),
                 completion_score: Some(0.2),
                 ..Default::default()
             }),
@@ -593,27 +628,30 @@ rust_home_mixer_author_exploration:
                     .collect::<Vec<f64>>()
             }
         };
-        let (base, term) = (2.0 * 0.5 + NEGATIVE_SCORES_OFFSET, 1.5 * 0.2);
+        let continuation = ("rust_home_mixer_video_continuation_weight", "0.01");
         let weight = ("rust_home_mixer_completion_weight", "1.5");
         let gate_10s = ("rust_home_mixer_completion_min_video_duration_ms", "10000");
+        let base = scores(vec![continuation]).await;
+        let term = 0.01 * 0.4 * 20.0 * 1.5 * 0.2;
 
-        for (overrides, want) in [
-            (vec![], [base, base, base, base]),
+        for (overrides, boosted) in [
             (
-                vec![weight, gate_10s],
-                [base, base + term, base + term, base],
+                vec![continuation, weight, gate_10s],
+                [false, true, true, false],
             ),
-            (vec![weight], [base, base, base + term, base]),
+            (vec![continuation, weight], [false, false, true, false]),
         ] {
             let got = scores(overrides.clone()).await;
-            assert_eq!(got.len(), want.len());
-            for (got, want) in got.iter().zip(want) {
+            assert_eq!(got.len(), base.len());
+            for ((got, base), boosted) in got.iter().zip(&base).zip(boosted) {
+                let want = if boosted { base + term } else { *base };
                 assert!(
                     (got - want).abs() < 1e-12,
                     "{overrides:?}: got {got} want {want}"
                 );
             }
         }
+        assert_eq!(scores(vec![weight, gate_10s]).await, scores(vec![]).await);
     }
 
     #[test]

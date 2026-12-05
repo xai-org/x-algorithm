@@ -12,7 +12,7 @@ use xai_cache::{
 use xai_manhattan::s2s::S2sConfig;
 use xai_stats_receiver::StatsReceiverExt;
 
-use crate::dragonfly::LabelCacheInvalidator;
+use crate::dragonfly::{LabelCacheInvalidator, ServingMode};
 use crate::metrics::LabelMetrics;
 use crate::mh_client::{ManhattanLabelFetcher, MhLabelClient};
 use crate::remote::{CacheRead, RemoteSource};
@@ -120,7 +120,11 @@ impl LabelClients {
         }
     }
 
-    pub fn into_source(self, warm_fetcher: Option<Arc<dyn WarmFetcher>>) -> SafetyLabelSource {
+    pub fn into_source(
+        self,
+        warm_fetcher: Option<Arc<dyn WarmFetcher>>,
+        serving_mode: ServingMode,
+    ) -> SafetyLabelSource {
         let Self {
             manhattan,
             twemcache,
@@ -135,7 +139,7 @@ impl LabelClients {
         });
         let mut remote = RemoteSource::new(twemcache, warmer, manhattan, metrics.clone());
         if let Some(dragonfly) = dragonfly {
-            remote = remote.with_dragonfly(dragonfly);
+            remote = remote.with_dragonfly(dragonfly, serving_mode);
         }
         SafetyLabelSource::new(Arc::new(remote), cache_capacity, metrics)
     }

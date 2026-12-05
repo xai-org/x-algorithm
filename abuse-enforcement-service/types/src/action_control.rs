@@ -50,7 +50,7 @@ pub fn rollout_bucket(salt: &str, head: &str, author_id: i64) -> u32 {
         .bytes()
         .chain(salt_sep.iter().copied())
         .chain(head.bytes())
-        .chain([b'/'])
+        .chain(*b"/")
         .chain(id.bytes())
     {
         h ^= u64::from(b);
@@ -798,10 +798,21 @@ pub struct SafetyCheckView {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct AlwaysOnCheckView {
+        pub id: String,
+        pub label: String,
+        pub summary: String,
+        pub skip_statuses: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct SafetyChecksStatus {
     pub ok: bool,
     pub problems: Vec<String>,
     pub checks: Vec<SafetyCheckView>,
+        #[serde(default)]
+    pub always_on: Vec<AlwaysOnCheckView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

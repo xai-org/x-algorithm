@@ -61,7 +61,7 @@ pub mod testing;
 mod warmer;
 
 pub use connect::{ConnectError, LabelClients, LabelSourceConfig, S2sPaths};
-pub use dragonfly::{LabelCacheInvalidator, LabelCacheSwitches};
+pub use dragonfly::{LabelCacheInvalidator, LabelCachePolicy, RampSwitches, ServingMode};
 pub use remote::{FailureKind, LookupError};
 pub use source::{LabelResults, SafetyLabelSource};
 pub use warmer::WarmFetcher;

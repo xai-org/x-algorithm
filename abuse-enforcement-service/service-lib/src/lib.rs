@@ -823,9 +823,16 @@ async fn run_enforcement_inner(
                 ));
             }
 
-            let (user_res, cred_res) = tokio::join!(
+            let ac_cfg = ctx.dynamic_config.action_control_config();
+            let require_evidence = ac_cfg.require_evidence_posts_heads_malformed
+                || ac_cfg
+                    .require_evidence_posts_heads
+                    .contains(crate::facts::head_label(score));
+            let (user_res, cred_res, invited_evidence) = tokio::join!(
                 fetch_user(&ctx.gd, user_id),
                 fetch_cred(&ctx.cred_clients, user_id),
+                ctx.reply_parents
+                    .verify_user_evidence(score, user_id, require_evidence),
             );
 
             Facts {
@@ -838,6 +845,7 @@ async fn run_enforcement_inner(
                     allowlist,
                     user: user_res?,
                     cred: cred_res?,
+                    invited_evidence,
                 }),
                 uas: None,
             }
@@ -879,8 +887,12 @@ async fn run_enforcement_inner(
             let (user_res, cred_res, invited) = tokio::join!(
                 fetch_user(&ctx.gd, author_id),
                 fetch_cred(&ctx.cred_clients, author_id),
-                ctx.reply_parents
-                    .invited(score.in_reply_to_post_id, author_id),
+                ctx.reply_parents.invited_for_post(
+                    entity_id,
+                    score.in_reply_to_post_id,
+                    score.in_reply_to_user_id,
+                    author_id,
+                ),
             );
 
             Facts {
@@ -898,6 +910,7 @@ async fn run_enforcement_inner(
                         allowlist: author_allowlist,
                         user: user_res?,
                         cred: cred_res?,
+                        invited_evidence: Default::default(),
                     },
                     invited,
                 }),
@@ -1024,9 +1037,20 @@ async fn run_enforcement_inner(
         safety_checks::INVITED_REPLY_UNKNOWN.id,
     ]
     .contains(&rule_id.as_str())
-        && let EntityFacts::Post(post) = &facts.entity
     {
-        extra.insert("invited_reply".into(), post.invited.as_str().into());
+        match &facts.entity {
+            EntityFacts::Post(post) => {
+                extra.insert("invited_reply".into(), post.invited.as_str().into());
+            }
+            EntityFacts::User(user) => {
+                let value = user
+                    .invited_evidence
+                    .detail
+                    .as_deref()
+                    .unwrap_or_else(|| user.invited_evidence.verdict.as_str());
+                extra.insert("invited_reply".into(), value.into());
+            }
+        }
     }
     extra.insert("matched_rule_id".into(), rule_id);
 
@@ -3627,12 +3651,20 @@ pub async fn start_kafka_consumers(
             Strato::new(&cfg.reply_parent_column, StratoClientConfig::default())
                 .context("Failed to create reply-parent Strato client")?,
         ),
+        Arc::new(
+            Strato::new(
+                &cfg.note_tweet_entity_set_column,
+                StratoClientConfig::default(),
+            )
+            .context("Failed to create note-tweet entitySet Strato client")?,
+        ),
         Duration::from_millis(cfg.reply_parent_timeout_ms),
     );
     info!(
         column = %cfg.reply_parent_column,
+        note_tweet_entity_set_column = %cfg.note_tweet_entity_set_column,
         timeout_ms = cfg.reply_parent_timeout_ms,
-        "reply-parent Strato client initialised"
+        "reply-parent Strato clients initialised"
     );
 
     let post_labels: Option<Arc<dyn post_labels::PostLabelReader>> =
@@ -6531,6 +6563,7 @@ rules:
             uas_strato: column("uas"),
             reply_parents: invited_reply::ReplyParents::new(
                 column("reply_parent"),
+                column("note_tweet_entity_set"),
                 Duration::from_secs(1),
             ),
             dynamic_config,

@@ -1,4 +1,4 @@
-use super::article::{ArticleCoverMedia, ArticleMediaEntities};
+use super::article::ArticleMedia;
 use super::post::{PostFacts, ReplyControl};
 use super::tweet::Tweet;
 use super::viewer::{ViewerAccount, ViewerCountry, ViewerLabels, ViewerMutedKeywords};
@@ -58,13 +58,9 @@ impl CompoundLeaf {
     #[inline]
     pub(in crate::rules) fn interpret<'a, I: Interpreter<'a>>(self, i: &I) -> I::Output<bool> {
         match self {
-            Self::TweetHasMedia => i.run(
-                |(
-                    In::<Tweet>(tweet),
-                    In::<ArticleMediaEntities>(body),
-                    In::<ArticleCoverMedia>(cover),
-                )| { tweet.has_media() || body || cover },
-            ),
+            Self::TweetHasMedia => {
+                i.run(|(In::<Tweet>(tweet), In::<ArticleMedia>(media))| tweet.has_media() || media)
+            }
             Self::TweetIsSupersededEdit => i.run(|(In::<PostFacts>(post), In::<Tweet>(tweet))| {
                 tweet.is_superseded_edit(post.tweet_id())
             }),

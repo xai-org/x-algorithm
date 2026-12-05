@@ -1,6 +1,7 @@
 use crate::clients::strato;
 use crate::thrift_read::read_fields;
 use std::collections::HashMap;
+use std::iter;
 use thrift::protocol::{TInputProtocol, TSerializable, TType};
 use xai_strato::strato_thrift::{
     strato_decode, MValProtocol, StratoRead, StratoResult, AUTHORIZATION_ERROR,
@@ -16,55 +17,53 @@ pub async fn lifecycles(
     grpc: &StratoGrpc,
     article_ids: &[u64],
 ) -> HashMap<u64, anyhow::Result<Option<i32>>> {
-    fetch_articles(grpc, None, article_ids, LIFECYCLE_COLUMN, decode_lifecycle).await
-}
-
-pub async fn media_entities(
-    grpc: &StratoGrpc,
-    viewer_id: Option<u64>,
-    article_ids: &[u64],
-) -> HashMap<u64, anyhow::Result<Option<bool>>> {
-    fetch_articles(
-        grpc,
-        viewer_id,
-        article_ids,
-        MEDIA_ENTITIES_COLUMN,
-        decode_media_entities,
-    )
-    .await
-}
-
-pub async fn cover_media(
-    grpc: &StratoGrpc,
-    viewer_id: Option<u64>,
-    article_ids: &[u64],
-) -> HashMap<u64, anyhow::Result<Option<bool>>> {
-    fetch_articles(
-        grpc,
-        viewer_id,
-        article_ids,
-        COVER_MEDIA_COLUMN,
-        decode_cover_media,
-    )
-    .await
-}
-
-async fn fetch_articles<T>(
-    grpc: &StratoGrpc,
-    viewer_id: Option<u64>,
-    article_ids: &[u64],
-    column: &str,
-    decode: fn(&[u8]) -> anyhow::Result<Option<T>>,
-) -> HashMap<u64, anyhow::Result<Option<T>>> {
-    let keys = article_ids
-        .iter()
-        .map(|id| (column, xai_strato::encode(&(id.cast_signed(), ()))));
-    let replies = strato::fetch_each(grpc, keys, viewer_id).await;
+    let keys = article_ids.iter().map(|id| {
+        (
+            LIFECYCLE_COLUMN,
+            xai_strato::encode(&(id.cast_signed(), ())),
+        )
+    });
+    let replies = strato::fetch_each(grpc, keys, None).await;
     article_ids
         .iter()
         .copied()
-        .zip(replies.into_iter().map(|reply| decode(&reply?)))
+        .zip(replies.into_iter().map(|reply| decode_lifecycle(&reply?)))
         .collect()
+}
+
+pub async fn media(
+    grpc: &StratoGrpc,
+    viewer_id: Option<u64>,
+    article_ids: &[u64],
+) -> HashMap<u64, anyhow::Result<Option<bool>>> {
+    let keys = article_ids.iter().flat_map(|&id| {
+        let key = xai_strato::encode(&(id.cast_signed(), ()));
+        [
+            (MEDIA_ENTITIES_COLUMN, key.clone()),
+            (COVER_MEDIA_COLUMN, key),
+        ]
+    });
+    let mut replies = strato::fetch_each(grpc, keys, viewer_id).await.into_iter();
+    let combined = iter::from_fn(|| {
+        let body = replies
+            .next()?
+            .and_then(|bytes| decode_media_entities(&bytes));
+        let cover = replies.next()?.and_then(|bytes| decode_cover_media(&bytes));
+        Some(combine_media(body, cover))
+    });
+    article_ids.iter().copied().zip(combined).collect()
+}
+
+fn combine_media(
+    body: anyhow::Result<Option<bool>>,
+    cover: anyhow::Result<bool>,
+) -> anyhow::Result<Option<bool>> {
+    match (body, cover) {
+        (Ok(Some(true)), _) | (_, Ok(true)) => Ok(Some(true)),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+        (Ok(Some(false)), Ok(false)) => Ok(Some(false)),
+        (Ok(None), Ok(false)) => Ok(None),
+    }
 }
 
 fn decode_lifecycle(bytes: &[u8]) -> anyhow::Result<Option<i32>> {
@@ -75,8 +74,8 @@ fn decode_media_entities(bytes: &[u8]) -> anyhow::Result<Option<bool>> {
     Ok(decode_unless_refused::<MediaEntitiesPresence>(bytes)?.map(|presence| presence.0))
 }
 
-fn decode_cover_media(bytes: &[u8]) -> anyhow::Result<Option<bool>> {
-    Ok(decode_unless_refused::<ApiMediaKey>(bytes)?.map(|_| true))
+fn decode_cover_media(bytes: &[u8]) -> anyhow::Result<bool> {
+    Ok(decode_unless_refused::<ApiMediaKey>(bytes)?.is_some())
 }
 
 fn decode_unless_refused<T: StratoRead>(bytes: &[u8]) -> anyhow::Result<Option<T>> {
@@ -158,22 +157,22 @@ mod tests {
             Some(false)
         );
         assert_eq!(decode_media_entities(&no_row()).unwrap(), None);
-        assert_eq!(decode_cover_media(&found(key())).unwrap(), Some(true));
-        assert_eq!(decode_cover_media(&no_row()).unwrap(), None);
-        assert_eq!(
-            decode_cover_media(&found(Struct(vec![(4, Struct(vec![]))]))).unwrap(),
-            Some(true)
-        );
+        assert!(decode_cover_media(&found(key())).unwrap());
+        assert!(!decode_cover_media(&no_row()).unwrap());
+        assert!(decode_cover_media(&found(Struct(vec![(4, Struct(vec![]))]))).unwrap());
     }
 
     #[test]
     fn media_errors_and_malformed_keys_are_not_missing_rows() {
         use crate::clients::strato::answer::{found, strato_error, Thrift};
         use Thrift::Set;
-        for decode in [decode_media_entities, decode_cover_media] {
-            assert!(decode(&strato_error(5, "failed fetch")).is_err());
-            assert!(decode(&strato_error(400, "Missing ArticleMetadata for 1")).is_err());
-            assert!(decode(&[0]).is_err());
+        for bytes in [
+            strato_error(5, "failed fetch"),
+            strato_error(400, "Missing ArticleMetadata for 1"),
+            vec![0],
+        ] {
+            assert!(decode_media_entities(&bytes).is_err());
+            assert!(decode_cover_media(&bytes).is_err());
         }
         for fields in [
             vec![],
@@ -195,13 +194,13 @@ mod tests {
     #[test]
     fn an_article_the_viewer_may_not_read_has_no_media() {
         use crate::clients::strato::answer::strato_error;
-        for decode in [decode_media_entities, decode_cover_media] {
-            for reason in [
-                "Only subscribers have access",
-                "Only article author has access",
-            ] {
-                assert_eq!(decode(&strato_error(202, reason)).unwrap(), None);
-            }
+        for reason in [
+            "Only subscribers have access",
+            "Only article author has access",
+        ] {
+            let bytes = strato_error(202, reason);
+            assert_eq!(decode_media_entities(&bytes).unwrap(), None);
+            assert!(!decode_cover_media(&bytes).unwrap());
         }
     }
 

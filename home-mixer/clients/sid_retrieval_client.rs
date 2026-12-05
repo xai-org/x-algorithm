@@ -17,7 +17,7 @@ use xai_xds_client::{ServiceState, StartFrom, XdsClient};
 use super::rotating_channel::RotatingChannel;
 
 const ENDPOINT: &str = "https://xai-recsys-sid-retrieval.prod.fou.twitter.biz:443";
-const XDS_SERVICE: &str = "fou-xai-recsys-sid-retrieval.prod.prod:grpc-tls";
+const XDS_SERVICE: &str = "fou-xai-recsys-sid-retrieval.prod.prod.xai:grpc-tls";
 const READINESS_PORT: u16 = 29180;
 const READINESS_PATH: &str = "/readyz";
 pub const TIMEOUT_MS: u64 = 300;

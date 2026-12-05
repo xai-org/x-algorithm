@@ -78,6 +78,7 @@ mod tests {
             ok: true,
             problems: vec![],
             checks: vec![],
+            always_on: vec![],
         };
         ActionControlListResponse {
             feature_version: 1,

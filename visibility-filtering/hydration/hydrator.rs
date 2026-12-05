@@ -40,8 +40,7 @@ pub enum Hydrator {
     CommunityModerator,
     CommunityViewerRemoved,
     ArticleLifecycle,
-    ArticleMediaEntities,
-    ArticleCoverMedia,
+    ArticleMedia,
     TrustedFriends,
     OutsideNarrowcastPlace,
     QuotedTweet,
@@ -432,16 +431,10 @@ impl Hydrator {
                 "article_lifecycle",
                 MustHave,
             ),
-            H::ArticleMediaEntities => node(
-                Part::Column(S::ArticleMediaEntities),
-                K::TweetArticle,
-                "article_media_entities",
-                Absent(Tier::MustHave),
-            ),
-            H::ArticleCoverMedia => node(
-                Part::Column(S::ArticleCoverMedia),
-                K::TweetArticle,
-                "article_cover_media",
+            H::ArticleMedia => node(
+                Part::Column(S::ArticleMedia),
+                K::TweetArticleWithoutMedia,
+                "article_media",
                 Absent(Tier::MustHave),
             ),
             H::TrustedFriends => node(

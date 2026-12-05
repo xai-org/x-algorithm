@@ -2,9 +2,9 @@ use crate::metrics::families::{LABEL_LOOKUP_FAILURES, LABEL_LOOKUP_TWEETS};
 use crate::metrics::Metrics;
 use enum_map::EnumMap;
 use prost::bytes::BufMut;
-use prost::encoding::{hash_map, message, uint64};
+use prost::encoding::{encode_key, encode_varint, encoded_len_varint, key_len, uint64, WireType};
+use prost::Message;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::time::Instant;
 use tonic::codec::{Codec, EncodeBuf, Encoder};
@@ -83,7 +83,7 @@ impl GetSafetyLabelsEndpoint {
 
 #[derive(Debug)]
 pub(crate) struct CachedGetSafetyLabelsResponse {
-    results: HashMap<u64, Arc<vf_pb::SafetyLabelMap>>,
+    results: Vec<(u64, Arc<vf_pb::SafetyLabelMap>)>,
     failed_ids: Vec<u64>,
 }
 
@@ -92,15 +92,13 @@ impl CachedGetSafetyLabelsResponse {
         resolved: FxHashMap<u64, Result<Arc<vf_pb::SafetyLabelMap>, LookupError>>,
         requested_count: usize,
     ) -> Result<(Self, EnumMap<FailureKind, usize>), Status> {
-        let mut results = HashMap::with_capacity(resolved.len());
+        let mut results = Vec::with_capacity(resolved.len());
         let mut failed_ids = Vec::new();
         let mut failures = EnumMap::default();
 
         for (id, lookup_result) in resolved {
             match lookup_result {
-                Ok(label_map) => {
-                    results.insert(id, label_map);
-                }
+                Ok(label_map) => results.push((id, label_map)),
                 Err(e) => {
                     failed_ids.push(id);
                     failures[e.kind] += 1;
@@ -127,17 +125,31 @@ impl CachedGetSafetyLabelsResponse {
     }
 
     fn encode(&self, buf: &mut impl BufMut) {
-        hash_map::encode(
-            uint64::encode,
-            uint64::encoded_len,
-            |tag, label_map: &Arc<vf_pb::SafetyLabelMap>, buf| {
-                message::encode(tag, &**label_map, buf);
-            },
-            |tag, label_map: &Arc<vf_pb::SafetyLabelMap>| message::encoded_len(tag, &**label_map),
-            1,
-            &self.results,
-            buf,
-        );
+        for (id, label_map) in &self.results {
+            let key_bytes = if *id == 0 {
+                0
+            } else {
+                uint64::encoded_len(1, id)
+            };
+            if label_map.labels.is_empty() {
+                encode_key(1, WireType::LengthDelimited, buf);
+                encode_varint(key_bytes as u64, buf);
+                if *id != 0 {
+                    uint64::encode(1, id, buf);
+                }
+                continue;
+            }
+            let msg_len = label_map.encoded_len();
+            let val_bytes = key_len(2) + encoded_len_varint(msg_len as u64) + msg_len;
+            encode_key(1, WireType::LengthDelimited, buf);
+            encode_varint((key_bytes + val_bytes) as u64, buf);
+            if *id != 0 {
+                uint64::encode(1, id, buf);
+            }
+            encode_key(2, WireType::LengthDelimited, buf);
+            encode_varint(msg_len as u64, buf);
+            label_map.encode_raw(buf);
+        }
         uint64::encode_packed(2, &self.failed_ids, buf);
     }
 }
@@ -177,7 +189,7 @@ impl Encoder for GetSafetyLabelsCodec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prost::Message;
+    use std::collections::HashMap;
     use std::time::Duration;
     use tonic::Code;
     use xai_safety_label_source::testing::FakeLabels;
@@ -257,7 +269,6 @@ mod tests {
 
     #[test]
     fn cached_response_encodes_the_generated_bytes() {
-        let hasher = std::hash::RandomState::new();
         let cases = [
             ("empty", Vec::new(), Vec::new()),
             ("failed only", Vec::new(), vec![3, 1 << 40]),
@@ -266,7 +277,22 @@ mod tests {
                 vec![(5, vf_pb::SafetyLabelMap::default())],
                 Vec::new(),
             ),
+            (
+                "default entry in label map",
+                vec![(
+                    6,
+                    vf_pb::SafetyLabelMap {
+                        labels: HashMap::from([(0, vf_pb::SafetyLabel::default())]),
+                    },
+                )],
+                Vec::new(),
+            ),
             ("id zero", vec![(0, prod_shaped_label_map(0))], Vec::new()),
+            (
+                "id zero, empty label map",
+                vec![(0, vf_pb::SafetyLabelMap::default())],
+                Vec::new(),
+            ),
             ("single", vec![(7, prod_shaped_label_map(7))], vec![8]),
             (
                 "multi",
@@ -278,12 +304,14 @@ mod tests {
             ),
         ];
         for (name, label_maps, failed_ids) in cases {
-            let mut generated = HashMap::with_hasher(hasher.clone());
-            let mut cached = HashMap::with_hasher(hasher.clone());
+            let mut generated = HashMap::new();
             for (id, label_map) in label_maps {
-                cached.insert(id, Arc::new(label_map.clone()));
                 generated.insert(id, label_map);
             }
+            let cached: Vec<_> = generated
+                .iter()
+                .map(|(&id, label_map)| (id, Arc::new(label_map.clone())))
+                .collect();
             let generated_bytes = vf_pb::GetSafetyLabelsResponse {
                 results: generated,
                 failed_ids: failed_ids.clone(),
@@ -322,7 +350,14 @@ mod tests {
 
         let response = handle_with_100ms_timeout(labels, vec![1, 2]).await;
 
-        assert_eq!(response.results.keys().collect::<Vec<_>>(), [&1]);
+        assert_eq!(
+            response
+                .results
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
         assert_eq!(response.failed_ids, vec![2]);
     }
 

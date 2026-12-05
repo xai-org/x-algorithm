@@ -23,6 +23,7 @@ pub(in crate::hydration) enum KeyOrigin {
     PureCoreReplyRoot,
     ExclusiveConversationAuthor,
     TweetArticle,
+    TweetArticleWithoutMedia,
     ControlRoot(ControlArms),
     ConversationControlBlockAuthor,
     ConversationRootToFetch,
@@ -220,6 +221,22 @@ impl KeyOrigin {
                         .request_fetcher::<source::TesTweetForVisibility>()
                         .get(row.tweet_id()?.0)?
                         .article_id
+                        .map(NonZeroU64::get)
+                }),
+            },
+            K::TweetArticleWithoutMedia => Spec {
+                label: "article:no_media",
+                input: Some(H::Tweet),
+                also_reads: NOTHING,
+                names: Names::Related,
+                needs_viewer: false,
+                keyed_by: KeyedBy::Row(|store, row| {
+                    let tweet = store
+                        .request_fetcher::<source::TesTweetForVisibility>()
+                        .get(row.tweet_id()?.0)?;
+                    tweet
+                        .article_id
+                        .filter(|_| !tweet.has_media())
                         .map(NonZeroU64::get)
                 }),
             },

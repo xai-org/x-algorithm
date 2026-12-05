@@ -142,7 +142,7 @@ Ranking sets the order. Whether a post can be shown at all is decided separately
 │  │    <a href="home-mixer/scorers/phoenix_scorer.rs">PhoenixScorer</a>   a probability for each action the viewer might take             │  │
 │  │    <a href="home-mixer/scorers/value_model.rs">RankingScorer</a>   weighted sum, then repeated-author decay, an                    │  │
 │  │                    out-of-network discount, a new-author boost                     │  │
-│  │    <a href="home-mixer/scorers/vm_ranker.rs">VMRanker</a>        calls the reranking service in <a href="vm-ranker/">vm-ranker/</a>                       │  │
+│  │    <a href="home-mixer/scorers/vm_ranker.rs">VMRanker</a>        calls the scoring/reranking service in <a href="vm-ranker/">vm-ranker/</a>               │  │
 │  └────────────────────────────────────────────────────────────────────────────────────┘  │
 │                                            ▼                                             │
 │  ┌────────────────────────────────────────────────────────────────────────────────────┐  │
@@ -298,7 +298,7 @@ Stages can be switched on and off individually, with defaults in [`home-mixer/pa
 | Component                      | What it does                                                                                                                                                                                    |
 | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [`phoenix/`](phoenix/) ranking | Predicts how likely the viewer is to take each action on each post. Training and serving code, in JAX with a Rust serving layer.                                                                |
-| [`vm-ranker/`](vm-ranker/)     | The service `VMRanker` calls once posts are scored. It reorders them with a determinantal point process over their embeddings, giving up a little score for less similarity between neighbours. |
+| [`vm-ranker/`](vm-ranker/)     | The service `VMRanker` calls to score and rerank posts: applies user debiasing, computes the weighted value-model score, and reorders candidates with DPP over their embeddings. |
 
 
 
@@ -365,7 +365,7 @@ Negative      not interested · mute author · block author · report · not dwe
 Final Score = Σ (weight_i × P(action_i))
 ```
 
-Positive actions carry positive weights, negative actions negative ones. The weights are in [`home-mixer/params/param.rs`](home-mixer/params/param.rs); the arithmetic is in [`xai-value-model/scoring.rs`](xai-value-model/scoring.rs).
+Positive actions carry positive weights, negative actions negative ones. The weights live in [`vm-ranker/params.rs`](vm-ranker/params.rs) (used by the `vm-ranker` scoring/reranking service) and [`home-mixer/params/param.rs`](home-mixer/params/param.rs) (used by `home-mixer`'s local fallback scorer); the shared arithmetic is in [`xai-value-model/scoring.rs`](xai-value-model/scoring.rs).
 
 There is a common misconception to be aware of about the weights: they scale the predicted probabilities (or predicted continuous values, e.g. dwell time) — they do *not* scale the raw engagement counts, so e.g. it'd be incorrect to see that a report has 468 times higher weight than a like and conclude that e.g. "1 report cancels out 468 likes". The weights are a multiple on your own predicted probability of Liking, Reporting, etc, which is substantially driven by your own behavior.
 
@@ -375,7 +375,7 @@ Three adjustments follow:
 - **Out-of-Network Discount**: posts from accounts the viewer does not follow are multiplied by a factor below 1, as are replies and reposts from accounts the viewer does follow.
 - **New-Author Boost**: posts from authors whose impressions are below a threshold are lifted toward a target position.
 
-`VMRanker` then calls [`vm-ranker/`](vm-ranker/), a separate service that reorders the result.
+`VMRanker` calls [`vm-ranker/`](vm-ranker/), a separate service that applies user debiasing, computes the value-model score (using the same shared [`xai-value-model/scoring.rs`](xai-value-model/scoring.rs) arithmetic when `ComputeValueModel` is enabled), and reorders the result with DPP.
 
 ### Filtering
 
@@ -429,7 +429,7 @@ Two things to know about how the rules run:
 
 As we work to improve the algorithm we regularly run experiments on a small percentage of timeline traffic. Our aim is for experiments running at a notable share of traffic — e.g. 10% or more — to be visible in this repository.
 
-To enable experimentation, many tunable values are read from a configuration system rather than written into the code. To help people understand the production defaults, we run cron scripts that set the defaults in this repository's code to be the primary production values, for example in [`home-mixer/params/param.rs`](home-mixer/params/param.rs).
+To enable experimentation, many tunable values are read from a configuration system rather than written into the code. To help people understand the production defaults, we run cron scripts that set the defaults in this repository's code to be the primary production values, for example in [`home-mixer/params/param.rs`](home-mixer/params/param.rs) and [`vm-ranker/params.rs`](vm-ranker/params.rs).
 
 [`docs/BIDIRECTIONAL_BOOST_CHANGE.md`](docs/BIDIRECTIONAL_BOOST_CHANGE.md) follows a widely-discussed timeline change, exemplifying what you would see as a param value changes over time.
 

@@ -226,6 +226,7 @@ impl TestBed {
             uas_strato: column("uas"),
             reply_parents: crate::invited_reply::ReplyParents::new(
                 column("reply_parent"),
+                column("note_tweet_entity_set"),
                 std::time::Duration::from_secs(1),
             ),
             dynamic_config,
@@ -276,6 +277,26 @@ impl TestBed {
             .and(wiremock::matchers::path_regex("/reply_parent$"))
             .and(wiremock::matchers::body_string_contains(
                 parent_id.to_string(),
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(status)
+                    .set_body_json(serde_json::json!({ "v": record })),
+            )
+            .with_priority(1)
+            .mount(&self.strato)
+            .await;
+    }
+
+            pub(crate) async fn answer_note_tweet_entities(
+        &self,
+        note_id: i64,
+        status: u16,
+        record: serde_json::Value,
+    ) {
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path_regex("/note_tweet_entity_set$"))
+            .and(wiremock::matchers::body_string_contains(
+                note_id.to_string(),
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(status)

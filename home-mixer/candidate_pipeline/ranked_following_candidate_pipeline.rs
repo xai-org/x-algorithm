@@ -5,6 +5,7 @@ use crate::clients::past_request_timestamps_client::{
 use crate::clients::served_history_client::{
     MockServedHistoryClient, ProdServedHistoryClient, ServedHistoryClient,
 };
+use crate::filters::organic_same_author_ad_filter::OrganicSameAuthorAdFilter;
 use crate::models::query::ScoredPostsQuery;
 use crate::params;
 use crate::query_hydrators::past_request_timestamps_query_hydrator::PastRequestTimestampsQueryHydrator;
@@ -44,6 +45,7 @@ use xai_home_mixer_proto::FeedItem;
 pub struct RankedFollowingCandidatePipeline {
     query_hydrators: Vec<Box<dyn QueryHydrator<ScoredPostsQuery>>>,
     sources: Vec<Box<dyn Source<ScoredPostsQuery, FeedItem>>>,
+    filters: Vec<Box<dyn Filter<ScoredPostsQuery, FeedItem>>>,
     selector: BlenderSelector,
     post_selection_filters: Vec<Box<dyn Filter<ScoredPostsQuery, FeedItem>>>,
     side_effects: Arc<Vec<Box<dyn SideEffect<ScoredPostsQuery, FeedItem>>>>,
@@ -146,6 +148,9 @@ impl RankedFollowingCandidatePipeline {
             Box::new(AdsSource { ad_index_client }),
         ];
 
+        let filters: Vec<Box<dyn Filter<ScoredPostsQuery, FeedItem>>> =
+            vec![Box::new(OrganicSameAuthorAdFilter)];
+
         let selector = BlenderSelector::new();
 
         let side_effects: Arc<Vec<Box<dyn SideEffect<ScoredPostsQuery, FeedItem>>>> =
@@ -173,6 +178,7 @@ impl RankedFollowingCandidatePipeline {
         Self {
             query_hydrators,
             sources,
+            filters,
             selector,
             post_selection_filters,
             side_effects,
@@ -230,7 +236,7 @@ impl CandidatePipeline<ScoredPostsQuery, FeedItem> for RankedFollowingCandidateP
     }
 
     fn filters(&self) -> &[Box<dyn Filter<ScoredPostsQuery, FeedItem>>] {
-        &[]
+        &self.filters
     }
 
     fn scorers(&self) -> &[Box<dyn Scorer<ScoredPostsQuery, FeedItem>>] {

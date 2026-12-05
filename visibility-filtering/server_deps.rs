@@ -30,7 +30,8 @@ use xai_core_entities::rpc_constants::{GizmoduckRpcConstants, RpcConstants, TESR
 use xai_core_entities::s2s::{S2S_CHAIN_PATH, S2S_CLIENT_ID, S2S_CRT_PATH, S2S_KEY_PATH};
 use xai_core_entities::tweet_entity_service_client::ProdTESClient;
 use xai_safety_label_source::{
-    LabelClients, LabelSourceConfig, S2sPaths, SafetyLabelSource, WarmFetcher,
+    LabelClients, LabelSourceConfig, RampSwitches, S2sPaths, SafetyLabelSource, ServingMode,
+    WarmFetcher,
 };
 use xai_stats_receiver::StatsReceiverExt;
 use xai_strato::StratoGrpc;
@@ -285,9 +286,9 @@ pub(crate) async fn prod_sources(
                     name: "gizmoduck-xds",
                     xds_listener: "gizmoduck.prod.gizmoduck:fed-grpc",
                     tls_domain: format!("gizmoduck.gizmoduck.prod.{datacenter}.s2s.twttr.net"),
-                    lb_policy: LbPolicy::least_request(),
+                    lb_policy: LbPolicy::penalized_peak_ewma(),
                     client_id,
-                    retry_config: None,
+                    retry_config: Some(RetryConfig::for_idempotent()),
                     max_batch_size: GizmoduckRpcConstants::max_batch_size(),
                     metadata: metadata.cloned(),
                 },
@@ -317,9 +318,9 @@ pub(crate) async fn prod_sources(
                 name: "stratoserver-xds",
                 xds_listener: "stratoserver.prod.stratostore:grpc",
                 tls_domain: format!("stratostore.stratoserver.prod.{datacenter}.s2s.twttr.net"),
-                lb_policy: LbPolicy::least_request(),
+                lb_policy: LbPolicy::penalized_peak_ewma(),
                 client_id: S2S_CLIENT_ID.clone(),
-                retry_config: None,
+                retry_config: Some(RetryConfig::for_idempotent()),
                 max_batch_size: STRATOSERVER_MAX_BATCH_SIZE,
                 metadata: metadata.cloned(),
             },
@@ -385,8 +386,10 @@ pub(crate) async fn prod_sources(
     let communities = CommunitySource {
         grpc_client: stratoserver.clone(),
     };
-    let safety_label_source =
-        Arc::new(labels.into_source(cache_warming.warmer(|| warm_fetcher(stratoserver.clone()))));
+    let safety_label_source = Arc::new(labels.into_source(
+        cache_warming.warmer(|| warm_fetcher(stratoserver.clone())),
+        ServingMode::Ramp(RampSwitches::default()),
+    ));
 
     let tweet_source = TweetSource {
         grpc_client: Arc::clone(&tes_client.grpc_client),

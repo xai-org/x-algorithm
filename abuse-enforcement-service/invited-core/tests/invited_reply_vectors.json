@@ -1,0 +1,318 @@
+[
+  {
+    "name": "non_reply_returns_not_a_reply",
+    "target": { "kind": "not_a_reply" },
+    "replier_id": 1001,
+    "parent_state": "absent",
+    "expected": "not_a_reply"
+  },
+  {
+    "name": "reply_missing_parent_id_fails_closed",
+    "target": { "kind": "reply", "parent_post_id": null },
+    "replier_id": 1001,
+    "parent_state": "absent",
+    "expected": "unknown:missing_parent_id"
+  },
+  {
+    "name": "parent_unavailable_fails_closed",
+    "target": { "kind": "reply", "parent_post_id": 9001 },
+    "replier_id": 1001,
+    "parent_state": "unavailable",
+    "expected": "unknown:parent_unavailable"
+  },
+  {
+    "name": "lookup_error_fails_closed",
+    "target": { "kind": "reply", "parent_post_id": 9001 },
+    "replier_id": 1001,
+    "parent_state": "lookup_error",
+    "expected": "unknown:lookup_error"
+  },
+  {
+    "name": "zero_replier_id_fails_closed",
+    "target": { "kind": "reply", "parent_post_id": 9001 },
+    "replier_id": 0,
+    "parent_state": "tweet_v3",
+    "tweet_v3": {
+      "coreData": { "user": "1002" },
+      "mentions": []
+    },
+    "expected": "unknown:lookup_error"
+  },
+  {
+    "name": "self_reply_with_self_mention_is_not_invited",
+    "target": { "kind": "reply", "parent_post_id": 9001 },
+    "replier_id": 1001,
+    "parent_state": "tweet_v3",
+    "tweet_v3": {
+      "coreData": { "user": "1001" },
+      "mentions": [{ "fromIndex": 0, "toIndex": 10, "user": "1001" }],
+      "visibleTextRange": { "fromIndex": 0, "toIndex": 40 }
+    },
+    "expected": "invited_no"
+  },
+  {
+    "name": "typed_mention_inside_visible_range_invites",
+    "target": { "kind": "reply", "parent_post_id": 9001 },
+    "replier_id": 1001,
+    "parent_state": "tweet_v3",
+    "tweet_v3": {
+      "coreData": {
+        "user": "1002",
+        "reply": { "inReplyToStatus": "8001", "inReplyToUser": "1003" }
+      },
+      "mentions": [
+        { "fromIndex": 0, "toIndex": 10, "user": "1003" },
+        { "fromIndex": 25, "toIndex": 35, "user": "1001" }
+      ],
+      "visibleTextRange": { "fromIndex": 12, "toIndex": 80 }
+    },
+    "expected": "invited:typed_mention"
+  },
+  {
+    "name": "auto_prefix_mention_before_visible_range_is_not_invited",
+    "target": { "kind": "reply", "parent_post_id": 9001 },
+    "replier_id": 1001,
+    "parent_state": "tweet_v3",
+    "tweet_v3": {
+      "coreData": {
+        "user": "1002",
+        "reply": { "inReplyToStatus": "8001", "inReplyToUser": "1003" }
+      },
+      "mentions": [
+        { "fromIndex": 0, "toIndex": 10, "user": "1003" },
+        { "fromIndex": 11, "toIndex": 21, "user": "1001" }
+      ],
+      "visibleTextRange": { "fromIndex": 22, "toIndex": 80 }
+    },
+    "expected": "invited_no"
+  },
+  {
+    "name": "mention_in_both_prefix_and_visible_text_invites",
+    "target": { "kind": "reply", "parent_post_id": 9001 },
+    "replier_id": 1001,
+    "parent_state": "tweet_v3",
+    "tweet_v3": {
+      "coreData": {
+        "user": "1002",
+        "reply": { "inReplyToStatus": "8001", "inReplyToUser": "1003" }
+      },
+      "mentions": [
+        { "fromIndex": 0, "toIndex": 10, "user": "1001" },
+        { "fromIndex": 11, "toIndex": 21, "user": "1003" },
+        { "fromIndex": 30, "toIndex": 40, "user": "1001" }
+      ],
+      "visibleTextRange": { "fromIndex": 22, "toIndex": 80 }
+    },
+    "expected": "invited:typed_mention"
+  },
+  {
+    "name": "is_unmentioned_true_is_not_invited",
+    "target": { "kind": "reply", "parent_post_id": 9001 },
+    "replier_id": 1001,
+    "parent_state": "tweet_v3",
+    "tweet_v3": {
+      "coreData": { "user": "1002" },
+      "mentions": [
+        { "fromIndex": 5, "toIndex": 15, "user": "1001", "isUnmentioned": true }
+      ],
+      "visibleTextRange": { "fromIndex": 0, "toIndex": 40 }
+    },
+    "expected": "invited_no"
+  },
+  {
+    "name": "visible_text_range_none_defaults_to_zero",
+    "target": { "kind": "reply", "parent_post_id": 9001 },
+    "replier_id": 1001,
+    "parent_state": "tweet_v3",
+    "tweet_v3": {
+      "coreData": { "user": "1002" },
+      "mentions": [{ "fromIndex": 0, "toIndex": 10, "user": "1001" }]
+    },
+    "expected": "invited:typed_mention"
+  },
+  {
+    "name": "note_tweet_expandable_with_late_mention_invites",
+    "target": { "kind": "reply", "parent_post_id": 9001 },
+    "replier_id": 1001,
+    "parent_state": "tweet_v3",
+    "tweet_v3": {
+      "coreData": { "user": "1002" },
+      "mentions": null,
+      "visibleTextRange": { "fromIndex": 0, "toIndex": 273 },
+      "noteTweet": { "note_tweet": "77001", "is_expandable": true }
+    },
+    "note_tweet_entity_set": {
+      "hashtags": [],
+      "user_mentions": [
+        { "id_str": "1001", "indices": ["544", "559"], "user": "1001" }
+      ]
+    },
+    "expected": "invited:typed_mention"
+  },
+  {
+    "name": "note_tweet_expandable_late_unmentioned_is_not_invited",
+    "target": { "kind": "reply", "parent_post_id": 9001 },
+    "replier_id": 1001,
+    "parent_state": "tweet_v3",
+    "tweet_v3": {
+      "coreData": { "user": "1002" },
+      "mentions": null,
+      "noteTweet": { "note_tweet": "77002", "is_expandable": true }
+    },
+    "note_tweet_entity_set": {
+      "user_mentions": [
+        { "id_str": "1001", "user": "1001", "isUnmentioned": true }
+      ]
+    },
+    "expected": "invited_no"
+  },
+  {
+    "name": "note_tweet_expandable_entity_read_failure_fails_closed",
+    "target": { "kind": "reply", "parent_post_id": 9001 },
+    "replier_id": 1001,
+    "parent_state": "tweet_v3",
+    "tweet_v3": {
+      "coreData": { "user": "1002" },
+      "mentions": null,
+      "noteTweet": { "note_tweet": "77003", "is_expandable": true }
+    },
+    "note_tweet_entity_set_error": true,
+    "expected": "unknown:note_tweet_entities_unavailable"
+  },
+  {
+    "name": "note_tweet_non_expandable_does_not_require_entity_set",
+    "target": { "kind": "reply", "parent_post_id": 9001 },
+    "replier_id": 1001,
+    "parent_state": "tweet_v3",
+    "tweet_v3": {
+      "coreData": { "user": "1002" },
+      "mentions": [],
+      "noteTweet": { "note_tweet": "77004", "is_expandable": false }
+    },
+    "expected": "invited_no"
+  },
+  {
+    "name": "back_and_forth_in_reply_to_user_invites",
+    "target": { "kind": "reply", "parent_post_id": 9001 },
+    "replier_id": 1001,
+    "parent_state": "tweet_v3",
+    "tweet_v3": {
+      "coreData": {
+        "user": "1002",
+        "reply": { "inReplyToStatus": "8001", "inReplyToUser": "1001" }
+      },
+      "mentions": [{ "fromIndex": 0, "toIndex": 10, "user": "1001" }],
+      "visibleTextRange": { "fromIndex": 11, "toIndex": 50 }
+    },
+    "expected": "invited:replied_to"
+  },
+  {
+    "name": "self_back_and_forth_is_not_invited",
+    "target": { "kind": "reply", "parent_post_id": 9001 },
+    "replier_id": 1001,
+    "parent_state": "tweet_v3",
+    "tweet_v3": {
+      "coreData": {
+        "user": "1001",
+        "reply": { "inReplyToStatus": "8001", "inReplyToUser": "1001" }
+      },
+      "mentions": [],
+      "visibleTextRange": { "fromIndex": 0, "toIndex": 50 }
+    },
+    "expected": "invited_no"
+  },
+  {
+    "name": "quote_tweet_of_replier_invites",
+    "target": { "kind": "reply", "parent_post_id": 9001 },
+    "replier_id": 1001,
+    "parent_state": "tweet_v3",
+    "tweet_v3": {
+      "coreData": { "user": "1002" },
+      "mentions": [],
+      "quotedTweet": { "tweet": "6001", "user": "1001" }
+    },
+    "expected": "invited:quoted"
+  },
+  {
+    "name": "self_quote_tweet_is_not_invited",
+    "target": { "kind": "reply", "parent_post_id": 9001 },
+    "replier_id": 1001,
+    "parent_state": "tweet_v3",
+    "tweet_v3": {
+      "coreData": { "user": "1001" },
+      "mentions": [],
+      "quotedTweet": { "tweet": "6001", "user": "1001" }
+    },
+    "expected": "invited_no"
+  },
+  {
+    "name": "conversation_control_community_root_author_invites",
+    "target": { "kind": "reply", "parent_post_id": 9001 },
+    "replier_id": 1001,
+    "parent_state": "tweet_v3",
+    "tweet_v3": {
+      "coreData": { "user": "1002" },
+      "mentions": [],
+      "conversationControl": {
+        "community": {
+          "invitedUserIds": [],
+          "conversationTweetAuthorId": "1001"
+        }
+      }
+    },
+    "expected": "invited:thread_owner"
+  },
+  {
+    "name": "conversation_control_by_invitation_root_author_invites",
+    "target": { "kind": "reply", "parent_post_id": 9001 },
+    "replier_id": 1001,
+    "parent_state": "tweet_v3",
+    "tweet_v3": {
+      "coreData": { "user": "1002" },
+      "mentions": [],
+      "conversationControl": {
+        "byInvitation": {
+          "invitedUserIds": [],
+          "conversationTweetAuthorId": "1001"
+        }
+      }
+    },
+    "expected": "invited:thread_owner"
+  },
+  {
+    "name": "self_reply_with_conversation_control_root_author_is_not_invited",
+    "target": { "kind": "reply", "parent_post_id": 9001 },
+    "replier_id": 1001,
+    "parent_state": "tweet_v3",
+    "tweet_v3": {
+      "coreData": { "user": "1001" },
+      "mentions": [],
+      "conversationControl": {
+        "community": {
+          "invitedUserIds": [],
+          "conversationTweetAuthorId": "1001"
+        }
+      }
+    },
+    "expected": "invited_no"
+  },
+  {
+    "name": "unrelated_reply_is_not_invited",
+    "target": { "kind": "reply", "parent_post_id": 9001 },
+    "replier_id": 1001,
+    "parent_state": "tweet_v3",
+    "tweet_v3": {
+      "coreData": {
+        "user": "1002",
+        "reply": { "inReplyToStatus": "8001", "inReplyToUser": "1003" }
+      },
+      "mentions": [{ "fromIndex": 15, "toIndex": 25, "user": "1004" }],
+      "visibleTextRange": { "fromIndex": 10, "toIndex": 80 },
+      "quotedTweet": { "tweet": "6001", "user": "1005" },
+      "conversationControl": {
+        "community": { "conversationTweetAuthorId": "1006" }
+      }
+    },
+    "expected": "invited_no"
+  }
+]

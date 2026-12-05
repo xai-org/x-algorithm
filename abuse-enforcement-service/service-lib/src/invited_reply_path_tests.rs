@@ -134,6 +134,28 @@ fn invited_parents() -> Vec<(&'static str, serde_json::Value, &'static str)> {
             parent(&[], &[OTHER], Some(r)),
             "replied_to",
         ),
+        (
+            "parent quote-tweets the replier",
+            serde_json::json!({
+                "id": PARENT.to_string(),
+                "coreData": {"user": POSTER.to_string(), "text": "look at this"},
+                "mentions": [],
+                "quotedTweet": {"tweet": "555", "user": r.to_string()},
+            }),
+            "quoted",
+        ),
+        (
+            "conversationControl marks the replier as root thread author",
+            serde_json::json!({
+                "id": PARENT.to_string(),
+                "coreData": {"user": POSTER.to_string(), "text": "sub-reply"},
+                "mentions": [],
+                "conversationControl": {
+                    "community": {"invitedUserIds": [], "conversationTweetAuthorId": r.to_string()}
+                },
+            }),
+            "thread_owner",
+        ),
     ]
 }
 
@@ -161,6 +183,28 @@ fn not_invited_parents() -> Vec<(&'static str, serde_json::Value)> {
         (
             "the replier's own reply to themselves, mentioning another account",
             by(r, parent(&[r], &[OTHER], Some(r))),
+        ),
+        (
+            "the replier's own post mentioning themselves (self-mention never invites)",
+            by(r, parent(&[], &[r], None)),
+        ),
+        (
+            "the replier's own quote-tweet of themselves",
+            serde_json::json!({
+                "id": PARENT.to_string(),
+                "coreData": {"user": r.to_string(), "text": "self quote"},
+                "mentions": [],
+                "quotedTweet": {"tweet": "555", "user": r.to_string()},
+            }),
+        ),
+        (
+            "mentioned user left the conversation (isUnmentioned=true)",
+            serde_json::json!({
+                "id": PARENT.to_string(),
+                "coreData": {"user": POSTER.to_string(), "text": "hi"},
+                "mentions": [{"fromIndex": 3, "toIndex": 13, "user": r.to_string(), "isUnmentioned": true}],
+                "visibleTextRange": {"fromIndex": 0, "toIndex": 30},
+            }),
         ),
     ]
 }
@@ -280,4 +324,372 @@ async fn earlier_checks_keep_their_reason_on_an_invited_reply() {
             "high_follower_count"
         );
     }
+}
+
+#[tokio::test]
+async fn expandable_note_tweet_parent_invites_and_fails_closed_on_entity_error() {
+    let _serial = overturn_hold::tests::METRICS_LOCK.lock().await;
+    let r = Account::Clean.user_id();
+    const NOTE_ID: i64 = 9_400_000_001;
+
+    let expandable_parent = serde_json::json!({
+        "id": PARENT.to_string(),
+        "coreData": {"user": POSTER.to_string(), "text": "preview without late mention"},
+        "mentions": null,
+        "visibleTextRange": {"fromIndex": 0, "toIndex": 273},
+        "noteTweet": {"note_tweet": NOTE_ID.to_string(), "is_expandable": true},
+    });
+
+    for records in [Vec::new(), page_records()] {
+        let b = bed(records.clone()).await;
+        b.answer_reply_parent(PARENT, 200, expandable_parent.clone())
+            .await;
+        b.answer_note_tweet_entities(
+            NOTE_ID,
+            200,
+            serde_json::json!({
+                "user_mentions": [{"id_str": r.to_string(), "user": r.to_string()}]
+            }),
+        )
+        .await;
+        let t = b.run_fresh(&reply(Account::Clean)).await;
+        assert_skipped(
+            &t,
+            "invited_reply_skipped",
+            "invited_reply",
+            "mentioned",
+            "expandable note tweet late mention",
+        );
+
+        let b = bed(records.clone()).await;
+        b.answer_reply_parent(PARENT, 200, expandable_parent.clone())
+            .await;
+        b.answer_note_tweet_entities(NOTE_ID, 500, serde_json::Value::Null)
+            .await;
+        let t = b.run_fresh(&reply(Account::Clean)).await;
+        assert_skipped(
+            &t,
+            "invited_reply_unknown_skipped",
+            "invited_reply_unknown",
+            "unknown",
+            "expandable note tweet entitySet error",
+        );
+
+        let b = bed(records.clone()).await;
+        b.answer_reply_parent(PARENT, 200, expandable_parent.clone())
+            .await;
+        b.answer_note_tweet_entities(NOTE_ID, 200, serde_json::Value::Null)
+            .await;
+        let t = b.run_fresh(&reply(Account::Clean)).await;
+        assert_skipped(
+            &t,
+            "invited_reply_unknown_skipped",
+            "invited_reply_unknown",
+            "unknown",
+            "expandable note tweet entitySet null",
+        );
+    }
+}
+
+#[tokio::test]
+async fn post_fallback_resolves_parent_when_in_reply_to_post_id_is_zero() {
+    let _serial = overturn_hold::tests::METRICS_LOCK.lock().await;
+    let r = Account::Clean.user_id();
+    let base_missing_parent = || ScoreResult {
+        in_reply_to_post_id: 0,
+        in_reply_to_user_id: POSTER,
+        ..message(
+            EntityType::Post,
+            BB1.0,
+            BB1.1,
+            &[POST_SUSPEND_AUTHOR_LABEL],
+            Account::Clean,
+        )
+    };
+
+    let b = bed(page_records()).await;
+    let msg = base_missing_parent();
+    b.answer_reply_parent(
+        msg.entity_id,
+        200,
+        serde_json::json!({
+            "coreData": {
+                "user": r.to_string(),
+                "reply": {"inReplyToStatus": PARENT.to_string(), "inReplyToUser": POSTER.to_string()}
+            }
+        }),
+    )
+    .await;
+    b.answer_reply_parent(PARENT, 200, parent(&[], &[r], None))
+        .await;
+    let t = b.run_fresh(&msg).await;
+    assert_skipped(
+        &t,
+        "invited_reply_skipped",
+        "invited_reply",
+        "mentioned",
+        "fallback resolved invited parent",
+    );
+
+    let b = bed(page_records()).await;
+    let msg = base_missing_parent();
+    b.answer_reply_parent(
+        msg.entity_id,
+        200,
+        serde_json::json!({
+            "coreData": {
+                "user": r.to_string(),
+                "reply": {"inReplyToStatus": PARENT.to_string(), "inReplyToUser": POSTER.to_string()}
+            }
+        }),
+    )
+    .await;
+    b.answer_reply_parent(PARENT, 200, parent(&[], &[OTHER], None))
+        .await;
+    assert_acted(
+        &b.run_fresh(&msg).await,
+        "fallback resolved uninvited parent",
+    );
+
+    let b = bed(page_records()).await;
+    let msg = base_missing_parent();
+    b.answer_reply_parent(msg.entity_id, 200, serde_json::Value::Null)
+        .await;
+    let t = b.run_fresh(&msg).await;
+    assert_skipped(
+        &t,
+        "invited_reply_unknown_skipped",
+        "invited_reply_unknown",
+        "unknown",
+        "fallback unreadable post",
+    );
+}
+
+fn user_page_records() -> Vec<ActionControlRecord> {
+    vec![ActionControlRecord {
+        entity_type: ControlEntity::User,
+        ..record(
+            BB1.0,
+            None,
+            None,
+            ControlMode::Live,
+            vec![PageAction::SUSPEND],
+        )
+    }]
+}
+
+fn user_with_evidence(
+    evidence_posts: Vec<xai_abuse_proto::enforcement::EvidencePost>,
+    min_verified_evidence_posts: u32,
+) -> ScoreResult {
+    ScoreResult {
+        evidence_posts,
+        min_verified_evidence_posts,
+        ..message(
+            EntityType::User,
+            BB1.0,
+            BB1.1,
+            &[USER_SUSPEND_LABEL],
+            Account::Clean,
+        )
+    }
+}
+
+#[tokio::test]
+async fn user_evidence_posts_enforce_hard_veto_trigger_fail_closed_and_quorum() {
+    use xai_abuse_proto::enforcement::EvidencePost;
+    let _serial = overturn_hold::tests::METRICS_LOCK.lock().await;
+    let r = Account::Clean.user_id();
+
+    for records in [Vec::new(), user_page_records()] {
+        let b = bed(records.clone()).await;
+        let mut evs = Vec::new();
+        for i in 0..7_i64 {
+            let pid = 9_500_000_000 + i;
+            b.answer_reply_parent(pid, 200, parent(&[], &[OTHER], None))
+                .await;
+            evs.push(EvidencePost {
+                post_id: 8_500_000_000 + i,
+                in_reply_to_post_id: pid,
+                is_trigger: i == 0,
+            });
+        }
+        let invited_parent = 9_500_000_099;
+        b.answer_reply_parent(
+            invited_parent,
+            200,
+            serde_json::json!({
+                "coreData": {"user": POSTER.to_string()},
+                "quotedTweet": {"tweet": "500", "user": r.to_string()},
+            }),
+        )
+        .await;
+        evs.push(EvidencePost {
+            post_id: 8_500_000_099,
+            in_reply_to_post_id: invited_parent,
+            is_trigger: false,
+        });
+        let t = b.run_fresh(&user_with_evidence(evs, 6)).await;
+        assert_skipped(
+            &t,
+            "invited_reply_skipped",
+            "invited_reply",
+            "quoted",
+            "any-invited hard veto",
+        );
+        assert_eq!(info(&t)["user_invited_matched_post_id"], "8500000099");
+        assert_eq!(info(&t)["user_invited_matched_parent_id"], "9500000099");
+
+        let b = bed(records.clone()).await;
+        let mut evs = vec![EvidencePost {
+            post_id: 8_600_000_000,
+            in_reply_to_post_id: 9_600_000_000,
+            is_trigger: true,
+        }];
+        b.answer_reply_parent(9_600_000_000, 200, serde_json::Value::Null)
+            .await;
+        for i in 1..=6_i64 {
+            let pid = 9_600_000_000 + i;
+            b.answer_reply_parent(pid, 200, parent(&[], &[OTHER], None))
+                .await;
+            evs.push(EvidencePost {
+                post_id: 8_600_000_000 + i,
+                in_reply_to_post_id: pid,
+                is_trigger: false,
+            });
+        }
+        let t = b.run_fresh(&user_with_evidence(evs, 6)).await;
+        assert_skipped(
+            &t,
+            "invited_reply_unknown_skipped",
+            "invited_reply_unknown",
+            "unknown",
+            "trigger unknown fails closed",
+        );
+
+        let b = bed(records.clone()).await;
+        let mut evs = Vec::new();
+        for i in 0..6_i64 {
+            let pid = 9_700_000_000 + i;
+            b.answer_reply_parent(pid, 200, parent(&[], &[OTHER], None))
+                .await;
+            evs.push(EvidencePost {
+                post_id: 8_700_000_000 + i,
+                in_reply_to_post_id: pid,
+                is_trigger: i == 0,
+            });
+        }
+        for i in 6..8_i64 {
+            let pid = 9_700_000_000 + i;
+            b.answer_reply_parent(pid, 200, serde_json::Value::Null)
+                .await;
+            evs.push(EvidencePost {
+                post_id: 8_700_000_000 + i,
+                in_reply_to_post_id: pid,
+                is_trigger: false,
+            });
+        }
+        let t = b.run_fresh(&user_with_evidence(evs, 6)).await;
+        assert_acted(&t, "verified quorum 6 of 8 passes");
+        assert_eq!(info(&t)["user_invited_reply"], "not_invited");
+        assert_eq!(info(&t)["user_invited_verified_parents"], "6");
+        assert_eq!(info(&t)["user_invited_unknown"], "2");
+
+        let b = bed(records.clone()).await;
+        let mut evs = Vec::new();
+        for i in 0..5_i64 {
+            let pid = 9_800_000_000 + i;
+            b.answer_reply_parent(pid, 200, parent(&[], &[OTHER], None))
+                .await;
+            evs.push(EvidencePost {
+                post_id: 8_800_000_000 + i,
+                in_reply_to_post_id: pid,
+                is_trigger: i == 0,
+            });
+        }
+        evs.push(EvidencePost {
+            post_id: 8_800_000_099,
+            in_reply_to_post_id: 9_800_000_000,
+            is_trigger: false,
+        });
+        let t = b.run_fresh(&user_with_evidence(evs, 6)).await;
+        assert_skipped(
+            &t,
+            "invited_reply_unknown_skipped",
+            "invited_reply_unknown",
+            "unknown",
+            "distinct parent quorum fail-closed",
+        );
+    }
+}
+
+#[tokio::test]
+async fn require_evidence_posts_heads_fails_closed_on_empty_evidence() {
+    let _serial = overturn_hold::tests::METRICS_LOCK.lock().await;
+    let mut cfg = on_config(false, None);
+    cfg["action_control"]["require_evidence_posts_heads"] = serde_json::json!([BB1.0]);
+    let b = TestBed::new(BedConfig {
+        user_rules: BAKED_USER_RULES,
+        post_rules: BAKED_POST_RULES,
+        config: cfg,
+        off_switches: vec![switched_off()],
+        control_records: user_page_records(),
+    })
+    .await;
+
+    let listed = message(
+        EntityType::User,
+        BB1.0,
+        BB1.1,
+        &[USER_SUSPEND_LABEL],
+        Account::Clean,
+    );
+    let t = b.run_fresh(&listed).await;
+    assert_skipped(
+        &t,
+        "invited_reply_unknown_skipped",
+        "invited_reply_unknown",
+        "missing_evidence",
+        "required head with empty evidence fails closed",
+    );
+    assert_eq!(b.reply_parent_reads().await, 0);
+
+    let unlisted = message(
+        EntityType::User,
+        HEADS[1].0,
+        HEADS[1].1,
+        &[USER_SUSPEND_LABEL],
+        Account::Clean,
+    );
+    assert_acted(
+        &b.run_fresh(&unlisted).await,
+        "unlisted head with empty evidence acts",
+    );
+    assert_eq!(b.reply_parent_reads().await, 0);
+
+    let mut bad_cfg = on_config(false, None);
+    bad_cfg["action_control"]["require_evidence_posts_heads"] = serde_json::json!("not_an_array");
+    let bad_bed = TestBed::new(BedConfig {
+        user_rules: BAKED_USER_RULES,
+        post_rules: BAKED_POST_RULES,
+        config: bad_cfg,
+        off_switches: vec![switched_off()],
+        control_records: user_page_records(),
+    })
+    .await;
+    assert!(!bad_bed.ctx.dynamic_config.action_control_config().enabled);
+    let t = bad_bed.run_fresh(&listed).await;
+    assert_skipped(
+        &t,
+        "invited_reply_unknown_skipped",
+        "invited_reply_unknown",
+        "missing_evidence",
+        "malformed require_evidence_posts_heads fails closed",
+    );
+}
+
+#[test]
+fn invited_reply_skips_never_hold_full_dedup() {
+    assert!(!outcome_holds_full_dedup("invited_reply_skipped"));
+    assert!(!outcome_holds_full_dedup("invited_reply_unknown_skipped"));
 }

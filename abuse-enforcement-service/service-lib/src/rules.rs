@@ -944,6 +944,7 @@ mod tests {
                     ..Default::default()
                 },
                 cred: CredFacts::default(),
+                ..Default::default()
             }),
             uas: None,
         }

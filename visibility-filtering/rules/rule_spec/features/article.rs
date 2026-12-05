@@ -44,30 +44,16 @@ impl ArticleStageLeaf {
     }
 }
 
-pub(in crate::rules) enum ArticleMediaEntities {}
+pub(in crate::rules) enum ArticleMedia {}
 
-impl Feature for ArticleMediaEntities {
-    const REQUIRED: Hydrators = Hydrators::of(Hydrator::ArticleMediaEntities);
+impl Feature for ArticleMedia {
+    const REQUIRED: Hydrators = Hydrators::of(Hydrator::ArticleMedia);
     type Value<'a> = bool;
 }
 
-impl Reads<PostCandidate> for ArticleMediaEntities {
+impl Reads<PostCandidate> for ArticleMedia {
     #[inline]
     fn read<'a>(at: At<'_, 'a>) -> bool {
-        at.post().article_has_media_entities
-    }
-}
-
-pub(in crate::rules) enum ArticleCoverMedia {}
-
-impl Feature for ArticleCoverMedia {
-    const REQUIRED: Hydrators = Hydrators::of(Hydrator::ArticleCoverMedia);
-    type Value<'a> = bool;
-}
-
-impl Reads<PostCandidate> for ArticleCoverMedia {
-    #[inline]
-    fn read<'a>(at: At<'_, 'a>) -> bool {
-        at.post().article_has_cover_media
+        at.post().article_has_media
     }
 }

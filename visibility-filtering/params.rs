@@ -18,7 +18,7 @@ use xai_feature_switches::{
     NullExperimentBucketsChooser, QueryNode, RecipientBuilder, ReloadableAbDeciderStore, Value,
     DEFAULT_ABDECIDER_PATH,
 };
-use xai_safety_label_source::{LabelCacheSwitches, SafetyLabelSource};
+use xai_safety_label_source::{LabelCachePolicy, RampSwitches, SafetyLabelSource};
 
 pub(crate) use client_switches::{ClientSwitches, RequestedSwitches};
 pub(crate) use limited_actions_policy::LimitedActionsPolicies;
@@ -356,9 +356,10 @@ pub(crate) fn serve(
     let lists = Arc::clone(&country_lists);
     let publish = move |engines: SwitchEngines| {
         lists.refresh(&engines.visibility);
-        safety_label_source.set_label_cache_switches(LabelCacheSwitches::from_feature_switches(
-            &engines.visibility,
-        ));
+        safety_label_source
+            .set_label_cache_policy(LabelCachePolicy::from_feature_switches(&engines.visibility));
+        safety_label_source
+            .set_label_cache_ramp(RampSwitches::from_feature_switches(&engines.visibility));
         Arc::new(engines)
     };
     let feature_switches = Arc::new(ArcSwap::new(publish(

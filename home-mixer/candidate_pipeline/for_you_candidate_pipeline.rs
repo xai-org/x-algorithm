@@ -12,6 +12,7 @@ use crate::clients::who_to_follow_client::{
     MockWhoToFollowClient, ProdWhoToFollowClient, WhoToFollowClient,
 };
 use crate::filters::ad_adjacent_served_filter::AdAdjacentServedFilter;
+use crate::filters::organic_same_author_ad_filter::OrganicSameAuthorAdFilter;
 use crate::filters::push_to_home_dedup_filter::PushToHomeDedupFilter;
 use crate::models::query::ScoredPostsQuery;
 use crate::params;
@@ -275,8 +276,10 @@ impl ForYouCandidatePipeline {
             Box::new(FeedSurveySource),
         ];
 
-        let filters: Vec<Box<dyn Filter<ScoredPostsQuery, FeedItem>>> =
-            vec![Box::new(PushToHomeDedupFilter)];
+        let filters: Vec<Box<dyn Filter<ScoredPostsQuery, FeedItem>>> = vec![
+            Box::new(OrganicSameAuthorAdFilter),
+            Box::new(PushToHomeDedupFilter),
+        ];
 
         let selector = BlenderSelector::new();
 

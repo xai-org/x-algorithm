@@ -1,4 +1,4 @@
-// mirrored from config feature-switch defaults; last sync 2026-12-03T16:00:37Z
+// mirrored from config feature-switch defaults; last sync 2026-12-04T16:00:31Z
 use xai_feature_switches::param;
 
 param!(
@@ -128,7 +128,7 @@ param!(
     ShadowTrafficPhoenixClusterFollowedUsersSizes,
     Vec<String>,
     "rust_home_mixer_shadow_traffic_phoenix_cluster_followed_users_sizes",
-    vec![]
+    vec!["Experiment7Fou:768".to_string()]
 );
 param!(
     ShadowTrafficDefaultPercent,
@@ -1139,7 +1139,7 @@ param!(
     EnableImmersiveEngagementCounts,
     bool,
     "rust_home_mixer_enable_immersive_engagement_counts",
-    false
+    true
 );
 param!(
     EnableSemanticIdHydration,
@@ -1321,6 +1321,12 @@ param!(
     EnableAdAdjacentServedFilter,
     bool,
     "rust_home_mixer_enable_ad_adjacent_served_filter",
+    false
+);
+param!(
+    EnableOrganicSameAuthorAdFilter,
+    bool,
+    "rust_home_mixer_enable_organic_same_author_ad_filter",
     false
 );
 param!(
@@ -1590,6 +1596,24 @@ param!(
     u32,
     "rust_home_mixer_video_carousel_see_less_often_hide_hours",
     72
+);
+param!(
+    VideoCarouselBackoffIgnoredCount,
+    u32,
+    "rust_home_mixer_video_carousel_backoff_ignored_count",
+    0
+);
+param!(
+    VideoCarouselBackoffMinutes,
+    u32,
+    "rust_home_mixer_video_carousel_backoff_minutes",
+    240
+);
+param!(
+    VideoCarouselBackoffViewsSinceMs,
+    i64,
+    "rust_home_mixer_video_carousel_backoff_views_since_ms",
+    0
 );
 param!(
     EnableVideoCarouselAuthorDedupe,

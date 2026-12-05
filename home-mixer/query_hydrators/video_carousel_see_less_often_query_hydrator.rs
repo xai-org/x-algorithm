@@ -34,7 +34,7 @@ impl QueryHydrator<ScoredPostsQuery> for VideoCarouselSeeLessOftenQueryHydrator 
     }
 
     fn update(&self, query: &mut ScoredPostsQuery, hydrated: ScoredPostsQuery) {
-        query.video_carousel_hidden = hydrated.video_carousel_hidden;
+        query.video_carousel_hidden |= hydrated.video_carousel_hidden;
     }
 }
 

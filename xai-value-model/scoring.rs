@@ -122,18 +122,18 @@ pub fn compute_weighted_score(
 pub fn weighted_terms(
     weights: &ValueModelWeights,
     candidate: &CandidateScoringInputs,
-) -> [(&'static str, f64); 31] {
+) -> [(&'static str, f64); 30] {
     let scores = &candidate.phoenix_scores;
 
-    let completion = if weights.completion != 0.0
-        && candidate
-            .min_video_duration_ms
-            .is_some_and(|ms| ms > weights.completion_min_video_duration_ms)
-    {
-        apply(scores.completion_score, weights.completion)
-    } else {
-        0.0
-    };
+    let completion = scores
+        .completion_score
+        .filter(|p| {
+            p.is_finite()
+                && candidate
+                    .min_video_duration_ms
+                    .is_some_and(|ms| ms > weights.completion_min_video_duration_ms)
+        })
+        .map_or(0.0, |p| p.clamp(0.0, 1.0));
     let vqv_weight = if candidate.vqv_eligible {
         weights.vqv
     } else {
@@ -214,7 +214,7 @@ pub fn weighted_terms(
             apply(
                 product(scores.video_open_score, scores.home_video_continuation_secs),
                 weights.video_continuation,
-            ),
+            ) * (1.0 + weights.completion * completion),
         ),
         (
             "user_video_continuation",
@@ -266,7 +266,6 @@ pub fn weighted_terms(
             "grok_analyze",
             apply(scores.grok_analyze_score, weights.grok_analyze),
         ),
-        ("completion", completion),
     ]
 }
 
@@ -599,7 +598,7 @@ mod tests {
         ];
 
         let offset = 0.001;
-        let positive_weight_sum = 2.0 + 4.0 + 1.0 + 0.5 + 3.0 + 1.5 + 2.5 + 2.0;
+        let positive_weight_sum = 2.0 + 4.0 + 1.0 + 0.5 + 3.0 + 1.5 + 2.5;
         let negative_weight_magnitude = 10.0 + 100.0;
         let total_weight_sum = positive_weight_sum + negative_weight_magnitude;
 
@@ -615,8 +614,7 @@ mod tests {
 
         let weighted_ineligible_video_oon = 2.0 * 0.2 + 0.2 * 5.0 + offset;
 
-        let weighted_eligible_video_same_author =
-            2.0 * 0.05 + 3.0 * 0.5 + 0.2 * 5.0 + 2.0 * 0.1 + offset;
+        let weighted_eligible_video_same_author = 2.0 * 0.05 + 3.0 * 0.5 + 0.2 * 5.0 + offset;
 
         let net_reported_reply = 2.0 * 0.01 - 100.0 * 0.05;
         let weighted_reported_reply =
@@ -660,6 +658,8 @@ mod tests {
                 phoenix_scores: PhoenixScores {
                     favorite_score: Some(favorite),
                     report_score: Some(report),
+                    video_open_score: Some(0.5),
+                    home_video_continuation_secs: Some(12.0),
                     dwell_time: Some(4.0),
                     not_dwelled_score: Some(0.3),
                     completion_score,
@@ -683,6 +683,7 @@ mod tests {
                 not_dwelled_power_exponent: -0.5,
                 not_dwelled_power_offset: 0.11,
                 completion_min_video_duration_ms: 10_000,
+                video_continuation: 0.003,
                 ..class_factor_weights()
             };
             let want = bits(compute_value_scores(
@@ -693,6 +694,13 @@ mod tests {
             for p in [0.9, f64::NAN] {
                 let got = compute_value_scores(&weights, &ctx, &candidates(Some(p), Some(60_000)));
                 assert_eq!(bits(got), want, "multiplicative={multiplicative} p={p}");
+            }
+            for c in candidates(Some(f64::NAN), Some(60_000)) {
+                let (_, term) = weighted_terms(&weights, &c)
+                    .into_iter()
+                    .find(|(name, _)| *name == "video_continuation")
+                    .unwrap();
+                assert_eq!(term.to_bits(), (0.5 * 12.0 * 0.003_f64).to_bits());
             }
         }
     }

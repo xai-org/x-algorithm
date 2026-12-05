@@ -232,6 +232,13 @@ pub struct Config {
     )]
     pub reply_parent_column: String,
 
+    #[arg(
+        long,
+        default_value = "note_tweet/fields/entitySet.NoteTweet",
+        env = "NOTE_TWEET_ENTITY_SET_COLUMN"
+    )]
+    pub note_tweet_entity_set_column: String,
+
     #[arg(long, default_value_t = 3000, env = "REPLY_PARENT_TIMEOUT_MS")]
     pub reply_parent_timeout_ms: u64,
 

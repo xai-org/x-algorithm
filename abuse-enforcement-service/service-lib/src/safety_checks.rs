@@ -7,7 +7,7 @@ use xai_abuse_enforcement_types::action_control::{
     self as types, ActionControlRecord, FollowerSkipView,
 };
 pub use xai_abuse_enforcement_types::action_control::{
-    SafetyCheckView, SafetyChecksByEntity, SafetyChecksStatus,
+    AlwaysOnCheckView, SafetyCheckView, SafetyChecksByEntity, SafetyChecksStatus,
 };
 
 use crate::facts::{
@@ -158,7 +158,32 @@ pub fn status(entity: EntityType, rules: &CompiledRules) -> SafetyChecksStatus {
         ok: problems.is_empty(),
         problems,
         checks: views,
+        always_on: always_on_checks(entity),
     }
+}
+
+pub fn always_on_checks(entity: EntityType) -> Vec<AlwaysOnCheckView> {
+    let grey_badge = AlwaysOnCheckView {
+        id: "grey_badge".into(),
+        label: "Grey badge".into(),
+        summary: "Skips Government-verified accounts".into(),
+        skip_statuses: vec![GREY_BADGE.reason.into()],
+    };
+    let invited_reply = AlwaysOnCheckView {
+        id: "invited_reply".into(),
+        label: "Invited replies".into(),
+        summary: match entity {
+            EntityType::Post => {
+                "Skips replies the parent post invited or whose parent is unavailable".into()
+            }
+            EntityType::User => {
+                "Skips reply-triggered account decisions when an evidence reply was invited or cannot be verified"
+                    .into()
+            }
+        },
+        skip_statuses: vec![INVITED_REPLY.reason.into(), INVITED_REPLY_UNKNOWN.reason.into()],
+    };
+    vec![grey_badge, invited_reply]
 }
 
 pub const FOLLOWER_CEILING: SafetyCheck = SafetyCheck {
@@ -219,11 +244,15 @@ pub fn grey_badge_stop(facts: &Facts) -> Option<&'static SafetyCheck> {
 }
 
 pub fn invited_reply_stop(facts: &Facts) -> Option<&'static SafetyCheck> {
-    let EntityFacts::Post(post) = &facts.entity else {
-        return None;
+    let verdict = match &facts.entity {
+        EntityFacts::Post(post) => post.invited,
+        EntityFacts::User(user) => user.invited_evidence.verdict,
     };
-    match post.invited {
-        InvitedReply::Mentioned | InvitedReply::RepliedTo => Some(&INVITED_REPLY),
+    match verdict {
+        InvitedReply::Mentioned
+        | InvitedReply::RepliedTo
+        | InvitedReply::Quoted
+        | InvitedReply::ThreadOwner => Some(&INVITED_REPLY),
         InvitedReply::Unknown => Some(&INVITED_REPLY_UNKNOWN),
         InvitedReply::NotAReply | InvitedReply::NotInvited => None,
     }
@@ -923,6 +952,7 @@ mod tests {
                 is_high: Some(a.high_cred),
                 ..Default::default()
             },
+            ..Default::default()
         };
         Facts {
             entity_type: entity,
@@ -2059,5 +2089,49 @@ mod tests {
             crate::rules::decide_with_id(&post_rules, &pf).unwrap().0,
             crate::decision::Decision::Act(_)
         ));
+    }
+
+    #[test]
+    fn safety_checks_status_exposes_always_on_views_without_changing_rules_ok() {
+        let user = status(EntityType::User, &compiled(BAKED_USER));
+        assert!(user.ok, "{:?}", user.problems);
+        assert_eq!(user.checks.len(), USER_CHECKS.len());
+        assert_eq!(user.always_on.len(), 2);
+        assert_eq!(user.always_on[0].id, "grey_badge");
+        assert_eq!(user.always_on[0].label, "Grey badge");
+        assert_eq!(
+            user.always_on[0].summary,
+            "Skips Government-verified accounts"
+        );
+        assert_eq!(user.always_on[0].skip_statuses, vec!["grey_badge_skipped"]);
+        assert_eq!(user.always_on[1].id, "invited_reply");
+        assert_eq!(user.always_on[1].label, "Invited replies");
+        assert_eq!(
+            user.always_on[1].summary,
+            "Skips reply-triggered account decisions when an evidence reply was invited or cannot be verified"
+        );
+        assert_eq!(
+            user.always_on[1].skip_statuses,
+            vec!["invited_reply_skipped", "invited_reply_unknown_skipped"]
+        );
+
+        let post = status(EntityType::Post, &compiled(BAKED_POST));
+        assert!(post.ok, "{:?}", post.problems);
+        assert_eq!(post.checks.len(), POST_CHECKS.len());
+        assert_eq!(post.always_on.len(), 2);
+        assert_eq!(post.always_on[0].id, "grey_badge");
+        assert_eq!(post.always_on[1].id, "invited_reply");
+        assert_eq!(
+            post.always_on[1].summary,
+            "Skips replies the parent post invited or whose parent is unavailable"
+        );
+        assert_eq!(
+            post.always_on[1].skip_statuses,
+            vec!["invited_reply_skipped", "invited_reply_unknown_skipped"]
+        );
+
+        let legacy: SafetyChecksStatus =
+            serde_json::from_str(r#"{"ok":true,"problems":[],"checks":[]}"#).unwrap();
+        assert!(legacy.always_on.is_empty());
     }
 }

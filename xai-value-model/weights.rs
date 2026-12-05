@@ -77,7 +77,6 @@ impl ValueModelWeights {
             + self.post_unexplored
             + self.post_video
             + self.grok_analyze
-            + self.completion
     }
 
     pub fn negative_sum(&self) -> f64 {

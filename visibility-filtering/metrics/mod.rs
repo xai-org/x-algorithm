@@ -394,7 +394,7 @@ pub(crate) fn parse_grpc_timeout(metadata: &MetadataMap) -> Option<Duration> {
 
 struct RequestMetricsGuard {
     metrics: RequestMetrics,
-    caller_identity: Option<String>,
+    caller_identity: Option<Arc<str>>,
     grpc_timeout: Option<Duration>,
     start: Instant,
     outcome: RequestOutcome,

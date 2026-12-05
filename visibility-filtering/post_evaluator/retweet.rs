@@ -360,50 +360,47 @@ mod tests {
                 ),
             ),
         ] {
-            for cover in [true, false] {
-                for tweet_ids in [&[4, 6][..], &[4]] {
-                    let mut author = found_user(60);
-                    author.user.as_mut().unwrap().safety.nsfw_user = true;
-                    let sources = InMemorySources::default()
-                        .retweet(4, 40, 6, Some(60))
-                        .tweet(6, 60)
-                        .authors(&[40])
-                        .user(60, author)
-                        .viewer(
-                            1,
-                            GizmoduckUser {
-                                user_id: 1,
-                                extended_profile: Some(ExtendedProfile {
-                                    age_in_years: age,
-                                    ..Default::default()
-                                }),
+            for tweet_ids in [&[4, 6][..], &[4]] {
+                let mut author = found_user(60);
+                author.user.as_mut().unwrap().safety.nsfw_user = true;
+                let sources = InMemorySources::default()
+                    .retweet(4, 40, 6, Some(60))
+                    .tweet(6, 60)
+                    .authors(&[40])
+                    .user(60, author)
+                    .viewer(
+                        1,
+                        GizmoduckUser {
+                            user_id: 1,
+                            extended_profile: Some(ExtendedProfile {
+                                age_in_years: age,
                                 ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                    )
+                    .tweet_features(
+                        6,
+                        TweetFeatures {
+                            article_id: NonZeroU64::new(70),
+                            nsfw: NsfwFeature {
+                                user: true,
+                                admin: false,
                             },
-                        )
-                        .tweet_features(
-                            6,
-                            TweetFeatures {
-                                article_id: NonZeroU64::new(70),
-                                nsfw: NsfwFeature {
-                                    user: true,
-                                    admin: false,
-                                },
-                                ..Default::default()
-                            },
-                        )
-                        .lifecycle(70, ArticleLifecycle::Published)
-                        .article_cover_media(70, cover)
-                        .article_media_entities(70, !cover);
-                    let scenario = evaluate_tweets(sources)
-                        .country(country)
-                        .client(CLIENT_CLASSES[0].capability);
-                    let evaluations = scenario.evaluate(&requested(tweet_ids)).await.evaluations();
-                    assert_eq!(
-                        evaluations[0],
-                        Evaluation::complete(expected.clone()),
-                        "{age:?} {cover} {tweet_ids:?}"
-                    );
-                }
+                            ..Default::default()
+                        },
+                    )
+                    .lifecycle(70, ArticleLifecycle::Published)
+                    .article_media(70, true);
+                let scenario = evaluate_tweets(sources)
+                    .country(country)
+                    .client(CLIENT_CLASSES[0].capability);
+                let evaluations = scenario.evaluate(&requested(tweet_ids)).await.evaluations();
+                assert_eq!(
+                    evaluations[0],
+                    Evaluation::complete(expected.clone()),
+                    "{age:?} {tweet_ids:?}"
+                );
             }
         }
     }

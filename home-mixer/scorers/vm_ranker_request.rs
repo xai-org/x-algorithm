@@ -612,7 +612,7 @@ mod tests {
             Some(0.2)
         );
         assert_eq!(req.candidates[0].min_video_duration_ms, Some(10_001));
-        assert!((fallback(&treatment) - fallback(&control) - 1.5 * 0.2).abs() < 1e-12);
+        assert_eq!(fallback(&treatment), fallback(&control));
         assert_eq!(
             fallback(&query(&[("rust_home_mixer_completion_weight", "1.5")])),
             fallback(&control)

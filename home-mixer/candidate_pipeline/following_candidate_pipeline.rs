@@ -12,6 +12,7 @@ use crate::clients::who_to_follow_client::{
     MockWhoToFollowClient, ProdWhoToFollowClient, WhoToFollowClient,
 };
 use crate::filters::invalid_conversation_module_filter::InvalidConversationModuleFilter;
+use crate::filters::organic_same_author_ad_filter::OrganicSameAuthorAdFilter;
 use crate::models::query::ScoredPostsQuery;
 use crate::params;
 use crate::query_hydrators::followed_user_ids_query_hydrator::FollowedUserIdsQueryHydrator;
@@ -197,8 +198,10 @@ impl FollowingCandidatePipeline {
         ];
 
         let hydrators: Vec<Box<dyn Hydrator<ScoredPostsQuery, FeedItem>>> = vec![];
-        let filters: Vec<Box<dyn Filter<ScoredPostsQuery, FeedItem>>> =
-            vec![Box::new(InvalidConversationModuleFilter)];
+        let filters: Vec<Box<dyn Filter<ScoredPostsQuery, FeedItem>>> = vec![
+            Box::new(OrganicSameAuthorAdFilter),
+            Box::new(InvalidConversationModuleFilter),
+        ];
         let selector = FollowingBlenderSelector::new();
 
         let side_effects: Arc<Vec<Box<dyn SideEffect<ScoredPostsQuery, FeedItem>>>> =

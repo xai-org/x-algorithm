@@ -1,6 +1,12 @@
+// mirrored from config feature-switch defaults; last sync 2026-12-04T16:00:31Z
 use xai_feature_switches::param;
 
-param!(FavoriteWeight, f64, "rust_home_mixer_favorite_weight", 0.5);
+param!(
+    FavoriteWeight,
+    f64,
+    "rust_home_mixer_favorite_weight",
+    0.708
+);
 param!(ReplyWeight, f64, "rust_home_mixer_reply_weight", 5.0);
 param!(RetweetWeight, f64, "rust_home_mixer_retweet_weight", 1.0);
 param!(
@@ -13,9 +19,9 @@ param!(
     VideoOpenWeight,
     f64,
     "rust_home_mixer_video_open_weight",
-    0.07
+    0.0
 );
-param!(ClickWeight, f64, "rust_home_mixer_click_weight", 0.3);
+param!(ClickWeight, f64, "rust_home_mixer_click_weight", 0.274);
 param!(OpenLinkWeight, f64, "rust_home_mixer_open_link_weight", 0.2);
 param!(
     ProfileClickWeight,
@@ -24,7 +30,7 @@ param!(
     0.0
 );
 param!(VqvWeight, f64, "rust_home_mixer_vqv_weight", 0.0);
-param!(ShareWeight, f64, "rust_home_mixer_share_weight", 2.0);
+param!(ShareWeight, f64, "rust_home_mixer_share_weight", 2.118);
 param!(
     ShareViaDmWeight,
     f64,
@@ -55,19 +61,19 @@ param!(
     ContDwellTimeWeight,
     f64,
     "rust_home_mixer_cont_dwell_time_weight",
-    0.004
+    0.0075
 );
 param!(
     ContClickDwellTimeWeight,
     f64,
     "rust_home_mixer_cont_click_dwell_time_weight",
-    0.4
+    0.385
 );
 param!(
     VideoContinuationWeight,
     f64,
     "rust_home_mixer_video_continuation_weight",
-    0.0
+    0.005
 );
 param!(
     UserVideoContinuationWeight,
@@ -79,7 +85,7 @@ param!(
     ProfileVisitSecsWeight,
     f64,
     "rust_home_mixer_profile_visit_secs_weight",
-    0.0
+    0.01
 );
 param!(
     FollowAuthorWeight,
@@ -91,13 +97,13 @@ param!(
     PostUnexploredWeight,
     f64,
     "rust_home_mixer_post_unexplored_weight",
-    0.02
+    0.015
 );
 param!(
     PostUnexploredIncludeOutOfNetwork,
     bool,
     "rust_home_mixer_post_unexplored_include_out_of_network",
-    false
+    true
 );
 param!(
     PostVideoWeight,
@@ -127,7 +133,7 @@ param!(
     NotInterestedWeight,
     f64,
     "rust_home_mixer_not_interested_weight",
-    -47.52
+    -55.72
 );
 param!(
     BlockAuthorWeight,
@@ -296,7 +302,7 @@ param!(
     ComputeValueModel,
     bool,
     "rust_home_mixer_vm_ranker_compute_value_model",
-    false
+    true
 );
 param!(
     DppEnabled,
@@ -328,13 +334,13 @@ param!(
     DppWindowHalfDistance,
     f64,
     "rust_home_mixer_vm_ranker_dpp_window_half_distance",
-    0.0
+    2.5
 );
 param!(
     DppWindowSidLambda,
     f64,
     "rust_home_mixer_vm_ranker_dpp_window_sid_lambda",
-    0.0
+    0.5
 );
 param!(
     ExcludeIneligibleEngagementHeads,
@@ -358,25 +364,25 @@ param!(
     UserDebiasEnabled,
     bool,
     "rust_home_mixer_vm_ranker_user_debias_enabled",
-    false
+    true
 );
 param!(
     UserDebiasAlpha,
     f64,
     "rust_home_mixer_vm_ranker_user_debias_alpha",
-    0.0
+    1.0
 );
 param!(
     UserDebiasClipLogit,
     f64,
     "rust_home_mixer_vm_ranker_user_debias_clip_logit",
-    2.0
+    1.0
 );
 param!(
     UserDebiasHeads,
     String,
     "rust_home_mixer_vm_ranker_user_debias_heads",
-    ""
+    "fav,reply,retweet,quote,click,share,share_copylink,share_dm"
 );
 param!(
     UserDebiasHeadAlpha,
@@ -394,7 +400,7 @@ param!(
     UserDebiasMaxArtifactAgeSecs,
     f64,
     "rust_home_mixer_vm_ranker_user_debias_max_artifact_age_secs",
-    3600.0
+    86400.0
 );
 param!(
     NegativityDemotionEnabled,

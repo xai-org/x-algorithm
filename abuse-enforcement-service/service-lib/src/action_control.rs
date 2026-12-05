@@ -274,6 +274,8 @@ pub struct ControlConfig {
                 pub aliases: HashMap<String, String>,
                 pub updated_by_keys: Option<HashSet<String>>,
         pub confidence: ConfidenceConfig,
+                pub require_evidence_posts_heads: HashSet<String>,
+                pub require_evidence_posts_heads_malformed: bool,
 }
 
 impl ControlConfig {
@@ -324,6 +326,29 @@ impl ControlConfig {
                     bad.push(format!("updated_by_keys={keys}"));
                 }
                 out.updated_by_keys = Some(parsed.unwrap_or_default());
+            }
+        }
+        match v.get("require_evidence_posts_heads") {
+            None | Some(Value::Null) => {}
+            Some(heads) => {
+                let parsed: Option<HashSet<String>> = heads.as_array().and_then(|arr| {
+                    arr.iter()
+                        .map(|h| {
+                            h.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        })
+                        .collect()
+                });
+                match parsed {
+                    Some(set) => out.require_evidence_posts_heads = set,
+                    None => {
+                        out.enabled = false;
+                        out.require_evidence_posts_heads_malformed = true;
+                        bad.push(format!("require_evidence_posts_heads={heads}"));
+                    }
+                }
             }
         }
         if !v.is_object() {

@@ -359,14 +359,8 @@ impl InMemorySources {
         self.community_posts.lock().unwrap().clone()
     }
 
-    pub(crate) fn article_media_entities(self, article_id: u64, present: bool) -> Self {
-        self.hold::<source::ArticleMediaEntities>(|articles| {
-            articles.insert(article_id, present);
-        })
-    }
-
-    pub(crate) fn article_cover_media(self, article_id: u64, present: bool) -> Self {
-        self.hold::<source::ArticleCoverMedia>(|articles| {
+    pub(crate) fn article_media(self, article_id: u64, present: bool) -> Self {
+        self.hold::<source::ArticleMedia>(|articles| {
             articles.insert(article_id, present);
         })
     }
