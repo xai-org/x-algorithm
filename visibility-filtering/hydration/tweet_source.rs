@@ -317,7 +317,7 @@ fn read_geo_restrictions(
 
 fn read_string_list(proto: &mut MValProtocol<'_>) -> thrift::Result<Vec<String>> {
     let list = proto.read_list_begin()?;
-    let mut strings = Vec::with_capacity(usize::try_from(list.size).unwrap_or(0));
+    let mut strings = Vec::with_capacity(thrift::protocol::prealloc_size(list.size));
     for _ in 0..list.size {
         strings.push(proto.read_string()?);
     }
@@ -1062,6 +1062,12 @@ mod tests {
                 false,
                 false,
             ),
+            (
+                "coreData.hasMedia only",
+                encode_tweet(vec![(15, Bool(true))], vec![]),
+                false,
+                false,
+            ),
         ] {
             let media = decode_fixture(&bytes).media;
             assert_eq!(
@@ -1251,5 +1257,22 @@ mod tests {
         ] {
             assert_eq!(latest_edit_tweet_id(&control), latest, "{control:?}");
         }
+    }
+
+    #[test]
+    fn geo_restrictions_huge_list_header_fails_without_huge_preallocation() {
+        let mut bytes = vec![
+            0x0c, 0x00, 0x04, 0x0c, 0x09, 0xfc, 0x0c, 0x00, 0x76, 0x0c, 0x69, 0x14,
+        ];
+        bytes.extend_from_slice(&[
+            0x0c, 0x00, 0x02, 0x0a, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 1, 0x00,
+        ]);
+        bytes.extend_from_slice(&[0x0f, 0x00, 0x07, 0x0c, 0, 0, 0, 1]);
+        bytes.extend_from_slice(&[0x0c, 0x00, 21, 0x00]);
+        bytes.extend_from_slice(&[
+            0x0c, 0x00, 22, 0x0c, 0x00, 12, 0x0c, 0x00, 3, 0x0f, 0x00, 1, 0x02, 0x05, 0xf5, 0xe1,
+            0x00,
+        ]);
+        assert!(decode_tweet(&Bytes::from(bytes)).is_err());
     }
 }

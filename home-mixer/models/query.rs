@@ -98,6 +98,8 @@ pub struct ScoredPostsQuery {
     pub request_time_ms: i64,
     pub cached_posts: Vec<PostCandidate>,
     pub has_cached_posts: bool,
+    #[serde(skip)]
+    pub cached_critic_blob: Option<prost::bytes::Bytes>,
     pub return_backbone_scores: bool,
     pub is_debug_request: bool,
     pub topic_ids: Vec<i64>,
@@ -249,6 +251,7 @@ impl ScoredPostsQuery {
             request_time_ms: current_time_ms(),
             cached_posts: vec![],
             has_cached_posts: false,
+            cached_critic_blob: None,
             return_backbone_scores: false,
             is_debug_request: false,
             topic_ids,

@@ -7,7 +7,7 @@ use log::{debug, error, info, warn};
 use object_store::aws::AmazonS3Builder;
 use object_store::chunked::ChunkedStore;
 use object_store::gcp::{GcpCredential, GoogleCloudStorageBuilder};
-use object_store::path::Path as ObjectPath;
+pub use object_store::path::Path as ObjectPath;
 use object_store::{
     ClientOptions, ObjectStore, ObjectStoreExt, PutPayload, RetryConfig, WriteMultipart,
 };
@@ -1122,6 +1122,11 @@ pub enum Store {
 }
 
 impl Store {
+    pub fn in_memory() -> Self {
+        let mem: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        Store::ObjectStore(Arc::new(CheckpointStore::from_object_store(mem)))
+    }
+
     pub fn backend_name(&self) -> &'static str {
         match self {
             Store::ObjectStore(_) => "object_store",
@@ -1933,7 +1938,7 @@ mod tests {
             }
             if self
                 .fail_mid_stream_attempts
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok()
             {
                 let cut = chunks.len().min(1);

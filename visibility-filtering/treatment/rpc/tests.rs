@@ -84,3 +84,177 @@ fn each_evaluation_sends_and_labels_as_vf_counts_it() {
         );
     }
 }
+
+#[test]
+fn every_evaluation_arm_obeys_each_rpcs_failure_and_projection_contract() {
+    use crate::hydration::{Hydrator, Hydrators};
+    use crate::models::{Placement, TweetId};
+    use crate::rules::fixtures::fosnr;
+    use strum::VariantArray;
+    use vf_pb::notification_visibility_result::Outcome as NotifOutcome;
+
+    let verdicts = [
+        allow(),
+        dropped(FilteredReason::AuthorIsSuspended, "suspended_author/drop"),
+        fosnr(
+            true,
+            false,
+            "fosnr_abuse_insults_follower/soft_intervention/abuse",
+        ),
+    ];
+    let policies = LimitedActionsPolicies::default();
+    let level = SafetyLevel::TimelineHomeHydration;
+    let mut evaluations = Vec::new();
+    for verdict in &verdicts {
+        for defaults in [Hydrators::empty(), Hydrators::of(Hydrator::Follows)] {
+            evaluations.push(Evaluation::Complete {
+                verdict: verdict.clone(),
+                fail_open_defaults: defaults,
+            });
+            evaluations.push(Evaluation::Partial {
+                verdict: verdict.clone(),
+                fail_open_defaults: defaults,
+            });
+        }
+    }
+    for &lookup in Lookup::VARIANTS {
+        evaluations.push(Evaluation::NotFound(lookup));
+        evaluations.push(Evaluation::Failed(lookup));
+    }
+    for deletion in [Deletion::Deleted, Deletion::BounceDeleted] {
+        evaluations.push(Evaluation::Deleted(deletion));
+    }
+
+    for evaluation in &evaluations {
+        let outcome = evaluate_tweets_outcome(Some(evaluation), level, &policies);
+        let expects_thrift = matches!(
+            evaluation,
+            Evaluation::Complete { .. } | Evaluation::NotFound(_) | Evaluation::Deleted(_)
+        );
+        assert_eq!(
+            matches!(outcome, TweetEvaluationOutcome::ResultStateThriftCompact(_)),
+            expects_thrift,
+            "EvaluateTweets outcome mismatch for {evaluation:?}"
+        );
+        assert_eq!(
+            matches!(outcome, TweetEvaluationOutcome::Failed(_)),
+            !expects_thrift,
+            "EvaluateTweets failure mismatch for {evaluation:?}"
+        );
+
+        let filter_row = filter_tweets_result(PostEvaluation {
+            tweet_id: TweetId(1),
+            placement: Placement::Standalone,
+            source_tweet_id: None,
+            evaluation: evaluation.clone(),
+            safety_labels: None,
+        });
+        assert!(
+            filter_row.action.is_some(),
+            "FilterTweets always sets action"
+        );
+        if matches!(
+            evaluation,
+            Evaluation::NotFound(_) | Evaluation::Deleted(_) | Evaluation::Failed(_)
+        ) {
+            assert_eq!(
+                filter_row.action.and_then(|action| action.kind),
+                Some(vf_pb::action::Kind::Drop(vf_pb::DropReason {})),
+                "{evaluation:?}"
+            );
+        }
+
+        let (notif, _) = notification_result(Some(evaluation));
+        match evaluation {
+            Evaluation::Complete {
+                verdict,
+                fail_open_defaults,
+            }
+            | Evaluation::Partial {
+                verdict,
+                fail_open_defaults,
+            } if fail_open_defaults.is_empty() => match verdict {
+                Verdict::Withheld(_) => {
+                    assert!(matches!(notif.outcome, Some(NotifOutcome::Dropped(_))));
+                }
+                Verdict::Fosnr(_) | Verdict::Shown { .. } => {
+                    assert!(matches!(notif.outcome, Some(NotifOutcome::Allowed(_))));
+                }
+            },
+            Evaluation::NotFound(_) | Evaluation::Deleted(_) => {
+                assert!(matches!(notif.outcome, Some(NotifOutcome::Dropped(_))));
+            }
+            Evaluation::Complete { .. } | Evaluation::Partial { .. } | Evaluation::Failed(_) => {
+                assert!(matches!(notif.outcome, Some(NotifOutcome::Failed(_))));
+            }
+        }
+    }
+    assert!(matches!(
+        notification_result(None).0.outcome,
+        Some(NotifOutcome::Failed(_))
+    ));
+}
+
+#[test]
+fn notification_drop_reasons_cover_every_proto_reason_and_wired_rule() {
+    use std::collections::BTreeSet;
+    use strum::VariantArray;
+
+    let mut mapped_rules: Vec<RuleId> = Vec::new();
+    let mut mapped_reasons: BTreeSet<i32> = BTreeSet::new();
+    for &(id, reason) in &NOTIFICATION_DROP_REASONS {
+        assert!(
+            !mapped_rules.contains(&id),
+            "duplicate RuleId {id:?} in NOTIFICATION_DROP_REASONS"
+        );
+        mapped_rules.push(id);
+        assert!(
+            mapped_reasons.insert(reason as i32),
+            "duplicate NotificationDropReason {reason:?} in NOTIFICATION_DROP_REASONS"
+        );
+    }
+
+    let notification_rules: Vec<RuleId> = SafetyLevel::VARIANTS
+        .iter()
+        .filter(|level| {
+            matches!(
+                level,
+                SafetyLevel::NotificationsWriterV2 | SafetyLevel::NotificationsFollow
+            )
+        })
+        .flat_map(|level| level.wired_rule_ids())
+        .collect();
+    for &id in &mapped_rules {
+        assert!(
+            notification_rules.contains(&id),
+            "NOTIFICATION_DROP_REASONS maps {id:?}, which no notification level wires"
+        );
+    }
+
+    for raw in 0..=100 {
+        let Ok(reason) = NotificationDropReason::try_from(raw) else {
+            continue;
+        };
+        let in_table = mapped_reasons.contains(&raw);
+        match reason {
+            NotificationDropReason::Unspecified
+            | NotificationDropReason::ActorNotFound
+            | NotificationDropReason::PostNotFound => {
+                assert!(
+                    !in_table,
+                    "{reason:?} is handled outside NOTIFICATION_DROP_REASONS"
+                );
+            }
+            NotificationDropReason::ActorSuspended
+            | NotificationDropReason::ActorProtected
+            | NotificationDropReason::RecipientBlocksActor
+            | NotificationDropReason::RecipientMutesActor
+            | NotificationDropReason::MutedKeyword => {
+                assert!(
+                    in_table,
+                    "{reason:?} must be mapped in NOTIFICATION_DROP_REASONS"
+                );
+            }
+        }
+    }
+}

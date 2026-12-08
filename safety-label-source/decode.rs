@@ -291,7 +291,10 @@ impl<'a> BinaryReader<'a> {
     }
 }
 
-fn decode_manhattan_mval(bytes: &[u8], label_type: SafetyLabelType) -> Option<vf_pb::SafetyLabel> {
+pub(crate) fn decode_manhattan_mval(
+    bytes: &[u8],
+    label_type: SafetyLabelType,
+) -> Option<vf_pb::SafetyLabel> {
     let mut reader = BinaryReader::new(bytes);
     reader.struct_begin()?;
     loop {
@@ -625,7 +628,10 @@ fn read_worst_garm_from_ias_score(reader: &mut BinaryReader<'_>) -> Option<Optio
     Some(worst)
 }
 
-fn label_to_proto(label: SafetyLabel, label_type: SafetyLabelType) -> vf_pb::SafetyLabel {
+pub(crate) fn label_to_proto(
+    label: SafetyLabel,
+    label_type: SafetyLabelType,
+) -> vf_pb::SafetyLabel {
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "SafetyLabelSource is a generated Thrift union; vf_pb::SafetyLabel carries only the BotMaker, tool and Grok annotation sources, so it omits every other source, including any the IDL adds"

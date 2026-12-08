@@ -22,9 +22,12 @@ use xai_value_model::{VALUE_MODEL_MULTIPLICATIVE, ValueModelWeights};
 const MAX_VERTICAL_ASPECT_RATIO: f32 = 1.0;
 
 pub(crate) fn is_enabled(query: &ScoredPostsQuery) -> bool {
+    is_wanted(query) && query.video_carousel_eligible
+}
+
+pub(crate) fn is_wanted(query: &ScoredPostsQuery) -> bool {
     query.request_type == RequestType::ForYou
         && query.params.get(EnableVideoCarousel)
-        && query.video_carousel_eligible
         && !query.video_carousel_hidden
         && !query.is_bottom_request
 }

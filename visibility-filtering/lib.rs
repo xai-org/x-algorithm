@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), deny(clippy::allow_attributes))]
 #![deny(
     clippy::allow_attributes_without_reason,
+    clippy::await_holding_lock,
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
@@ -66,6 +67,8 @@ pub mod params;
 #[cfg(test)]
 mod pinned;
 pub(crate) mod post_evaluator;
+#[cfg(test)]
+mod proptest;
 pub(crate) mod quote;
 pub(crate) mod result_label;
 pub(crate) mod rules;

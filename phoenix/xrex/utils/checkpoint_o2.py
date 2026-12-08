@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import atexit
 import collections
+import concurrent.futures
+import datetime
 import functools
 import json
 import logging
@@ -29,6 +31,7 @@ _T = TypeVar("_T")
 
 MIRROR_DIRNAME = "_o2"
 COMMIT_FILENAME = "commit.json"
+_COMPLETION_MARKERS = frozenset({metadata.COMPLETED_FILENAME, ".COMPLETED"})
 RESTORE_DIRNAME = ".o2_restore"
 
 _PROCESS_DIR = re.compile(r"ocdbt\.process_(\d+)")
@@ -44,6 +47,7 @@ UPLOAD_TIMEOUT_SECS = 3600.0
 UPLOAD_WAIT_SECS_WITH_FILESYSTEM = 300.0
 _OPTIONAL_DISCOVERY_SECS = 60.0
 _CLEAN_INTERVAL_SECS = 300.0
+_STALE_UNCOMMITTED_SECS = UPLOAD_TIMEOUT_SECS + 300.0
 
 _poll_secs = 2.0
 _exiting = threading.Event()
@@ -119,6 +123,165 @@ def _object_store() -> pafs.FileSystem:
         request_timeout=120,
         retry_strategy=pafs.AwsStandardS3RetryStrategy(max_attempts=3),
     )
+
+
+@functools.cache
+def _s3_client() -> Any:
+    import boto3
+    from botocore.config import Config
+
+    endpoint = settings.CHECKPOINT_OBJECT_STORE_ENDPOINT
+    endpoint_url = endpoint if "://" in endpoint else f"https://{endpoint}"
+    os.environ.setdefault("AWS_EC2_METADATA_DISABLED", "true")
+    return boto3.client(
+        "s3",
+        endpoint_url=endpoint_url,
+        region_name="us-east-1",
+        config=Config(
+            s3={"addressing_style": "path"},
+            connect_timeout=10,
+            read_timeout=120,
+            retries={"max_attempts": 3, "mode": "standard"},
+        ),
+    )
+
+
+def _split_bucket_key(key: str) -> tuple[str, str]:
+    bucket, _, obj_prefix = key.partition("/")
+    return bucket, obj_prefix
+
+
+def _list_multipart_uploads_s3(prefix: str) -> list[tuple[str, str, float]]:
+    bucket, obj_prefix = _split_bucket_key(prefix)
+    if not bucket:
+        return []
+    s3 = _s3_client()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    uploads: list[tuple[str, str, float]] = []
+    paginator = s3.get_paginator("list_multipart_uploads")
+    for page in paginator.paginate(Bucket=bucket, Prefix=obj_prefix):
+        for upload in page.get("Uploads", ()):
+            obj_key = upload.get("Key")
+            upload_id = upload.get("UploadId")
+            if not obj_key or not upload_id:
+                continue
+            initiated = upload.get("Initiated")
+            if initiated is not None:
+                if initiated.tzinfo is None:
+                    initiated = initiated.replace(tzinfo=datetime.timezone.utc)
+                age_secs = max(0.0, (now - initiated).total_seconds())
+            else:
+                age_secs = float("inf")
+            uploads.append((obj_key, upload_id, age_secs))
+    return uploads
+
+
+def _abort_multipart_upload_items_s3(
+    bucket: str, items: Sequence[tuple[str, str]], label: str
+) -> tuple[int, bool]:
+    if not items or not bucket:
+        return 0, True
+    s3 = _s3_client()
+
+    def abort_one(item: tuple[str, str]) -> tuple[bool, bool]:
+        obj_key, upload_id = item
+        try:
+            s3.abort_multipart_upload(Bucket=bucket, Key=obj_key, UploadId=upload_id)
+            return True, True
+        except Exception as e:
+            code = getattr(e, "response", {}).get("Error", {}).get("Code")
+            if code == "NoSuchUpload":
+                return False, True
+            logger.warning(
+                "Could not abort multipart upload %s (%s) in bucket %s: %s",
+                obj_key,
+                upload_id,
+                bucket,
+                e,
+            )
+            return False, False
+
+    workers = min(TRANSFER_CONCURRENCY, len(items))
+    if workers <= 1:
+        results = [abort_one(item) for item in items]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="o2-abort-mpu"
+        ) as pool:
+            results = list(pool.map(abort_one, items))
+    aborted = sum(1 for did_abort, _ in results if did_abort)
+    all_ok = all(ok for _, ok in results)
+    if aborted:
+        logger.info("Aborted %d incomplete O2 multipart upload(s) under %s", aborted, label)
+    return aborted, all_ok
+
+
+def _abort_multipart_uploads_s3(
+    prefix: str,
+    *,
+    min_age_secs: float = 0.0,
+    should_abort: Optional[Callable[[str, float], bool]] = None,
+) -> int:
+    aborted, _ = _abort_multipart_uploads_s3_checked(
+        prefix, min_age_secs=min_age_secs, should_abort=should_abort
+    )
+    return aborted
+
+
+def _abort_multipart_uploads_s3_checked(
+    prefix: str,
+    *,
+    min_age_secs: float = 0.0,
+    should_abort: Optional[Callable[[str, float], bool]] = None,
+) -> tuple[int, bool]:
+    bucket, _ = _split_bucket_key(prefix)
+    if not bucket:
+        return 0, True
+    to_abort = [
+        (obj_key, upload_id)
+        for obj_key, upload_id, age_secs in _list_multipart_uploads_s3(prefix)
+        if (
+            should_abort(obj_key, age_secs)
+            if should_abort is not None
+            else age_secs >= min_age_secs
+        )
+    ]
+    return _abort_multipart_upload_items_s3(bucket, to_abort, _url(prefix))
+
+
+def _list_multipart_uploads(
+    fs: pafs.FileSystem, prefix: str
+) -> tuple[bool, list[tuple[str, str, float]]]:
+    if not isinstance(fs, pafs.S3FileSystem):
+        return True, []
+    try:
+        return True, _list_multipart_uploads_s3(prefix)
+    except Exception as e:
+        logger.warning(
+            "Could not list incomplete O2 multipart uploads under %s: %s", _url(prefix), e
+        )
+        return False, []
+
+
+def _abort_multipart_uploads(
+    fs: pafs.FileSystem,
+    prefix: str,
+    *,
+    min_age_secs: float = 0.0,
+    should_abort: Optional[Callable[[str, float], bool]] = None,
+) -> Optional[int]:
+    if not isinstance(fs, pafs.S3FileSystem):
+        return 0
+    try:
+        aborted, all_ok = _abort_multipart_uploads_s3_checked(
+            prefix, min_age_secs=min_age_secs, should_abort=should_abort
+        )
+        return aborted if all_ok else None
+    except Exception as e:
+        logger.warning(
+            "Could not sweep incomplete O2 multipart uploads under %s: %s", _url(prefix), e
+        )
+        return None
 
 
 def _children(fs: pafs.FileSystem, path: str) -> list[pafs.FileInfo]:
@@ -308,6 +471,8 @@ def _await_processes(
                 raise CheckpointUploadError(
                     f"process {waiting[name]} did not upload its files: {record['error']}"
                 )
+            if "files" not in record:
+                continue
             files.update(record["files"])
             del waiting[name]
         if not waiting:
@@ -330,6 +495,15 @@ def _checkpoint_metadata(local_path: str) -> Optional[dict]:
         return None
 
 
+def _cleanup_failed_upload(fs: pafs.FileSystem, key: str) -> bool:
+    try:
+        _delete_checkpoint(fs, key)
+        return True
+    except OSError as e:
+        rank_logger.warning("Could not clean up failed O2 upload %s: %s", _url(key), e)
+        return False
+
+
 def upload_checkpoint(
     local_path: str,
     url: str,
@@ -349,13 +523,24 @@ def upload_checkpoint(
     deadline = time.monotonic() + timeout_secs
     start = time.time()
     record_path = f"{key}/{MIRROR_DIRNAME}/{_process_record_name(process_index)}"
+    committed = False
     try:
+        if _exiting.is_set():
+            raise CheckpointUploadError("the process is exiting")
+        _write_json(fs, record_path, {"attempt": attempt, "status": "uploading"})
         sizes: dict[str, int] = {}
+        deferred: dict[str, int] = {}
         for rel in _local_files(local_path):
             writer = _writer(rel)
             if writer == process_index or (process_index == 0 and writer >= process_count):
-                sizes[rel] = os.path.getsize(os.path.join(local_path, rel))
-        too_big = [rel for rel, size in sizes.items() if size > _MAX_OBJECT_BYTES]
+                size = os.path.getsize(os.path.join(local_path, rel))
+                if process_index == 0 and rel in _COMPLETION_MARKERS:
+                    deferred[rel] = size
+                else:
+                    sizes[rel] = size
+        too_big = [
+            rel for rel, size in (*sizes.items(), *deferred.items()) if size > _MAX_OBJECT_BYTES
+        ]
         if too_big:
             raise CheckpointUploadError(
                 f"{too_big[0]} is larger than the {_MAX_OBJECT_BYTES >> 30} GiB an O2 upload "
@@ -363,54 +548,82 @@ def upload_checkpoint(
             )
         local_fs = pafs.LocalFileSystem()
 
-        def upload(rel: str) -> None:
+        def upload(rel: str, size_map: dict[str, int]) -> None:
             src, dst = os.path.join(local_path, rel), f"{key}/{rel}"
             _ensure_parent(fs, dst)
-            if sizes[rel] > _SMALL_FILE_BYTES:
+            if size_map[rel] > _SMALL_FILE_BYTES:
                 _copy(local_fs, src, fs, dst, _UPLOAD_CHUNK_BYTES)
                 return
             with open(src, "rb") as f:
                 data = f.read()
             _write_bytes(fs, dst, data)
-            sizes[rel] = len(data)
+            size_map[rel] = len(data)
 
-        _run_all([functools.partial(upload, rel) for rel in sizes], concurrency, deadline)
+        _run_all([functools.partial(upload, rel, sizes) for rel in sizes], concurrency, deadline)
         _write_json(fs, record_path, {"attempt": attempt, "files": sizes})
-    except BaseException as e:
-        _mark_failed(url, process_index, repr(e), attempt)
-        raise
-    total = sum(sizes.values())
-    elapsed = time.time() - start
-    rank_logger.info(
-        "Uploaded %d files (%.2f GiB) of checkpoint %s to %s in %.1fs (%.2f GiB/s)",
-        len(sizes),
-        total / (1 << 30),
-        local_path,
-        url,
-        elapsed,
-        total / (1 << 30) / max(elapsed, 1e-9),
-    )
-    if process_index != 0:
-        return
-
-    files = dict(sizes)
-    files.update(_await_processes(fs, key, process_count, deadline, attempt))
-    stored = _files(fs, key)
-    wrong = sorted(rel for rel, size in files.items() if stored.get(rel) != size)
-    if wrong:
-        raise CheckpointUploadError(
-            f"{len(wrong)} files of {url} are missing or have the wrong size on O2, e.g. {wrong[0]}"
+        total = sum(sizes.values())
+        elapsed = time.time() - start
+        rank_logger.info(
+            "Uploaded %d files (%.2f GiB) of checkpoint %s to %s in %.1fs (%.2f GiB/s)",
+            len(sizes),
+            total / (1 << 30),
+            local_path,
+            url,
+            elapsed,
+            total / (1 << 30) / max(elapsed, 1e-9),
         )
-    _write_json(
-        fs,
-        _commit_path(key),
-        {
-            "version": 1,
-            "process_count": process_count,
-            "files": files,
-            "metadata": _checkpoint_metadata(local_path),
-        },
-    )
+        if process_index != 0:
+            return
+
+        files = dict(sizes)
+        files.update(_await_processes(fs, key, process_count, deadline, attempt))
+        stored = _files(fs, key)
+        wrong = sorted(rel for rel, size in files.items() if stored.get(rel) != size)
+        if wrong:
+            raise CheckpointUploadError(
+                f"{len(wrong)} files of {url} are missing or have the wrong size on O2, "
+                f"e.g. {wrong[0]}"
+            )
+        if deferred:
+            deferred_rels = sorted(deferred)
+            for rel in deferred_rels:
+                upload(rel, deferred)
+            stored_markers = {
+                rel: info.size
+                for rel, info in zip(
+                    deferred_rels,
+                    fs.get_file_info([f"{key}/{rel}" for rel in deferred_rels]),
+                )
+                if info.type == pafs.FileType.File
+            }
+            wrong_markers = sorted(
+                rel for rel, size in deferred.items() if stored_markers.get(rel) != size
+            )
+            if wrong_markers:
+                raise CheckpointUploadError(
+                    f"{len(wrong_markers)} files of {url} are missing or have the wrong size on "
+                    f"O2, e.g. {wrong_markers[0]}"
+                )
+            files.update(deferred)
+        _write_json(
+            fs,
+            _commit_path(key),
+            {
+                "version": 1,
+                "process_count": process_count,
+                "files": files,
+                "metadata": _checkpoint_metadata(local_path),
+            },
+        )
+        committed = True
+    except BaseException as e:
+        if not committed:
+            if process_index != 0:
+                _mark_failed(url, process_index, repr(e), attempt)
+            elif not _exiting.is_set():
+                if not _cleanup_failed_upload(fs, key):
+                    _mark_failed(url, process_index, repr(e), attempt)
+        raise
     rank_logger.info(
         "Committed checkpoint %s on O2: %d files, %.2f GiB, %.1fs after its save finished",
         url,
@@ -814,18 +1027,100 @@ class ObjectStoreProvider(metadata.MetadataProvider):
         pass
 
 
-def _delete_checkpoint(fs: pafs.FileSystem, key: str) -> None:
+def _delete_checkpoint(fs: pafs.FileSystem, key: str) -> bool:
+    for path in (_commit_path(key), *(f"{key}/{rel}" for rel in sorted(_COMPLETION_MARKERS))):
+        try:
+            fs.delete_file(path)
+        except FileNotFoundError:
+            pass
+    aborted = _abort_multipart_uploads(fs, f"{key}/")
     try:
-        fs.delete_file(_commit_path(key))
+        fs.delete_dir(key)
     except FileNotFoundError:
         pass
-    fs.delete_dir(key)
     elapsed_key = os.path.dirname(key)
     try:
         if not _children(fs, elapsed_key):
             fs.delete_dir(elapsed_key)
     except OSError:
         pass
+    return isinstance(fs, pafs.S3FileSystem) and aborted is not None
+
+
+def _process_records(
+    fs: pafs.FileSystem, key: str
+) -> Optional[dict[str, tuple[dict, Optional[float]]]]:
+    mirror = f"{key}/{MIRROR_DIRNAME}"
+    try:
+        children = _children(fs, mirror)
+    except OSError:
+        return None
+    records: dict[str, tuple[dict, Optional[float]]] = {}
+    for info in children:
+        if (
+            info.type != pafs.FileType.File
+            or not info.base_name.startswith("process_")
+            or not info.base_name.endswith(".json")
+        ):
+            continue
+        try:
+            record = _read_json(fs, info.path)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(record, dict):
+            return None
+        mtime_secs = None if info.mtime_ns is None else info.mtime_ns / 1e9
+        records[info.base_name] = (record, mtime_secs)
+    return records
+
+
+def _is_failed_attempt(fs: pafs.FileSystem, key: str) -> bool:
+    records = _process_records(fs, key)
+    if records is None:
+        return False
+    p0_name = _process_record_name(0)
+    p0_entry = records.get(p0_name)
+    if p0_entry is None:
+        return False
+    p0, p0_mtime = p0_entry
+    if "error" not in p0:
+        return False
+    p0_attempt = p0.get("attempt")
+    for name, (rec, mtime) in records.items():
+        if name == p0_name:
+            continue
+        if rec.get("status") == "uploading":
+            return False
+        rec_attempt = rec.get("attempt")
+        if p0_attempt:
+            if rec_attempt != p0_attempt:
+                return False
+        elif rec_attempt:
+            return False
+        elif p0_mtime is not None and mtime is not None and mtime > p0_mtime:
+            return False
+    return True
+
+
+def _latest_mtime_secs(fs: pafs.FileSystem, key: str) -> Optional[float]:
+    try:
+        infos = fs.get_file_info(pafs.FileSelector(key, recursive=True, allow_not_found=True))
+    except OSError:
+        return None
+    mtimes = [
+        info.mtime_ns / 1e9
+        for info in infos
+        if info.type == pafs.FileType.File and info.mtime_ns is not None
+    ]
+    if mtimes:
+        return max(mtimes)
+    try:
+        info = fs.get_file_info(key)
+    except OSError:
+        return None
+    if info.type != pafs.FileType.NotFound and info.mtime_ns is not None:
+        return info.mtime_ns / 1e9
+    return None
 
 
 @final
@@ -840,6 +1135,7 @@ class Cleaner:
         keep_every_n: int,
         checkpoint_every_n: int = 0,
         interval_secs: Optional[float] = None,
+        stale_uncommitted_secs: Optional[float] = None,
     ):
         self._run_key = f"{_key(root)}/{run_name}"
         self._run_id = run_id
@@ -847,8 +1143,13 @@ class Cleaner:
         self._keep_every_n = keep_every_n
         self._checkpoint_every_n = checkpoint_every_n
         self._interval_secs = _CLEAN_INTERVAL_SECS if interval_secs is None else interval_secs
+        self._stale_uncommitted_secs = (
+            _STALE_UNCOMMITTED_SECS if stale_uncommitted_secs is None else stale_uncommitted_secs
+        )
         self._last_run = float("-inf")
         self._settled: set[str] = set()
+        self._settled_committed: set[str] = set()
+        self._newest_committed: Optional[str] = None
 
     def maybe_clean(self) -> None:
         now = time.monotonic()
@@ -885,6 +1186,74 @@ class Cleaner:
             and int(other_count) < int(count)
         )
 
+    def _is_stale_uncommitted(self, fs: pafs.FileSystem, key: str, now_secs: float) -> bool:
+        latest = _latest_mtime_secs(fs, key)
+        if latest is None:
+            return False
+        return (now_secs - latest) >= self._stale_uncommitted_secs
+
+    def _parse_mpu_checkpoint(
+        self, obj_key: str, run_prefix_slash: str
+    ) -> Optional[tuple[str, str, str]]:
+        if not obj_key.startswith(run_prefix_slash):
+            return None
+        rel = obj_key[len(run_prefix_slash) :]
+        parts = rel.split("/", 2)
+        if len(parts) < 2:
+            return None
+        elapsed_name, run_id = parts[0], parts[1]
+        if not elapsed_name.startswith("elapsed"):
+            return None
+        return elapsed_name, run_id, f"{self._run_key}/{elapsed_name}/{run_id}"
+
+    def _abort_run_multipart_uploads(
+        self,
+        run_mpus: Sequence[tuple[str, str, float]],
+        *,
+        committed_keys: set[str],
+        doomed_keys: set[str],
+        mpus_aborted_keys: set[str],
+        newest_committed: Optional[str],
+    ) -> int:
+        if not run_mpus:
+            return 0
+        bucket, run_obj_prefix = _split_bucket_key(self._run_key)
+        run_prefix_slash = f"{run_obj_prefix}/" if run_obj_prefix else ""
+        to_abort: list[tuple[str, str]] = []
+        for obj_key, upload_id, age_secs in run_mpus:
+            parsed = self._parse_mpu_checkpoint(obj_key, run_prefix_slash)
+            if parsed is None:
+                continue
+            elapsed_name, run_id, ckpt_key = parsed
+            if ckpt_key in mpus_aborted_keys:
+                continue
+            if self._is_earlier_restart(run_id):
+                to_abort.append((obj_key, upload_id))
+                continue
+            if run_id != self._run_id:
+                continue
+            if (
+                ckpt_key in committed_keys
+                or ckpt_key in doomed_keys
+                or (newest_committed is not None and elapsed_name < newest_committed)
+                or age_secs >= self._stale_uncommitted_secs
+            ):
+                to_abort.append((obj_key, upload_id))
+        if not to_abort:
+            return 0
+        try:
+            aborted, _ = _abort_multipart_upload_items_s3(
+                bucket, to_abort, _url(f"{self._run_key}/")
+            )
+            return aborted
+        except Exception as e:
+            logger.warning(
+                "Could not abort incomplete O2 multipart uploads under %s: %s",
+                _url(f"{self._run_key}/"),
+                e,
+            )
+            return 0
+
     def clean(self) -> list[str]:
         fs = _object_store()
         committed: list[tuple[str, str, dict]] = []
@@ -913,20 +1282,57 @@ class Cleaner:
             for name, key, commit in committed[: len(committed) - self._keep_last_n]:
                 if self._keep(commit):
                     self._settled.add(name)
+                    self._settled_committed.add(key)
                 else:
                     doomed.append(key)
         if committed:
             newest = committed[-1][0]
-            doomed += [key for name, key in uncommitted if name < newest]
-            self._settled.update(name for name in absent if name < newest)
+            if self._newest_committed is None or newest > self._newest_committed:
+                self._newest_committed = newest
+            self._settled.update(name for name in absent if name < self._newest_committed)
+
+        mpu_listing_ok, run_mpus = _list_multipart_uploads(fs, f"{self._run_key}/")
+        _, run_obj_prefix = _split_bucket_key(self._run_key)
+        run_prefix_slash = f"{run_obj_prefix}/" if run_obj_prefix else ""
+        active_mpu_checkpoints: set[str] = set()
+        for obj_key, _, age_secs in run_mpus:
+            parsed = self._parse_mpu_checkpoint(obj_key, run_prefix_slash)
+            if parsed is None:
+                continue
+            _, run_id, ckpt_key = parsed
+            if run_id == self._run_id and age_secs < self._stale_uncommitted_secs:
+                active_mpu_checkpoints.add(ckpt_key)
+
+        now_secs = time.time()
+        for name, key in uncommitted:
+            if self._newest_committed is not None and name < self._newest_committed:
+                doomed.append(key)
+            elif (
+                mpu_listing_ok
+                and key not in active_mpu_checkpoints
+                and (_is_failed_attempt(fs, key) or self._is_stale_uncommitted(fs, key, now_secs))
+            ):
+                doomed.append(key)
 
         deleted = []
+        mpus_aborted_keys: set[str] = set()
         for key in doomed:
             logger.info("Deleting O2 checkpoint %s", _url(key))
             try:
-                _delete_checkpoint(fs, key)
+                mpus_aborted = _delete_checkpoint(fs, key)
             except OSError as e:
                 logger.warning("Could not delete O2 checkpoint %s: %s", _url(key), e)
                 continue
             deleted.append(_url(key))
+            if mpus_aborted:
+                mpus_aborted_keys.add(key)
+
+        if mpu_listing_ok:
+            self._abort_run_multipart_uploads(
+                run_mpus,
+                committed_keys=self._settled_committed | {key for _, key, _ in committed},
+                doomed_keys=set(doomed),
+                mpus_aborted_keys=mpus_aborted_keys,
+                newest_committed=self._newest_committed,
+            )
         return deleted

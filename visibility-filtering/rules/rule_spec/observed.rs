@@ -2,9 +2,7 @@ use super::rule::{Rule, RuleCond};
 use super::{truth_of, Contribution, Predicate, Truth};
 use crate::hydration::Hydrators;
 use crate::models::Evaluation;
-use crate::rules::action_kind::ActionKind;
-use crate::rules::defaults::{Bucket, Defaults, Effect};
-use crate::rules::rule_spec::engine::{Engine, Fold};
+use crate::rules::action_kind::{ActionKind, Bucket, Defaults, Effect};
 use crate::rules::RuleContext;
 
 type Completed = (Option<Contribution>, Hydrators);
@@ -16,13 +14,13 @@ pub enum Skip<H> {
     Terminal,
 }
 
-pub(in crate::rules) trait Observer<E: Engine> {
+pub(in crate::rules) trait Observer {
     const TOTAL: bool;
     type Handle: Copy;
 
     fn enter(
         &mut self,
-        node: Option<RuleCond<E>>,
+        node: Option<RuleCond>,
         parent: Option<Self::Handle>,
         skip: Option<Skip<Self::Handle>>,
     ) -> Self::Handle;
@@ -45,12 +43,12 @@ pub(in crate::rules) trait Observer<E: Engine> {
 
 pub(crate) struct NoTrace;
 
-impl<E: Engine> Observer<E> for NoTrace {
+impl Observer for NoTrace {
     const TOTAL: bool = false;
     type Handle = ();
 
     #[inline]
-    fn enter(&mut self, _: Option<RuleCond<E>>, _: Option<()>, _: Option<Skip<()>>) {}
+    fn enter(&mut self, _: Option<RuleCond>, _: Option<()>, _: Option<Skip<()>>) {}
 
     #[inline]
     fn finish(&mut self, (): (), _: Truth) {}
@@ -73,9 +71,9 @@ impl<E: Engine> Observer<E> for NoTrace {
 }
 
 #[inline]
-pub(in crate::rules) fn evaluate<E: Fold, O: Observer<E>>(
-    condition: RuleCond<E>,
-    context: &RuleContext<'_, E::Candidate>,
+pub(in crate::rules) fn evaluate<O: Observer>(
+    condition: RuleCond,
+    context: &RuleContext<'_>,
     observer: &mut O,
     parent: Option<O::Handle>,
     skip: Option<Skip<O::Handle>>,
@@ -111,9 +109,9 @@ pub(in crate::rules) fn evaluate<E: Fold, O: Observer<E>>(
 }
 
 #[inline]
-fn group<E: Fold, O: Observer<E>>(
-    children: &[RuleCond<E>],
-    context: &RuleContext<'_, E::Candidate>,
+fn group<O: Observer>(
+    children: &[RuleCond],
+    context: &RuleContext<'_>,
     observer: &mut O,
     (handle, skip): (O::Handle, Option<Skip<O::Handle>>),
     (identity, absorbing): (Truth, Truth),
@@ -153,9 +151,9 @@ fn group<E: Fold, O: Observer<E>>(
 }
 
 #[inline]
-pub(in crate::rules) fn evaluate_rule<E: Fold, O: Observer<E>>(
-    rule: &Rule<E>,
-    context: &RuleContext<'_, E::Candidate>,
+pub(in crate::rules) fn evaluate_rule<O: Observer>(
+    rule: &Rule,
+    context: &RuleContext<'_>,
     observer: &mut O,
     after_terminal: bool,
 ) -> (Truth, O::Handle) {
@@ -163,7 +161,7 @@ pub(in crate::rules) fn evaluate_rule<E: Fold, O: Observer<E>>(
     let root = observer.enter(None, None, skip);
     let truth = if O::TOTAL {
         let (audience, audience_handle) = evaluate(
-            rule.audience.condition::<E>(),
+            rule.audience.condition(),
             context,
             observer,
             Some(root),
@@ -173,7 +171,7 @@ pub(in crate::rules) fn evaluate_rule<E: Fold, O: Observer<E>>(
             skip.or((audience == Truth::False).then_some(Skip::FalseConjunct(audience_handle)));
         audience.and(evaluate(rule.when, context, observer, Some(root), skip).0)
     } else {
-        let audience = match rule.audience.condition::<E>() {
+        let audience = match rule.audience.condition() {
             RuleCond::All([]) => Truth::True,
             RuleCond::Leaf(leaf) => truth_of(leaf, context),
             RuleCond::Not(RuleCond::Leaf(leaf)) => !truth_of(*leaf, context),
@@ -254,19 +252,19 @@ impl Total {
     }
 }
 
-impl<E: Engine> Observer<E> for Total {
+impl Observer for Total {
     const TOTAL: bool = true;
     type Handle = usize;
 
     fn enter(
         &mut self,
-        node: Option<RuleCond<E>>,
+        node: Option<RuleCond>,
         parent: Option<usize>,
         skip: Option<Skip<usize>>,
     ) -> usize {
         let kind = match node {
             None => NodeKind::Rule,
-            Some(RuleCond::Leaf(leaf)) => NodeKind::Leaf(leaf.lift()),
+            Some(RuleCond::Leaf(leaf)) => NodeKind::Leaf(leaf),
             Some(RuleCond::All(_)) => NodeKind::All,
             Some(RuleCond::Any(_)) => NodeKind::Any,
             Some(RuleCond::Not(_)) => NodeKind::Not,

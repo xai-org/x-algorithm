@@ -31,9 +31,7 @@ use crate::models::{
 use crate::rules::engine::Policy;
 use crate::rules::fixtures::{builder_call, logged_out_viewer, viewer, VIEWER_ID};
 use crate::rules::levels::{LevelLists, LevelRules};
-use crate::rules::rule_spec::engine::UserEngine;
 use crate::rules::rule_spec::laws::WIRED_DIFFERENTLY;
-use crate::rules::rule_spec::rule::{NamedCond, Rule, RuleCond};
 use crate::rules::safety_level::Judging;
 use crate::rules::{placed_test_context, RuleEngine, SafetyLevel};
 use crate::treatment::proto_action;
@@ -542,35 +540,10 @@ fn every_node_failing_changes_no_corpus_verdict_and_only_a_must_have_one_makes_i
     }
 }
 
-fn lifted(condition: RuleCond<UserEngine>) -> RuleCond {
-    let children = |children: &[RuleCond<UserEngine>]| -> &'static [RuleCond] {
-        children
-            .iter()
-            .map(|&child| lifted(child))
-            .collect::<Vec<_>>()
-            .leak()
-    };
-    match condition {
-        RuleCond::Leaf(leaf) => RuleCond::Leaf(leaf.lift()),
-        RuleCond::All(all) => RuleCond::All(children(all)),
-        RuleCond::Any(any) => RuleCond::Any(children(any)),
-        RuleCond::Not(child) => RuleCond::Not(Box::leak(Box::new(lifted(*child)))),
-        RuleCond::Named(named) => RuleCond::Named(Box::leak(Box::new(NamedCond {
-            name: named.name,
-            condition: lifted(named.condition),
-        }))),
-    }
-}
-
 fn one_fold(LevelLists { user, post }: &LevelLists) -> Policy {
-    let user = user.iter().map(|rule| Rule {
-        id: rule.id,
-        audience: rule.audience,
-        when: lifted(rule.when),
-        action: rule.action.lift(),
-    });
     let rows = user
-        .map(|rule| (rule, None))
+        .iter()
+        .map(|&rule| (rule.clone(), None))
         .chain(post.iter().map(|row| (row.rule.clone(), row.experiment)));
     Policy::gated(
         rows.map(|(rule, experiment)| (&*rule.name().leak(), rule, experiment))

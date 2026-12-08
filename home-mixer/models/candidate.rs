@@ -13,6 +13,7 @@ use xai_visibility_filtering::models as vf;
 #[derive(Clone, Debug)]
 pub struct RankerVmRank {
     pub response: xai_vm_ranker_proto::RankResponse,
+    pub critic_cache_blob: prost::bytes::Bytes,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

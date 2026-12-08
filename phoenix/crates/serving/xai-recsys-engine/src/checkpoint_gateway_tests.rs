@@ -192,6 +192,7 @@ impl Fixture {
         GatewayConfig {
             root: root.to_path_buf(),
             state_dir: Some(self.state.clone()),
+            state_url: None,
             server_index,
             policy_fresh: Duration::from_secs(120),
             name: format!("prod-replies-ranker-ckpt-{server_index}"),
@@ -2962,4 +2963,337 @@ async fn a_send_in_flight_when_the_listing_names_its_pod_counts_as_its_download(
     assert_eq!(ack["downloaded"]["uid-7"]["bytes"], json!(96), "{ack}");
     assert_eq!(ack["downloaded"]["uid-7"]["ok"], json!(true), "{ack}");
     assert_eq!(ack["unknownPeers"], json!(0), "{ack}");
+}
+
+#[tokio::test]
+async fn o2_durable_state_survives_restart_and_cleans_up_unheld_copies() {
+    use crate::checkpoint_store::{CheckpointStore, Store};
+    use object_store::ObjectStore;
+    use object_store::memory::InMemory;
+    use object_store::path::Path as ObjectPath;
+
+    let mem: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let store = Store::ObjectStore(Arc::new(CheckpointStore::from_object_store(mem)));
+    let fx = Fixture::new();
+    write_checkpoint(&fx.root, 1000);
+    let real = real_of(1000, RUN);
+    let held_prefix = format!("elapsed_samples_{:0SEQ_WIDTH$}/{RUN}-g0", 1000);
+
+    let cfg = GatewayConfig {
+        root: fx.root.clone(),
+        state_dir: None,
+        state_url: Some("o2://test-bucket/gw-state".into()),
+        server_index: 0,
+        policy_fresh: Duration::from_secs(120),
+        name: "prod-gateway-0".into(),
+        binding: Some("7".into()),
+        unknown_peer_ttl: Duration::from_secs(300),
+    };
+    let gw = Arc::new(Gateway::open_with_o2_store(
+        cfg.clone(),
+        Some(store.clone()),
+    ));
+    gw.note_mirrored(&real);
+
+    let hold = json!({
+        "version": 1,
+        "binding": 7,
+        "mode": "hold",
+        "upstream": "prod:9988",
+        "held": {
+            "prefix": held_prefix,
+            "servingSeq": 1000,
+            "checkpointUri": format!("o2://test-bucket/train/{real}"),
+        },
+        "slots": [{ "slotId": 30, "released": false, "admitted": [] }],
+        "bridges": [],
+    });
+    gw.apply(&hold, Instant::now()).unwrap();
+    gw.reconcile_durable().unwrap();
+
+    assert!(
+        store
+            .exists(&ObjectPath::from("gw-state/s0/state.json"), "check")
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .exists(
+                &ObjectPath::from(format!("gw-state/s0/held/{real}/_manifest.json")),
+                "check"
+            )
+            .await
+            .unwrap()
+    );
+
+    let fresh_root = tempfile::tempdir().unwrap();
+    let restarted = Arc::new(Gateway::open_with_o2_store(
+        GatewayConfig {
+            root: fresh_root.path().to_path_buf(),
+            ..cfg.clone()
+        },
+        Some(store.clone()),
+    ));
+    assert_eq!(restarted.policy().unwrap().version, 1);
+    restarted.reconcile_durable().unwrap();
+
+    let mut svc = fx.service(&restarted, fresh_root.path());
+    assert_eq!(
+        listed_prefixes(&mut svc, ip(1)).await,
+        vec![held_prefix.clone()]
+    );
+
+    let follow = json!({
+        "version": 2,
+        "binding": 7,
+        "mode": "follow",
+        "upstream": "prod:9988",
+        "held": null,
+        "slots": [{ "slotId": 30, "released": true, "admitted": [] }],
+        "bridges": [],
+    });
+    restarted.apply(&follow, Instant::now()).unwrap();
+    restarted.reconcile_durable().unwrap();
+    assert!(
+        !store
+            .exists(
+                &ObjectPath::from(format!("gw-state/s0/held/{real}/_manifest.json")),
+                "cleaned"
+            )
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn o2_serving_pointer_writes_serving_offer_json_for_hold_release_and_follow() {
+    use crate::checkpoint_store::{CheckpointStore, Store};
+    use bytes::Bytes;
+    use object_store::ObjectStore;
+    use object_store::memory::InMemory;
+    use object_store::path::Path as ObjectPath;
+
+    let mem: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let store = Store::ObjectStore(Arc::new(CheckpointStore::from_object_store(mem)));
+    let fx = Fixture::new();
+
+    let prod_1000 = real_of(1000, RUN);
+    let cand_500 = real_of(500, CAND);
+    let cand_600 = real_of(600, CAND);
+    for real in [&prod_1000, &cand_500] {
+        store
+            .put(
+                &ObjectPath::from(format!("train/{real}/completed")),
+                Bytes::from_static(b"ok"),
+                "c",
+            )
+            .await
+            .unwrap();
+        store
+            .put(
+                &ObjectPath::from(format!("train/{real}/orbax-ckpt/manifest.ocdbt")),
+                Bytes::from_static(b"m"),
+                "m",
+            )
+            .await
+            .unwrap();
+    }
+
+    let gw = Arc::new(Gateway::open_with_o2_store(
+        GatewayConfig {
+            root: fx.root.clone(),
+            state_dir: None,
+            state_url: None,
+            server_index: 0,
+            policy_fresh: Duration::from_secs(120),
+            name: "prod-gateway-0".into(),
+            binding: None,
+            unknown_peer_ttl: Duration::from_secs(300),
+        },
+        Some(store.clone()),
+    ));
+
+    let held_prefix = format!("elapsed_samples_{:0SEQ_WIDTH$}/{RUN}-g0", 1000);
+    let cand_prefix = format!("elapsed_samples_{:0SEQ_WIDTH$}/{CAND}-g1", 1500);
+
+    let hold_policy = json!({
+        "version": 1,
+        "mode": "hold",
+        "upstream": "prod:9988",
+        "held": {
+            "prefix": held_prefix,
+            "servingSeq": 1000,
+            "checkpointUri": format!("o2://test-bucket/train/{prod_1000}"),
+        },
+        "fallback": {
+            "dir": "o2://test-bucket/serving",
+            "offered": held_prefix,
+        },
+        "slots": [{ "slotId": 30, "released": false, "admitted": [] }],
+        "bridges": [],
+    });
+    let applied = gw.apply(&hold_policy, Instant::now()).unwrap();
+    assert_eq!(applied.nfs_refused, None);
+    let raw = store
+        .get(&ObjectPath::from("serving/serving_offer.json"), "read")
+        .await
+        .unwrap();
+    let offer: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(offer["serving_prefix"], json!(held_prefix));
+    assert_eq!(offer["elapsed_samples"], json!(1000));
+    assert_eq!(
+        offer["target_url"],
+        json!(format!("o2://test-bucket/train/{prod_1000}"))
+    );
+    assert_eq!(offer["policy_version"], json!(1));
+
+    let too_high = json!({
+        "version": 2,
+        "mode": "canary",
+        "upstream": "cand:9988",
+        "held": {
+            "prefix": held_prefix,
+            "servingSeq": 1000,
+            "checkpointUri": format!("o2://test-bucket/train/{prod_1000}"),
+        },
+        "released": { "run": CAND, "generation": 1, "seqOffset": 1000 },
+        "fallback": {
+            "dir": "o2://test-bucket/serving",
+            "offered": cand_prefix,
+            "offeredUri": format!("o2://test-bucket/train/{cand_500}"),
+        },
+        "slots": [{ "slotId": 30, "released": false, "admitted": [] }],
+        "bridges": [],
+    });
+    let applied = gw.apply(&too_high, Instant::now()).unwrap();
+    assert!(
+        applied
+            .nfs_refused
+            .as_deref()
+            .is_some_and(|s| s.contains("sorts above the held serving sequence")),
+        "{:?}",
+        applied.nfs_refused
+    );
+
+    let mut released = too_high.clone();
+    released["version"] = json!(3);
+    released["mode"] = json!("rolling");
+    released["slots"][0]["released"] = json!(true);
+    let applied = gw.apply(&released, Instant::now()).unwrap();
+    assert_eq!(applied.nfs_refused, None);
+    let raw = store
+        .get(&ObjectPath::from("serving/serving_offer.json"), "read")
+        .await
+        .unwrap();
+    let offer: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(offer["serving_prefix"], json!(cand_prefix));
+    assert_eq!(offer["elapsed_samples"], json!(1500));
+    assert_eq!(
+        offer["target_url"],
+        json!(format!("o2://test-bucket/train/{cand_500}"))
+    );
+
+    write_checkpoint_of(&fx.root, 600, CAND);
+    gw.note_mirrored(&cand_600);
+    store
+        .put(
+            &ObjectPath::from(format!("train/{cand_600}/checksums.0.json")),
+            Bytes::from_static(b"{}"),
+            "partial",
+        )
+        .await
+        .unwrap();
+    let follow = json!({
+        "version": 4,
+        "mode": "follow",
+        "upstream": "cand:9988",
+        "released": { "run": CAND, "generation": 1, "seqOffset": 1000 },
+        "fallback": {
+            "dir": "o2://test-bucket/serving",
+            "offered": cand_prefix,
+            "offeredUri": format!("o2://test-bucket/train/{cand_500}"),
+        },
+        "slots": [{ "slotId": 30, "released": true, "admitted": [] }],
+        "bridges": [],
+    });
+    let applied = gw.apply(&follow, Instant::now()).unwrap();
+    assert!(
+        applied
+            .nfs_refused
+            .as_deref()
+            .is_some_and(|s| s.contains("still being written on O2")),
+        "{:?}",
+        applied.nfs_refused
+    );
+
+    store
+        .put(
+            &ObjectPath::from(format!("train/{cand_600}/completed")),
+            Bytes::from_static(b"ok"),
+            "c",
+        )
+        .await
+        .unwrap();
+    store
+        .put(
+            &ObjectPath::from(format!("train/{cand_600}/orbax-ckpt/manifest.ocdbt")),
+            Bytes::from_static(b"m"),
+            "m",
+        )
+        .await
+        .unwrap();
+    let mut follow2 = follow.clone();
+    follow2["version"] = json!(5);
+    let applied = gw.apply(&follow2, Instant::now()).unwrap();
+    assert_eq!(applied.nfs_refused, None);
+    let raw = store
+        .get(&ObjectPath::from("serving/serving_offer.json"), "read")
+        .await
+        .unwrap();
+    let offer: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(offer["elapsed_samples"], json!(1600));
+    assert_eq!(
+        offer["target_url"],
+        json!(format!("o2://test-bucket/train/{cand_600}"))
+    );
+}
+
+#[test]
+fn gateway_args_routes_state_url_and_o2_state_dir() {
+    let args = GatewayArgs {
+        policy_url: Some("https://cp/api/prod-trainers/7/serving-policy".into()),
+        gateway_state_dir: Some("/data/gateway-state".into()),
+        gateway_state_url: None,
+        ..Default::default()
+    };
+    assert_eq!(args.state_dir(), Some(PathBuf::from("/data/gateway-state")));
+    assert_eq!(args.state_url(), None);
+    assert!(args.has_durable_state());
+
+    let url_args = GatewayArgs {
+        policy_url: Some("https://cp/api/prod-trainers/7/serving-policy".into()),
+        gateway_state_dir: None,
+        gateway_state_url: Some("o2://bucket/gw-state".into()),
+        ..Default::default()
+    };
+    assert_eq!(url_args.state_dir(), None);
+    assert_eq!(url_args.state_url(), Some("o2://bucket/gw-state".into()));
+    assert!(url_args.has_durable_state());
+
+    let compat_args = GatewayArgs {
+        policy_url: Some("https://cp/api/prod-trainers/7/serving-policy".into()),
+        gateway_state_dir: Some("o2://bucket/gw-state".into()),
+        gateway_state_url: None,
+        ..Default::default()
+    };
+    assert_eq!(compat_args.state_dir(), None);
+    assert_eq!(compat_args.state_url(), Some("o2://bucket/gw-state".into()));
+    assert!(compat_args.has_durable_state());
+
+    let none_args = GatewayArgs {
+        policy_url: Some("https://cp/api/prod-trainers/7/serving-policy".into()),
+        ..Default::default()
+    };
+    assert!(!none_args.has_durable_state());
 }

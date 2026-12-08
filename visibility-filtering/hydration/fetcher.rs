@@ -48,6 +48,10 @@ impl<V, K: Copy + Eq + Hash> Fetcher<V, K> {
         }
     }
 
+    pub(super) fn claim(&mut self, keys: Vec<K>) -> Vec<K> {
+        self.claim_by(keys, |&key| key)
+    }
+
     pub(super) fn claim_by<S>(&mut self, mut keys: Vec<S>, key: impl Fn(&S) -> K) -> Vec<S> {
         self.states.reserve(keys.len());
         keys.retain(|claimed| match self.states.entry(key(claimed)) {
@@ -58,6 +62,31 @@ impl<V, K: Copy + Eq + Hash> Fetcher<V, K> {
             }
         });
         keys
+    }
+
+    pub(super) fn has_claimed(&self) -> bool {
+        !self.states.is_empty()
+    }
+
+    pub(super) fn is_incomplete(&self, key: K) -> bool {
+        self.states
+            .get(&key)
+            .is_some_and(|answer| !answer.is_complete())
+    }
+
+    pub(super) fn answer(&self, key: K) -> Answer {
+        match self.states.get(&key) {
+            Some(Hydrated::Found(_)) => Answer::Found,
+            Some(Hydrated::Partial(_)) => Answer::Partial,
+            Some(Hydrated::NotFound) => Answer::NotFound,
+            Some(Hydrated::Failed) => Answer::Failed,
+            Some(Hydrated::Unanswered) => Answer::Unanswered,
+            None => Answer::Unclaimed,
+        }
+    }
+
+    pub(super) fn seed(&mut self, key: K, value: V) {
+        self.states.insert(key, Hydrated::Found(value));
     }
 
     pub(super) fn get(&self, key: K) -> Option<&V> {
@@ -73,12 +102,6 @@ impl<V, K: Copy + Eq + Hash> Fetcher<V, K> {
 pub(crate) enum Owner {
     Request,
     Related(Relation),
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum AskedFields {
-    Planned,
-    EveryLevel,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -107,13 +130,14 @@ impl FetcherId {
         all.into_iter()
     }
 
-    pub(super) const fn asked_fields(self) -> AskedFields {
-        match (self.owner, self.source) {
-            (Owner::Request, Source::GizmoduckAuthor | Source::GizmoduckActor) => {
-                AskedFields::EveryLevel
-            }
-            _ => AskedFields::Planned,
-        }
+    pub(super) const fn asks_every_field(self) -> bool {
+        matches!(
+            (self.owner, self.source),
+            (
+                Owner::Request,
+                Source::GizmoduckAuthor | Source::GizmoduckActor
+            )
+        )
     }
 }
 
@@ -184,40 +208,6 @@ impl<V, K> Fetchers<V, K> {
         match owner {
             Owner::Request => &mut self.request,
             Owner::Related(relation) => &mut self.related[relation as usize],
-        }
-    }
-}
-
-pub(super) trait AnyFetcher<K = u64> {
-    fn claim(&mut self, keys: Vec<K>) -> Vec<K>;
-    fn has_claimed(&self) -> bool;
-    fn is_incomplete(&self, key: K) -> bool;
-    fn answer(&self, key: K) -> Answer;
-}
-
-impl<V, K: Copy + Eq + Hash> AnyFetcher<K> for Fetcher<V, K> {
-    fn claim(&mut self, keys: Vec<K>) -> Vec<K> {
-        self.claim_by(keys, |&key| key)
-    }
-
-    fn has_claimed(&self) -> bool {
-        !self.states.is_empty()
-    }
-
-    fn is_incomplete(&self, key: K) -> bool {
-        self.states
-            .get(&key)
-            .is_some_and(|answer| !answer.is_complete())
-    }
-
-    fn answer(&self, key: K) -> Answer {
-        match self.states.get(&key) {
-            Some(Hydrated::Found(_)) => Answer::Found,
-            Some(Hydrated::Partial(_)) => Answer::Partial,
-            Some(Hydrated::NotFound) => Answer::NotFound,
-            Some(Hydrated::Failed) => Answer::Failed,
-            Some(Hydrated::Unanswered) => Answer::Unanswered,
-            None => Answer::Unclaimed,
         }
     }
 }

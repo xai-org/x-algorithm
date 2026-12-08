@@ -1,4 +1,4 @@
-// mirrored from config feature-switch defaults; last sync 2026-12-04T16:00:31Z
+// mirrored from config feature-switch defaults; last sync 2026-12-07T16:00:33Z
 use xai_feature_switches::param;
 
 param!(
@@ -371,6 +371,18 @@ param!(
     bool,
     "rust_home_mixer_enable_ranker_vm_rank",
     false
+);
+param!(
+    EnableCachedCritic,
+    bool,
+    "rust_home_mixer_enable_cached_critic",
+    false
+);
+param!(
+    CachedCriticTopK,
+    usize,
+    "rust_home_mixer_cached_critic_top_k",
+    300
 );
 param!(PageDecodeEta, f64, "rust_home_mixer_page_decode_eta", 0.0);
 param!(
@@ -1103,7 +1115,7 @@ param!(
     EnableNonNsfwConsumerSoftNsfwFilter,
     bool,
     "rust_home_mixer_enable_non_nsfw_consumer_soft_nsfw_filter",
-    false
+    true
 );
 param!(
     NewUserMinEngagementFilterMaxResurrectionAgeSecs,
@@ -1327,7 +1339,7 @@ param!(
     EnableOrganicSameAuthorAdFilter,
     bool,
     "rust_home_mixer_enable_organic_same_author_ad_filter",
-    false
+    true
 );
 param!(
     EnableServedFilterAllRequests,
@@ -1608,6 +1620,12 @@ param!(
     u32,
     "rust_home_mixer_video_carousel_backoff_minutes",
     240
+);
+param!(
+    VideoCarouselTapperFatigueMinutes,
+    u32,
+    "rust_home_mixer_video_carousel_tapper_fatigue_minutes",
+    0
 );
 param!(
     VideoCarouselBackoffViewsSinceMs,

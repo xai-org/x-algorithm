@@ -19,22 +19,17 @@ use std::hash::Hash;
 use std::sync::Arc;
 use strum::VariantArray;
 use tonic::metadata::{MetadataMap, MetadataValue};
+use tower::retry::budget::TpsBudget;
 use xai_core_entities::gizmoduck_client::{GizmoduckClient, QueryFields};
 use xai_core_entities::tweet_entity_service_client::TESClient;
 use xai_safety_label_source::SafetyLabelSource;
 use xai_strato::StratoGrpc;
 
-mod about_this_account;
-mod articles;
-mod communities;
-mod geoduck;
 mod gizmoduck;
-mod notifinfra;
 mod safety_labels;
 mod socialgraph;
+mod strato;
 mod tes;
-mod trusted_friends;
-mod wingman;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Expired;
@@ -280,8 +275,11 @@ sources! {
     ActorPhones => "notifinfra",
 }
 
+pub(crate) use tes::conversation_control_hedge_budget;
+
 pub(crate) struct Backends {
     pub(crate) tes: Arc<dyn TESClient + Send + Sync>,
+    pub(crate) conversation_control_hedge: TpsBudget,
     pub(crate) tweets: TweetSource,
     pub(crate) gizmoduck: Arc<dyn GizmoduckClient + Send + Sync>,
     pub(crate) socialgraph: Arc<dyn SocialgraphClient + Send + Sync>,

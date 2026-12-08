@@ -6,7 +6,7 @@ use crate::rules::fixtures::{
     with_label_interstitial,
 };
 use crate::rules::RuleId;
-use crate::treatment::proto::proto_action;
+use crate::treatment::proto_action;
 use crate::treatment::rpc::{decided_rows, verdict_action};
 use vf_pb::action::Kind;
 use xai_visibility_filtering::graphql_results::{
@@ -906,4 +906,228 @@ fn each_quote_rerender_sends_tweetypies_filtered_reason() {
         })
         .collect();
     assert_eq!(sent, expected);
+}
+
+#[test]
+fn every_verdict_combination_obeys_non_composition_projection_and_reason_completeness() {
+    use LimitedEngagementReason as R;
+    let all_reasons = [
+        R::NonCompliant,
+        R::ConversationControl,
+        R::ReadonlyViewer,
+        R::BlockedViewer,
+        R::RootAuthorBlockedViewer,
+        R::StaleTweet,
+        R::CommunityTweetHidden,
+        R::CommunityTweetMemberRemoved,
+        R::CommunityTweetCommunityNotFound,
+        R::CommunityTweetCommunityDeleted,
+        R::CommunityTweetCommunitySuspended,
+        R::CommunityTweetViewerRemoved,
+        R::DynamicProductAd,
+        R::LocalTweet,
+    ];
+    let all_policies = LimitedActionsPolicies::for_tests(
+        all_reasons
+            .iter()
+            .copied()
+            .map(|reason| {
+                (
+                    reason,
+                    vec![LimitedActionType::Reply, LimitedActionType::Like],
+                )
+            })
+            .collect(),
+    );
+    let policies_for = |verdict: &Verdict| {
+        LimitedActionsPolicies::for_tests(
+            verdict
+                .limited_engagement_reasons()
+                .map(|reason| {
+                    (
+                        reason,
+                        vec![LimitedActionType::Reply, LimitedActionType::Like],
+                    )
+                })
+                .collect(),
+        )
+    };
+    let check_common = |verdict: &Verdict| {
+        let with_all =
+            thrift_result_state(verdict, SafetyLevel::TimelineHomeHydration, &all_policies);
+        let with_advertised = thrift_result_state(
+            verdict,
+            SafetyLevel::TimelineHomeHydration,
+            &policies_for(verdict),
+        );
+        assert_eq!(
+            with_advertised, with_all,
+            "Verdict::limited_engagement_reasons missed a reason projected for {verdict:?}"
+        );
+        let bytes = xai_x_thrift::serialize_compact(&with_all).expect("compact encode");
+        let decoded: TweetFieldsResultState =
+            xai_x_thrift::deserialize_compact(&bytes).expect("compact decode");
+        assert_eq!(decoded, with_all, "compact round-trip for {verdict:?}");
+        with_all
+    };
+
+    for verdict in [
+        dropped(FilteredReason::AuthorIsSuspended, "r"),
+        dropped(FilteredReason::AuthorIsDeactivated, "r"),
+        dropped(FilteredReason::UnspecifiedReason, "r"),
+        local_laws_withheld("r"),
+        tombstoned(TombstoneReason::Bounced, "r"),
+        tombstoned(TombstoneReason::SensitiveViewerAgeVerification, "r"),
+    ] {
+        let state = check_common(&verdict);
+        assert!(
+            matches!(state, TweetFieldsResultState::Filtered(_)),
+            "{verdict:?}"
+        );
+        let (proto, reason) = proto_action(&verdict);
+        assert_eq!(
+            proto.kind,
+            Some(Kind::Drop(vf_pb::DropReason {})),
+            "{verdict:?}"
+        );
+        assert!(reason.is_some(), "{verdict:?}");
+        assert!(matches!(
+            verdict_action(&verdict),
+            VerdictAction::Drop | VerdictAction::Tombstone
+        ));
+    }
+
+    for verdict in [
+        fosnr(true, false, "fosnr_si"),
+        fosnr(false, true, "fosnr_si"),
+        appealed(AppealablePolicy::ABUSE, 1, true, false, "fosnr_ap"),
+        appealed(AppealablePolicy::VIOLENT_SPEECH, 3, false, true, "fosnr_ap"),
+    ] {
+        let state = check_common(&verdict);
+        let TweetFieldsResultState::Found(TweetFieldsResultFound {
+            suppress_reason: Some(ThriftFilteredReason::SafetyResult(result)),
+        }) = state
+        else {
+            panic!("FOSNR must project as Found(SafetyResult): {verdict:?}");
+        };
+        let Action::TweetInterstitial(ti) = result.action else {
+            panic!("FOSNR must project as TweetInterstitial: {verdict:?}");
+        };
+        assert!(
+            ti.interstitial.is_none(),
+            "FOSNR never composes with interstitial"
+        );
+        assert!(
+            ti.media_action.is_none(),
+            "FOSNR never composes with media_action"
+        );
+        assert!(
+            ti.all_media_visibility_results.is_none(),
+            "FOSNR never composes with media blur"
+        );
+        assert!(ti.avoid.is_some(), "FOSNR always sets avoid");
+        match &verdict {
+            Verdict::Fosnr(Decided {
+                value: Notice::SoftIntervention(_),
+                ..
+            }) => {
+                assert!(ti.soft_intervention.is_some());
+                assert!(ti.appealable.is_none());
+                assert!(ti.limited_engagements.is_none());
+                assert_eq!(verdict_action(&verdict), VerdictAction::SoftIntervention);
+            }
+            Verdict::Fosnr(Decided {
+                value: Notice::Appealable { .. },
+                ..
+            }) => {
+                assert!(ti.soft_intervention.is_none());
+                assert!(ti.appealable.is_some());
+                assert!(ti.limited_engagements.is_some());
+                assert!(result.reason.is_some());
+                assert_eq!(verdict_action(&verdict), VerdictAction::Appealable);
+            }
+            Verdict::Withheld(_) | Verdict::Shown { .. } => unreachable!(),
+        }
+        let (proto, reason) = proto_action(&verdict);
+        assert_eq!(proto.kind, Some(Kind::Allow(true)));
+        assert!(reason.is_none());
+    }
+
+    let label_interstitials: [Option<LabelInterstitial>; 3] = [
+        None,
+        Some(LabelInterstitial::PublicInterest(PublicInterest {
+            reason: SafetyResultReason::ONE_OFF,
+            limit: Some(R::ConversationControl),
+        })),
+        Some(LabelInterstitial::EmergencyDynamic(Box::new(
+            EmergencyCopy {
+                copy: "Emergency".to_owned(),
+                link: Some("https://help.x.com/emergency".to_owned()),
+            },
+        ))),
+    ];
+    let medias: [Option<MediaRestriction>; 4] = [
+        None,
+        Some(MediaRestriction::MediaInterstitial(MediaInterstitial {
+            reason: InterstitialReason::Sensitive(true),
+            prompt: None,
+        })),
+        Some(MediaRestriction::MediaInterstitial(MediaInterstitial {
+            reason: InterstitialReason::Nudity(true),
+            prompt: Some(InterstitialAction::AGE_VERIFICATION_PROMPT),
+        })),
+        Some(MediaRestriction::NsfwInterstitial),
+    ];
+    let engagements: [Option<LimitedEngagement>; 3] = [
+        None,
+        Some(LimitedEngagement::new(R::ReadonlyViewer)),
+        Some({
+            let mut multi = LimitedEngagement::new(R::BlockedViewer);
+            multi.add(R::LocalTweet);
+            multi
+        }),
+    ];
+    for li in &label_interstitials {
+        for media in &medias {
+            for engagement in &engagements {
+                let verdict = Verdict::Shown {
+                    label_interstitial: li.clone().map(|value| Decided {
+                        value,
+                        id: RuleId::PublicInterest,
+                        by: "li_rule",
+                    }),
+                    media: media.clone().map(|value| Decided {
+                        value,
+                        id: RuleId::NsfwHighPrecision,
+                        by: "media_rule",
+                    }),
+                    engagement: engagement.clone().map(|value| Decided {
+                        value,
+                        id: RuleId::ReadOnlyViewer,
+                        by: "limit_rule",
+                    }),
+                };
+                let state = check_common(&verdict);
+                assert!(
+                    matches!(state, TweetFieldsResultState::Found(_)),
+                    "{verdict:?}"
+                );
+                let (proto, reason) = proto_action(&verdict);
+                if media.is_some() {
+                    assert_eq!(proto.kind, Some(Kind::Interstitial(true)), "{verdict:?}");
+                    assert_eq!(reason, Some(FilteredReason::ContainNsfwMedia.into()));
+                } else {
+                    assert_eq!(proto.kind, Some(Kind::Allow(true)), "{verdict:?}");
+                    assert!(reason.is_none());
+                }
+                let expected_action = match (li.is_some(), media.is_some(), engagement.is_some()) {
+                    (false, false, false) => VerdictAction::Allow,
+                    (false, true, false) => VerdictAction::Interstitial,
+                    (false, false, true) => VerdictAction::LimitedEngagement,
+                    _ => VerdictAction::TweetInterstitial,
+                };
+                assert_eq!(verdict_action(&verdict), expected_action, "{verdict:?}");
+            }
+        }
+    }
 }

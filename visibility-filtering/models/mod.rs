@@ -1,5 +1,4 @@
 pub mod author;
-pub mod conversation_control;
 pub mod region;
 pub mod safety_labels;
 pub mod tweet;
@@ -7,11 +6,10 @@ pub mod verdict;
 pub mod viewer;
 
 pub use author::{AuthorFeatures, AuthorLabel, AuthorLabelSet, AuthorProfile};
-pub use conversation_control::ConversationControlFeatures;
 pub use safety_labels::{SafetyLabelMap, SafetyLabelType};
 pub use tweet::{
-    ArticleLifecycle, CommunityModeration, MediaFeature, NsfwFeature, PostText, ReactionContext,
-    TweetFeatures,
+    ArticleLifecycle, CommunityModeration, ConversationControlFeatures, MediaFeature, NsfwFeature,
+    PostText, ReactionContext, TweetFeatures,
 };
 pub(crate) use verdict::VerdictAction;
 pub use verdict::{

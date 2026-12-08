@@ -1,10 +1,10 @@
 use super::edges::edge_key;
-use super::key_origin::PairKey;
+use super::keys::PairKey;
 use super::{RequestRow, Store};
-use crate::hydration::fetcher::{AnyFetcher, Fetcher};
+use crate::hydration::fetcher::Fetcher;
 use crate::hydration::hydrator::{EdgeKey, UserPair};
-use crate::hydration::inventory::classify;
-use crate::hydration::relation::{Related, quoting_author};
+use crate::hydration::inventory::{Answer, classify};
+use crate::hydration::relation::{Related, Relation, quoting_author};
 use crate::hydration::sources::source;
 use crate::hydration::{Cause, Hydrator, Hydrators, Lookup, QuoteEntry, QuotedAuthor, Unresolved};
 use crate::models::{
@@ -39,18 +39,19 @@ impl Quotes {
             pub(super) fn quoted_author(
         &self,
         quoted_tweets: &Fetcher<QuotedTweet>,
+        carrier: impl Fn(TweetId) -> TweetId,
         inner: TweetId,
     ) -> Result<AuthorId, Cause> {
         let named = self.outers_of(inner).find_map(|outer| {
             quoted_tweets
-                .get(outer.0)
+                .get(carrier(outer).0)
                 .filter(|quoted| quoted.tweet_id == inner.0 && quoted.user_id != 0)
         });
         match named {
             Some(quoted) => Ok(AuthorId(quoted.user_id)),
             None if self
                 .outers_of(inner)
-                .any(|outer| quoted_tweets.is_incomplete(outer.0)) =>
+                .any(|outer| quoted_tweets.is_incomplete(carrier(outer).0)) =>
             {
                 Err(Cause::Failed)
             }
@@ -90,6 +91,26 @@ impl Store {
             .and_then(quoting_author)
     }
 
+                pub(super) fn quote_carrier_for_lookup(&self, outer: TweetId) -> Option<TweetId> {
+        let pure_cores = self.request_fetcher::<source::TesPureCoreData>();
+        match pure_cores.get(outer.0) {
+            Some(core) => Some(core.source_tweet_id.unwrap_or(outer)),
+            None if self.is_on(Relation::QuoteOuter)
+                && matches!(
+                    pure_cores.answer(outer.0),
+                    Answer::Unclaimed | Answer::Unanswered
+                ) =>
+            {
+                None
+            }
+            None => Some(outer),
+        }
+    }
+
+    fn quote_carrier(&self, outer: TweetId) -> TweetId {
+        self.source_tweet_id(outer).unwrap_or(outer)
+    }
+
     pub(super) fn quote_pair(
         &self,
         parent: &RequestRow,
@@ -106,7 +127,7 @@ impl Store {
     }
 
     fn pair_key(&self, node: Hydrator, parent: &RequestRow, outer: TweetId) -> PairKey {
-        self.quote_pair_key(self.origin(node), parent, outer)
+        self.quote_pair_key(node, parent, outer)
     }
 
     fn asked_pairs(&self, node: Hydrator) -> Vec<UserPair> {
@@ -179,10 +200,11 @@ impl Store {
                     cause: Cause::Failed,
                 });
             }
-            Some(Cause::NotFound) => match self
-                .quotes
-                .quoted_author(self.request_fetcher::<source::TesQuotedTweet>(), inner)
-            {
+            Some(Cause::NotFound) => match self.quotes.quoted_author(
+                self.request_fetcher::<source::TesQuotedTweet>(),
+                |outer| self.quote_carrier(outer),
+                inner,
+            ) {
                 Ok(author_id) => author_id,
                 Err(cause) => {
                     return QuotedAuthor::Unresolved(Unresolved {

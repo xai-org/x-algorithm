@@ -30,8 +30,11 @@ use {
 #[derive(Parser)]
 #[command(about = "Cross-DC checkpoint proxy for recsys inference")]
 struct Args {
-    #[clap(long)]
+    #[clap(long, default_value = "")]
     copy_url: String,
+
+    #[clap(long)]
+    o2_checkpoint_url: Option<String>,
 
     #[clap(long)]
     server_index: Option<usize>,
@@ -124,9 +127,20 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .into());
     }
 
+    let o2_checkpoint_url = args
+        .o2_checkpoint_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if args.copy_url.trim().is_empty() && o2_checkpoint_url.is_none() {
+        return Err("at least one of --copy-url or --o2-checkpoint-url must be set".into());
+    }
+
     info!(
-        "checkpoint-server starting: copy_url={}, index={}/{}, port={}, metrics_port={}, poll={}s, max_entries={}, request_timeout={}s, dscp={}",
+        "checkpoint-server starting: copy_url={}, o2_checkpoint_url={:?}, index={}/{}, port={}, metrics_port={}, poll={}s, max_entries={}, request_timeout={}s, dscp={}",
         args.copy_url,
+        o2_checkpoint_url,
         server_index,
         args.num_servers,
         args.port,
@@ -141,7 +155,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         info!("prod checkpoint gateway: serving policy from {policy_url}");
         let config = GatewayConfig {
             root: ROOT_DIR.into(),
-            state_dir: args.gateway.gateway_state_dir.as_ref().map(Into::into),
+            state_dir: args.gateway.state_dir(),
+            state_url: args.gateway.state_url(),
             server_index,
             policy_fresh: Duration::from_secs(args.gateway.policy_fresh_secs),
             name: std::env::var("HOSTNAME").unwrap_or_default(),
@@ -163,9 +178,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         None
     };
     let copy_url = args.copy_url.clone();
+    let o2_url = o2_checkpoint_url.clone();
     let evict_guard = gateway.as_ref().map(|(gateway, _, _)| gateway.root_guard());
     let make_proxy = move || {
-        let proxy = CheckpointProxy::new(
+        let mut proxy = CheckpointProxy::new(
             copy_url.clone(),
             server_index,
             args.num_servers,
@@ -175,6 +191,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
             args.download_concurrency,
             Duration::from_secs(args.request_timeout),
         );
+        if let Some(url) = &o2_url {
+            proxy = proxy.with_o2_checkpoint_url(url.clone());
+        }
         match &evict_guard {
             Some(guard) => proxy.with_evict_guard(guard.clone()),
             None => proxy,
@@ -244,7 +263,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             client,
             every,
         ));
-        if args.gateway.gateway_state_dir.is_some() {
+        if args.gateway.has_durable_state() {
             tokio::spawn(checkpoint_gateway::run_durable_loop(gateway.clone(), every));
         }
         tokio::spawn(checkpoint_gateway::run_checkpoint_loop(

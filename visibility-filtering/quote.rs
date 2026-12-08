@@ -1,8 +1,8 @@
-use crate::hydration::{Cause, Hydration, Hydrator, QuoteEntry, Unresolved};
+use crate::hydration::{Hydration, Hydrator, QuoteEntry};
 use crate::metrics::families::QUOTE_PASS_ENTRIES;
 use crate::metrics::{self as ft_metrics, RequestMetrics};
 use crate::models::{Decided, Evaluation, EvaluationKey, Placement, TweetId, Verdict};
-use crate::post_evaluator::{AuthorJudgement, PostEvaluation};
+use crate::post_evaluator::PostEvaluation;
 use crate::rules::{QuoteEntries, RerenderReason, RuleId, SafetyLevel};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -93,7 +93,7 @@ pub(crate) fn run_pass(
     level: SafetyLevel,
     hydration: &Hydration,
     outcomes: &[PostEvaluation],
-    judge_author: impl FnMut(EvaluationKey, QuoteEntry) -> AuthorJudgement,
+    judge_author: impl FnMut(EvaluationKey, QuoteEntry) -> Evaluation,
     metrics: &RequestMetrics,
 ) -> Vec<QuotePass> {
     let passes = passes(level, hydration, outcomes, judge_author);
@@ -105,7 +105,7 @@ fn passes(
     level: SafetyLevel,
     hydration: &Hydration,
     outcomes: &[PostEvaluation],
-    mut judge_author: impl FnMut(EvaluationKey, QuoteEntry) -> AuthorJudgement,
+    mut judge_author: impl FnMut(EvaluationKey, QuoteEntry) -> Evaluation,
 ) -> Vec<QuotePass> {
     let outers: HashMap<_, _> = outcomes
         .iter()
@@ -138,7 +138,7 @@ fn passes(
                     &outcome.evaluation,
                     author.as_ref(),
                 ),
-                author: author.as_ref().and_then(AuthorJudgement::evaluation),
+                author: author.filter(|eval| !matches!(eval, Evaluation::NotFound(_))),
             })
         })
         .collect()
@@ -149,7 +149,7 @@ fn pass(
     outer: Option<&Evaluation>,
     unquoted: bool,
     inner: &Evaluation,
-    author: Option<&AuthorJudgement>,
+    author: Option<&Evaluation>,
 ) -> PassOutcome {
     match outer {
         None => return PassOutcome::OuterAbsent,
@@ -174,13 +174,7 @@ fn pass(
     match (inner, author, judge(level, author)) {
         (
             Evaluation::NotFound(_) | Evaluation::Deleted(_),
-            Some(
-                AuthorJudgement::Judged(_)
-                | AuthorJudgement::Unresolved(Unresolved {
-                    cause: Cause::Failed,
-                    ..
-                }),
-            ),
+            Some(Evaluation::Complete { .. } | Evaluation::Partial { .. } | Evaluation::Failed(_)),
             judged @ (PassOutcome::Dropped(_) | PassOutcome::FailedOpen),
         ) => judged,
         (Evaluation::NotFound(_) | Evaluation::Deleted(_) | Evaluation::Failed(_), _, _) => {
@@ -190,8 +184,8 @@ fn pass(
     }
 }
 
-fn judge(level: SafetyLevel, author: Option<&AuthorJudgement>) -> PassOutcome {
-    let Some(AuthorJudgement::Judged(evaluation)) = author else {
+fn judge(level: SafetyLevel, author: Option<&Evaluation>) -> PassOutcome {
+    let Some(evaluation) = author else {
         return PassOutcome::FailedOpen;
     };
     match evaluation {

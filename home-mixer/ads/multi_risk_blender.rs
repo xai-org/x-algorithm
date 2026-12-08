@@ -98,11 +98,7 @@ pub(crate) fn blend_with_drops(
     }
 
     let num_safe = safe.len();
-    let group_size = if safe_budget > 0 {
-        num_safe / safe_budget
-    } else {
-        0
-    };
+    let group_size = num_safe.checked_div(safe_budget).unwrap_or(0);
 
     let mut safe_opts: Vec<Option<ScoredPost>> = safe.into_iter().map(Some).collect();
     let mut medium_opts: Vec<Option<ScoredPost>> = medium.into_iter().map(Some).collect();

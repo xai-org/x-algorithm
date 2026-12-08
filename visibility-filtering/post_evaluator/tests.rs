@@ -489,6 +489,7 @@ async fn a_circle_row_served_from_the_fallback_cache_still_asks_the_trusted_frie
         .fallback_caches(FallbackCaches {
             tweets: Some(tweet_fallback_cache(8)),
             authors: None,
+            ..FallbackCaches::default()
         });
     let judged = || async {
         let raw = [raw(1, None), raw(2, None)];
@@ -747,6 +748,7 @@ async fn a_post_is_judged_only_when_its_tweet_and_author_lookups_answer() {
                 .fallback_caches(FallbackCaches {
                     tweets: Some(tweet_fallback_cache(8)),
                     authors: Some(author_fallback_cache(8)),
+                    ..FallbackCaches::default()
                 });
             let run = || async {
                 let raw = [raw(1, request_author_id)];

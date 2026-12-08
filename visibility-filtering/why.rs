@@ -355,4 +355,67 @@ impl fmt::Display for LevelWhy {
 }
 
 #[cfg(test)]
+impl Why {
+    pub(crate) fn for_tests(
+        sources: Arc<impl Sources + 'static>,
+        fallback_caches: FallbackCaches,
+        country_lists: Arc<CountryLists>,
+        client_switches: ClientSwitches,
+        metrics: Metrics,
+    ) -> Self {
+        Self::new(
+            sources,
+            fallback_caches,
+            country_lists,
+            client_switches,
+            metrics,
+        )
+    }
+}
+
+#[cfg(test)]
+impl Ask {
+    pub(crate) fn for_tests(
+        post: u64,
+        viewer: Option<u64>,
+        country: String,
+        client: Client,
+        levels: &[SafetyLevel],
+        quoted_by: Option<u64>,
+    ) -> Self {
+        Self {
+            post,
+            viewer,
+            country,
+            client,
+            levels: levels.iter().copied().filter_map(Route::of).collect(),
+            quoted_by,
+        }
+    }
+}
+
+#[cfg(test)]
+impl LevelWhy {
+    pub(crate) fn level(&self) -> SafetyLevel {
+        self.route.level
+    }
+
+    pub(crate) fn rpc(&self) -> Rpc {
+        self.route.rpc
+    }
+
+    pub(crate) fn served(&self) -> &Label {
+        &self.served
+    }
+
+    pub(crate) fn evaluation(&self) -> &Evaluation {
+        &self.evaluation
+    }
+
+    pub(crate) fn quote_outcome(&self) -> Option<&'static str> {
+        self.quote.as_ref().map(|q| q.outcome)
+    }
+}
+
+#[cfg(test)]
 mod tests;

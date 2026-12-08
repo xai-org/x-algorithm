@@ -110,7 +110,7 @@ fn recently_served_ids(
         .collect()
 }
 
-fn is_module_eligible(
+pub(crate) fn is_module_eligible(
     history: &[ServedHistory],
     entity_type: EntityIdType,
     fatigue_interval_ms: i64,

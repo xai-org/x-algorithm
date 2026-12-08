@@ -5,6 +5,7 @@ use crate::{
         Decide, Inventory, Ledger, Mode, NfsPolicy, Offer, Peer, Policy, SEQ_WIDTH, Source,
         binding_key, candidate_offer, is_real_prefix, parse_prefix, prefix_of, same_run,
     },
+    checkpoint_store::{Store, get_store_async, is_storage_url, parse_storage_url},
     r#const::{LIST, REGISTER, SEND},
     grpc_util::{add_ok_trailer, freeze, get_bytes_mut, make_response},
     proto,
@@ -13,8 +14,11 @@ use crate::{
         repeated_bytes, repeated_ints,
     },
 };
+use bytes::Bytes;
 use futures::future::BoxFuture;
+use futures::stream::{self, StreamExt};
 use log::{info, warn};
+use object_store::path::Path as ObjectPath;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::{
@@ -23,7 +27,7 @@ use std::{
     fs, io,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     task::{Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -38,6 +42,72 @@ const GATEWAY_DIR: &str = "gateway";
 const HELD_DIR: &str = "held";
 const CANDIDATE_DIR: &str = "candidate";
 const STATE_FILE: &str = "state.json";
+const HELD_MANIFEST_FILE: &str = "_manifest.json";
+const SERVING_OFFER_FILE: &str = "serving_offer.json";
+const O2_STATE_IO_CONCURRENCY: usize = 16;
+const O2_SEED_FILE_CONCURRENCY: usize = 4;
+const O2_SEED_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
+
+fn gateway_o2_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("gateway-o2-io")
+            .enable_all()
+            .build()
+            .expect("failed to build gateway O2 tokio runtime")
+    })
+}
+
+fn block_on_o2<F>(fut: F) -> F::Output
+where
+    F: std::future::Future + Send,
+    F::Output: Send,
+{
+    let rt = gateway_o2_runtime();
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|s| {
+            s.spawn(|| rt.block_on(fut))
+                .join()
+                .expect("gateway O2 IO thread panicked")
+        })
+    } else {
+        rt.block_on(fut)
+    }
+}
+
+fn o2_join_prefix(base: &str, child: &str) -> String {
+    let base = base.trim_matches('/');
+    let child = child.trim_matches('/');
+    if base.is_empty() {
+        child.to_string()
+    } else if child.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}/{child}")
+    }
+}
+
+fn o2_join_path(base: &str, child: &str) -> ObjectPath {
+    ObjectPath::from(o2_join_prefix(base, child))
+}
+
+async fn resolve_o2_url(
+    url: &str,
+    override_store: Option<&Store>,
+) -> Result<(Store, String), String> {
+    let (_scheme, _bucket, path) =
+        parse_storage_url(url).map_err(|e| format!("invalid O2 URL {url:?}: {e}"))?;
+    let prefix = path.as_ref().trim_matches('/').to_string();
+    if let Some(store) = override_store {
+        return Ok((store.clone(), prefix));
+    }
+    let (store, _) = get_store_async(url)
+        .await
+        .map_err(|e| format!("opening O2 store for {url:?}: {e}"))?;
+    Ok((store, prefix))
+}
 
 #[derive(clap::Args, Debug, Clone, Default)]
 pub struct GatewayArgs {
@@ -59,8 +129,11 @@ pub struct GatewayArgs {
     #[clap(long, requires = "policy_url")]
     pub policy_tls_server_name: Option<String>,
 
-    #[clap(long, requires = "policy_url")]
+    #[clap(long, requires = "policy_url", conflicts_with = "gateway_state_url")]
     pub gateway_state_dir: Option<String>,
+
+    #[clap(long, requires = "policy_url", conflicts_with = "gateway_state_dir")]
+    pub gateway_state_url: Option<String>,
 
     #[clap(long, requires = "policy_url", default_value_t = 15)]
     pub pod_refresh_secs: u64,
@@ -106,6 +179,30 @@ impl GatewayArgs {
             key_path: self.policy_tls_key.clone(),
             server_name: self.policy_tls_server_name.clone(),
         }))
+    }
+
+    pub fn state_dir(&self) -> Option<PathBuf> {
+        let raw = self.gateway_state_dir.as_deref()?.trim();
+        if raw.is_empty() || is_storage_url(raw) {
+            None
+        } else {
+            Some(PathBuf::from(raw))
+        }
+    }
+
+    pub fn state_url(&self) -> Option<String> {
+        if let Some(url) = self.gateway_state_url.as_deref() {
+            let trimmed = url.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        let raw = self.gateway_state_dir.as_deref()?.trim();
+        is_storage_url(raw).then(|| raw.to_string())
+    }
+
+    pub fn has_durable_state(&self) -> bool {
+        self.state_dir().is_some() || self.state_url().is_some()
     }
 
     pub fn binding(&self) -> Option<String> {
@@ -162,6 +259,7 @@ fn peer_ip<B>(request: &http::Request<B>) -> Option<IpAddr> {
 pub struct GatewayConfig {
     pub root: PathBuf,
     pub state_dir: Option<PathBuf>,
+    pub state_url: Option<String>,
     pub server_index: usize,
     pub policy_fresh: Duration,
     pub name: String,
@@ -231,6 +329,7 @@ type Forget = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub struct Gateway {
     cfg: GatewayConfig,
+    o2_store_override: Option<Store>,
     state: Mutex<State>,
     applying: std::sync::Mutex<()>,
     root_guard: Arc<Mutex<()>>,
@@ -255,8 +354,9 @@ fn held_real(ledger: &Ledger, policy: &Policy) -> Result<Option<String>, String>
     if let Some(real) = ledger.real_of(&held.prefix).filter(|r| is_real_prefix(r)) {
         return Ok(Some(real.to_string()));
     }
-    let named = held.nfs_path.as_deref().and_then(|nfs| {
-        let mut parts = nfs.split('/').filter(|p| !p.is_empty()).rev();
+    let loc = held.checkpoint_location();
+    let named = loc.and_then(|path| {
+        let mut parts = path.split('/').filter(|p| !p.is_empty()).rev();
         let (run, top) = (parts.next()?, parts.next()?);
         let digits = top.strip_prefix("elapsed_samples_")?;
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -270,16 +370,21 @@ fn held_real(ledger: &Ledger, policy: &Policy) -> Result<Option<String>, String>
     });
     named.map(Some).ok_or_else(|| {
         format!(
-            "held {} was never offered here, and its nfsPath {:?} names no elapsed_samples_<E>/<run> checkpoint",
-            held.prefix, held.nfs_path
+            "held {} was never offered here, and its checkpoint location {:?} names no elapsed_samples_<E>/<run> checkpoint",
+            held.prefix, loc
         )
     })
 }
 
 impl Gateway {
     pub fn open(cfg: GatewayConfig) -> Self {
+        Self::open_with_o2_store(cfg, None)
+    }
+
+    pub fn open_with_o2_store(cfg: GatewayConfig, o2_store_override: Option<Store>) -> Self {
         let gateway = Self {
             cfg,
+            o2_store_override,
             state: Mutex::new(State::default()),
             applying: std::sync::Mutex::new(()),
             root_guard: Arc::new(Mutex::new(())),
@@ -348,6 +453,10 @@ impl Gateway {
             .map(|d| d.join(format!("s{}", self.cfg.server_index)))
     }
 
+    fn has_durable_store(&self) -> bool {
+        self.cfg.state_dir.is_some() || self.cfg.state_url.is_some()
+    }
+
     fn load_state(&self) -> Option<Value> {
         let ours = |v: &Value| match &self.cfg.binding {
             Some(want) => v
@@ -361,7 +470,25 @@ impl Gateway {
             ours(&v).then_some(v)
         };
         let local = read(self.cfg.root.join(GATEWAY_DIR).join(STATE_FILE));
-        let durable = self.state_copy_dir().and_then(|d| read(d.join(STATE_FILE)));
+        let durable = if let Some(dir) = self.state_copy_dir() {
+            read(dir.join(STATE_FILE))
+        } else if let Some(url) = self.cfg.state_url.as_deref() {
+            let url = url.to_string();
+            let idx = self.cfg.server_index;
+            let override_store = self.o2_store_override.clone();
+            let raw = block_on_o2(async move {
+                let (store, base) = resolve_o2_url(&url, override_store.as_ref()).await.ok()?;
+                let state_path = o2_join_path(&base, &format!("s{idx}/{STATE_FILE}"));
+                if !store.exists(&state_path, "gw-state-exists").await.ok()? {
+                    return None;
+                }
+                store.get(&state_path, "gw-state-get").await.ok()
+            });
+            raw.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .filter(ours)
+        } else {
+            None
+        };
         let version = |v: &Option<Value>| {
             v.as_ref()
                 .and_then(|v| v.pointer("/policy/version"))
@@ -498,7 +625,7 @@ impl Gateway {
             let follow = (policy.mode == Mode::Follow)
                 .then(|| candidate_offer(&policy, &self.state.lock().inventory()))
                 .flatten();
-            sync_serving_dir(&policy, follow.as_ref()).err()
+            sync_serving_dir(&policy, follow.as_ref(), self.o2_store_override.as_ref()).err()
         } else {
             None
         };
@@ -559,7 +686,7 @@ impl Gateway {
         let Some(expected) = src_files else {
             return Err(format!(
                 "the held {real} is in neither the held dir nor the serving root{}",
-                if self.cfg.state_dir.is_some() {
+                if self.has_durable_store() {
                     "; seeding it from the state dir"
                 } else {
                     ""
@@ -676,6 +803,9 @@ impl Gateway {
     }
 
     pub fn reconcile_durable(&self) -> Result<(), String> {
+        if let Some(url) = self.cfg.state_url.as_deref() {
+            return self.reconcile_durable_o2(url);
+        }
         let Some(dir) = self.state_copy_dir() else {
             return Ok(());
         };
@@ -798,6 +928,228 @@ impl Gateway {
             st.pinned = scan_prefixes(&self.held_root());
         }
         self.save_state();
+    }
+
+    fn reconcile_durable_o2(&self, state_url: &str) -> Result<(), String> {
+        let mut written = self.durable.lock();
+        let override_store = self.o2_store_override.clone();
+        let idx = self.cfg.server_index;
+        let url_owned = state_url.to_string();
+        let (store, base) =
+            block_on_o2(async move { resolve_o2_url(&url_owned, override_store.as_ref()).await })?;
+        let replica_base = o2_join_prefix(&base, &format!("s{idx}"));
+        let held_base = o2_join_prefix(&replica_base, HELD_DIR);
+        let mut problems = Vec::new();
+
+        if let Err(e) = self.seed_held_o2(&store, &held_base) {
+            problems.push(e);
+        }
+
+        let (policy, held) = {
+            let st = self.state.lock();
+            (st.policy.clone(), st.held.clone())
+        };
+
+        if let Some(real) = &held {
+            let pin = self.held_root().join(real);
+            match tree_files(&pin) {
+                Err(e) => problems.push(format!("reading the pinned {real}: {e}")),
+                Ok(files) => {
+                    let remote_held = o2_join_prefix(&held_base, real);
+                    let store_c = store.clone();
+                    let remote_held_c = remote_held.clone();
+                    let pin_c = pin.clone();
+                    let files_c = files.clone();
+                    let upload_res: Result<bool, String> = block_on_o2(async move {
+                        let remote_files = read_o2_held_manifest(&store_c, &remote_held_c).await?;
+                        if remote_files.as_ref() == Some(&files_c) {
+                            return Ok(false);
+                        }
+                        let futs: Vec<_> = files_c
+                            .iter()
+                            .map(|(rel, _size)| {
+                                let store = store_c.clone();
+                                let local = pin_c.join(rel);
+                                let obj = o2_join_path(&remote_held_c, rel);
+                                let label = format!("gw-held-upload/{rel}");
+                                async move {
+                                    store.put_file(&obj, &local, &label).await?;
+                                    Ok::<(), String>(())
+                                }
+                            })
+                            .collect();
+                        let mut stream =
+                            stream::iter(futs).buffer_unordered(O2_STATE_IO_CONCURRENCY);
+                        while let Some(res) = stream.next().await {
+                            res?;
+                        }
+                        let manifest = serde_json::to_vec(&json!({ "files": files_c }))
+                            .map_err(|e| format!("encode held manifest: {e}"))?;
+                        let manifest_path = o2_join_path(&remote_held_c, HELD_MANIFEST_FILE);
+                        store_c
+                            .put(&manifest_path, Bytes::from(manifest), "gw-held-manifest")
+                            .await?;
+                        Ok(true)
+                    });
+                    match upload_res {
+                        Ok(true) => info!("gateway: copied the held {real} to O2 {remote_held}"),
+                        Ok(false) => {}
+                        Err(e) => problems
+                            .push(format!("copying the held {real} to O2 {remote_held}: {e}")),
+                    }
+                }
+            }
+        }
+
+        let keep_none = policy
+            .as_ref()
+            .is_some_and(|p| p.mode == Mode::Follow && p.held.is_none());
+        if held.is_some() || keep_none {
+            let store_c = store.clone();
+            let held_base_c = held_base.clone();
+            let keep = held.clone();
+            let cleanup_res: Result<(), String> = block_on_o2(async move {
+                let tops = store_c
+                    .list_delimited(&ObjectPath::from(held_base_c.as_str()), "gw-held-list-top")
+                    .await?;
+                for top in tops.common_prefixes {
+                    let top_str = top.as_ref().trim_matches('/');
+                    let children = store_c
+                        .list_delimited(&ObjectPath::from(top_str), "gw-held-list-child")
+                        .await?;
+                    for child in children.common_prefixes {
+                        let child_str = child.as_ref().trim_matches('/');
+                        let rel = child_str
+                            .strip_prefix(&held_base_c)
+                            .unwrap_or(child_str)
+                            .trim_matches('/');
+                        if Some(rel) != keep.as_deref() {
+                            store_c
+                                .delete_all(&ObjectPath::from(child_str), "gw-held-cleanup")
+                                .await?;
+                        }
+                    }
+                }
+                Ok(())
+            });
+            if let Err(e) = cleanup_res {
+                problems.push(format!(
+                    "cleaning stale O2 held copies under {held_base}: {e}"
+                ));
+            }
+        }
+
+        let bytes = self.state_bytes();
+        if written.as_deref() != Some(bytes.as_slice()) {
+            let store_c = store.clone();
+            let state_path = o2_join_path(&replica_base, STATE_FILE);
+            let payload = Bytes::from(bytes.clone());
+            let save_res =
+                block_on_o2(async move { store_c.put(&state_path, payload, "gw-state-put").await });
+            match save_res {
+                Ok(()) => *written = Some(bytes),
+                Err(e) => problems.push(format!(
+                    "saving state to O2 {replica_base}/{STATE_FILE}: {e}"
+                )),
+            }
+        }
+
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems.join("; "))
+        }
+    }
+
+    fn seed_held_o2(&self, store: &Store, held_base: &str) -> Result<(), String> {
+        let wanted = {
+            let st = self.state.lock();
+            if st.held.is_some() {
+                return Ok(());
+            }
+            match st.policy.as_ref().map(|p| held_real(&st.ledger, p)) {
+                Some(Ok(Some(real))) => real,
+                _ => return Ok(()),
+            }
+        };
+        if is_real_dir(&self.held_root(), &wanted) {
+            self.adopt_held(&wanted);
+            return Ok(());
+        }
+        let remote_held = o2_join_prefix(held_base, &wanted);
+        let store_c = store.clone();
+        let remote_held_c = remote_held.clone();
+        let Some(files) =
+            block_on_o2(async move { read_o2_held_manifest(&store_c, &remote_held_c).await })?
+        else {
+            return Ok(());
+        };
+
+        let staged = stage_and_publish(
+            &self.held_root(),
+            &wanted,
+            "seed-o2",
+            Some(&self.pins),
+            false,
+            |staging| {
+                let store_c = store.clone();
+                let remote_held_c = remote_held.clone();
+                let staging_owned = staging.to_path_buf();
+                let files_c = files.clone();
+                block_on_o2(async move {
+                    use tokio::io::AsyncWriteExt;
+
+                    let futs: Vec<_> = files_c
+                        .into_iter()
+                        .map(|(rel, size)| {
+                            let store = store_c.clone();
+                            let obj = o2_join_path(&remote_held_c, &rel);
+                            let dest = staging_owned.join(&rel);
+                            let label = format!("gw-held-seed/{rel}");
+                            async move {
+                                if rel.contains("..") || rel.starts_with('/') {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        format!("invalid manifest relative path {rel:?}"),
+                                    ));
+                                }
+                                if let Some(parent) = dest.parent() {
+                                    tokio::fs::create_dir_all(parent).await?;
+                                }
+                                let mut file = tokio::fs::File::create(&dest).await?;
+                                let total = size as u64;
+                                let mut offset = 0u64;
+                                while offset < total {
+                                    let end = offset.saturating_add(O2_SEED_CHUNK_BYTES).min(total);
+                                    let chunk = store
+                                        .get_range(&obj, offset..end, &label)
+                                        .await
+                                        .map_err(io::Error::other)?;
+                                    file.write_all(&chunk).await?;
+                                    offset = end;
+                                }
+                                file.flush().await?;
+                                Ok::<(), io::Error>(())
+                            }
+                        })
+                        .collect();
+                    let mut stream = stream::iter(futs).buffer_unordered(O2_SEED_FILE_CONCURRENCY);
+                    while let Some(res) = stream.next().await {
+                        res?;
+                    }
+                    Ok::<(), io::Error>(())
+                })?;
+                check_tree(staging, &files)
+            },
+        );
+        if let Err(e) = staged {
+            let why = format!("seeding the held {wanted} from O2 {remote_held}: {e}");
+            self.state.lock().held_error = Some(why.clone());
+            return Err(why);
+        }
+        info!("gateway: seeded the held {wanted} from O2 {remote_held}");
+        self.adopt_held(&wanted);
+        Ok(())
     }
 
     pub fn probe_mark(&self) -> u64 {
@@ -1324,10 +1676,17 @@ fn remove_temp_files(dir: &Path) {
     }
 }
 
-fn sync_serving_dir(policy: &Policy, follow: Option<&Offer>) -> Result<(), String> {
+fn sync_serving_dir(
+    policy: &Policy,
+    follow: Option<&Offer>,
+    o2_override: Option<&Store>,
+) -> Result<(), String> {
     let Some(nfs) = &policy.nfs else {
         return Ok(());
     };
+    if is_storage_url(&nfs.dir) {
+        return sync_serving_dir_o2(policy, nfs, follow, o2_override);
+    }
     if let Some(offer) = follow.filter(|o| {
         nfs.offered
             .as_deref()
@@ -1377,6 +1736,266 @@ fn sync_serving_dir(policy: &Policy, follow: Option<&Offer>) -> Result<(), Strin
     };
     write_serving_dir(Path::new(&nfs.dir), &offered, seq, Path::new(leaf))
         .map_err(|e| format!("writing {} for {offered}: {e}", nfs.dir))
+}
+
+async fn read_o2_held_manifest(
+    store: &Store,
+    remote_held_prefix: &str,
+) -> Result<Option<Vec<(String, usize)>>, String> {
+    let path = o2_join_path(remote_held_prefix, HELD_MANIFEST_FILE);
+    if !store.exists(&path, "gw-held-manifest-exists").await? {
+        return Ok(None);
+    }
+    let bytes = store.get(&path, "gw-held-manifest-get").await?;
+    let v: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("bad O2 held manifest at {remote_held_prefix}: {e}"))?;
+    let Some(arr) = v.get("files").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    let mut files = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let pair = entry
+            .as_array()
+            .filter(|a| a.len() == 2)
+            .ok_or_else(|| format!("bad O2 held manifest entry at {remote_held_prefix}"))?;
+        let rel = pair[0].as_str().ok_or_else(|| {
+            format!("non-string path in O2 held manifest at {remote_held_prefix}")
+        })?;
+        let size = pair[1]
+            .as_u64()
+            .ok_or_else(|| format!("non-u64 size in O2 held manifest at {remote_held_prefix}"))?
+            as usize;
+        files.push((rel.to_string(), size));
+    }
+    files.sort();
+    Ok(Some(files))
+}
+
+async fn check_o2_leaf_complete(store: &Store, leaf_prefix: &str) -> Result<(), String> {
+    let listed = store
+        .list_delimited(&ObjectPath::from(leaf_prefix), "gw-o2-leaf-check")
+        .await?;
+    for dir in &listed.common_prefixes {
+        let name = dir
+            .as_ref()
+            .trim_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("");
+        if name.contains(".orbax-checkpoint-tmp") {
+            return Err("its orbax tmp dir is not renamed yet".to_string());
+        }
+    }
+    let has_completed = store
+        .exists(&o2_join_path(leaf_prefix, "completed"), "gw-o2-completed")
+        .await?
+        || store
+            .exists(
+                &o2_join_path(leaf_prefix, ".COMPLETED"),
+                "gw-o2-dot-completed",
+            )
+            .await?;
+    let has_manifest = store
+        .exists(
+            &o2_join_path(leaf_prefix, "orbax-ckpt/manifest.ocdbt"),
+            "gw-o2-manifest",
+        )
+        .await?;
+    if !has_completed || !has_manifest {
+        return Err("it has no finalized completed + orbax-ckpt/manifest.ocdbt yet".to_string());
+    }
+    Ok(())
+}
+
+fn o2_job_uri_of(leaf_uri: &str) -> Option<String> {
+    let trimmed = leaf_uri.trim_end_matches('/');
+    let (scheme_and_rest, _run) = trimmed.rsplit_once('/')?;
+    let (job_uri, top) = scheme_and_rest.rsplit_once('/')?;
+    top.strip_prefix("elapsed_samples_")?;
+    is_storage_url(job_uri).then(|| job_uri.to_string())
+}
+
+fn write_o2_serving_offer(
+    serving_dir_url: &str,
+    offered: &str,
+    seq: u64,
+    target_url: &str,
+    policy_version: u64,
+    o2_override: Option<&Store>,
+) -> Result<(), String> {
+    let serving_dir_url = serving_dir_url.to_string();
+    let target_url_owned = target_url.to_string();
+    let offered_owned = offered.to_string();
+    let override_store = o2_override.cloned();
+    block_on_o2(async move {
+        let (target_store, target_prefix) =
+            resolve_o2_url(&target_url_owned, override_store.as_ref()).await?;
+        check_o2_leaf_complete(&target_store, &target_prefix)
+            .await
+            .map_err(|why| format!("O2 checkpoint {target_url_owned} is not complete: {why}"))?;
+
+        let (dir_store, dir_prefix) =
+            resolve_o2_url(&serving_dir_url, override_store.as_ref()).await?;
+        let offer_path = o2_join_path(&dir_prefix, SERVING_OFFER_FILE);
+        let payload = serde_json::to_vec(&json!({
+            "serving_prefix": offered_owned,
+            "elapsed_samples": seq,
+            "seq": seq,
+            "target_url": target_url_owned,
+            "policy_version": policy_version,
+        }))
+        .map_err(|e| format!("encode serving_offer.json: {e}"))?;
+
+        if dir_store
+            .exists(&offer_path, "gw-offer-exists")
+            .await
+            .unwrap_or(false)
+            && let Ok(existing) = dir_store.get(&offer_path, "gw-offer-get").await
+            && existing.as_ref() == payload.as_slice()
+        {
+            return Ok(());
+        }
+
+        dir_store
+            .put(&offer_path, Bytes::from(payload), "gw-offer-put")
+            .await?;
+        info!(
+            "gateway: O2 serving pointer {serving_dir_url}/{SERVING_OFFER_FILE} now offers {offered_owned} -> {target_url_owned}"
+        );
+        Ok(())
+    })
+}
+
+fn sync_serving_dir_o2(
+    policy: &Policy,
+    nfs: &NfsPolicy,
+    follow: Option<&Offer>,
+    o2_override: Option<&Store>,
+) -> Result<(), String> {
+    if let Some(offer) = follow.filter(|o| {
+        nfs.offered
+            .as_deref()
+            .and_then(parse_prefix)
+            .is_none_or(|(seq, _)| o.seq > seq)
+    }) {
+        return follow_serving_dir_o2(policy, nfs, offer, o2_override);
+    }
+    let Some(offered) = &nfs.offered else {
+        return Ok(());
+    };
+    let (seq, offered) = parse_prefix(offered)
+        .ok_or_else(|| format!("nfs.offered {offered:?} is not a checkpoint prefix"))?;
+    if let Some(limit) = policy.nfs_seq_limit()
+        && seq > limit
+    {
+        return Err(format!(
+            "nfs.offered {offered} sorts above the held serving sequence {limit} while pods are held"
+        ));
+    }
+    let leaf_url = match (&policy.held, &policy.released, nfs.offered_path.as_deref()) {
+        (Some(held), _, _) if held.prefix == offered => {
+            let loc = held
+                .checkpoint_location()
+                .ok_or_else(|| format!("held {offered} names no checkpointUri/nfsPath"))?;
+            if !is_storage_url(loc) {
+                return Err(format!("held {offered} location {loc:?} is not an O2 URI"));
+            }
+            loc
+        }
+        (_, Some(released), Some(uri)) if offered.ends_with(&format!("/{}", released.key())) => {
+            let checkpoint = i128::from(seq) - i128::from(released.seq_offset);
+            let mut parts = uri.trim_end_matches('/').rsplit('/');
+            let (run, top) = (parts.next(), parts.next());
+            let elapsed = top
+                .and_then(|t| t.strip_prefix("elapsed_samples_"))
+                .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|n| n.parse::<i128>().ok());
+            if !is_storage_url(uri)
+                || !run.is_some_and(|run| same_run(run, &released.run))
+                || elapsed != Some(checkpoint)
+            {
+                return Err(format!(
+                    "offeredUri {uri} is not the released checkpoint of {offered} \
+                     (…/elapsed_samples_{checkpoint}/{})",
+                    released.run
+                ));
+            }
+            uri
+        }
+        _ => return Err(format!("no O2 checkpoint URI is known for {offered}")),
+    };
+    write_o2_serving_offer(
+        &nfs.dir,
+        &offered,
+        seq,
+        leaf_url,
+        policy.version,
+        o2_override,
+    )
+    .map_err(|e| format!("writing {} for {offered}: {e}", nfs.dir))
+}
+
+fn follow_serving_dir_o2(
+    policy: &Policy,
+    nfs: &NfsPolicy,
+    offer: &Offer,
+    o2_override: Option<&Store>,
+) -> Result<(), String> {
+    let Source::Upstream(real) = &offer.source else {
+        return Ok(());
+    };
+    let Some(named) = nfs
+        .offered_path
+        .as_deref()
+        .or_else(|| policy.held.as_ref()?.checkpoint_location())
+    else {
+        return Ok(());
+    };
+    let job_uri = o2_job_uri_of(named)
+        .ok_or_else(|| format!("{named} is not an O2 URI …/elapsed_samples_<E>/<run>"))?;
+    let (elapsed, prefix) =
+        parse_prefix(real).ok_or_else(|| format!("{real} is not a checkpoint prefix"))?;
+    let (top, run) = prefix.split_once('/').expect("parse_prefix gives top/name");
+    let candidates = [
+        format!("{job_uri}/{top}/{run}"),
+        format!("{job_uri}/elapsed_samples_{elapsed}/{run}"),
+        format!("{job_uri}/elapsed_samples_{elapsed:0SEQ_WIDTH$}/{run}"),
+    ];
+    let override_store = o2_override.cloned();
+    let found_uri = block_on_o2(async move {
+        let mut last_incomplete: Option<(String, String)> = None;
+        for cand in candidates {
+            let (store, leaf_prefix) = resolve_o2_url(&cand, override_store.as_ref()).await?;
+            match check_o2_leaf_complete(&store, &leaf_prefix).await {
+                Ok(()) => return Ok(cand),
+                Err(why) => {
+                    let exists_any = store
+                        .list_delimited(&ObjectPath::from(leaf_prefix.as_str()), "gw-o2-probe")
+                        .await
+                        .map(|r| !r.objects.is_empty() || !r.common_prefixes.is_empty())
+                        .unwrap_or(false);
+                    if exists_any {
+                        last_incomplete = Some((cand, why));
+                    }
+                }
+            }
+        }
+        if let Some((cand, why)) = last_incomplete {
+            return Err(format!("{cand} is still being written on O2: {why}"));
+        }
+        Err(format!(
+            "{job_uri}/elapsed_samples_{elapsed}/{run} is not on O2 yet"
+        ))
+    })?;
+    write_o2_serving_offer(
+        &nfs.dir,
+        &offer.serving,
+        offer.seq,
+        &found_uri,
+        policy.version,
+        o2_override,
+    )
+    .map_err(|e| format!("writing {} for {}: {e}", nfs.dir, offer.serving))
 }
 
 fn follow_serving_dir(policy: &Policy, nfs: &NfsPolicy, offer: &Offer) -> Result<(), String> {

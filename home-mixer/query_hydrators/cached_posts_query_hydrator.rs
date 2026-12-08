@@ -1,6 +1,10 @@
 use crate::models::candidate::PostCandidate;
 use crate::models::query::ScoredPostsQuery;
-use crate::params::{EnableCachedPosts, SkipCachedPostsOnExplicitRefresh};
+use crate::params::{EnableCachedCritic, EnableCachedPosts, SkipCachedPostsOnExplicitRefresh};
+use crate::scorers::phoenix_scorer::record_ranker_vm_rank;
+use crate::side_effects::redis_post_candidate_cache_side_effect::{
+    cached_critic_key, unpack_cached_critic_entry,
+};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tonic::async_trait;
@@ -36,33 +40,48 @@ impl QueryHydrator<ScoredPostsQuery> for CachedPostsQueryHydrator {
         );
 
         let start = Instant::now();
-        let payload =
-            match tokio::time::timeout(REDIS_GET_TIMEOUT, self.redis_client.get(cache_key.clone()))
-                .await
+        let fetch_critic = query.params.get(EnableCachedCritic);
+        let posts_fut =
+            tokio::time::timeout(REDIS_GET_TIMEOUT, self.redis_client.get(cache_key.clone()));
+        let critic_fut = async {
+            if !fetch_critic {
+                return None;
+            }
+            match tokio::time::timeout(
+                REDIS_GET_TIMEOUT,
+                self.redis_client.get(cached_critic_key(&cache_key)),
+            )
+            .await
             {
-                Ok(Ok(bytes)) => bytes,
-                Ok(Err(err)) => {
-                    warn!(
-                        cache_key = %cache_key,
-                        latency_ms = %start.elapsed().as_millis(),
-                        error = %err,
-                        "CachedPostsQueryHydrator redis GET error"
-                    );
-                    return Err(err.to_string());
-                }
-                Err(_) => {
-                    warn!(
-                        cache_key = %cache_key,
-                        latency_ms = %start.elapsed().as_millis(),
-                        timeout_ms = %REDIS_GET_TIMEOUT.as_millis(),
-                        "CachedPostsQueryHydrator redis GET timed out"
-                    );
-                    return Err(format!(
-                        "Redis GET timed out after {}ms",
-                        REDIS_GET_TIMEOUT.as_millis()
-                    ));
-                }
-            };
+                Ok(Ok(bytes)) if !bytes.is_empty() => Some(bytes),
+                _ => None,
+            }
+        };
+        let (posts_res, cached_critic_raw) = tokio::join!(posts_fut, critic_fut);
+        let payload = match posts_res {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(err)) => {
+                warn!(
+                    cache_key = %cache_key,
+                    latency_ms = %start.elapsed().as_millis(),
+                    error = %err,
+                    "CachedPostsQueryHydrator redis GET error"
+                );
+                return Err(err.to_string());
+            }
+            Err(_) => {
+                warn!(
+                    cache_key = %cache_key,
+                    latency_ms = %start.elapsed().as_millis(),
+                    timeout_ms = %REDIS_GET_TIMEOUT.as_millis(),
+                    "CachedPostsQueryHydrator redis GET timed out"
+                );
+                return Err(format!(
+                    "Redis GET timed out after {}ms",
+                    REDIS_GET_TIMEOUT.as_millis()
+                ));
+            }
+        };
 
         if payload.is_empty() {
             return Ok(ScoredPostsQuery::default());
@@ -78,9 +97,33 @@ impl QueryHydrator<ScoredPostsQuery> for CachedPostsQueryHydrator {
             .count()
             >= MIN_CACHED_POSTS_THRESHOLD;
 
+        let posts_pid = cached_posts
+            .iter()
+            .filter(|post| !post.carousel_only)
+            .find_map(|post| post.prediction_request_id);
+        let cached_critic_blob = if has_cached_posts {
+            match (cached_critic_raw, posts_pid) {
+                (Some(raw), Some(expected_pid)) => match unpack_cached_critic_entry(&raw) {
+                    Some((blob_pid, blob)) if blob_pid == expected_pid => Some(blob),
+                    _ => {
+                        record_ranker_vm_rank("cached_stale_pid");
+                        None
+                    }
+                },
+                (Some(_), None) => {
+                    record_ranker_vm_rank("cached_stale_pid");
+                    None
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         Ok(ScoredPostsQuery {
             cached_posts,
             has_cached_posts,
+            cached_critic_blob,
             ..Default::default()
         })
     }
@@ -88,5 +131,6 @@ impl QueryHydrator<ScoredPostsQuery> for CachedPostsQueryHydrator {
     fn update(&self, query: &mut ScoredPostsQuery, hydrated: ScoredPostsQuery) {
         query.cached_posts = hydrated.cached_posts;
         query.has_cached_posts = hydrated.has_cached_posts;
+        query.cached_critic_blob = hydrated.cached_critic_blob;
     }
 }

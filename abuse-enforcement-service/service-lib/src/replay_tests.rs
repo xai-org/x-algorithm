@@ -219,11 +219,8 @@ impl TestBed {
         let ctx = EnforcementCtx {
             ais_client: ais_client::AisClient::recording(ais.clone()),
             gd: gizmoduck::GizmoduckCoreClient::from_client(gd.clone()),
-            cred_clients: strato::CredClients {
-                high_page_rank: column("hpr"),
-                grey_badge: column("grey"),
-            },
-            uas_strato: column("uas"),
+            cred_clients: strato::CredClients::uncached(column("hpr"), column("grey")),
+            uas_client: strato::UasClient::uncached(column("uas")),
             reply_parents: crate::invited_reply::ReplyParents::new(
                 column("reply_parent"),
                 column("note_tweet_entity_set"),

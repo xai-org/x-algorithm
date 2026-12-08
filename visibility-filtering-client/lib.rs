@@ -1,10 +1,12 @@
-mod discovery;
 pub mod evaluated;
 pub mod graphql_results;
+#[cfg(test)]
+mod invariants_tests;
 pub mod links;
-mod metrics;
 pub mod models;
 pub mod notifications;
+#[cfg(test)]
+mod proptests;
 #[cfg(test)]
 mod test_support;
 pub mod tweet_safety_label;

@@ -1,13 +1,36 @@
 use crate::hydration::{AuthorNotFound, RequestRows};
 use crate::models::NotificationKind;
-use crate::rules::levels;
-use crate::rules::levels::{LevelRules, PostRules};
-use crate::rules::notification_kind::{self, Judged};
+use crate::rules::levels::{self, LevelRules, PostRules};
 use crate::rules::rule_spec::rule::UserRule;
 use crate::rules::RuleId;
 use strum::VariantArray;
 use xai_visibility_filtering_proto as vf_pb;
 use xai_x_thrift::safety_level::SafetyLevel as ThriftLevel;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Judged {
+    Actor,
+    ActorOnRecipientPost(PostRules),
+    ActorPost(PostRules),
+}
+
+pub(crate) const fn judged_notification(kind: NotificationKind) -> Judged {
+    match kind {
+        NotificationKind::Follow
+        | NotificationKind::FollowRequestAccepted
+        | NotificationKind::ContactJoined
+        | NotificationKind::AddedToList => Judged::Actor,
+        NotificationKind::Like | NotificationKind::Repost => {
+            Judged::ActorOnRecipientPost(levels::NOTIFICATIONS_WRITER_V2_RETWEET_SOURCE)
+        }
+        NotificationKind::Mention => Judged::ActorPost(levels::NOTIFICATIONS_WRITER_V2_MENTION),
+        NotificationKind::Reply => Judged::ActorPost(levels::NOTIFICATIONS_WRITER_V2_REPLY),
+        NotificationKind::MediaTagged => {
+            Judged::ActorPost(levels::NOTIFICATIONS_WRITER_V2_MEDIA_TAGGED)
+        }
+        NotificationKind::Quote => Judged::ActorPost(levels::NOTIFICATIONS_WRITER_V2_QUOTE),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
@@ -47,16 +70,13 @@ pub(crate) enum LevelError {
 pub(crate) enum LevelSpec {
     Posts(PostLevel),
     QuotePass {
-        rules: UserRules,
+        rules: &'static [&'static [&'static UserRule]],
     },
     Notifications {
         thrift: ThriftLevel,
-        rules: UserRules,
+        rules: &'static [&'static [&'static UserRule]],
     },
 }
-
-#[derive(Clone, Copy)]
-pub(crate) struct UserRules(&'static [&'static [&'static UserRule]]);
 
 pub(crate) struct PostLevel {
     proto: Option<vf_pb::SafetyLevel>,
@@ -161,15 +181,15 @@ impl SafetyLevel {
                 quote_entries: QuoteEntries::NotJudged,
             }),
             SafetyLevel::QuotedTweetRules => LevelSpec::QuotePass {
-                rules: UserRules(levels::QUOTED_TWEET_RULES),
+                rules: levels::QUOTED_TWEET_RULES,
             },
             SafetyLevel::NotificationsFollow => LevelSpec::Notifications {
                 thrift: ThriftLevel::NOTIFICATIONS_FOLLOW,
-                rules: UserRules(levels::NOTIFICATIONS_FOLLOW),
+                rules: levels::NOTIFICATIONS_FOLLOW,
             },
             SafetyLevel::NotificationsWriterV2 => LevelSpec::Notifications {
                 thrift: ThriftLevel::NOTIFICATIONS_WRITER_V2,
-                rules: UserRules(levels::NOTIFICATIONS_WRITER_V2),
+                rules: levels::NOTIFICATIONS_WRITER_V2,
             },
         }
     }
@@ -207,7 +227,7 @@ impl SafetyLevel {
             .iter()
             .copied()
             .filter(move |&kind| self.judges(kind))
-            .filter_map(|kind| match notification_kind::judged(kind) {
+            .filter_map(|kind| match judged_notification(kind) {
                 Judged::ActorPost(rules) => Some((kind, rules)),
                 Judged::Actor | Judged::ActorOnRecipientPost(_) => None,
             })
@@ -217,7 +237,7 @@ impl SafetyLevel {
         NotificationKind::VARIANTS
             .iter()
             .filter(|&&kind| self.judges(kind))
-            .find_map(|&kind| match notification_kind::judged(kind) {
+            .find_map(|&kind| match judged_notification(kind) {
                 Judged::ActorOnRecipientPost(rules) => Some(rules),
                 Judged::Actor | Judged::ActorPost(_) => None,
             })
@@ -234,6 +254,19 @@ impl SafetyLevel {
                 self.retweet_source_rules()
                     .map(|rules| (Judging::RetweetSource, rules.lists())),
             )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wired_rule_ids(self) -> Vec<RuleId> {
+        self.judged_lists()
+            .flat_map(|(_, lists)| {
+                lists
+                    .user
+                    .into_iter()
+                    .map(|r| r.id)
+                    .chain(lists.post.into_iter().map(|row| row.rule.id))
+            })
+            .collect()
     }
 
     fn served_where(serves: impl Fn(&LevelSpec) -> bool) -> Result<Self, LevelError> {
@@ -257,13 +290,9 @@ impl LevelSpec {
     pub(super) const fn rules(&self) -> LevelRules {
         match self {
             Self::Posts(post) => LevelRules::UserThenPost(post.rules),
-            Self::QuotePass {
-                rules: UserRules(rules),
+            Self::QuotePass { rules } | Self::Notifications { rules, .. } => {
+                LevelRules::UserOnly(rules)
             }
-            | Self::Notifications {
-                rules: UserRules(rules),
-                ..
-            } => LevelRules::UserOnly(rules),
         }
     }
 
@@ -450,6 +479,16 @@ mod tests {
             let mut rows: Vec<&str> = rerenders.iter().map(|&(rule, _)| rule.into()).collect();
             rows.sort_unstable();
             assert_eq!(rows, rules, "{level:?}");
+        }
+    }
+
+    #[test]
+    fn each_kind_names_a_served_level() {
+        for &kind in NotificationKind::VARIANTS {
+            let judging = SafetyLevel::VARIANTS
+                .iter()
+                .filter(|level| level.judges(kind));
+            assert_eq!(judging.count(), 1, "{kind:?}");
         }
     }
 }

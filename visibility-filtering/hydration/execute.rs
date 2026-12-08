@@ -3,7 +3,8 @@ use crate::hydration::batch::{HydrationBatch, RawHydrationBatch};
 use crate::hydration::fallback_cache::{Column, FallbackCache, FallbackCaches};
 use crate::hydration::fetcher::Owner;
 use crate::hydration::metrics::{
-    record_keyed_hydrator_request, record_request_country, record_viewer_country,
+    record_keyed_hydrator_request, record_pure_core_cache, record_request_country,
+    record_viewer_country,
 };
 use crate::hydration::plan::Group;
 use crate::hydration::sources::{
@@ -197,6 +198,27 @@ impl HydrationPlan {
         let inputless = || self.groups().filter(|g| g.input.is_none());
         let mut ready: Vec<&Group> = inputless().collect();
         let (mut core_landed, mut tweets_landed) = (None, None);
+        let pure_core_cache = request
+            .fallback_caches
+            .tweets
+            .as_ref()
+            .filter(|_| request.fallback_caches.pure_core_read_through && self.reads_tweet());
+        let initial_seed = if let Some(tweet_cache) = pure_core_cache
+            && let Some(pure_core_group) =
+                self.groups().find(|g| g.nodes.contains(Hydrator::PureCore))
+        {
+            let seeded = store.seed_pure_core_from_cache(tweet_cache);
+            let all_hit = seeded.hits > 0 && seeded.misses == 0 && !store.has_unclaimed_pure_core();
+            if all_hit {
+                core_landed = Some(Duration::ZERO);
+                ready.extend(self.readers(pure_core_group));
+            }
+            Some((seeded, all_hit))
+        } else {
+            None
+        };
+        let mut extra_hits = 0usize;
+        let mut extra_misses = 0usize;
         loop {
             while let Some(group) = ready.pop() {
                 if let Some(call) = store.offer(group) {
@@ -221,11 +243,28 @@ impl HydrationPlan {
                 tweets_landed = Some(started.elapsed());
             }
             if store.land(&call, reply) == Landing::KeysJoined {
+                if let Some(tweet_cache) = pure_core_cache
+                    && group.nodes.contains(Hydrator::PureCore)
+                {
+                    let extra = store.seed_pure_core_from_cache(tweet_cache);
+                    extra_hits += extra.hits;
+                    extra_misses += extra.misses;
+                }
                 ready.extend(inputless());
             }
             ready.extend(self.readers(group));
         }
         let metrics = request.metrics;
+        if let Some((seeded, all_hit)) = initial_seed {
+            record_pure_core_cache(
+                metrics,
+                seeded.hits,
+                seeded.misses,
+                all_hit,
+                seeded.hits + extra_hits,
+                seeded.misses + extra_misses,
+            );
+        }
         if store.is_country_lookup_skipped() {
             record_viewer_country(metrics, ViewerCountry::NoAllowedList.into());
         }

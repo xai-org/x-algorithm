@@ -1,7 +1,8 @@
 use crate::models::candidate::PostCandidate;
 use crate::models::query::ScoredPostsQuery;
-use crate::params::{MaxPostsToCache, VideoCarouselExtraCandidates};
+use crate::params::{EnableCachedCritic, MaxPostsToCache, VideoCarouselExtraCandidates};
 use crate::util::video_carousel::CarouselScoring;
+use prost::bytes::Bytes;
 use std::sync::Arc;
 use tonic::async_trait;
 use xai_candidate_pipeline::component_library::clients::redis_client::{self, RedisClient};
@@ -10,6 +11,25 @@ use xai_candidate_pipeline::side_effect::{SideEffect, SideEffectInput};
 
 pub(crate) const REDIS_TTL_SECONDS: u64 = 180;
 const ZSTD_COMPRESSION_LEVEL: i32 = 6;
+
+pub(crate) fn cached_critic_key(posts_cache_key: &str) -> String {
+    format!("critic-inputs_{posts_cache_key}")
+}
+
+pub(crate) fn pack_cached_critic_entry(prediction_id: u64, blob: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + blob.len());
+    out.extend_from_slice(&prediction_id.to_le_bytes());
+    out.extend_from_slice(blob);
+    out
+}
+
+pub(crate) fn unpack_cached_critic_entry(raw: &[u8]) -> Option<(u64, Bytes)> {
+    if raw.len() <= 8 {
+        return None;
+    }
+    let pid = u64::from_le_bytes(raw[..8].try_into().ok()?);
+    Some((pid, Bytes::copy_from_slice(&raw[8..])))
+}
 
 pub struct RedisPostCandidateCacheSideEffect {
     redis_client: Arc<dyn RedisClient>,
@@ -89,10 +109,58 @@ impl SideEffect<ScoredPostsQuery, PostCandidate> for RedisPostCandidateCacheSide
             "RedisPostCandidateCacheSideEffect caching candidates"
         );
 
-        self.redis_client
-            .set_ex(cache_key, compressed_payload, REDIS_TTL_SECONDS)
-            .await
-            .map_err(|err| err.to_string())
+        let cached_critic_enabled = input.query.params.get(EnableCachedCritic);
+        let critic_blob = if cached_critic_enabled {
+            input
+                .selected_candidates
+                .iter()
+                .chain(&input.non_selected_candidates)
+                .find_map(|c| {
+                    c.ranker_vm_rank
+                        .as_ref()
+                        .filter(|r| !r.critic_cache_blob.is_empty())
+                        .map(|r| r.critic_cache_blob.clone())
+                })
+        } else {
+            None
+        };
+
+        let posts_write =
+            self.redis_client
+                .set_ex(cache_key.clone(), compressed_payload, REDIS_TTL_SECONDS);
+        let critic_write = async {
+            if !cached_critic_enabled {
+                return;
+            }
+            let key = cached_critic_key(&cache_key);
+            match critic_blob {
+                Some(blob) => {
+                    let payload = pack_cached_critic_entry(input.query.prediction_id, &blob);
+                    if let Err(err) = self
+                        .redis_client
+                        .set_ex(key.clone(), payload, REDIS_TTL_SECONDS)
+                        .await
+                    {
+                        tracing::warn!(
+                            cache_key = %key,
+                            error = %err,
+                            "RedisPostCandidateCacheSideEffect critic blob SET failed"
+                        );
+                    }
+                }
+                None => {
+                    if let Err(err) = self.redis_client.del(key.clone()).await {
+                        tracing::warn!(
+                            cache_key = %key,
+                            error = %err,
+                            "RedisPostCandidateCacheSideEffect critic blob DEL failed"
+                        );
+                    }
+                }
+            }
+        };
+        let (posts_res, ()) = tokio::join!(posts_write, critic_write);
+        posts_res.map_err(|err| err.to_string())
     }
 }
 

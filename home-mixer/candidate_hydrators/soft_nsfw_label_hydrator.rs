@@ -2,15 +2,114 @@ use crate::filters::new_user_soft_nsfw_filter::new_user_soft_nsfw_filter_enabled
 use crate::filters::non_nsfw_consumer_soft_nsfw_filter::non_nsfw_consumer_soft_nsfw_filter_enabled;
 use crate::models::candidate::PostCandidate;
 use crate::models::query::ScoredPostsQuery;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 use tonic::async_trait;
-use xai_candidate_pipeline::hydrator::TwoPhaseHydrator;
+use xai_candidate_pipeline::candidate_pipeline::PipelineStage;
+use xai_candidate_pipeline::component_library::utils::{
+    build_moka_cache_tweet_age, MokaCache, TweetAgeExpiry,
+};
+use xai_candidate_pipeline::hydrator::{CacheStore, TwoPhaseHydrator};
+use xai_stats_receiver::global_stats_receiver;
 use xai_visibility_filtering::tweet_safety_label::TweetSafetyLabelClient;
 use xai_x_thrift::tweet_safety_label::SafetyLabelType;
 
+const CACHE_SIZE: u64 = 2_000_000;
+const COMPONENT: &str = "SoftNsfwLabelHydrator";
+const CACHE_METRIC: &str = "SoftNsfwLabelHydrator.cache";
+
 pub struct SoftNsfwLabelHydrator {
     pub client: Arc<dyn TweetSafetyLabelClient>,
+    pub cache: MokaCache<u64, bool>,
+}
+
+impl SoftNsfwLabelHydrator {
+    pub fn new(client: Arc<dyn TweetSafetyLabelClient>) -> Self {
+        Self {
+            client,
+            cache: build_moka_cache_tweet_age(
+                CACHE_SIZE,
+                TweetAgeExpiry {
+                    age_threshold: Duration::from_secs(5 * 60),
+                    new_tweet_ttl: Duration::from_secs(30),
+                    old_tweet_ttl: Duration::from_secs(5 * 60),
+                },
+            ),
+        }
+    }
+
+    async fn fetch_labels(
+        &self,
+        query: &ScoredPostsQuery,
+        candidates: &[PostCandidate],
+        stage: PipelineStage,
+    ) -> Result<Vec<Option<bool>>, String> {
+        let in_network_authors = followed_or_self(query);
+        let needs_label =
+            |c: &PostCandidate| c.soft_nsfw.is_none() && !in_network_authors.contains(&c.author_id);
+        let mut soft_nsfw = vec![None; candidates.len()];
+        let mut misses = Vec::new();
+        let mut hits = 0;
+        for (index, candidate) in candidates.iter().enumerate() {
+            if !needs_label(candidate) {
+                continue;
+            }
+            match self.cache.get(&candidate.tweet_id).await {
+                Some(cached) => {
+                    hits += 1;
+                    soft_nsfw[index] = Some(cached);
+                }
+                None => misses.push(index),
+            }
+        }
+        record_cache(stage, hits, misses.len());
+        if misses.is_empty() {
+            return Ok(soft_nsfw);
+        }
+
+        let tweet_ids: Vec<u64> = misses
+            .iter()
+            .map(|&index| candidates[index].tweet_id)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let batch = self
+            .client
+            .get_safety_labels(tweet_ids.clone())
+            .await
+            .map_err(|e| format!("SoftNsfw label lookup failed: {e}"))?;
+        let mut fetched = HashMap::with_capacity(tweet_ids.len());
+        for tweet_id in tweet_ids {
+            if batch.failures.contains_key(&tweet_id) {
+                continue;
+            }
+            let soft = batch
+                .labels
+                .get(&tweet_id)
+                .is_some_and(|labels| labels.contains_key(&SafetyLabelType::SOFT_NSFW));
+            self.cache.insert(tweet_id, soft).await;
+            fetched.insert(tweet_id, soft);
+        }
+        for index in misses {
+            soft_nsfw[index] = fetched.get(&candidates[index].tweet_id).copied();
+        }
+        Ok(soft_nsfw)
+    }
+}
+
+fn record_cache(stage: PipelineStage, hits: usize, misses: usize) {
+    if let Some(receiver) = global_stats_receiver() {
+        for (outcome, count) in [("cache_hit", hits), ("cache_miss", misses)] {
+            if count > 0 {
+                receiver.incr(
+                    CACHE_METRIC,
+                    &stage.stat_labels(COMPONENT, outcome),
+                    count as u64,
+                );
+            }
+        }
+    }
 }
 
 fn followed_or_self(query: &ScoredPostsQuery) -> HashSet<u64> {
@@ -37,39 +136,17 @@ impl TwoPhaseHydrator<ScoredPostsQuery, PostCandidate> for SoftNsfwLabelHydrator
         query: &ScoredPostsQuery,
         candidates: &[PostCandidate],
     ) -> Result<Vec<Option<bool>>, String> {
-        let in_network_authors = followed_or_self(query);
-        let needs_label =
-            |c: &PostCandidate| c.soft_nsfw.is_none() && !in_network_authors.contains(&c.author_id);
-        let tweet_ids: Vec<u64> = candidates
-            .iter()
-            .filter(|c| needs_label(c))
-            .map(|c| c.tweet_id)
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        if tweet_ids.is_empty() {
-            return Ok(vec![None; candidates.len()]);
-        }
-        let batch = self
-            .client
-            .get_safety_labels(tweet_ids)
+        self.fetch_labels(query, candidates, PipelineStage::Hydrator)
             .await
-            .map_err(|e| format!("SoftNsfw label lookup failed: {e}"))?;
+    }
 
-        Ok(candidates
-            .iter()
-            .map(|c| {
-                if !needs_label(c) || batch.failures.contains_key(&c.tweet_id) {
-                    return None;
-                }
-                Some(
-                    batch
-                        .labels
-                        .get(&c.tweet_id)
-                        .is_some_and(|labels| labels.contains_key(&SafetyLabelType::SOFT_NSFW)),
-                )
-            })
-            .collect())
+    async fn fetch_for_stage(
+        &self,
+        query: &ScoredPostsQuery,
+        candidates: &[PostCandidate],
+        stage: PipelineStage,
+    ) -> Result<Vec<Option<bool>>, String> {
+        self.fetch_labels(query, candidates, stage).await
     }
 
     fn apply(
@@ -151,7 +228,7 @@ mod tests {
     }
 
     fn hydrator(client: Arc<FakeVfClient>) -> SoftNsfwLabelHydrator {
-        SoftNsfwLabelHydrator { client }
+        SoftNsfwLabelHydrator::new(client)
     }
 
     async fn hydrate_then_filter(

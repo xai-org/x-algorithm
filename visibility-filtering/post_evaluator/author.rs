@@ -1,7 +1,6 @@
 use super::{PostEvaluator, PostObserver};
 use crate::hydration::{
     Cause, HydratedUser, Hydration, HydrationRequest, Hydrator, Hydrators, Lookup, QuoteEntry,
-    Unresolved,
 };
 use crate::metrics::RequestMetrics;
 use crate::models::{AuthorId, Evaluation, EvaluationKey, RequestFacts};
@@ -20,19 +19,18 @@ pub(super) fn viewer_lookup_failed(hydration: &Hydration) -> bool {
         .is_empty()
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum AuthorJudgement {
-    Judged(Evaluation),
-    Unresolved(Unresolved),
-}
-
-impl AuthorJudgement {
-    fn judged(evaluation: Evaluation, failed: Hydrators) -> Self {
-        Self::Judged(match evaluation {
+pub(super) fn judge_quoted_author<O: PostObserver>(
+    admitted: Option<&Admitted<'_>>,
+    key: EvaluationKey,
+    entry: QuoteEntry,
+    observer: &mut O,
+) -> Evaluation {
+    match admitted.and_then(|admitted| admitted.quoted_author(entry)) {
+        Some(Ok(author)) => match observer.judge_quote_author(key, &author) {
             Evaluation::Complete {
                 verdict,
                 fail_open_defaults,
-            } if !failed.is_empty() => Evaluation::Partial {
+            } if !author.user_candidate().failed.is_empty() => Evaluation::Partial {
                 verdict,
                 fail_open_defaults,
             },
@@ -41,40 +39,9 @@ impl AuthorJudgement {
             | Evaluation::NotFound(_)
             | Evaluation::Deleted(_)
             | Evaluation::Failed(_)) => evaluation,
-        })
-    }
-
-    pub(crate) fn evaluation(&self) -> Option<Evaluation> {
-        match self {
-            Self::Judged(evaluation) => Some(evaluation.clone()),
-            Self::Unresolved(Unresolved {
-                lookup,
-                cause: Cause::Failed,
-            }) => Some(Evaluation::Failed(*lookup)),
-            Self::Unresolved(Unresolved {
-                cause: Cause::NotFound,
-                ..
-            }) => None,
-        }
-    }
-}
-
-pub(super) fn judge_quoted_author<O: PostObserver>(
-    admitted: Option<&Admitted<'_>>,
-    key: EvaluationKey,
-    entry: QuoteEntry,
-    observer: &mut O,
-) -> AuthorJudgement {
-    match admitted.and_then(|admitted| admitted.quoted_author(entry)) {
-        Some(Ok(author)) => AuthorJudgement::judged(
-            observer.judge_quote_author(key, &author),
-            author.user_candidate().failed,
-        ),
-        Some(Err(reason)) => AuthorJudgement::Unresolved(reason),
-        None => AuthorJudgement::Unresolved(Unresolved {
-            lookup: Lookup::Tweet,
-            cause: Cause::Failed,
-        }),
+        },
+        Some(Err(reason)) => reason.evaluation(None),
+        None => Evaluation::Failed(Lookup::Tweet),
     }
 }
 
@@ -141,7 +108,7 @@ mod tests {
         post_evaluator: &PostEvaluator,
         request: PostBatch,
         metrics: &RequestMetrics,
-    ) -> HashMap<EvaluationKey, AuthorJudgement> {
+    ) -> HashMap<EvaluationKey, Evaluation> {
         let level = request.safety_level;
         let hydration = post_evaluator
             .rule_engine
@@ -167,10 +134,7 @@ mod tests {
                         &mut NoTrace,
                     ),
                     Placement::Standalone | Placement::RetweetSource => {
-                        AuthorJudgement::Unresolved(Unresolved {
-                            lookup: Lookup::Tweet,
-                            cause: Cause::Failed,
-                        })
+                        Evaluation::Failed(Lookup::Tweet)
                     }
                 };
                 (placed.key(), judgement)
@@ -229,7 +193,7 @@ mod tests {
             ),
         )
         .await;
-        let judged = |verdict| AuthorJudgement::Judged(Evaluation::complete(verdict));
+        let judged = Evaluation::complete;
         assert_eq!(
             authors,
             HashMap::from([
@@ -309,16 +273,13 @@ mod tests {
             ),
         )
         .await;
-        assert_eq!(
-            authors[&quoted(1, 8).key()],
-            AuthorJudgement::Judged(Evaluation::complete(allow()))
-        );
+        assert_eq!(authors[&quoted(1, 8).key()], Evaluation::complete(allow()));
         assert_eq!(
             authors[&quoted(2, 9).key()],
-            AuthorJudgement::Judged(Evaluation::Partial {
+            Evaluation::Partial {
                 verdict: allow(),
                 fail_open_defaults: Hydrators::of(Hydrator::AuthorBlocksOuterAuthor),
-            })
+            }
         );
         let hydration = post_evaluator
             .rule_engine

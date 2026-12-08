@@ -20,8 +20,22 @@ use crate::source::SafetyLabelSource;
 use crate::warmer::{CacheWarmer, WarmFetcher};
 
 const CACHE_PATH: &str = "/s/cache/safety_label_store:twemcaches";
+const TWEMCACHE_READ_TIMEOUT: Duration = Duration::from_millis(10);
+const DRAGONFLY_READ_TIMEOUT: Duration = Duration::from_millis(20);
+const DRAGONFLY_INVALIDATE_TIMEOUT: Duration = Duration::from_millis(250);
 const INIT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 const INIT_MAX_BACKOFF: Duration = Duration::from_secs(15);
+
+const _: () = {
+    let one_sec = Duration::from_secs(1).as_nanos();
+    assert!(
+        TWEMCACHE_READ_TIMEOUT.as_nanos()
+            + crate::mh_client::DEFAULT_TIMEOUT.as_nanos()
+            + crate::source::REPLY_ALLOWANCE.as_nanos()
+            <= one_sec
+    );
+    assert!(DRAGONFLY_READ_TIMEOUT.as_nanos() < one_sec);
+};
 
 pub struct LabelSourceConfig {
     pub datacenter: String,
@@ -100,7 +114,8 @@ impl LabelClients {
             let Some(eds) = &label_cache_eds else {
                 return Ok(None);
             };
-            let dragonfly = connect_label_cache(eds, &s2s, init_deadline).await?;
+            let dragonfly =
+                connect_label_cache(eds, &s2s, DRAGONFLY_READ_TIMEOUT, init_deadline).await?;
             Ok::<_, String>(Some(Arc::new(dragonfly)))
         };
         match tokio::join!(manhattan, twemcache, dragonfly) {
@@ -152,9 +167,14 @@ impl LabelCacheInvalidator {
         stats: Option<Arc<dyn StatsReceiverExt>>,
         init_deadline: tokio::time::Instant,
     ) -> Result<Self, ConnectError> {
-        let dragonfly = connect_label_cache(label_cache_eds, s2s, init_deadline)
-            .await
-            .map_err(|e| ConnectError(vec![e]))?;
+        let dragonfly = connect_label_cache(
+            label_cache_eds,
+            s2s,
+            DRAGONFLY_INVALIDATE_TIMEOUT,
+            init_deadline,
+        )
+        .await
+        .map_err(|e| ConnectError(vec![e]))?;
         Ok(Self::spawn(Arc::new(dragonfly), LabelMetrics::new(stats)))
     }
 }
@@ -162,10 +182,11 @@ impl LabelCacheInvalidator {
 async fn connect_label_cache(
     eds: &str,
     s2s: &S2sPaths,
+    request_timeout: Duration,
     init_deadline: tokio::time::Instant,
 ) -> Result<CacheClient, String> {
     let dragonfly = retry("dragonfly", init_deadline, || {
-        dragonfly_client(eds, s2s.clone())
+        dragonfly_client(eds, s2s.clone(), request_timeout)
     })
     .await?;
     warm_cache(&dragonfly).await;
@@ -233,7 +254,7 @@ async fn twemcache_client(
 ) -> Result<CacheClient, KVCacheError> {
     let discovery = Arc::new(WilyDiscovery::new(CACHE_PATH, client_name, datacenter).await?);
     let config = ClientConfig::builder()
-        .request_timeout(Duration::from_millis(20))
+        .request_timeout(TWEMCACHE_READ_TIMEOUT)
         .connect_timeout(Duration::from_secs(5))
         .hash_algorithm(HashAlgorithm::FNV1)
         .connections_per_endpoint(2)
@@ -250,9 +271,13 @@ async fn twemcache_client(
         .await
 }
 
-async fn dragonfly_client(eds: &str, s2s: S2sPaths) -> Result<CacheClient, String> {
+async fn dragonfly_client(
+    eds: &str,
+    s2s: S2sPaths,
+    request_timeout: Duration,
+) -> Result<CacheClient, String> {
     let start = Instant::now();
-    let client = dragonfly_ring_client(eds, s2s)
+    let client = dragonfly_ring_client(eds, s2s, request_timeout)
         .await
         .map_err(|e| e.to_string())?;
     let server_count = client.warm_up().await;
@@ -267,10 +292,14 @@ async fn dragonfly_client(eds: &str, s2s: S2sPaths) -> Result<CacheClient, Strin
     Ok(client)
 }
 
-async fn dragonfly_ring_client(eds: &str, s2s: S2sPaths) -> Result<CacheClient, KVCacheError> {
+async fn dragonfly_ring_client(
+    eds: &str,
+    s2s: S2sPaths,
+    request_timeout: Duration,
+) -> Result<CacheClient, KVCacheError> {
     let discovery = Arc::new(XdsDiscovery::new(eds).await?);
     let config = ClientConfig::builder()
-        .request_timeout(Duration::from_millis(20))
+        .request_timeout(request_timeout)
         .connect_timeout(Duration::from_secs(5))
         .ring_hash(RingHash::XXHash64)
         .hash_algorithm(HashAlgorithm::MurmurHash2)

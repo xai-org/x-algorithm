@@ -1,4 +1,7 @@
 mod cache;
+#[cfg(test)]
+pub(crate) mod envelope;
+#[cfg(not(test))]
 mod envelope;
 mod invalidator;
 mod shadow;
@@ -64,6 +67,7 @@ pub(super) mod test_support {
     pub(super) struct FakeDragonfly {
         pub(super) entries: Mutex<HashMap<Key, (Value, u32)>>,
         pub(super) failing: AtomicBool,
+        pub(super) fail_deletes_remaining: AtomicUsize,
         failing_keys: Mutex<FxHashSet<Key>>,
         pub(super) keys_read: AtomicUsize,
         deleted: Mutex<Vec<Key>>,
@@ -154,7 +158,12 @@ pub(super) mod test_support {
             if !latency.is_zero() {
                 tokio::time::sleep(latency).await;
             }
-            if self.failing.load(Ordering::SeqCst) {
+            if self.failing.load(Ordering::SeqCst)
+                || self
+                    .fail_deletes_remaining
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+            {
                 return Err(KVCacheError::Timeout("delete".into()));
             }
             self.entries.lock().unwrap().remove(key);

@@ -20,11 +20,38 @@ use crate::models::{
 };
 pub(crate) use decode::author::AuthorNotFound;
 pub(crate) use decode::author::fallback_cache as author_fallback_cache;
+#[cfg(test)]
+pub(crate) use decode::tweet::CachedTweetRow;
 pub(crate) use decode::tweet::tweet_fallback_cache;
 use decode::viewer::ViewerState;
 use fallback_cache::FallbackCaches;
+#[cfg(test)]
+pub(crate) use fetcher::FetcherId;
 pub(crate) use hydrator::RequestRows;
 pub use hydrator::{Hydrator, Hydrators};
+#[cfg(test)]
+pub(crate) use inventory::Stake;
+#[cfg(test)]
+pub(crate) fn nodes_matching_stake(pred: impl Fn(Stake) -> bool) -> Hydrators {
+    Hydrator::VARIANTS
+        .iter()
+        .copied()
+        .filter(|node| pred(node.spec().declared))
+        .fold(Hydrators::empty(), |set, node| set.with(node))
+}
+#[cfg(test)]
+pub(crate) fn fetchers_matching_stake(pred: impl Fn(Stake) -> bool) -> Vec<FetcherId> {
+    let mut fetchers = Vec::new();
+    for node in Hydrator::VARIANTS.iter().copied() {
+        if pred(node.spec().declared) {
+            let fetcher = node.spec().fetcher();
+            if !fetchers.contains(&fetcher) {
+                fetchers.push(fetcher);
+            }
+        }
+    }
+    fetchers
+}
 pub(crate) use plan::HydrationPlan;
 #[cfg(test)]
 pub(crate) use relation::Relation;
@@ -35,8 +62,15 @@ use strum::VariantArray;
 use xai_visibility_filtering_proto as vf_pb;
 
 pub(crate) const HYDRATION_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_CALLER_BUDGET: Duration = Duration::from_secs(1);
 pub(crate) const BEST_EFFORT_HYDRATION_TIMEOUT: Duration = Duration::from_millis(100);
 pub(crate) const INBOUND_ALLOWANCE: Duration = Duration::from_millis(5);
+
+const _: () = {
+    assert!(HYDRATION_TIMEOUT.as_nanos() >= MAX_CALLER_BUDGET.as_nanos());
+    assert!(BEST_EFFORT_HYDRATION_TIMEOUT.as_nanos() < HYDRATION_TIMEOUT.as_nanos());
+    assert!(INBOUND_ALLOWANCE.as_nanos() < BEST_EFFORT_HYDRATION_TIMEOUT.as_nanos());
+};
 
 pub(crate) fn request_context(
     entered: tokio::time::Instant,
@@ -159,16 +193,6 @@ impl Hydration {
 
     pub(crate) fn user(&self, id: AuthorId) -> Option<&HydratedUser> {
         self.users.get(&id)
-    }
-
-    pub(crate) fn post_author(&self, id: TweetId, reads: Hydrators) -> Option<UserCandidate> {
-        let post = self.tweet(id)?.candidate()?;
-        Some(UserCandidate {
-            user: post.author.clone(),
-            edges: post.edges,
-            quote: None,
-            failed: post.failed.intersection(reads),
-        })
     }
 
     pub(crate) fn quoted_author(

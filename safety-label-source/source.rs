@@ -2,7 +2,7 @@ use enum_map::EnumMap;
 use quanta::Clock;
 use quick_cache::UnitWeighter;
 use quick_cache::sync::{Cache, DefaultLifecycle};
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
@@ -14,7 +14,7 @@ use super::metrics::{self, CacheKeyCounts, CacheTier, LabelMetrics, OutageResult
 use super::remote::{FailureKind, LookupError, LookupResults, RemoteLabels, StaleEntries};
 
 const TTL: Duration = Duration::from_secs(10);
-const REPLY_ALLOWANCE: Duration = Duration::from_millis(5);
+pub(crate) const REPLY_ALLOWANCE: Duration = Duration::from_millis(5);
 
 pub(crate) fn tweet_timestamp_ms(tweet_id: u64) -> u64 {
     const SNOWFLAKE_EPOCH_MS: u64 = 1288834974657;
@@ -148,11 +148,10 @@ impl SafetyLabelSource {
     }
 
         pub async fn get_marking_stale(&self, ids: &[u64], deadline: Option<Instant>) -> LabelResults {
-        let total = ids.len();
         let mut results: FxHashMap<u64, Result<Arc<vf_pb::SafetyLabelMap>, LookupError>> =
-            FxHashMap::with_capacity_and_hasher(total, Default::default());
+            FxHashMap::with_capacity_and_hasher(ids.len(), Default::default());
 
-        let (local_misses, stale) = self.get_local(ids, &mut results);
+        let (local_hits, local_misses, stale) = self.get_local(ids, &mut results);
         let (batch_size, expired) = (local_misses.len(), stale.len());
 
         let answer_by =
@@ -165,7 +164,7 @@ impl SafetyLabelSource {
             self.serve_stale(failed, stale)
         };
 
-        self.emit_stats(total - batch_size, batch_size, expired);
+        self.emit_stats(local_hits, batch_size, expired);
 
         let now_ms = (self.now_ms)();
         let mut dropped = 0;
@@ -245,16 +244,29 @@ impl SafetyLabelSource {
         &self,
         ids: &[u64],
         results: &mut FxHashMap<u64, Result<Arc<vf_pb::SafetyLabelMap>, LookupError>>,
-    ) -> (Vec<u64>, StaleEntries) {
+    ) -> (usize, Vec<u64>, StaleEntries) {
+        let mut seen = (ids.len() > 1)
+            .then(|| FxHashSet::with_capacity_and_hasher(ids.len(), Default::default()));
         let Some(cache) = &self.cache else {
-            return (ids.to_vec(), StaleEntries::default());
+            let misses = match &mut seen {
+                Some(seen) => ids.iter().copied().filter(|&id| seen.insert(id)).collect(),
+                None => ids.to_vec(),
+            };
+            return (0, misses, StaleEntries::default());
         };
+        let mut hits = 0;
         let mut misses = Vec::with_capacity(ids.len());
         let mut stale = StaleEntries::default();
         let now = self.clock.now();
         for &tweet_id in ids {
+            if let Some(seen) = &mut seen
+                && !seen.insert(tweet_id)
+            {
+                continue;
+            }
             match cache.get(&tweet_id) {
                 Some(entry) if now < entry.expires_at => {
+                    hits += 1;
                     results.insert(tweet_id, Ok(entry.labels()));
                 }
                 Some(entry) => {
@@ -264,7 +276,7 @@ impl SafetyLabelSource {
                 None => misses.push(tweet_id),
             }
         }
-        (misses, stale)
+        (hits, misses, stale)
     }
 
     fn backfill_local(
@@ -667,5 +679,42 @@ mod tests {
         );
         assert!(stale_empty.labels.is_empty());
         assert!(Arc::ptr_eq(&first, &stale_empty));
+    }
+
+    #[tokio::test]
+    async fn duplicate_ids_are_idempotent_across_fresh_expired_and_absent_local_states() {
+        let (clock, _mock) = Clock::mock();
+        let stats = Arc::new(RecordedStats::default());
+        let remote = FakeRemote::new(HashMap::from([
+            (1, Ok(vf_pb::SafetyLabelMap::default())),
+            (2, Ok(vf_pb::SafetyLabelMap::default())),
+            (3, Ok(vf_pb::SafetyLabelMap::default())),
+        ]));
+        let source = SafetyLabelSource::with_clocks(
+            Arc::<FakeRemote>::clone(&remote),
+            Some(16),
+            clock,
+            Arc::new(system_unix_ms),
+            LabelMetrics::new(Some(Arc::<RecordedStats>::clone(&stats) as _)),
+        );
+        source.get(&[1], None).await;
+        assert_eq!(remote.fetched_keys(), 1);
+        source.hold_expired(2, empty_labels());
+
+        let dup = source.get(&[1, 2, 3, 1, 2, 3, 2, 3], None).await;
+        assert_eq!(dup.len(), 3);
+        assert!(dup.values().all(Result::is_ok));
+        assert_eq!(
+            remote.fetched_keys(),
+            3,
+            "only distinct expired/absent ids 2 and 3 hit remote"
+        );
+        let local = |result| {
+            stats.count(
+                "vf_label_source_cache_keys",
+                &[("tier", "local"), ("result", result)],
+            )
+        };
+        assert_eq!((local("hit"), local("expired"), local("miss")), (1, 1, 2));
     }
 }

@@ -61,6 +61,7 @@ pub(crate) mod tests {
     const SNOWFLAKE_EPOCH_MS: u64 = 1_288_834_974_657;
     const ENABLE: &str = "rust_home_mixer_enable_new_user_soft_nsfw_filter";
     const MAX_AGE: &str = "rust_home_mixer_new_user_soft_nsfw_filter_max_account_age_secs";
+    const NON_NSFW_CONSUMER: &str = "rust_home_mixer_enable_non_nsfw_consumer_soft_nsfw_filter";
 
     pub(crate) fn new_user_id() -> u64 {
         current_time_to_id() as u64
@@ -76,6 +77,7 @@ pub(crate) mod tests {
             fs.match_recipient(&xai_feature_switches::RecipientBuilder::new().build());
         results.override_fs(ENABLE.to_string(), if enabled { "true" } else { "false" });
         results.override_fs(MAX_AGE.to_string(), &max_age_secs.to_string());
+        results.override_fs(NON_NSFW_CONSUMER.to_string(), "false");
         ScoredPostsQuery {
             user_id,
             request_type: RequestType::ForYou,

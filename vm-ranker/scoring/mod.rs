@@ -1,4 +1,5 @@
 mod content_dedup;
+mod critic;
 mod debias;
 pub mod dpp_model;
 mod negativity_demotion;
@@ -97,6 +98,7 @@ pub async fn rank(req: RankRequest, ctx: RankContext) -> Result<Vec<RankedCandid
             let mut served_pre_dpp = served_pre_dpp_scores(&req, value_model.as_ref());
             negativity_demotion::apply(&req, params.as_ref(), &mut served_pre_dpp);
             content_dedup::apply(&req, params.as_ref(), &mut served_pre_dpp);
+            critic::apply(&req, params.as_ref(), &mut served_pre_dpp);
             let mut memo = EmbeddingMemo::default();
             let served =
                 dpp_model::rank_with_memo(&req, &served_pre_dpp, &dpp, &history_l1, &mut memo);
@@ -116,6 +118,7 @@ pub async fn rank(req: RankRequest, ctx: RankContext) -> Result<Vec<RankedCandid
     let mut served_pre_dpp = served_pre_dpp_scores(&req, value_model.as_ref());
     negativity_demotion::apply(&req, params.as_ref(), &mut served_pre_dpp);
     content_dedup::apply(&req, params.as_ref(), &mut served_pre_dpp);
+    critic::apply(&req, params.as_ref(), &mut served_pre_dpp);
     let served = served_pre_dpp.iter().map(|s| s.unwrap_or(0.0)).collect();
     Ok(ranked_candidates(&req, served, value_model.as_ref()))
 }

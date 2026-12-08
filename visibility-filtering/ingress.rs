@@ -4,8 +4,9 @@ use crate::models::{
 };
 use crate::params::{ClientSwitches, RequestedSwitches};
 use crate::post_evaluator::PostBatch;
-use crate::rules::notification_kind::{self, Judged};
-use crate::rules::{LevelError, QuoteEntries, RuleEngine, SafetyLevel, WireLevel};
+use crate::rules::{
+    judged_notification, Judged, LevelError, QuoteEntries, RuleEngine, SafetyLevel, WireLevel,
+};
 use tonic::Status;
 use xai_twittercontext_proto::TwitterContextViewer;
 use xai_visibility_filtering_proto as vf_pb;
@@ -42,24 +43,24 @@ pub(crate) struct NotificationPost {
     pub(crate) actor: AuthorId,
 }
 
-#[derive(Clone, Copy)]
-enum LevelRpc {
-    FilterTweets,
-    EvaluateTweets,
-    FilterNotifications,
+fn refused_post(error: LevelError) -> Status {
+    match error {
+        LevelError::Unknown => Status::invalid_argument("unknown safety level"),
+        LevelError::NotServed => Status::unimplemented("safety level has no Rust policy"),
+    }
 }
 
 pub(crate) fn level(wire: WireLevel) -> Result<SafetyLevel, Status> {
-    let rpc = match wire {
-        WireLevel::FilterTweets(_) => LevelRpc::FilterTweets,
-        WireLevel::EvaluateTweets(_) => LevelRpc::EvaluateTweets,
-    };
-    SafetyLevel::parse(wire).map_err(|error| refused(rpc, error))
+    SafetyLevel::parse(wire).map_err(refused_post)
 }
 
 pub(crate) fn notification_level(number: i32) -> Result<SafetyLevel, Status> {
-    SafetyLevel::notification_level(number)
-        .map_err(|error| refused(LevelRpc::FilterNotifications, error))
+    SafetyLevel::notification_level(number).map_err(|error| match error {
+        LevelError::Unknown => Status::invalid_argument("not a notification safety level"),
+        LevelError::NotServed => {
+            Status::unimplemented("FilterNotifications does not serve this safety level")
+        }
+    })
 }
 
 pub(crate) fn filter_tweets(
@@ -138,7 +139,7 @@ pub(crate) fn filter_notifications(
             .map(NotificationKind::of_proto)
             .ok_or_else(|| Status::invalid_argument("a notification has no kind VF serves"))?;
         let actor = AuthorId(notification.actor_id);
-        let judged = level.judges(kind).then(|| notification_kind::judged(kind));
+        let judged = level.judges(kind).then(|| judged_notification(kind));
         match (judged, post) {
             (Some(Judged::Actor), None) => users.push((
                 kind,
@@ -198,20 +199,20 @@ pub(crate) fn filter_notifications(
     Ok((level, request))
 }
 
-fn refused(rpc: LevelRpc, error: LevelError) -> Status {
-    match (rpc, error) {
-        (LevelRpc::FilterTweets | LevelRpc::EvaluateTweets, LevelError::Unknown) => {
-            Status::invalid_argument("unknown safety level")
-        }
-        (LevelRpc::FilterTweets | LevelRpc::EvaluateTweets, LevelError::NotServed) => {
-            Status::unimplemented("safety level has no Rust policy")
-        }
-        (LevelRpc::FilterNotifications, LevelError::Unknown) => {
-            Status::invalid_argument("not a notification safety level")
-        }
-        (LevelRpc::FilterNotifications, LevelError::NotServed) => {
-            Status::unimplemented("FilterNotifications does not serve this safety level")
-        }
+fn post_batch(
+    client_switches: &ClientSwitches,
+    viewer: RequestViewer,
+    safety_level: SafetyLevel,
+    candidates: Vec<PlacedCandidate>,
+    retweet_merge: RetweetMerge,
+    switches: RequestedSwitches,
+) -> PostBatch {
+    let facts = client_switches.resolve_facts(viewer, switches);
+    PostBatch {
+        facts,
+        safety_level,
+        candidates,
+        retweet_merge,
     }
 }
 
@@ -222,20 +223,18 @@ pub(crate) fn filter_tweets_batch(
     safety_level: SafetyLevel,
     candidates: Vec<PlacedCandidate>,
 ) -> PostBatch {
-    let facts = client_switches.resolve_facts(
+    post_batch(
+        client_switches,
         viewer,
-        RequestedSwitches {
-            rule_switches: rule_engine.rule_switches(safety_level),
-            experiments: rule_engine.experiments(safety_level),
-            ..RequestedSwitches::default()
-        },
-    );
-    PostBatch {
-        facts,
         safety_level,
         candidates,
-        retweet_merge: RetweetMerge::Unmerged,
-    }
+        RetweetMerge::Unmerged,
+        RequestedSwitches {
+            client_capability: false,
+            rule_switches: rule_engine.rule_switches(safety_level),
+            experiments: rule_engine.experiments(safety_level),
+        },
+    )
 }
 
 pub(crate) fn evaluate_tweets_batch(
@@ -245,20 +244,18 @@ pub(crate) fn evaluate_tweets_batch(
     safety_level: SafetyLevel,
     candidates: Vec<PlacedCandidate>,
 ) -> PostBatch {
-    let facts = client_switches.resolve_facts(
+    post_batch(
+        client_switches,
         viewer,
+        safety_level,
+        candidates,
+        RetweetMerge::Merged,
         RequestedSwitches {
             client_capability: true,
             rule_switches: rule_engine.rule_switches(safety_level),
-            ..RequestedSwitches::default()
+            experiments: Default::default(),
         },
-    );
-    PostBatch {
-        facts,
-        safety_level,
-        candidates,
-        retweet_merge: RetweetMerge::Merged,
-    }
+    )
 }
 
 #[cfg(test)]
@@ -273,13 +270,13 @@ mod tests {
         for (name, result, code, message) in [
             (
                 "filter_tweets unknown",
-                Err(refused(LevelRpc::FilterTweets, LevelError::Unknown)),
+                Err(refused_post(LevelError::Unknown)),
                 InvalidArgument,
                 "unknown safety level",
             ),
             (
                 "filter_tweets not served",
-                Err(refused(LevelRpc::FilterTweets, LevelError::NotServed)),
+                Err(refused_post(LevelError::NotServed)),
                 Unimplemented,
                 "safety level has no Rust policy",
             ),

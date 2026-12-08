@@ -19,7 +19,6 @@ mod author;
 mod notification;
 mod retweet;
 
-pub(crate) use author::AuthorJudgement;
 pub(crate) use retweet::hydrate_and_trace;
 pub use retweet::MergeSelection;
 

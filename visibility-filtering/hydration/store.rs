@@ -1,11 +1,12 @@
 use crate::clients::socialgraph_client::{EdgeFrom, EdgeQuery};
 use crate::hydration::community_source::CommunityPost;
+use crate::hydration::decode::tweet::{PureCoreColumn, TweetFallbackCache};
 use crate::hydration::decode::viewer::DecodedViewer;
-use crate::hydration::fetcher::{AnyFetcher, Fetcher, Owner};
-use crate::hydration::hydrator::{Edge, EdgeKey, NodeSpec, RequestRows};
+use crate::hydration::fetcher::{Fetcher, Owner};
+use crate::hydration::hydrator::{Edge, EdgeKey, Names, NodeSpec, RequestRows};
 use crate::hydration::inventory::{Answer, Effect, Stake, claimed_answer_fails, classify};
 use crate::hydration::plan::Group;
-use crate::hydration::relation::{Joins, Related, Relation, Trigger};
+use crate::hydration::relation::{Related, Relation, reacted_to, retweet_source};
 use crate::hydration::sources::{Input, Registered, Reply, Source, SourceFetchers, Value, source};
 use crate::hydration::{
     Cause, HydratedTweet, HydratedUser, Hydration, HydrationPlan, Hydrator, Hydrators, QuoteEntry,
@@ -17,7 +18,6 @@ use crate::models::{
     Viewer, ViewerFeatures,
 };
 pub(super) use edges::Lands;
-pub(super) use key_origin::{ControlArms, KeyOrigin, Names};
 use quotes::Quotes;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashMap;
@@ -27,36 +27,29 @@ use xai_core_entities::entities::{ConversationControl, ConversationControlArm};
 
 mod conversation_root;
 mod edges;
-mod key_origin;
+mod keys;
 mod quotes;
 mod resolve;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RowSubject {
-    Post(TweetId),
-    User,
-}
-
 struct RequestRow {
-    subject: RowSubject,
+    tweet_id: Option<TweetId>,
     request_author: Option<AuthorId>,
+        share_author: Option<AuthorId>,
     author: Option<AuthorId>,
 }
 
 impl RequestRow {
     fn user(user: AuthorId) -> Self {
         Self {
-            subject: RowSubject::User,
+            tweet_id: None,
             request_author: Some(user),
+            share_author: None,
             author: Some(user),
         }
     }
 
     fn tweet_id(&self) -> Option<TweetId> {
-        match self.subject {
-            RowSubject::Post(tweet_id) => Some(tweet_id),
-            RowSubject::User => None,
-        }
+        self.tweet_id
     }
 }
 
@@ -155,6 +148,12 @@ pub(super) enum Landing {
     KeysJoined,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PureCoreSeedCounts {
+    pub(super) hits: usize,
+    pub(super) misses: usize,
+}
+
 #[derive(Default)]
 pub(super) struct Store {
     facts: RequestFacts,
@@ -190,8 +189,9 @@ impl Store {
             rows: raw
                 .iter()
                 .map(|candidate| RequestRow {
-                    subject: RowSubject::Post(candidate.tweet_id),
+                    tweet_id: Some(candidate.tweet_id),
                     request_author: candidate.request_author_id.map(AuthorId),
+                    share_author: None,
                     author: None,
                 })
                 .collect(),
@@ -233,7 +233,9 @@ impl Store {
     {
         let fetcher = S::fetchers_mut(&mut self.fetchers).of_mut(call.group.fetcher.owner);
         reply.land(fetcher, call, S::EDGE);
-        if matches!(S::SOURCE, Source::TesPureCoreData | Source::TesQuotedTweet) {
+        if call.group.fetcher.owner == Owner::Request
+            && matches!(S::SOURCE, Source::TesPureCoreData | Source::TesQuotedTweet)
+        {
             self.land_authors();
         }
     }
@@ -257,10 +259,6 @@ impl Store {
         self.spec(node).fetcher().owner
     }
 
-    fn origin(&self, node: Hydrator) -> KeyOrigin {
-        self.spec(node).key
-    }
-
     fn viewer_filters(&self, filters: impl FnOnce(NotificationFilters) -> bool) -> bool {
         self.facts
             .viewer_id()
@@ -280,19 +278,20 @@ impl Store {
     }
 
     fn named(&self, relation: Relation, parent: &RequestRow) -> Option<Related> {
-        match relation.spec().trigger()? {
-            Trigger::PureCore(named) => named(
+        match relation {
+            Relation::RetweetSource => retweet_source(
                 self.request_fetcher::<source::TesPureCoreData>()
                     .get(parent.tweet_id()?.0)?,
             ),
-            Trigger::Tweet(named) => named(
+            Relation::ReactedTo => reacted_to(
                 self.request_fetcher::<source::TesTweetForVisibility>()
                     .get(parent.tweet_id()?.0)?,
             ),
-            Trigger::Key(origin) => Some(Related {
-                tweet_id: TweetId(self.key(origin, parent)?),
+            Relation::ConversationRoot => Some(Related {
+                tweet_id: self.conversation_root_to_fetch(parent)?,
                 author: None,
             }),
+            Relation::QuoteOuter => None,
         }
     }
 
@@ -311,12 +310,12 @@ impl Store {
 
     fn read_key(&self, node: Hydrator, parent: usize) -> Option<u64> {
         let related = self.related_post(node.relation()?, parent)?;
-        self.related_key(self.origin(node), related)
+        self.related_key(node, related)
     }
 
     fn parent_key(&self, node: Hydrator, row: &RequestRow, position: usize) -> Option<u64> {
         match node.relation() {
-            None => self.key(self.origin(node), row),
+            None => self.row_key(node, row),
             Some(_) => self.read_key(node, position),
         }
     }
@@ -380,15 +379,7 @@ impl Store {
 
     fn keys(&self, nodes: Hydrators) -> Vec<u64> {
         let mut keys = Vec::new();
-        for (position, node) in nodes.iter().enumerate() {
-            let origin = self.origin(node);
-            if nodes
-                .iter()
-                .take(position)
-                .any(|earlier| self.origin(earlier) == origin)
-            {
-                continue;
-            }
+        for node in nodes.iter() {
             self.node_keys(node, |key| keys.push(key));
         }
         if nodes.contains(Hydrator::PureCore) {
@@ -426,7 +417,7 @@ impl Store {
         self.count_pair_candidates(nodes, &mut counts);
         let mut row_nodes = Vec::new();
         for node in nodes.iter() {
-            if self.origin(node).names() == Names::Viewer {
+            if self.spec(node).names == Names::Viewer {
                 self.node_keys(node, |key| {
                     if let Some(count) = counts.get_mut(&key) {
                         *count = 1;
@@ -543,16 +534,99 @@ impl Store {
         }
     }
 
+    pub(super) fn seed_pure_core_from_cache(
+        &mut self,
+        cache: &TweetFallbackCache,
+    ) -> PureCoreSeedCounts {
+        let mut checked = FxHashSet::default();
+        let mut counts = PureCoreSeedCounts::default();
+        loop {
+            let extra = self.seed_unchecked_tweet_pure_cores(cache, &mut checked);
+            counts.hits += extra.hits;
+            counts.misses += extra.misses;
+            if extra.hits == 0 || !self.join(Hydrators::of(Hydrator::PureCore)) {
+                break;
+            }
+        }
+        counts
+    }
+
+    fn seed_unchecked_tweet_pure_cores(
+        &mut self,
+        cache: &TweetFallbackCache,
+        checked: &mut FxHashSet<u64>,
+    ) -> PureCoreSeedCounts {
+        let unclaimed: Vec<u64> = {
+            let fetcher = source::TesPureCoreData::fetchers(&self.fetchers).request();
+            self.keys(Hydrators::of(Hydrator::Tweet))
+                .into_iter()
+                .filter(|&id| fetcher.answer(id) == Answer::Unclaimed && checked.insert(id))
+                .collect()
+        };
+        if unclaimed.is_empty() {
+            return PureCoreSeedCounts::default();
+        }
+        self.seed_pure_core_keys(cache, &unclaimed)
+    }
+
+    pub(super) fn has_unclaimed_pure_core(&self) -> bool {
+        let fetcher = source::TesPureCoreData::fetchers(&self.fetchers).request();
+        self.keys(Hydrators::of(Hydrator::PureCore))
+            .into_iter()
+            .any(|id| fetcher.answer(id) == Answer::Unclaimed)
+    }
+
+    fn seed_pure_core_keys(
+        &mut self,
+        cache: &TweetFallbackCache,
+        keys: &[u64],
+    ) -> PureCoreSeedCounts {
+        let mut hits = 0;
+        let mut misses = 0;
+        {
+            let fetcher =
+                source::TesPureCoreData::fetchers_mut(&mut self.fetchers).of_mut(Owner::Request);
+            for &tweet_id in keys {
+                if let Some(core) = cache.get::<PureCoreColumn>(tweet_id) {
+                    fetcher.seed(tweet_id, core);
+                    hits += 1;
+                } else {
+                    misses += 1;
+                }
+            }
+        }
+        if hits > 0 {
+            self.land_authors();
+        }
+        PureCoreSeedCounts { hits, misses }
+    }
+
     fn land_authors(&mut self) {
         let pure_cores = source::TesPureCoreData::fetchers(&self.fetchers).request();
         let quoted_tweets = source::TesQuotedTweet::fetchers(&self.fetchers).request();
+        let carrier = |outer: TweetId| {
+            pure_cores
+                .get(outer.0)
+                .and_then(|core| core.source_tweet_id)
+                .unwrap_or(outer)
+        };
         for row in &mut self.rows {
+            let Some(tweet_id) = row.tweet_id() else {
+                continue;
+            };
+            let share_author = row.share_author.filter(|_| {
+                matches!(
+                    pure_cores.answer(tweet_id.0),
+                    Answer::Unclaimed | Answer::Unanswered
+                )
+            });
             row.author = row
                 .request_author
-                .or_else(|| Some(pure_cores.get(row.tweet_id()?.0)?.author_id))
+                .or_else(|| Some(pure_cores.get(tweet_id.0)?.author_id))
+                .or(share_author)
                 .or_else(|| {
                     self.quotes
-                        .quoted_author(quoted_tweets, row.tweet_id()?)
+                        .quoted_author(quoted_tweets, carrier, tweet_id)
                         .ok()
                 });
         }
@@ -561,13 +635,12 @@ impl Store {
     fn join(&mut self, landed: Hydrators) -> bool {
         let mut has_joined = false;
         for &relation in Relation::VARIANTS {
-            let joins = relation.spec();
-            if joins.reads().intersection(landed).is_empty() || !self.is_on(relation) {
+            if relation.reads().intersection(landed).is_empty() || !self.is_on(relation) {
                 continue;
             }
-            let named: Vec<(usize, Related)> = match joins {
-                Joins::Paired => self.quote_outers(),
-                Joins::Judged(_) | Joins::Read(_) => self
+            let named: Vec<(usize, Related)> = match relation {
+                Relation::QuoteOuter => self.quote_outers(),
+                Relation::RetweetSource | Relation::ConversationRoot | Relation::ReactedTo => self
                     .rows
                     .iter()
                     .enumerate()
@@ -575,8 +648,8 @@ impl Store {
                     .collect(),
             };
             for (parent, related) in named {
-                match joins {
-                    Joins::Paired => {
+                match relation {
+                    Relation::QuoteOuter => {
                         let paired = (parent, related.tweet_id);
                         if self.paired.contains(&paired) {
                             continue;
@@ -588,24 +661,39 @@ impl Store {
                             continue;
                         }
                     }
-                    Joins::Judged(_) => {
+                    Relation::RetweetSource => {
                         if self.requested_tweet_ids.contains(&related.tweet_id)
                             || !self.joined_tweet_ids.insert(related.tweet_id)
                         {
                             continue;
                         }
+                        let pure_cores =
+                            source::TesPureCoreData::fetchers(&self.fetchers).request();
+                        let share_author = related.author.filter(|_| {
+                            matches!(
+                                pure_cores.answer(related.tweet_id.0),
+                                Answer::Unclaimed | Answer::Unanswered
+                            )
+                        });
+                        let author = pure_cores
+                            .get(related.tweet_id.0)
+                            .map(|core| core.author_id)
+                            .or(share_author);
                         self.rows.push(RequestRow {
-                            subject: RowSubject::Post(related.tweet_id),
+                            tweet_id: Some(related.tweet_id),
                             request_author: None,
-                            author: related.author,
+                            share_author: related.author,
+                            author,
                         });
                     }
-                    Joins::Read(_) => match self.related.entry((relation, parent)) {
-                        Entry::Vacant(entry) => {
-                            entry.insert(related.tweet_id);
+                    Relation::ConversationRoot | Relation::ReactedTo => {
+                        match self.related.entry((relation, parent)) {
+                            Entry::Vacant(entry) => {
+                                entry.insert(related.tweet_id);
+                            }
+                            Entry::Occupied(_) => continue,
                         }
-                        Entry::Occupied(_) => continue,
-                    },
+                    }
                 }
                 has_joined = true;
             }
@@ -627,8 +715,8 @@ impl Store {
             FxHashMap::with_capacity_and_hasher(self.rows.len(), Default::default());
         let mut users: FxHashMap<AuthorId, HydratedUser> = FxHashMap::default();
         for (position, row) in self.rows.iter().enumerate() {
-            match row.subject {
-                RowSubject::Post(tweet_id) => {
+            match row.tweet_id {
+                Some(tweet_id) => {
                     if let Entry::Vacant(entry) = tweets.entry(tweet_id) {
                         entry.insert(self.hydrated_tweet(
                             row,
@@ -639,7 +727,7 @@ impl Store {
                         ));
                     }
                 }
-                RowSubject::User => {
+                None => {
                     if let Some(user) = row.author
                         && let Entry::Vacant(entry) = users.entry(user)
                     {
@@ -723,7 +811,7 @@ impl Store {
         };
         self.callable
             .iter()
-            .filter(|&node| self.origin(node).names() == Names::Viewer)
+            .filter(|&node| self.spec(node).names == Names::Viewer)
             .filter(|&node| {
                 self.answer(node, viewer_id)
                     .is_some_and(|answer| claimed_answer_fails(self.stake(node), answer))
@@ -737,8 +825,7 @@ impl Store {
         position: usize,
         unclaimed: &mut Vec<(Hydrator, u64)>,
     ) -> (EdgeSet, Hydrators) {
-        let root_author_block = self.root_author_block(row);
-        let unread = root_author_block.unread();
+        let (unread, root_failed) = self.root_author_block(row);
         let has_joined_retweet_sources = self.has_joined_retweet_sources();
         let mut edges = EdgeSet::default();
         let mut answered_incompletely = Hydrators::empty();
@@ -766,8 +853,7 @@ impl Store {
                 answered_incompletely = answered_incompletely.with(node);
             }
         }
-        answered_incompletely =
-            answered_incompletely.union(root_author_block.failed().intersection(post_nodes));
+        answered_incompletely = answered_incompletely.union(root_failed.intersection(post_nodes));
         if answered_incompletely.is_empty() {
             return (edges, answered_incompletely);
         }

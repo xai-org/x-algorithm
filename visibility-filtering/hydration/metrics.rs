@@ -9,8 +9,8 @@ use crate::hydration::sources::Expired;
 use crate::hydration::tweet_source::TweetState;
 use crate::metrics::families::{
     FALLBACK_CACHE_KEYS, FALLBACK_CACHE_RESIDENT_KEYS, FLOCK_MISSING_KEYS, HYDRATOR_CANDIDATES,
-    HYDRATOR_KEYS, HYDRATOR_LATENCY_MS, HYDRATOR_REQUESTS, REQUESTS_BY_COUNTRY, TWEET_STATE_KEYS,
-    VIEWER_COUNTRY_LOOKUPS,
+    HYDRATOR_KEYS, HYDRATOR_LATENCY_MS, HYDRATOR_REQUESTS, PURE_CORE_CACHE_BATCHES,
+    PURE_CORE_CACHE_KEYS, REQUESTS_BY_COUNTRY, TWEET_STATE_KEYS, VIEWER_COUNTRY_LOOKUPS,
 };
 use crate::metrics::{Metrics, RequestMetrics};
 use crate::params::CountryList;
@@ -33,6 +33,55 @@ pub(crate) enum FallbackCacheResult {
     Partial,
     PartialStale,
     Unavailable,
+}
+
+#[derive(Clone, Copy, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+enum PureCoreCacheBatchOutcome {
+    AllHit,
+    PartialHit,
+    AllMiss,
+}
+
+#[derive(Clone, Copy, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+enum PureCoreCacheKeyResult {
+    Hit,
+    Miss,
+}
+
+pub(crate) fn record_pure_core_cache(
+    metrics: &RequestMetrics,
+    initial_hits: usize,
+    initial_misses: usize,
+    all_hit: bool,
+    total_hits: usize,
+    total_misses: usize,
+) {
+    if initial_hits > 0 || initial_misses > 0 {
+        let outcome = if all_hit {
+            PureCoreCacheBatchOutcome::AllHit
+        } else if initial_hits == 0 {
+            PureCoreCacheBatchOutcome::AllMiss
+        } else {
+            PureCoreCacheBatchOutcome::PartialHit
+        };
+        metrics.count(&PURE_CORE_CACHE_BATCHES, [outcome.into()], 1);
+    }
+    if total_hits > 0 {
+        metrics.count(
+            &PURE_CORE_CACHE_KEYS,
+            [PureCoreCacheKeyResult::Hit.into()],
+            total_hits as u64,
+        );
+    }
+    if total_misses > 0 {
+        metrics.count(
+            &PURE_CORE_CACHE_KEYS,
+            [PureCoreCacheKeyResult::Miss.into()],
+            total_misses as u64,
+        );
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

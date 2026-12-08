@@ -2,7 +2,7 @@
 
 use clap::{Parser, Subcommand};
 use xai_visibility_filtering_service::server::{self, ServeArgs};
-use xai_visibility_filtering_service::staging::serve::StagingServer;
+use xai_visibility_filtering_service::staging::StagingServer;
 
 #[derive(Parser, Debug)]
 #[command(about = "Visibility Filtering staging tools")]

@@ -3,10 +3,11 @@ use crate::models::candidate::CandidateHelpers;
 use crate::models::candidate::{PostCandidate, RankerVmRank};
 use crate::models::query::ScoredPostsQuery;
 use crate::params::{
-    EnableHomeExcursionScores, EnablePageDecodeRerank, EnableRankerVmRank, PageDecodeEta,
-    PageDecodePriorTau, PhoenixInferenceClusterId, PhoenixRankerFollowedUsersSize,
-    PhoenixRankerNewUserHistoryThreshold, PhoenixRankerNewUserInferenceClusterId, RerankerHeadTag,
-    VMRankerClusterId, VMRankerContinuousIndices,
+    CachedCriticTopK, EnableCachedCritic, EnableHomeExcursionScores, EnablePageDecodeRerank,
+    EnableRankerVmRank, PageDecodeEta, PageDecodePriorTau, PhoenixInferenceClusterId,
+    PhoenixRankerFollowedUsersSize, PhoenixRankerNewUserHistoryThreshold,
+    PhoenixRankerNewUserInferenceClusterId, RerankerHeadTag, VMRankerClusterId,
+    VMRankerContinuousIndices,
 };
 use crate::scorers::page_decode_rerank_scorer::{
     page_decode_params, record_decode_picks_returned, record_decode_request_sent,
@@ -220,12 +221,19 @@ impl Scorer<ScoredPostsQuery, PostCandidate> for PhoenixScorer {
 }
 
 pub(crate) fn ranker_vm_rank_spec(query: &ScoredPostsQuery) -> VmRankSpec {
+    let cache_top_k = if query.params.get(EnableCachedCritic) {
+        query.params.get(CachedCriticTopK) as u32
+    } else {
+        0
+    };
     VmRankSpec {
         vm_ranker_host: VMRankerCluster::parse(&query.params.get(VMRankerClusterId))
             .host()
             .to_string(),
         eta: query.params.get(PageDecodeEta) as f32,
         prior_tau: query.params.get(PageDecodePriorTau) as f32,
+        cache_top_k,
+        ..Default::default()
     }
 }
 
@@ -241,7 +249,10 @@ fn ranked_by_ranker(predictions: &PredictNextActions) -> Option<Arc<RankerVmRank
     match RankResponse::decode(result.rank_response.as_ref()) {
         Ok(response) => {
             record_ranker_vm_rank("received");
-            Some(Arc::new(RankerVmRank { response }))
+            Some(Arc::new(RankerVmRank {
+                response,
+                critic_cache_blob: result.critic_cache_blob.clone(),
+            }))
         }
         Err(_) => {
             record_ranker_vm_rank("decode_error");

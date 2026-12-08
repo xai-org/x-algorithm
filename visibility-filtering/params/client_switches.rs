@@ -4,7 +4,7 @@ use crate::models::{
     ClientCapability, ClientSwitch, LimitedEngagementReason, RequestFacts, RequestViewer,
     RuleSwitch, RuleSwitchSet, VerifyBlurSupport,
 };
-use crate::params::limited_actions_copy::LimitedActionsCopy;
+use crate::params::limited_actions::LimitedActionsCopy;
 use crate::params::SwitchEngines;
 use crate::rules::{ExperimentSet, RequestExperiments};
 use arc_swap::ArcSwap;
@@ -77,7 +77,7 @@ impl ClientSwitches {
     #[cfg(test)]
     pub(crate) fn for_tests() -> Self {
         Self::for_tests_with(LimitedActionsCopy::from_json(
-            crate::params::limited_actions_copy::tests::BUNDLE,
+            crate::params::limited_actions::tests::BUNDLE,
         ))
     }
 

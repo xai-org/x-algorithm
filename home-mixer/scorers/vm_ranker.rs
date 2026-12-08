@@ -3,18 +3,24 @@ use crate::models::candidate::{PostCandidate, SlateContext};
 use crate::models::query::ScoredPostsQuery;
 use crate::params::*;
 use crate::scorers::author_cold_start::{AuthorColdStart, ColdStartOutcome};
-use crate::scorers::phoenix_scorer::record_ranker_vm_rank;
+use crate::scorers::page_decode_rerank_scorer::page_decode_params;
+use crate::scorers::phoenix_scorer::{record_ranker_vm_rank, PhoenixScorer};
 use crate::scorers::value_model;
 use crate::scorers::vm_ranker_engagement_labels::{fetch_post_labels, PostLabels};
 use crate::scorers::vm_ranker_request::RequestShape;
 use crate::side_effects::redis_post_candidate_cache_side_effect::REDIS_TTL_SECONDS;
+use crate::util::egress::PredictionDispatch;
+use crate::util::phoenix_request::parse_experiment_overrides;
 use crate::util::post_annotations::fetch_post_topics;
+use prost::bytes::Bytes;
+use prost::Message;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tonic::async_trait;
 use xai_candidate_pipeline::component_library::clients::StratoClient;
 use xai_candidate_pipeline::scorer::Scorer;
+use xai_recsys_proto::{ClientContext, PredictNextActionsRequest, VmRankSpec};
 use xai_stats_receiver::global_stats_receiver;
 use xai_visibility_filtering::tweet_safety_label::TweetSafetyLabelClient;
 use xai_vm_ranker_proto::experiment::PostTopics;
@@ -25,6 +31,7 @@ const METRIC_PREFIX: &str = "VMRanker";
 pub struct VMRanker {
     pub client: Arc<dyn VMRankerClient>,
     pub xds_client: Option<Arc<dyn VMRankerClient>>,
+    pub phoenix_dispatch: Option<PredictionDispatch>,
     pub author_cold_start: AuthorColdStart,
     pub strato_client: Arc<dyn StratoClient + Send + Sync>,
     pub safety_label_client: Arc<dyn TweetSafetyLabelClient>,
@@ -64,6 +71,70 @@ impl VMRanker {
             .rank(cluster, request)
             .await
             .map_err(|e| format!("VMRanker gRPC call failed: {e}"))
+    }
+
+    async fn rank_with_cached_critic(
+        &self,
+        dispatch: &PredictionDispatch,
+        query: &ScoredPostsQuery,
+        cluster: VMRankerCluster,
+        request: &RankRequest,
+        blob: &Bytes,
+    ) -> Option<RankResponse> {
+        let overrides = parse_experiment_overrides(&query.params.get(PhoenixExperimentOverrides));
+        let columnar_sequences = if overrides.contains_key("critic.debias") {
+            query.columnar_scoring_sequence.iter().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        let pred_req = PredictNextActionsRequest {
+            metadata: query.request_id.to_string(),
+            columnar_sequences,
+            client_context: Some(ClientContext {
+                app_id: query.client_app_id as i64,
+                ..Default::default()
+            }),
+            page_decode: Some(page_decode_params(query)),
+            vm_rank: Some(VmRankSpec {
+                vm_ranker_host: cluster.host().to_string(),
+                eta: query.params.get(PageDecodeEta) as f32,
+                prior_tau: query.params.get(PageDecodePriorTau) as f32,
+                cached_critic_blob: blob.clone(),
+                cached_rank_request: request.encode_to_vec().into(),
+                ..Default::default()
+            }),
+            experiment_overrides: overrides,
+            ..Default::default()
+        };
+        record_ranker_vm_rank("cached_sent");
+        let phoenix_cluster = PhoenixScorer::resolve_cluster(query);
+        let predictions = match dispatch.predict(query, phoenix_cluster, pred_req).await {
+            Ok(p) => p,
+            Err(err) => {
+                tracing::warn!(error = %err, "VMRanker cached critic RPC failed; falling back to vm-ranker");
+                record_ranker_vm_rank("cached_rpc_error");
+                return None;
+            }
+        };
+        let Some(result) = predictions.vm_rank_result() else {
+            record_ranker_vm_rank("cached_missing");
+            return None;
+        };
+        if !result.error.is_empty() || result.rank_response.is_empty() {
+            tracing::warn!(error = %result.error, "VMRanker cached critic error; falling back to vm-ranker");
+            record_ranker_vm_rank("cached_error");
+            return None;
+        }
+        match RankResponse::decode(result.rank_response.as_ref()) {
+            Ok(response) => {
+                record_ranker_vm_rank("cached_used");
+                Some(response)
+            }
+            Err(_) => {
+                record_ranker_vm_rank("cached_decode_error");
+                None
+            }
+        }
     }
 
     fn local_scores(&self, query: &ScoredPostsQuery, candidates: &[PostCandidate]) -> LocalScores {
@@ -201,13 +272,37 @@ impl Scorer<ScoredPostsQuery, PostCandidate> for VMRanker {
                 {
                     record_dpp_history_stale_cached();
                 }
-                match self.rank(query, cluster, request).await {
-                    Ok(resp) => resp,
-                    Err(msg) => {
-                        tracing::warn!(error = %msg, "VMRanker rank failed; serving local weighted scores");
-                        record_fallback("rpc_error", candidates.len());
-                        return scored.into_iter().map(Ok).collect();
+                let want_cached_critic = query.has_cached_posts
+                    && query.params.get(EnableRankerVmRank)
+                    && query.params.get(EnableCachedCritic)
+                    && query.params.get(PageDecodeEta) > 0.0;
+                let cached_resp = if want_cached_critic {
+                    match (
+                        &self.phoenix_dispatch,
+                        query.cached_critic_blob.as_ref().filter(|b| !b.is_empty()),
+                    ) {
+                        (Some(dispatch), Some(blob)) => {
+                            self.rank_with_cached_critic(dispatch, query, cluster, &request, blob)
+                                .await
+                        }
+                        _ => {
+                            record_ranker_vm_rank("cached_blob_miss");
+                            None
+                        }
                     }
+                } else {
+                    None
+                };
+                match cached_resp {
+                    Some(resp) => resp,
+                    None => match self.rank(query, cluster, request).await {
+                        Ok(resp) => resp,
+                        Err(msg) => {
+                            tracing::warn!(error = %msg, "VMRanker rank failed; serving local weighted scores");
+                            record_fallback("rpc_error", candidates.len());
+                            return scored.into_iter().map(Ok).collect();
+                        }
+                    },
                 }
             }
         };
@@ -317,7 +412,6 @@ fn record_fallback(reason: &str, candidate_count: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prost::Message;
     use std::collections::HashMap;
     use std::sync::Mutex;
     use tonic::Status;
@@ -394,6 +488,7 @@ mod tests {
         let scorer = VMRanker {
             client: ranker.clone(),
             xds_client: None,
+            phoenix_dispatch: None,
             author_cold_start: AuthorColdStart {
                 author_rules: Arc::new(AuthorRulesEvaluator::new(Arc::new(
                     FeatureSwitches::new(vec![]).unwrap(),

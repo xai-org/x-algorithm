@@ -114,7 +114,7 @@ pub(super) struct StoredItem {
     pub(super) mval: Vec<u8>,
 }
 
-pub(super) fn encode_entry(fill: Fill, items: Vec<RawSafetyLabel>) -> Vec<u8> {
+pub(crate) fn encode_entry(fill: Fill, items: Vec<RawSafetyLabel>) -> Vec<u8> {
     let entry = StoredEntry {
         filled_at_ms: fill.filled_at_ms,
         step: u32::from(fill.step),
@@ -138,7 +138,7 @@ pub(crate) struct Envelope {
 }
 
 impl Envelope {
-    pub(super) fn decode(bytes: &[u8]) -> Option<Self> {
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         let (&version, body) = bytes.split_first()?;
         if version != VALUE_VERSION {
             return None;

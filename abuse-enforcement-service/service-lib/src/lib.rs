@@ -101,9 +101,7 @@ use crate::service::{
     handle_dedup_get_entity, handle_rate_limit, handle_rate_limit_increment,
     handle_rate_limit_reset,
 };
-use crate::strato::{
-    fetch_cred, fetch_entity_allowlist, fetch_uas, fetch_user, fetch_user_allowlist,
-};
+use crate::strato::{fetch_cred, fetch_entity_allowlist, fetch_user, fetch_user_allowlist};
 
 const SERVICE_NAME: &str = env!("CARGO_PKG_NAME");
 
@@ -114,6 +112,8 @@ struct TopicEntry {
     cluster: Option<String>,
     #[serde(default)]
     zone: Option<String>,
+            #[serde(default)]
+    fetch_timeout_ms: Option<u64>,
     #[serde(flatten)]
     processor: TopicConfig,
 }
@@ -125,6 +125,10 @@ impl TopicEntry {
 
             fn zone<'a>(&'a self, default: &'a str) -> &'a str {
         override_or_default(self.zone.as_deref(), default)
+    }
+
+            fn fetch_timeout_ms(&self, default: u64) -> u64 {
+        self.fetch_timeout_ms.unwrap_or(default)
     }
 }
 
@@ -356,7 +360,7 @@ struct EnforcementCtx {
     ais_client: ais_client::AisClient,
     gd: gizmoduck::GizmoduckCoreClient,
     cred_clients: strato::CredClients,
-    uas_strato: Arc<Strato>,
+    uas_client: strato::UasClient,
         reply_parents: invited_reply::ReplyParents,
     dynamic_config: DynamicConfig,
             rules_cache: Arc<rules::RulesCache>,
@@ -475,6 +479,14 @@ const ALREADY_POST_LABELED: &str = "already_post_labeled";
 const POST_LABELS_CARRIED: &str = "post_labels_carried";
 
 const POST_LABELS_READ: &str = "post_labels_read";
+
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 async fn drop_carried_post_labels(
     reader: Option<&dyn post_labels::PostLabelReader>,
@@ -1069,6 +1081,17 @@ async fn run_enforcement_inner(
                 };
                 return Ok(skip_outcome(reason.into(), dry_run, &facts, score));
             }
+            let cached_uas = ctx.uas_client.peek_cached(facts.user_id);
+            let mut uas_prefetch = if cached_uas.is_none() {
+                let client = ctx.uas_client.clone();
+                let uid = facts.user_id;
+                Some(AbortOnDrop(tokio::spawn(
+                    async move { client.fetch(uid).await }.in_current_span(),
+                )))
+            } else {
+                None
+            };
+
             if control.page_driven()
                 && facts.entity_type == EntityType::Post
                 && post_labels::sent_labels(&specs).next().is_some()
@@ -1273,7 +1296,13 @@ async fn run_enforcement_inner(
             let user_id = facts.user_id;
             let entity_id = facts.entity_id;
 
-            facts.uas = fetch_uas(&ctx.uas_strato, user_id).await;
+            facts.uas = match cached_uas {
+                Some(uas) => uas,
+                None => match uas_prefetch.take() {
+                    Some(mut guard) => (&mut guard.0).await.unwrap_or(None),
+                    None => ctx.uas_client.fetch(user_id).await,
+                },
+            };
             if let Some(uas) = &facts.uas {
                 span.record("uas", tracing::field::display(uas));
             }
@@ -3517,20 +3546,21 @@ pub async fn start_kafka_consumers(
     for (topic, entry) in &topics {
         let cluster = entry.cluster(default_cluster);
         let zone = entry.zone(default_zone);
+        let fetch_timeout_ms = entry.fetch_timeout_ms(cfg.kafka_fetch_timeout_ms);
         match &entry.processor {
             TopicConfig::ScoreResult {
                 labels,
                 negative_labels,
             } => {
                 info!(
-                    "  topic={topic}, cluster={cluster}, zone={zone}, processor=score_result, labels={}, negative_labels={}",
+                    "  topic={topic}, cluster={cluster}, zone={zone}, fetch_timeout_ms={fetch_timeout_ms}, processor=score_result, labels={}, negative_labels={}",
                     labels.len(),
                     negative_labels.len()
                 );
             }
             TopicConfig::StatsOnly { should_log_content } => {
                 info!(
-                    "  topic={topic}, cluster={cluster}, zone={zone}, processor=stats_only, should_log_content={should_log_content}"
+                    "  topic={topic}, cluster={cluster}, zone={zone}, fetch_timeout_ms={fetch_timeout_ms}, processor=stats_only, should_log_content={should_log_content}"
                 );
             }
         }
@@ -3625,13 +3655,18 @@ pub async fn start_kafka_consumers(
         Strato::new(&cfg.grey_badge_column, StratoClientConfig::default())
             .context("Failed to create grey-badge Strato client")?,
     );
-    let cred_clients = strato::CredClients {
-        high_page_rank: cred_hpr,
-        grey_badge: cred_grey,
-    };
+    let cred_cache_ttl = Duration::from_secs(cfg.cred_cache_ttl_secs);
+    let cred_clients = strato::CredClients::with_cache(
+        cred_hpr,
+        cred_grey,
+        cred_cache_ttl,
+        cfg.cred_cache_capacity,
+    );
     info!(
         high_page_rank_column = %cfg.high_page_rank_column,
         grey_badge_column = %cfg.grey_badge_column,
+        cache_ttl_secs = cfg.cred_cache_ttl_secs,
+        cache_capacity = cfg.cred_cache_capacity,
         "Cred Strato clients initialised"
     );
 
@@ -3640,7 +3675,11 @@ pub async fn start_kafka_consumers(
         Strato::new(&cfg.uas_column, StratoClientConfig::default())
             .context("Failed to create UAS Strato client")?,
     );
+    let uas_client =
+        strato::UasClient::with_cache(uas_strato, cred_cache_ttl, cfg.cred_cache_capacity);
     info!(
+        cache_ttl_secs = cfg.cred_cache_ttl_secs,
+        cache_capacity = cfg.cred_cache_capacity,
         "UAS Strato client initialised for column {}",
         cfg.uas_column
     );
@@ -3688,7 +3727,7 @@ pub async fn start_kafka_consumers(
         ais_client: state.ais_client.clone(),
         gd,
         cred_clients,
-        uas_strato,
+        uas_client,
         reply_parents,
         dynamic_config: state.dynamic_config.clone(),
         rules_cache: state.rules_cache.clone(),
@@ -3752,32 +3791,36 @@ pub async fn start_kafka_consumers(
         "Kafka consumer batch limits"
     );
 
-    let make_batch_config =
-        |topic: &str, cluster: &str, zone: &str| -> Result<BatchConsumerConfig> {
-            let kafka = KafkaConsumerConfigBuilder::for_cluster_mtls_zone(
-                cluster,
-                topic.to_owned(),
-                topic_consumer_group_id(&kafka_group_id, topic),
-                s2s_certs.clone(),
-                Some(zone),
-            )
-            .with_context(|| {
-                format!("failed to configure {cluster} mTLS consumer for {topic} (zone {zone})")
-            })?
-            .with_enable_auto_offset_store(false)
-            .with_enable_auto_commit(false)
-            .with_fetch_timeout_ms(cfg.kafka_fetch_timeout_ms)
-            .build();
+    let make_batch_config = |topic: &str,
+                             cluster: &str,
+                             zone: &str,
+                             fetch_timeout_ms: u64|
+     -> Result<BatchConsumerConfig> {
+        let kafka = KafkaConsumerConfigBuilder::for_cluster_mtls_zone(
+            cluster,
+            topic.to_owned(),
+            topic_consumer_group_id(&kafka_group_id, topic),
+            s2s_certs.clone(),
+            Some(zone),
+        )
+        .with_context(|| {
+            format!("failed to configure {cluster} mTLS consumer for {topic} (zone {zone})")
+        })?
+        .with_enable_auto_offset_store(false)
+        .with_enable_auto_commit(false)
+        .with_fetch_timeout_ms(fetch_timeout_ms)
+        .build();
 
-            Ok(BatchConsumerConfig::new(kafka, SERVICE_NAME)
-                .with_max_messages_per_poll(max_messages_per_poll))
-        };
+        Ok(BatchConsumerConfig::new(kafka, SERVICE_NAME)
+            .with_max_messages_per_poll(max_messages_per_poll))
+    };
 
     for (topic, entry) in topics {
         let cluster = entry.cluster(default_cluster).to_owned();
         let zone = entry.zone(default_zone).to_owned();
+        let fetch_timeout_ms = entry.fetch_timeout_ms(cfg.kafka_fetch_timeout_ms);
 
-        let batch_config = match make_batch_config(&topic, &cluster, &zone) {
+        let batch_config = match make_batch_config(&topic, &cluster, &zone, fetch_timeout_ms) {
             Ok(config) => config,
             Err(e) => {
                 error!("skipping Kafka consumer for topic {topic}: {e:#}");
@@ -4158,6 +4201,7 @@ fn backfill_topic_config(topic: &str) -> HashMap<String, TopicEntry> {
         TopicEntry {
             cluster: None,
             zone: None,
+            fetch_timeout_ms: None,
             processor: TopicConfig::ScoreResult {
                 labels: HashSet::new(),
                 negative_labels: HashSet::new(),
@@ -4190,8 +4234,16 @@ where
 }
 
 fn parse_topic_config(config: serde_json::Value) -> Result<HashMap<String, TopicEntry>> {
-    serde_json::from_value(config)
-        .context("topic config has wrong shape (expected {topic: {processor, ...}})")
+    let topics: HashMap<String, TopicEntry> = serde_json::from_value(config)
+        .context("topic config has wrong shape (expected {topic: {processor, ...}})")?;
+    for (topic, entry) in &topics {
+        if let Some(ms) = entry.fetch_timeout_ms
+            && !(1..=60_000).contains(&ms)
+        {
+            anyhow::bail!("topic {topic}: fetch_timeout_ms ({ms}) must be within 1..=60000");
+        }
+    }
+    Ok(topics)
 }
 
 pub(crate) fn validate_restart_config(config: &serde_json::Value) -> Result<()> {
@@ -4505,6 +4557,30 @@ mod kafka_topic_config_tests {
         assert_eq!(KAFKA_PREFLIGHT_ATTEMPTS, 3);
         assert_eq!(KAFKA_PREFLIGHT_TIMEOUT, Duration::from_secs(10));
         assert_eq!(KAFKA_PREFLIGHT_BACKOFF, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn per_topic_fetch_timeout_ms_overrides_default_and_validates_bounds() {
+        let topics = super::parse_topic_config(json!({
+            "t.default": {"processor": "score_result", "labels": ["a"]},
+            "t.fast": {"processor": "score_result", "labels": ["b"], "fetch_timeout_ms": 25},
+        }))
+        .unwrap();
+        assert_eq!(topics["t.default"].fetch_timeout_ms(35), 35);
+        assert_eq!(topics["t.fast"].fetch_timeout_ms(35), 25);
+
+        assert!(
+            super::parse_topic_config(json!({
+                "t.zero": {"processor": "score_result", "fetch_timeout_ms": 0}
+            }))
+            .is_err()
+        );
+        assert!(
+            super::parse_topic_config(json!({
+                "t.huge": {"processor": "score_result", "fetch_timeout_ms": 60_001}
+            }))
+            .is_err()
+        );
     }
 
 
@@ -6556,11 +6632,8 @@ rules:
         let ctx = EnforcementCtx {
             ais_client: ais_client::AisClient::unconnected(),
             gd: gizmoduck::GizmoduckCoreClient::from_client(gd),
-            cred_clients: strato::CredClients {
-                high_page_rank: column("hpr"),
-                grey_badge: column("grey"),
-            },
-            uas_strato: column("uas"),
+            cred_clients: strato::CredClients::uncached(column("hpr"), column("grey")),
+            uas_client: strato::UasClient::uncached(column("uas")),
             reply_parents: invited_reply::ReplyParents::new(
                 column("reply_parent"),
                 column("note_tweet_entity_set"),

@@ -1,15 +1,15 @@
 use std::num::NonZeroU64;
 use std::time::Duration;
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, Result};
 use xai_visibility_filtering_proto as vf_pb;
 use xai_visibility_filtering_proto::visibility_filtering_service_client::VisibilityFilteringServiceClient;
 use xai_x_thrift::safety_level::SafetyLevel;
 
-use crate::discovery::VfChannel;
-use crate::metrics::{ClientRpc, RequestMetrics};
-use crate::vf_client::{connect_vf_client, xds_channel_params, XAI_VF_DEFAULT_TIMEOUT_MS};
-use crate::vf_rpc::RpcCall;
+use crate::vf_rpc::{
+    connect_vf_client, decode_exact, CallConfig, ClientRpc, VfChannel, VfChannelParams,
+    VfDiscovery, DEFAULT_VF_TIMEOUT_MS,
+};
 
 #[derive(
     Debug,
@@ -97,7 +97,7 @@ pub enum Notification {
 }
 
 impl Notification {
-    fn into_proto(self) -> vf_pb::Notification {
+    pub(crate) fn into_proto(self) -> vf_pb::Notification {
         use vf_pb::notification::Kind;
         let (actor_id, kind) = match self {
             Self::Follow { actor_id } => (actor_id, Kind::Follow(vf_pb::Follow {})),
@@ -148,7 +148,7 @@ pub enum PostKind {
 }
 
 impl PostKind {
-    const fn kind(self) -> NotificationKind {
+    pub(crate) const fn kind(self) -> NotificationKind {
         match self {
             Self::Mention => NotificationKind::Mention,
             Self::Reply => NotificationKind::Reply,
@@ -159,7 +159,7 @@ impl PostKind {
 }
 
 impl PostNotification {
-    fn into_proto(self) -> vf_pb::Notification {
+    pub(crate) fn into_proto(self) -> vf_pb::Notification {
         use vf_pb::notification::Kind;
         let post_id = self.post_id.get();
         vf_pb::Notification {
@@ -184,7 +184,9 @@ pub enum NotificationOutcome {
 }
 
 impl NotificationOutcome {
-    fn decode(outcome: Option<vf_pb::notification_visibility_result::Outcome>) -> Result<Self> {
+    pub(crate) fn decode(
+        outcome: Option<vf_pb::notification_visibility_result::Outcome>,
+    ) -> Result<Self> {
         use vf_pb::notification_visibility_result::Outcome;
         Ok(match outcome {
             Some(Outcome::Allowed(_)) => Self::Allowed,
@@ -201,15 +203,36 @@ impl NotificationOutcome {
 
 pub struct NotificationsClient {
     client: VisibilityFilteringServiceClient<VfChannel>,
-    timeout: Duration,
+    config: CallConfig,
 }
 
 impl NotificationsClient {
     pub async fn connect(datacenter: &str) -> Result<Self> {
+        let params = VfChannelParams::vf_from_env("vf-notifications", datacenter, VfDiscovery::Xds);
         Ok(Self {
-            client: connect_vf_client(&xds_channel_params("vf-notifications", datacenter)).await?,
-            timeout: Duration::from_millis(XAI_VF_DEFAULT_TIMEOUT_MS),
+            client: connect_vf_client(&params).await?,
+            config: CallConfig::new(Duration::from_millis(DEFAULT_VF_TIMEOUT_MS)),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_channel_for_test(
+        channel: tonic::transport::Channel,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            client: crate::vf_rpc::make_vf_client(VfChannel::Wily(channel)),
+            config: CallConfig::new(timeout),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_stats(
+        mut self,
+        stats: std::sync::Arc<dyn xai_stats_receiver::StatsReceiverExt>,
+    ) -> Self {
+        self.config.set_stats(stats);
+        self
     }
 
     pub async fn filter_notifications(
@@ -218,11 +241,13 @@ impl NotificationsClient {
         recipient_id: u64,
         notifications: &[Notification],
     ) -> Result<Vec<NotificationOutcome>> {
-        self.filter_notifications_recording(
+        if notifications.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.send_notifications(
             safety_level,
             recipient_id,
             notifications.iter().map(|n| n.into_proto()).collect(),
-            RequestMetrics::start(&ClientRpc::FILTER_NOTIFICATIONS),
         )
         .await
     }
@@ -235,59 +260,50 @@ impl NotificationsClient {
         let Some(first) = notifications.first() else {
             return Ok(Vec::new());
         };
-        self.filter_notifications_recording(
+        self.send_notifications(
             first.kind.kind().level(),
             recipient_id,
             notifications.iter().map(|n| n.into_proto()).collect(),
-            RequestMetrics::start(&ClientRpc::FILTER_NOTIFICATIONS),
         )
         .await
     }
 
-    async fn filter_notifications_recording(
+    async fn send_notifications(
         &self,
         safety_level: SafetyLevel,
         recipient_id: u64,
         notifications: Vec<vf_pb::Notification>,
-        request_metrics: RequestMetrics,
     ) -> Result<Vec<NotificationOutcome>> {
+        let call = self.config.start(&ClientRpc::FILTER_NOTIFICATIONS);
+
         let sent = notifications.len();
         let rpc = tonic::Request::new(vf_pb::FilterNotificationsRequest {
             safety_level: safety_level.0,
             recipient_id,
             notifications,
         });
-        let call = RpcCall::with_metrics(request_metrics, self.timeout);
         let mut client = self.client.clone();
         let outcomes = call
             .send(rpc, |req| client.filter_notifications(req))
             .await
             .map_err(anyhow::Error::from)
-            .and_then(|response| decode_response(sent, response));
+            .and_then(|response| {
+                decode_exact(
+                    sent,
+                    response.results,
+                    "VF notification count mismatch",
+                    |result| NotificationOutcome::decode(result.outcome),
+                )
+            });
         call.finish(outcomes)
     }
-}
-
-fn decode_response(
-    sent: usize,
-    response: vf_pb::FilterNotificationsResponse,
-) -> Result<Vec<NotificationOutcome>> {
-    ensure!(
-        response.results.len() == sent,
-        "VF notification count mismatch"
-    );
-    response
-        .results
-        .into_iter()
-        .map(|result| NotificationOutcome::decode(result.outcome))
-        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::RecordingReceiver;
-    use crate::vf_client::make_vf_client;
+    use crate::vf_rpc::make_vf_client;
     use std::sync::{Arc, Mutex};
     use tokio::sync::watch;
     use tokio_stream::wrappers::TcpListenerStream;
@@ -300,6 +316,7 @@ mod tests {
     };
     use xai_x_rpc::balanced_channel::{LbPolicy, LoadBalancedChannel};
     use xai_x_rpc::endpoint_source::{Endpoint, EndpointSource};
+    use xai_x_rpc::retry::RetryConfig;
 
     const RECIPIENT: u64 = 7;
 
@@ -370,13 +387,14 @@ mod tests {
         );
         let (_endpoints, rx) = watch::channel(vec![Endpoint::single(addr, 1.0)]);
         let channel = LoadBalancedChannel::builder(FixedEndpoints(rx))
-            .lb_policy(LbPolicy::least_request())
+            .lb_policy(LbPolicy::penalized_peak_ewma())
             .channel()
             .await
-            .unwrap();
+            .unwrap()
+            .with_retries(RetryConfig::for_idempotent());
         let client = NotificationsClient {
             client: make_vf_client(VfChannel::Xds(channel)),
-            timeout: Duration::from_millis(timeout_ms),
+            config: CallConfig::new(Duration::from_millis(timeout_ms)),
         };
         (client, server)
     }
@@ -388,15 +406,9 @@ mod tests {
     ) -> (Result<Vec<NotificationOutcome>>, Arc<RecordingReceiver>) {
         let (client, server) = serve(stub, timeout_ms).await;
         let sr = Arc::new(RecordingReceiver::default());
-        let request_metrics =
-            RequestMetrics::with_receiver(&ClientRpc::FILTER_NOTIFICATIONS, Some(sr.clone()));
         let result = client
-            .filter_notifications_recording(
-                SafetyLevel::NOTIFICATIONS_FOLLOW,
-                RECIPIENT,
-                notifications.iter().map(|n| n.into_proto()).collect(),
-                request_metrics,
-            )
+            .with_stats(sr.clone())
+            .filter_notifications(SafetyLevel::NOTIFICATIONS_FOLLOW, RECIPIENT, notifications)
             .await;
         server.abort();
         (result, sr)

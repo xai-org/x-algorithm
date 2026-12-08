@@ -1145,7 +1145,9 @@ def make_trainer(config_name: str, mparams: dict, dataset_type: str) -> RecsysTr
         ),
         bs_per_device=mparams["bs_per_device"],
         num_microbatch=mparams.get("num_microbatch", 1),
-        microbatch_iteration=mparams.get("microbatch_iteration", "loop"),
+        microbatch_iteration=mparams.get(
+            "microbatch_iteration", RecsysTrainer.microbatch_iteration
+        ),
         use_async_emb=mparams.get("use_async_emb", False),
         use_row_emb=mparams.get("use_row_emb", False),
         row_emb_recv_factor=mparams.get("row_emb_recv_factor", 2.0),

@@ -1,7 +1,14 @@
 use std::borrow::Cow;
 use std::num::NonZeroU64;
-use xai_core_entities::entities::TakedownReason;
+use std::sync::Arc;
+use xai_core_entities::entities::{ConversationControl, TakedownReason};
 use xai_strato::Bytes;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConversationControlFeatures {
+    pub control: ConversationControl,
+    pub viewer_country: Option<Arc<str>>,
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MediaFeature {

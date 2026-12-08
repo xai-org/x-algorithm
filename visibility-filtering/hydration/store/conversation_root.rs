@@ -1,5 +1,4 @@
 use super::{RequestRow, Store};
-use crate::hydration::fetcher::AnyFetcher;
 use crate::hydration::inventory::Answer;
 use crate::hydration::sources::source;
 use crate::hydration::{Cause, Hydrator, Hydrators};
@@ -15,54 +14,32 @@ pub(super) enum ConversationRootAuthor {
     Unresolved,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RootAuthorBlock {
-    Unread,
-    ReadBy(Hydrator),
-    FailedBy(Hydrator),
-}
-
-impl RootAuthorBlock {
-    pub(super) fn unread(self) -> Hydrators {
-        match self {
-            Self::Unread => Hydrators::BLOCKED_BY_CONVERSATION_ROOT_AUTHOR,
-            Self::ReadBy(node) | Self::FailedBy(node) => {
-                Hydrators::BLOCKED_BY_CONVERSATION_ROOT_AUTHOR.difference(Hydrators::of(node))
-            }
-        }
-    }
-
-    pub(super) fn failed(self) -> Hydrators {
-        match self {
-            Self::FailedBy(node) => Hydrators::of(node),
-            Self::Unread | Self::ReadBy(_) => Hydrators::empty(),
-        }
-    }
-}
-
 impl Store {
-    pub(super) fn root_author_block(&self, row: &RequestRow) -> RootAuthorBlock {
-        if self
-            .callable
-            .intersection(Hydrators::BLOCKED_BY_CONVERSATION_ROOT_AUTHOR)
-            .is_empty()
-        {
-            return RootAuthorBlock::Unread;
+    pub(super) fn root_author_block(&self, row: &RequestRow) -> (Hydrators, Hydrators) {
+        let all = Hydrators::BLOCKED_BY_CONVERSATION_ROOT_AUTHOR;
+        if self.callable.intersection(all).is_empty() {
+            return (all, Hydrators::empty());
         }
         match self.conversation_root_author(row) {
-            None => RootAuthorBlock::Unread,
-            Some(ConversationRootAuthor::PureCore(_)) => {
-                RootAuthorBlock::ReadBy(Hydrator::BlockedByReplyRoot)
-            }
-            Some(ConversationRootAuthor::RootPureCoreFailed) => {
-                RootAuthorBlock::FailedBy(Hydrator::BlockedByReplyRoot)
-            }
+            None => (all, Hydrators::empty()),
+            Some(ConversationRootAuthor::PureCore(_)) => (
+                all.difference(Hydrators::of(Hydrator::BlockedByReplyRoot)),
+                Hydrators::empty(),
+            ),
+            Some(ConversationRootAuthor::RootPureCoreFailed) => (
+                all.difference(Hydrators::of(Hydrator::BlockedByReplyRoot)),
+                Hydrators::of(Hydrator::BlockedByReplyRoot),
+            ),
             Some(
                 ConversationRootAuthor::ConversationControl(_) | ConversationRootAuthor::Unresolved,
-            ) => RootAuthorBlock::ReadBy(Hydrator::BlockedByConversationRoot),
-            Some(ConversationRootAuthor::RootPost(_)) => {
-                RootAuthorBlock::ReadBy(Hydrator::BlockedByConversationRootPost)
-            }
+            ) => (
+                all.difference(Hydrators::of(Hydrator::BlockedByConversationRoot)),
+                Hydrators::empty(),
+            ),
+            Some(ConversationRootAuthor::RootPost(_)) => (
+                all.difference(Hydrators::of(Hydrator::BlockedByConversationRootPost)),
+                Hydrators::empty(),
+            ),
         }
     }
 
@@ -70,7 +47,7 @@ impl Store {
         &self,
         row: &RequestRow,
     ) -> Option<ConversationRootAuthor> {
-        let id = row.tweet_id()?.0;
+        let id = row.tweet_id?.0;
         let (conversation_id, parent_id) = match self
             .request_fetcher::<source::TesPureCoreData>()
             .get(id)?

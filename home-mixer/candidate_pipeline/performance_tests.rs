@@ -392,6 +392,12 @@ impl Fixture {
                     *scorer = Box::new(VMRanker {
                         client: ranking.clone(),
                         xds_client: Some(ranking.clone()),
+                        phoenix_dispatch: Some(crate::util::egress::PredictionDispatch {
+                            client: prediction.clone(),
+                            max_retries_key: "rust_home_mixer_phoenix_xds_max_retries",
+                            uncompressed_clusters_key:
+                                "rust_home_mixer_phoenix_xds_uncompressed_clusters_list",
+                        }),
                         author_cold_start: AuthorColdStart {
                             author_rules: Arc::new(
                                 xai_feature_switches::AuthorRulesEvaluator::new(Arc::new(

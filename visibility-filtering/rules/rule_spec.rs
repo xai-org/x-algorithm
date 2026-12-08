@@ -1,17 +1,13 @@
-use crate::hydration::Hydrators;
+use crate::hydration::{Hydrator, Hydrators};
 use crate::models::{
-    AuthorLabel, DropReason, EmergencyCopy, FosnrReason, LabelInterstitial, LimitedActionType,
+    DropReason, EmergencyCopy, FosnrReason, LabelInterstitial, LimitedActionType,
     LimitedEngagementReason, MediaInterstitial, MediaRestriction, Notice, NsfwViewerDropReason,
     PublicInterest, SafetyLabelMap, SafetyLabelType, TombstoneReason, ViewerProfile, Withholding,
 };
-use crate::params::CountryList;
+use crate::result_label::snake as snake_case;
 use crate::rules::action_kind::ActionKind;
 use crate::rules::RuleContext;
-use engine::{Engine, Fold, PostEngine};
-use features::{In, TweetSafetyLabels};
-use inputs::Interpreter;
 use rule::{NamedCond, RuleCond};
-use std::fmt::{self, Debug, Formatter};
 use std::ops::Not;
 #[cfg(test)]
 use xai_safety_label_store::types::label_meta;
@@ -150,19 +146,12 @@ pub(crate) enum RuleId {
 }
 
 pub(super) mod conditions;
-pub(super) mod engine;
-pub(super) mod features;
-pub(super) mod inputs;
 #[cfg(test)]
 pub(super) mod laws;
 pub(super) mod observed;
 mod predicates;
 pub(super) mod rule;
 
-pub(in crate::rules) use features::leaves;
-#[cfg(test)]
-pub(in crate::rules) use features::AuthorFactsLeaf;
-pub use features::RequestLeaf;
 pub use predicates::Predicate;
 pub(in crate::rules) use predicates::*;
 
@@ -173,9 +162,9 @@ impl RuleId {
     }
 }
 
-pub(super) fn rule_name<E: Engine>(id: RuleId, action: &RuleAction<E>) -> String {
+pub(super) fn rule_name(id: RuleId, action: &ActionSpec) -> String {
     let id: &str = id.into();
-    let (kind, reason, prompt) = match action.spec() {
+    let (kind, reason, prompt) = match action {
         ActionSpec::Drop(reason) => ("drop", Some(<&str>::from(reason).to_owned()), None),
         ActionSpec::Tombstone(reason) => ("tombstone", Some(<&str>::from(reason).to_owned()), None),
         ActionSpec::MediaRestriction(MediaRestriction::MediaInterstitial(blur)) => {
@@ -202,7 +191,7 @@ pub(super) fn rule_name<E: Engine>(id: RuleId, action: &RuleAction<E>) -> String
             None,
         ),
         ActionSpec::SoftIntervention(notice) => {
-            let policy = match E::open(*notice).policy {
+            let policy = match notice.policy {
                 AppealablePolicy::ABUSE => "abuse".to_owned(),
                 policy => policy.0.to_string(),
             };
@@ -211,7 +200,7 @@ pub(super) fn rule_name<E: Engine>(id: RuleId, action: &RuleAction<E>) -> String
         ActionSpec::Appealable(_) => ("appealable", None, None),
         ActionSpec::LabelInterstitial(_) => ("label_interstitial", None, None),
     };
-    let keeps_reason = matches!(action.spec(), ActionSpec::SoftIntervention(_));
+    let keeps_reason = matches!(action, ActionSpec::SoftIntervention(_));
     let squashed = |name: &str| name.replace('_', "");
     let reason = reason.filter(|reason| keeps_reason || !squashed(id).contains(&squashed(reason)));
     let mut name = format!("{id}/{kind}");
@@ -224,17 +213,6 @@ pub(super) fn rule_name<E: Engine>(id: RuleId, action: &RuleAction<E>) -> String
 
 fn snake(value: &impl std::fmt::Debug) -> String {
     snake_case(format!("{value:?}").split('(').next().unwrap_or_default())
-}
-
-fn snake_case(variant: &str) -> String {
-    let mut snake = String::new();
-    for (index, char) in variant.chars().enumerate() {
-        if char.is_uppercase() && index > 0 {
-            snake.push('_');
-        }
-        snake.push(char.to_ascii_lowercase());
-    }
-    snake
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,56 +246,19 @@ impl LabelInterstitialSpec {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum ActionSpec<E: Engine = PostEngine> {
+pub(super) enum ActionSpec {
     Drop(DropAs),
     Tombstone(TombstoneReason),
     MediaRestriction(MediaRestriction),
-    SoftIntervention(E::PostOnly<FosnrNotice>),
+    SoftIntervention(FosnrNotice),
     LimitedEngagement(LimitedEngagementReason),
-    Appealable(E::PostOnly<&'static [FosnrViolation]>),
-    LabelInterstitial(E::PostOnly<LabelInterstitialSpec>),
+    Appealable(&'static [FosnrViolation]),
+    LabelInterstitial(LabelInterstitialSpec),
 }
 
-#[derive(Clone, PartialEq)]
-pub(super) struct RuleAction<E: Engine = PostEngine> {
-    spec: ActionSpec<E>,
-}
+impl Eq for ActionSpec {}
 
-impl<E: Engine> RuleAction<E> {
-    pub(super) const fn spec(&self) -> &ActionSpec<E> {
-        &self.spec
-    }
-
-    pub(super) fn lift(&self) -> RuleAction {
-        let spec = match &self.spec {
-            ActionSpec::Drop(reason) => ActionSpec::Drop(*reason),
-            ActionSpec::Tombstone(reason) => ActionSpec::Tombstone(*reason),
-            ActionSpec::MediaRestriction(restriction) => {
-                ActionSpec::MediaRestriction(restriction.clone())
-            }
-            ActionSpec::SoftIntervention(notice) => ActionSpec::SoftIntervention(E::open(*notice)),
-            ActionSpec::LimitedEngagement(reason) => ActionSpec::LimitedEngagement(*reason),
-            ActionSpec::Appealable(violations) => ActionSpec::Appealable(E::open(*violations)),
-            ActionSpec::LabelInterstitial(kind) => ActionSpec::LabelInterstitial(E::open(*kind)),
-        };
-        RuleAction { spec }
-    }
-}
-
-impl<E: Engine> Debug for RuleAction<E> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        self.spec.fmt(f)
-    }
-}
-
-impl<E: Engine> Eq for RuleAction<E> {}
-
-#[cfg(test)]
-impl<E: Engine> From<ActionSpec<E>> for RuleAction<E> {
-    fn from(spec: ActionSpec<E>) -> Self {
-        RuleAction { spec }
-    }
-}
+pub(super) type RuleAction = ActionSpec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
@@ -392,92 +333,74 @@ impl DropAs {
     }
 }
 
-pub(super) const fn drop_post<E: Engine>(reason: DropAs) -> RuleAction<E> {
-    RuleAction {
-        spec: ActionSpec::Drop(reason),
-    }
+pub(super) const fn drop_post(reason: DropAs) -> ActionSpec {
+    ActionSpec::Drop(reason)
 }
 
-pub(super) const fn tombstone<E: Engine>(reason: TombstoneReason) -> RuleAction<E> {
-    RuleAction {
-        spec: ActionSpec::Tombstone(reason),
-    }
+pub(super) const fn tombstone(reason: TombstoneReason) -> ActionSpec {
+    ActionSpec::Tombstone(reason)
 }
 
-pub(super) const fn limit<E: Engine>(reason: LimitedEngagementReason) -> RuleAction<E> {
-    RuleAction {
-        spec: ActionSpec::LimitedEngagement(reason),
-    }
+pub(super) const fn limit(reason: LimitedEngagementReason) -> ActionSpec {
+    ActionSpec::LimitedEngagement(reason)
 }
 
 pub(super) const fn soft_intervention(
     label: SafetyLabelType,
     policy: AppealablePolicy,
     level: i8,
-) -> RuleAction {
-    RuleAction {
-        spec: ActionSpec::SoftIntervention(FosnrNotice {
-            label,
-            policy,
-            level,
-        }),
-    }
+) -> ActionSpec {
+    ActionSpec::SoftIntervention(FosnrNotice {
+        label,
+        policy,
+        level,
+    })
 }
 
-pub(super) const fn appealable(violations: &'static [FosnrViolation]) -> RuleAction {
-    RuleAction {
-        spec: ActionSpec::Appealable(violations),
-    }
+pub(super) const fn appealable(violations: &'static [FosnrViolation]) -> ActionSpec {
+    ActionSpec::Appealable(violations)
 }
 
-pub(super) const fn label_interstitial(spec: LabelInterstitialSpec) -> RuleAction {
-    RuleAction {
-        spec: ActionSpec::LabelInterstitial(spec),
-    }
+pub(super) const fn label_interstitial(spec: LabelInterstitialSpec) -> ActionSpec {
+    ActionSpec::LabelInterstitial(spec)
 }
 
-pub(super) const fn blur<E: Engine>(reason: InterstitialReason) -> RuleAction<E> {
+pub(super) const fn blur(reason: InterstitialReason) -> ActionSpec {
     media_interstitial(reason, None)
 }
 
-pub(super) const fn blur_with_age_prompt<E: Engine>(reason: InterstitialReason) -> RuleAction<E> {
+pub(super) const fn blur_with_age_prompt(reason: InterstitialReason) -> ActionSpec {
     media_interstitial(reason, Some(InterstitialAction::AGE_VERIFICATION_PROMPT))
 }
 
-const fn media_interstitial<E: Engine>(
+const fn media_interstitial(
     reason: InterstitialReason,
     prompt: Option<InterstitialAction>,
-) -> RuleAction<E> {
-    RuleAction {
-        spec: ActionSpec::MediaRestriction(MediaRestriction::MediaInterstitial(
-            MediaInterstitial { reason, prompt },
-        )),
-    }
+) -> ActionSpec {
+    ActionSpec::MediaRestriction(MediaRestriction::MediaInterstitial(MediaInterstitial {
+        reason,
+        prompt,
+    }))
 }
 
-pub(super) const fn legacy_nsfw_interstitial<E: Engine>() -> RuleAction<E> {
-    RuleAction {
-        spec: ActionSpec::MediaRestriction(MediaRestriction::NsfwInterstitial),
-    }
+pub(super) const fn legacy_nsfw_interstitial() -> ActionSpec {
+    ActionSpec::MediaRestriction(MediaRestriction::NsfwInterstitial)
 }
 
 #[cfg(test)]
-impl<E: Engine> ActionSpec<E> {
+impl ActionSpec {
     pub(super) fn spelled(&self) -> String {
         match self {
             ActionSpec::Drop(reason) => format!("{:?}", reason.reason()),
             ActionSpec::Tombstone(reason) => format!("{reason:?}"),
             ActionSpec::MediaRestriction(restriction) => format!("{restriction:?}"),
-            ActionSpec::SoftIntervention(notice) => {
-                let FosnrNotice {
-                    label,
-                    policy,
-                    level,
-                } = E::open(*notice);
-                format!("{} {policy:?} level {level}", spelled_label(label))
-            }
+            ActionSpec::SoftIntervention(FosnrNotice {
+                label,
+                policy,
+                level,
+            }) => format!("{} {policy:?} level {level}", spelled_label(*label)),
             ActionSpec::LimitedEngagement(reason) => format!("{reason:?}"),
-            ActionSpec::Appealable(violations) => E::open(*violations)
+            ActionSpec::Appealable(violations) => violations
                 .iter()
                 .map(
                     |&FosnrViolation {
@@ -494,7 +417,7 @@ impl<E: Engine> ActionSpec<E> {
                 )
                 .collect::<Vec<_>>()
                 .join(", "),
-            ActionSpec::LabelInterstitial(kind) => format!("{:?}", E::open(*kind)),
+            ActionSpec::LabelInterstitial(kind) => format!("{kind:?}"),
         }
     }
 }
@@ -508,67 +431,72 @@ pub enum Contribution {
     LabelInterstitial(LabelInterstitial),
 }
 
-impl<E: Fold> ActionSpec<E> {
-    #[inline]
-    pub(super) fn interpret<'a, I: Interpreter<'a, E::Candidate>>(
-        &self,
-        interpreter: &I,
-    ) -> I::Output<Option<Contribution>> {
+impl ActionSpec {
+    pub(super) const fn requirements(&self) -> Hydrators {
         match self {
-            Self::Drop(reason) => interpreter.run(|()| {
-                Some(Contribution::Withholding(Withholding::Drop(
-                    reason.reason(),
-                )))
-            }),
-            Self::Tombstone(reason) => interpreter
-                .run(|()| Some(Contribution::Withholding(Withholding::Tombstone(*reason)))),
-            Self::MediaRestriction(restriction) => {
-                interpreter.run(|()| Some(Contribution::Media(restriction.clone())))
+            Self::SoftIntervention(_) | Self::Appealable(_) | Self::LabelInterstitial(_) => {
+                Hydrators::of(Hydrator::TweetSafetyLabels)
             }
-            Self::LimitedEngagement(reason) => {
-                interpreter.run(|()| Some(Contribution::Engagement(*reason)))
-            }
-            Self::SoftIntervention(notice) => E::run_post(
-                interpreter,
-                *notice,
-                |FosnrNotice {
-                     label,
-                     policy,
-                     level,
-                 },
-                 In::<TweetSafetyLabels>(labels)| {
-                    Some(Contribution::Notice(Notice::SoftIntervention(
-                        fosnr_reason(label, policy, level, labels),
-                    )))
-                },
-            ),
-            Self::Appealable(violations) => E::run_post(
-                interpreter,
-                *violations,
-                |violations, In::<TweetSafetyLabels>(labels)| {
-                    appeal(violations, labels).map(Contribution::Notice)
-                },
-            ),
-            Self::LabelInterstitial(kind) => E::run_post(
-                interpreter,
-                *kind,
-                |kind, In::<TweetSafetyLabels>(labels)| {
-                    match kind {
-                        LabelInterstitialSpec::PublicInterest => public_interest(labels),
-                        LabelInterstitialSpec::EmergencyDynamic => emergency_dynamic(labels),
-                    }
-                    .map(Contribution::LabelInterstitial)
-                },
-            ),
+            Self::Drop(_)
+            | Self::Tombstone(_)
+            | Self::MediaRestriction(_)
+            | Self::LimitedEngagement(_) => Hydrators::empty(),
         }
     }
 
-    pub(super) fn requirements(&self) -> Hydrators {
-        self.interpret(&inputs::Required)
+    pub(super) const fn is_user_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Drop(_)
+                | Self::Tombstone(_)
+                | Self::MediaRestriction(_)
+                | Self::LimitedEngagement(_)
+        )
     }
-}
 
-impl<E: Engine> ActionSpec<E> {
+    #[inline]
+    pub(super) fn complete(&self, context: &RuleContext<'_>) -> (Option<Contribution>, Hydrators) {
+        let required = self.requirements();
+        let ctx = context.narrow(required);
+        let failed = context.failed().intersection(required);
+        let value = match self {
+            Self::Drop(reason) => Some(Contribution::Withholding(Withholding::Drop(
+                reason.reason(),
+            ))),
+            Self::Tombstone(reason) => {
+                Some(Contribution::Withholding(Withholding::Tombstone(*reason)))
+            }
+            Self::MediaRestriction(restriction) => Some(Contribution::Media(restriction.clone())),
+            Self::LimitedEngagement(reason) => Some(Contribution::Engagement(*reason)),
+            Self::SoftIntervention(FosnrNotice {
+                label,
+                policy,
+                level,
+            }) => ctx.post(Hydrator::TweetSafetyLabels).map(|post| {
+                Contribution::Notice(Notice::SoftIntervention(fosnr_reason(
+                    *label,
+                    *policy,
+                    *level,
+                    &post.safety_labels,
+                )))
+            }),
+            Self::Appealable(violations) => ctx
+                .post(Hydrator::TweetSafetyLabels)
+                .and_then(|post| appeal(violations, &post.safety_labels))
+                .map(Contribution::Notice),
+            Self::LabelInterstitial(kind) => ctx
+                .post(Hydrator::TweetSafetyLabels)
+                .and_then(|post| match kind {
+                    LabelInterstitialSpec::PublicInterest => public_interest(&post.safety_labels),
+                    LabelInterstitialSpec::EmergencyDynamic => {
+                        emergency_dynamic(&post.safety_labels)
+                    }
+                })
+                .map(Contribution::LabelInterstitial),
+        };
+        (value, failed)
+    }
+
     pub(super) const fn kind(&self) -> ActionKind {
         match self {
             Self::Appealable(_) => ActionKind::Appealable,
@@ -818,6 +746,7 @@ mod tests {
         ClientCapability, ClientSwitch, PostCandidate, RequestFacts, VerifyBlurSupport, Viewer,
         ViewerFeatures,
     };
+    use crate::params::CountryList;
     use crate::rules::fixtures::{
         candidate, logged_out_viewer, viewer, viewer_with_profile, VIEWER_ID,
     };
@@ -845,7 +774,7 @@ mod tests {
             candidate.post.tweet_id = tweet_id;
             let context = test_context(&viewer, &candidate);
             assert_eq!(
-                Predicate::PostFacts(TweetCreatedAfter(CUTOFF_MS)).holds(&context),
+                Predicate::Post(TweetCreatedAfter(CUTOFF_MS)).holds(&context),
                 expected,
                 "{tweet_id}"
             );
@@ -876,8 +805,8 @@ mod tests {
             account_country_code: Some("fr".into()),
             ..ViewerProfile::default()
         };
-        let request_country_in = Predicate::Request(RequestCountryIn(CountryList::AgeVerification));
-        let age_verified = Predicate::Compound(ViewerAgeVerified);
+        let request_country_in = Predicate::User(RequestCountryIn(CountryList::AgeVerification));
+        let age_verified = Predicate::Post(ViewerAgeVerified);
         let candidate = candidate().build();
         for (predicate, viewer, expected) in [
             (age_verified, labeled, true),
@@ -936,14 +865,14 @@ mod tests {
         failed.failed = Hydrators::all();
         let context = test_context(&viewer, &failed);
         for (support, expected) in [(IosNeedsUpdate, Truth::True), (Supported, Truth::False)] {
-            let check = Predicate::Request(ClientVerifyBlurSupportIs(support));
+            let check = Predicate::User(ClientVerifyBlurSupportIs(support));
             assert_eq!(check.truth(&context), expected, "{support:?}");
         }
         for switch in [
             ClientSwitch::ModernBlur,
             ClientSwitch::CommunityViewerRemovedLimits,
         ] {
-            let check = Predicate::Request(ClientHas(switch));
+            let check = Predicate::User(ClientHas(switch));
             assert_eq!(check.truth(&context), Truth::True, "{switch:?}");
         }
     }

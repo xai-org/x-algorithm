@@ -1,10 +1,7 @@
-use crate::discovery::{
-    build_vf_channel, env_override, visibility_tls_domain, VfChannel, VfChannelError,
-    VfChannelParams, VfDiscovery, XdsTarget,
+use crate::vf_rpc::{
+    build_vf_channel, env_override, make_vf_client, visibility_tls_domain, CallConfig, ClientRpc,
+    VfChannel, VfChannelError, VfChannelParams, VfDiscovery,
 };
-use crate::metrics::ClientRpc;
-use crate::vf_client::make_vf_client;
-use crate::vf_rpc::RpcCall;
 use anyhow::anyhow;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -44,11 +41,11 @@ pub trait TweetSafetyLabelClient: Send + Sync {
 pub struct ProdTweetSafetyLabelClient {
     client: SafetyLabelsRpc,
     max_batch_size: NonZeroUsize,
-    timeout: Duration,
+    config: CallConfig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SafetyLabelsBackend {
+pub(crate) enum SafetyLabelsBackend {
     Vf,
     Store,
 }
@@ -88,7 +85,7 @@ const STORE_XDS_LISTENER_ENV: &str = "SAFETY_LABEL_STORE_CLIENT_XDS_LISTENER";
 const STORE_TLS_NAME_ENV: &str = "SAFETY_LABEL_STORE_CLIENT_TLS_NAME";
 const DEFAULT_STORE_XDS_LISTENER: &str = "xai-safety-label-store.prod.visibility:grpc";
 
-fn channel_params(
+pub(crate) fn channel_params(
     dc: &str,
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<(SafetyLabelsBackend, VfChannelParams<'_>), VfChannelError> {
@@ -112,11 +109,12 @@ fn channel_params(
             default,
         )
     };
-    let (name, discovery, xds) = match backend {
-        SafetyLabelsBackend::Vf => (
+    let params = match backend {
+        SafetyLabelsBackend::Vf => VfChannelParams::vf(
             "vf-safety-labels",
+            dc,
             discovery_or(VfDiscovery::Wily),
-            XdsTarget::vf(dc),
+            &env,
         ),
         SafetyLabelsBackend::Store => {
             if discovery_or(VfDiscovery::Xds) == VfDiscovery::Wily {
@@ -125,7 +123,10 @@ fn channel_params(
                      unset {VF_SAFETY_LABELS_DISCOVERY_ENV} or set it to xds"
                 )));
             }
-            let store = XdsTarget {
+            VfChannelParams {
+                name: "safety-label-store",
+                dc,
+                discovery: VfDiscovery::Xds,
                 listener: env_override(
                     env(STORE_XDS_LISTENER_ENV).as_deref(),
                     DEFAULT_STORE_XDS_LISTENER.to_string(),
@@ -134,20 +135,13 @@ fn channel_params(
                     env(STORE_TLS_NAME_ENV).as_deref(),
                     visibility_tls_domain("xai-safety-label-store", dc),
                 ),
-            };
-            ("safety-label-store", VfDiscovery::Xds, store)
+            }
         }
-    };
-    let params = VfChannelParams {
-        name,
-        dc,
-        discovery,
-        xds,
     };
     Ok((backend, params))
 }
 
-fn channel_error_to_status(e: VfChannelError) -> Status {
+pub(crate) fn channel_error_to_status(e: VfChannelError) -> Status {
     match e {
         VfChannelError::Config(e) => Status::internal(format!("{e:#}")),
         VfChannelError::Connect(e) => Status::unavailable(format!("failed to connect: {e:#}")),
@@ -164,16 +158,12 @@ impl ProdTweetSafetyLabelClient {
         Ok(Self {
             client: SafetyLabelsRpc::new(backend, channel),
             max_batch_size: DEFAULT_MAX_BATCH_SIZE,
-            timeout: Duration::from_millis(DEFAULT_TIMEOUT_MS),
+            config: CallConfig::new(Duration::from_millis(DEFAULT_TIMEOUT_MS)),
         })
     }
 
     pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.timeout = if timeout_ms == 0 {
-            Duration::from_millis(DEFAULT_TIMEOUT_MS)
-        } else {
-            Duration::from_millis(timeout_ms)
-        };
+        self.config.set_timeout_ms(timeout_ms);
         self
     }
 
@@ -181,23 +171,40 @@ impl ProdTweetSafetyLabelClient {
         self.max_batch_size = NonZeroUsize::new(size).unwrap_or(DEFAULT_MAX_BATCH_SIZE);
         self
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_channel_for_test(
+        backend: SafetyLabelsBackend,
+        channel: tonic::transport::Channel,
+    ) -> Self {
+        Self {
+            client: SafetyLabelsRpc::new(backend, VfChannel::Wily(channel)),
+            max_batch_size: DEFAULT_MAX_BATCH_SIZE,
+            config: CallConfig::new(Duration::from_millis(DEFAULT_TIMEOUT_MS)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_stats(
+        mut self,
+        stats: std::sync::Arc<dyn xai_stats_receiver::StatsReceiverExt>,
+    ) -> Self {
+        self.config.set_stats(stats);
+        self
+    }
 }
 
-fn proto_to_safety_label(label: vf_pb::SafetyLabel) -> SafetyLabel {
+pub(crate) fn proto_to_safety_label(label: vf_pb::SafetyLabel) -> SafetyLabel {
     use xai_x_thrift::tweet_safety_label::PerspectivalUser;
     SafetyLabel {
         score: label.score.map(thrift::OrderedFloat::from),
-        applicable_users: if label.applicable_users.is_empty() {
-            None
-        } else {
-            Some(
-                label
-                    .applicable_users
-                    .into_iter()
-                    .map(PerspectivalUser::new)
-                    .collect(),
-            )
-        },
+        applicable_users: (!label.applicable_users.is_empty()).then(|| {
+            label
+                .applicable_users
+                .into_iter()
+                .map(PerspectivalUser::new)
+                .collect()
+        }),
         holdback_experiment: label.holdback_experiment,
         source: label.source,
         safety_label_source: label.safety_label_source.map(|src| match src {
@@ -216,11 +223,8 @@ fn proto_to_safety_label(label: vf_pb::SafetyLabel) -> SafetyLabel {
         created_at_msec: label.created_at_msec,
         expires_at_msec: label.expires_at_msec,
         label_metadata: None,
-        applicable_countries: if label.applicable_countries.is_empty() {
-            None
-        } else {
-            Some(label.applicable_countries)
-        },
+        applicable_countries: (!label.applicable_countries.is_empty())
+            .then_some(label.applicable_countries),
     }
 }
 
@@ -238,8 +242,8 @@ impl TweetSafetyLabelClient for ProdTweetSafetyLabelClient {
         if tweet_ids.is_empty() {
             return Ok(SafetyLabelsBatch::default());
         }
+        let call = self.config.start(&ClientRpc::GET_SAFETY_LABELS);
 
-        let call = RpcCall::start(&ClientRpc::GET_SAFETY_LABELS, self.timeout);
         let batches = tweet_ids.chunks(self.max_batch_size.get());
         let responses = futures::future::join_all(batches.clone().map(|batch| {
             let mut client = self.client.clone();
@@ -250,14 +254,6 @@ impl TweetSafetyLabelClient for ProdTweetSafetyLabelClient {
                 });
                 call.send(request, |req| client.get_safety_labels(req))
                     .await
-                    .map(|response| {
-                        let labels = response
-                            .results
-                            .into_iter()
-                            .map(|(id, proto)| (id, proto_to_safety_label_map(proto)))
-                            .collect::<Vec<(u64, SafetyLabelMap)>>();
-                        (labels, response.failed_ids)
-                    })
             }
         }))
         .await;
@@ -266,13 +262,16 @@ impl TweetSafetyLabelClient for ProdTweetSafetyLabelClient {
         let mut failures = HashMap::new();
         for (i, (batch, response)) in batches.zip(responses).enumerate() {
             match response {
-                Ok((answered, failed_ids)) => {
-                    labels.extend(answered);
-                    failures.extend(
-                        failed_ids
-                            .into_iter()
-                            .map(|id| (id, SafetyLabelFailure::LookupFailed)),
-                    );
+                Ok(mut response) => {
+                    for &id in batch {
+                        if let Some(proto) = response.results.remove(&id) {
+                            labels.insert(id, proto_to_safety_label_map(proto));
+                        } else if !labels.contains_key(&id) {
+                            failures
+                                .entry(id)
+                                .or_insert(SafetyLabelFailure::LookupFailed);
+                        }
+                    }
                 }
                 Err(status) => {
                     warn!(batch = i, %status, "get_safety_labels batch failed");
@@ -284,7 +283,9 @@ impl TweetSafetyLabelClient for ProdTweetSafetyLabelClient {
                 }
             }
         }
-        failures.retain(|id, _| !labels.contains_key(id));
+        if !failures.is_empty() {
+            failures.retain(|id, _| !labels.contains_key(id));
+        }
 
         call.answered(failures.len());
         Ok(SafetyLabelsBatch { labels, failures })
@@ -411,11 +412,7 @@ mod tests {
         backend: SafetyLabelsBackend,
         channel: tonic::transport::Channel,
     ) -> ProdTweetSafetyLabelClient {
-        ProdTweetSafetyLabelClient {
-            client: SafetyLabelsRpc::new(backend, VfChannel::Wily(channel)),
-            max_batch_size: DEFAULT_MAX_BATCH_SIZE,
-            timeout: Duration::from_millis(DEFAULT_TIMEOUT_MS),
-        }
+        ProdTweetSafetyLabelClient::from_channel_for_test(backend, channel)
     }
 
     async fn test_client(addr: SocketAddr) -> ProdTweetSafetyLabelClient {
@@ -432,17 +429,15 @@ mod tests {
 
     #[test]
     fn channel_params_pick_the_backend_discovery_and_target_from_env() {
-        let vf_target = XdsTarget {
-            listener: "xai-vf-service.prod.visibility:grpc".to_string(),
-            tls_domain: "visibility.visibility-filtering-service.prod.atla.s2s.twttr.net"
-                .to_string(),
-        };
+        let vf_listener = "xai-vf-service.prod.visibility:grpc";
+        let vf_tls = "visibility.visibility-filtering-service.prod.atla.s2s.twttr.net";
         for vars in [&[][..], &[("VF_SAFETY_LABELS_BACKEND", " VF ")][..]] {
             let (backend, params) = channel_params("atla", env_of(vars)).unwrap();
             assert_eq!(backend, SafetyLabelsBackend::Vf);
             assert_eq!(params.name, "vf-safety-labels");
             assert_eq!(params.discovery, VfDiscovery::Wily);
-            assert_eq!(params.xds, vf_target);
+            assert_eq!(params.listener, vf_listener);
+            assert_eq!(params.tls_domain, vf_tls);
         }
         let (_, params) =
             channel_params("atla", env_of(&[("VF_SAFETY_LABELS_DISCOVERY", "xds")])).unwrap();
@@ -464,34 +459,27 @@ mod tests {
             assert_eq!(params.name, "safety-label-store");
             assert_eq!(params.discovery, VfDiscovery::Xds);
             assert_eq!(
-                params.xds,
-                XdsTarget {
-                    listener: "xai-safety-label-store.prod.visibility:grpc".to_string(),
-                    tls_domain: "visibility.xai-safety-label-store.prod.pdxa.s2s.twttr.net"
-                        .to_string(),
-                }
+                params.listener,
+                "xai-safety-label-store.prod.visibility:grpc"
+            );
+            assert_eq!(
+                params.tls_domain,
+                "visibility.xai-safety-label-store.prod.pdxa.s2s.twttr.net"
             );
         }
-        let store_overrides = XdsTarget {
-            listener: "xai-safety-label-store.staging.visibility:grpc".to_string(),
-            tls_domain: "visibility.xai-safety-label-store.staging.atla.s2s.twttr.net".to_string(),
-        };
+        let store_listener = "xai-safety-label-store.staging.visibility:grpc";
+        let store_tls = "visibility.xai-safety-label-store.staging.atla.s2s.twttr.net";
         let (_, params) = channel_params(
             "atla",
             env_of(&[
                 ("VF_SAFETY_LABELS_BACKEND", "store"),
-                (
-                    "SAFETY_LABEL_STORE_CLIENT_XDS_LISTENER",
-                    store_overrides.listener.as_str(),
-                ),
-                (
-                    "SAFETY_LABEL_STORE_CLIENT_TLS_NAME",
-                    store_overrides.tls_domain.as_str(),
-                ),
+                ("SAFETY_LABEL_STORE_CLIENT_XDS_LISTENER", store_listener),
+                ("SAFETY_LABEL_STORE_CLIENT_TLS_NAME", store_tls),
             ]),
         )
         .unwrap();
-        assert_eq!(params.xds, store_overrides);
+        assert_eq!(params.listener, store_listener);
+        assert_eq!(params.tls_domain, store_tls);
 
         let Err(VfChannelError::Config(e)) =
             channel_params("atla", env_of(&[("VF_SAFETY_LABELS_BACKEND", "stroe")]))

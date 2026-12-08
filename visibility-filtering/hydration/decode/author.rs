@@ -19,7 +19,9 @@ pub(crate) struct DecodedActor {
     pub(crate) profile: AuthorProfile,
 }
 
-pub(crate) type AuthorFallbackCache = FallbackCache<DecodedAuthor>;
+pub(crate) type AuthorFallbackCache = FallbackCache<Option<DecodedAuthor>>;
+
+const _: () = assert!(size_of::<Option<DecodedAuthor>>() == size_of::<DecodedAuthor>());
 
 pub(crate) fn fallback_cache(capacity: usize) -> AuthorFallbackCache {
     FallbackCache::new("author", capacity)
@@ -28,7 +30,7 @@ pub(crate) fn fallback_cache(capacity: usize) -> AuthorFallbackCache {
 pub(crate) struct AuthorColumn;
 
 impl Column for AuthorColumn {
-    type Entry = DecodedAuthor;
+    type Entry = Option<DecodedAuthor>;
     type Value = DecodedAuthor;
     type Stored = DecodedAuthor;
     const NAME: &'static str = "author";
@@ -36,29 +38,14 @@ impl Column for AuthorColumn {
     fn store(value: &DecodedAuthor) -> DecodedAuthor {
         *value
     }
-
-    fn new_entry(stored: DecodedAuthor) -> DecodedAuthor {
-        stored
+    fn read(stored: &DecodedAuthor) -> DecodedAuthor {
+        *stored
     }
-
-    fn replace(entry: &mut DecodedAuthor, stored: DecodedAuthor) -> Option<DecodedAuthor> {
-        Some(std::mem::replace(entry, stored))
+    fn slot(entry: &Option<DecodedAuthor>) -> Option<&DecodedAuthor> {
+        entry.as_ref()
     }
-
-    fn get(entry: &DecodedAuthor) -> Option<DecodedAuthor> {
-        Some(*entry)
-    }
-
-    fn holds(_: &DecodedAuthor) -> bool {
-        true
-    }
-
-    fn others_hold(_: &DecodedAuthor) -> bool {
-        false
-    }
-
-    fn clear(_: &mut DecodedAuthor) -> Option<DecodedAuthor> {
-        None
+    fn slot_mut(entry: &mut Option<DecodedAuthor>) -> &mut Option<DecodedAuthor> {
+        entry
     }
 }
 

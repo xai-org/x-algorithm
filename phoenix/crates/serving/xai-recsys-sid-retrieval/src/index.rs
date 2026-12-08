@@ -98,7 +98,7 @@ impl SidIndex {
         snapshot_timestamp_secs: i64,
         skipped_posts: usize,
     ) -> Self {
-        posts.sort_unstable_by(|a, b| a.post_id.cmp(&b.post_id));
+        posts.sort_unstable_by_key(|a| a.post_id);
         posts.dedup_by_key(|p| p.post_id);
         let by_post = posts.iter().map(|p| (p.post_id, p.key)).collect();
         posts.sort_unstable_by(|a, b| a.key.cmp(&b.key).then(b.post_id.cmp(&a.post_id)));
@@ -167,7 +167,7 @@ impl SidIndex {
                 level.select_nth_unstable_by(remaining, |a, b| b.post_id.cmp(&a.post_id));
                 level.truncate(remaining);
             }
-            level.sort_unstable_by(|a, b| b.post_id.cmp(&a.post_id));
+            level.sort_unstable_by_key(|a| std::cmp::Reverse(a.post_id));
             picked.extend(level.into_iter().map(|p| Candidate {
                 post_id: p.post_id,
                 author_id: p.author_id,

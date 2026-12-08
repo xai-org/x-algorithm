@@ -511,11 +511,11 @@ async fn a_level_124_quote_entry_keeps_its_own_verdict_and_runs_no_pass() {
 fn a_level_65_drop_rerenders_by_its_rule_identity_whatever_its_name() {
     use crate::models::{DropReason, Withholding};
     use xai_visibility_filtering::models::FilteredReason;
-    let author = AuthorJudgement::Judged(Evaluation::complete(Verdict::Withheld(Decided {
+    let author = Evaluation::complete(Verdict::Withheld(Decided {
         value: Withholding::Drop(DropReason::Legacy(FilteredReason::AuthorIsSuspended)),
         id: RuleId::SuspendedAuthor,
         by: "renamed",
-    })));
+    }));
     assert!(matches!(
         judge(SafetyLevel::TimelineHomeHydration, Some(&author)),
         PassOutcome::Dropped(Rerendered {
@@ -776,6 +776,7 @@ async fn a_fallback_cache_hit_preserves_quoted_tweet_id_for_the_quote_pass() {
     let caches = FallbackCaches {
         tweets: Some(tweet_fallback_cache(8)),
         authors: None,
+        ..FallbackCaches::default()
     };
     let mut served = Served::new(Arc::clone(&world), caches);
     let (_, first) = served.serve(Some(VIEWER), quote_with_outer()).await;
@@ -810,4 +811,27 @@ async fn a_quote_pass_request_records_one_hydration_phase_sample() {
         .collect();
     assert_eq!(passes.len(), 1, "the pass ran");
     assert_eq!(hydrations, [Some("evaluate_tweets".to_owned())]);
+}
+
+#[tokio::test]
+async fn a_deleted_inner_quoted_by_a_retweet_of_a_quote_resolves_its_author_from_the_retweets_source(
+) {
+    const SOURCE_QUOTE: u64 = 3;
+    const SOURCE_AUTHOR: u64 = 40;
+    let world = Arc::new(
+        InMemorySources::default()
+            .retweet(OUTER, QUOTING_AUTHOR, SOURCE_QUOTE, Some(SOURCE_AUTHOR))
+            .tweet(SOURCE_QUOTE, SOURCE_AUTHOR)
+            .quote(SOURCE_QUOTE, INNER, QUOTED_AUTHOR)
+            .authors(&[QUOTING_AUTHOR, SOURCE_AUTHOR])
+            .user(QUOTED_AUTHOR, suspended()),
+    );
+    let (_, passes) = serve(world, Some(VIEWER), quote_with_outer()).await;
+    assert_eq!(
+        passes.iter().map(|pass| &pass.outcome).collect::<Vec<_>>(),
+        [&dropped(
+            "suspended_author/drop",
+            RerenderReason::AuthorSuspended
+        )]
+    );
 }

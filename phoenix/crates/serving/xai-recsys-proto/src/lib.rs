@@ -20,6 +20,7 @@ pub const SAFETY_BIT_TWEET_NSFW_HIGH_RECALL: u64 = 1 << 4;
 pub const SAFETY_BIT_TWEET_SOFT_NSFW: u64 = 1 << 5;
 
 pub const AD_TARGETING_MAX_INTEREST_CATEGORY_IDS: usize = 8;
+pub const AD_INFO_GENDER_AGE_COUNTRY_FEATURES: usize = 910;
 
 pub fn timezone_string_to_enum(tz: &str) -> Timezone {
     match tz {

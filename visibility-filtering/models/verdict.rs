@@ -46,8 +46,7 @@ impl Notice {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumString)]
-#[strum(serialize_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray)]
 pub enum LimitedActionType {
     Reply,
     Retweet,
@@ -75,6 +74,29 @@ pub enum LimitedActionType {
     EditTweet,
     Highlight,
     ViewPostEngagements,
+}
+
+impl LimitedActionType {
+    pub fn from_snake(name: &str) -> Option<Self> {
+        use strum::VariantArray;
+        Self::VARIANTS
+            .iter()
+            .copied()
+            .find(|&action| matches_snake(<&str>::from(action), name))
+    }
+}
+
+fn matches_snake(pascal: &str, snake: &str) -> bool {
+    let mut chars = snake.bytes();
+    for (index, byte) in pascal.bytes().enumerate() {
+        if byte.is_ascii_uppercase() && index > 0 && chars.next() != Some(b'_') {
+            return false;
+        }
+        if chars.next() != Some(byte.to_ascii_lowercase()) {
+            return false;
+        }
+    }
+    chars.next().is_none()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -215,7 +237,7 @@ pub enum TombstoneReason {
     LocalRegulations,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray)]
 #[strum(serialize_all = "snake_case")]
 pub enum LimitedEngagementReason {
     NonCompliant,
@@ -395,5 +417,42 @@ impl Evaluation {
             } => *fail_open_defaults,
             Self::NotFound(_) | Self::Deleted(_) | Self::Failed(_) => Hydrators::empty(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LimitedEngagementReason;
+    use strum::VariantArray;
+
+    #[test]
+    fn from_misinfo_source_classifies_every_limited_engagement_reason() {
+        for &reason in LimitedEngagementReason::VARIANTS {
+            let expected = match reason {
+                LimitedEngagementReason::NonCompliant
+                | LimitedEngagementReason::ConversationControl
+                | LimitedEngagementReason::ReadonlyViewer
+                | LimitedEngagementReason::BlockedViewer
+                | LimitedEngagementReason::RootAuthorBlockedViewer
+                | LimitedEngagementReason::StaleTweet
+                | LimitedEngagementReason::CommunityTweetHidden
+                | LimitedEngagementReason::CommunityTweetMemberRemoved
+                | LimitedEngagementReason::CommunityTweetViewerRemoved
+                | LimitedEngagementReason::DynamicProductAd
+                | LimitedEngagementReason::LocalTweet => Some(reason),
+                LimitedEngagementReason::CommunityTweetCommunityNotFound
+                | LimitedEngagementReason::CommunityTweetCommunityDeleted
+                | LimitedEngagementReason::CommunityTweetCommunitySuspended => None,
+            };
+            assert_eq!(
+                LimitedEngagementReason::from_misinfo_source(reason.limited_actions_string()),
+                expected,
+                "{reason:?}"
+            );
+        }
+        assert_eq!(
+            LimitedEngagementReason::from_misinfo_source("unknown_source"),
+            None
+        );
     }
 }

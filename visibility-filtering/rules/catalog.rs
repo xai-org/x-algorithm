@@ -1,5 +1,4 @@
 use crate::rules::engine::WiredRule;
-use crate::rules::rule_spec::engine::Engine;
 use crate::rules::rule_spec::rule::{NamedCond, Rule, RuleCond};
 use crate::rules::rule_spec::rule_name;
 use crate::rules::safety_level::Judging;
@@ -8,7 +7,7 @@ use std::cmp::Reverse;
 use std::fmt::Write;
 use strum::VariantArray;
 
-fn spelled<E: Engine>(condition: RuleCond<E>) -> String {
+fn spelled(condition: RuleCond) -> String {
     condition.spelled_with(|named| named.name.to_owned())
 }
 
@@ -20,12 +19,10 @@ struct CatalogRule {
     named: Vec<(&'static str, String)>,
 }
 
-fn catalog_rules<E: Engine>(
-    rules: impl Iterator<Item = &'static Rule<E>>,
-) -> impl Iterator<Item = CatalogRule> {
+fn catalog_rules(rules: impl Iterator<Item = &'static Rule>) -> impl Iterator<Item = CatalogRule> {
     rules.map(|rule| {
-        let action = rule.action.spec();
-        let mut named: Vec<&'static NamedCond<E>> = Vec::new();
+        let action = &rule.action;
+        let mut named: Vec<&'static NamedCond> = Vec::new();
         rule.when.named(&mut named);
         CatalogRule {
             severity: action.kind().severity(),
@@ -131,7 +128,7 @@ pub(super) fn catalog() -> String {
     doc
 }
 
-fn write_wired<E: Engine>(doc: &mut String, list: &str, rules: &[WiredRule<'_, E>]) {
+fn write_wired(doc: &mut String, list: &str, rules: &[WiredRule<'_>]) {
     let mut band = None;
     for rule in rules {
         let (kind, slot) = rule.action.kind().catalog();
@@ -172,13 +169,13 @@ mod tests {
         crate::pinned::assert_pinned("docs/policy-catalog.md", &catalog());
     }
 
-    fn viewer_gated_drop_rules<E: Engine>(
-        rules: impl Iterator<Item = &'static Rule<E>>,
+    fn viewer_gated_drop_rules(
+        rules: impl Iterator<Item = &'static Rule>,
     ) -> impl Iterator<Item = String> {
         rules
             .filter(|rule| {
                 matches!(
-                    rule.action.spec(),
+                    &rule.action,
                     ActionSpec::Drop(reason) if matches!(reason.reason(), DropReason::NsfwViewer(_))
                 )
             })

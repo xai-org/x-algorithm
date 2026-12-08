@@ -1,9 +1,7 @@
-use crate::clients::strato::{self, EncodeOnlyCodec, ToThrift};
+use crate::clients::strato::{self, EncodeOnlyCodec, ThriftWriter, ToThrift};
 use crate::thrift_read::read_fields;
 use std::collections::HashSet;
-use thrift::protocol::{
-    TFieldIdentifier, TInputProtocol, TListIdentifier, TOutputProtocol, TStructIdentifier, TType,
-};
+use thrift::protocol::{TInputProtocol, TOutputProtocol, TType};
 use xai_strato::strato_thrift::{strato_decode, MValProtocol, StratoRead};
 use xai_strato::{encode, StratoGrpc};
 
@@ -51,41 +49,11 @@ struct UsersRequest<'a> {
 }
 
 impl ToThrift for UsersRequest<'_> {
-    #[expect(
-        clippy::unwrap_used,
-        reason = "`xai_strato::encode` writes into a Vec, which cannot fail; 2^31 ids would not fit in memory first"
-    )]
     fn write(&self, proto: &mut dyn TOutputProtocol) {
-        proto
-            .write_struct_begin(&TStructIdentifier::new("UsersRequest"))
-            .unwrap();
-        proto
-            .write_field_begin(&TFieldIdentifier::new("userIds", TType::List, 1))
-            .unwrap();
-        let size = i32::try_from(self.user_ids.len()).unwrap();
-        proto
-            .write_list_begin(&TListIdentifier::new(TType::I64, size))
-            .unwrap();
-        for &user_id in self.user_ids {
-            proto.write_i64(user_id.cast_signed()).unwrap();
-        }
-        proto.write_list_end().unwrap();
-        proto.write_field_end().unwrap();
-        proto
-            .write_field_begin(&TFieldIdentifier::new(
-                "purposesOfProcessing",
-                TType::List,
-                self.purposes_field,
-            ))
-            .unwrap();
-        proto
-            .write_list_begin(&TListIdentifier::new(TType::I32, 1))
-            .unwrap();
-        proto.write_i32(CORE_SERVICE).unwrap();
-        proto.write_list_end().unwrap();
-        proto.write_field_end().unwrap();
-        proto.write_field_stop().unwrap();
-        proto.write_struct_end().unwrap();
+        ThriftWriter::write_struct(proto, |w| {
+            w.i64_list(1, self.user_ids);
+            w.i32_list(self.purposes_field, &[CORE_SERVICE]);
+        });
     }
 }
 
@@ -149,6 +117,12 @@ impl StratoRead for VerifiedPhones {
         })
         .map(Self)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn fuzz_decode(bytes: &[u8]) {
+    drop(strato_decode::<ConfirmedEmails>(bytes));
+    drop(strato_decode::<VerifiedPhones>(bytes));
 }
 
 #[cfg(test)]

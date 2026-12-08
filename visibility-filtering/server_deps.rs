@@ -7,14 +7,14 @@ use crate::filter_tweets::FilterTweetsEndpoint;
 use crate::get_safety_labels::GetSafetyLabelsEndpoint;
 use crate::hydration::community_source::CommunitySource;
 use crate::hydration::fallback_cache::FallbackCaches;
-use crate::hydration::sources::{Backends, ProdSources};
+use crate::hydration::sources::{conversation_control_hedge_budget, Backends, ProdSources};
 use crate::hydration::tweet_source::TweetSource;
 use crate::hydration::{author_fallback_cache, tweet_fallback_cache, Lookup};
 use crate::metrics::{Endpoint, Metrics, RequestLevel};
 use crate::models::{
     Evaluation, PlacedCandidate, RawCandidate, RequestFacts, RetweetMerge, TweetId,
 };
-use crate::params::limited_actions_copy::LimitedActionsCopy;
+use crate::params::limited_actions::LimitedActionsCopy;
 use crate::params::{ClientSwitches, CountryLists};
 use crate::post_evaluator::{PostBatch, PostEvaluation, PostEvaluator};
 use crate::rules::{NoTrace, SafetyLevel};
@@ -169,6 +169,7 @@ pub(crate) async fn serving(
     let fallback_caches = FallbackCaches {
         tweets: tweet_cache_capacity.map(tweet_fallback_cache),
         authors: author_cache_capacity.map(author_fallback_cache),
+        pure_core_read_through: crate::config::pure_core_read_through(),
     };
     let (feature_switches, country_lists) = crate::params::serve(
         crate::params::SwitchFiles::beside(&crate::config::fs_path(), experiments),
@@ -259,13 +260,16 @@ pub(crate) async fn prod_sources(
         let strato = build_xds_strato(
             XdsStratoParams {
                 name: "tes-xds",
-                xds_listener: "tweet-entity-service.prod.tweet-entity-service:fed-grpc",
+                xds_listener: "tweet-entity-service.prod.tweet-entity-service:fed-grpc".to_owned(),
                 tls_domain: format!(
                     "tweet-entity-service.tweet-entity-service.prod.{datacenter}.s2s.twttr.net"
                 ),
                 lb_policy: LbPolicy::penalized_peak_ewma(),
                 client_id: S2S_CLIENT_ID.clone(),
                 retry_config: Some(RetryConfig::for_idempotent()),
+                connections_per_endpoint: 2,
+                aperture_size: STRATO_APERTURE_SIZE,
+                readiness_probe: Some(READINESS_PROBE_PORT),
                 max_batch_size: TESRpcConstants::max_batch_size(),
                 metadata: metadata.cloned(),
             },
@@ -284,11 +288,14 @@ pub(crate) async fn prod_sources(
             let strato = build_xds_strato(
                 XdsStratoParams {
                     name: "gizmoduck-xds",
-                    xds_listener: "gizmoduck.prod.gizmoduck:fed-grpc",
+                    xds_listener: "gizmoduck.prod.gizmoduck:fed-grpc".to_owned(),
                     tls_domain: format!("gizmoduck.gizmoduck.prod.{datacenter}.s2s.twttr.net"),
                     lb_policy: LbPolicy::penalized_peak_ewma(),
                     client_id,
                     retry_config: Some(RetryConfig::for_idempotent()),
+                    connections_per_endpoint: 1,
+                    aperture_size: STRATO_APERTURE_SIZE,
+                    readiness_probe: Some(READINESS_PROBE_PORT),
                     max_batch_size: GizmoduckRpcConstants::max_batch_size(),
                     metadata: metadata.cloned(),
                 },
@@ -316,11 +323,14 @@ pub(crate) async fn prod_sources(
         build_xds_strato(
             XdsStratoParams {
                 name: "stratoserver-xds",
-                xds_listener: "stratoserver.prod.stratostore:grpc",
+                xds_listener: "stratoserver.prod.stratostore:grpc".to_owned(),
                 tls_domain: format!("stratostore.stratoserver.prod.{datacenter}.s2s.twttr.net"),
                 lb_policy: LbPolicy::penalized_peak_ewma(),
                 client_id: S2S_CLIENT_ID.clone(),
                 retry_config: Some(RetryConfig::for_idempotent()),
+                connections_per_endpoint: 1,
+                aperture_size: STRATO_APERTURE_SIZE,
+                readiness_probe: Some(READINESS_PROBE_PORT),
                 max_batch_size: STRATOSERVER_MAX_BATCH_SIZE,
                 metadata: metadata.cloned(),
             },
@@ -396,6 +406,7 @@ pub(crate) async fn prod_sources(
     };
     let sources = ProdSources::new(Backends {
         tes: tes_client,
+        conversation_control_hedge: conversation_control_hedge_budget(),
         tweets: tweet_source,
         gizmoduck: Arc::new(gizmoduck),
         socialgraph: sg_client,
@@ -418,18 +429,21 @@ const STRATO_APERTURE_SIZE: usize = 32;
 const STRATOSERVER_MAX_BATCH_SIZE: usize = 250;
 const XDS_EAGER_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(5);
 
-struct XdsStratoParams {
-    name: &'static str,
-    xds_listener: &'static str,
-    tls_domain: String,
-    lb_policy: LbPolicy,
-    client_id: String,
-    retry_config: Option<RetryConfig>,
-    max_batch_size: usize,
-    metadata: Option<MetadataMap>,
+pub(crate) struct XdsStratoParams {
+    pub(crate) name: &'static str,
+    pub(crate) xds_listener: String,
+    pub(crate) tls_domain: String,
+    pub(crate) lb_policy: LbPolicy,
+    pub(crate) client_id: String,
+    pub(crate) retry_config: Option<RetryConfig>,
+    pub(crate) connections_per_endpoint: usize,
+    pub(crate) aperture_size: usize,
+    pub(crate) readiness_probe: Option<u16>,
+    pub(crate) max_batch_size: usize,
+    pub(crate) metadata: Option<MetadataMap>,
 }
 
-async fn build_xds_strato(
+pub(crate) async fn build_xds_strato(
     params: XdsStratoParams,
     deterministic_aperture: bool,
 ) -> anyhow::Result<StratoGrpc> {
@@ -441,14 +455,17 @@ async fn build_xds_strato(
         )
         .request_timeout(STRATO_REQUEST_TIMEOUT)
         .connect_timeout(STRATO_CONNECT_TIMEOUT)
-        .xds(StartFrom::Lds(params.xds_listener.to_string()))
+        .xds(StartFrom::Lds(params.xds_listener.clone()))
         .await
         .with_context(|| format!("failed to initialize xDS for {}", params.xds_listener))?
         .eager_resolution(XDS_EAGER_RESOLUTION_TIMEOUT)
-        .aperture(STRATO_APERTURE_SIZE)
-        .readiness_probe(READINESS_PROBE_PORT, "/ready")
+        .aperture(params.aperture_size)
         .buffer_max_wait(DEFAULT_BUFFER_MAX_WAIT)
-        .total_timeout(DEFAULT_TOTAL_TIMEOUT);
+        .total_timeout(DEFAULT_TOTAL_TIMEOUT)
+        .connections_per_endpoint(params.connections_per_endpoint);
+    if let Some(port) = params.readiness_probe {
+        builder = builder.readiness_probe(port, "/ready");
+    }
     if deterministic_aperture {
         builder = builder.deterministic();
     }

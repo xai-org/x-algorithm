@@ -9,7 +9,7 @@ use xai_safety_label_store::types::encode_pkey;
 use super::decode::RawSafetyLabel;
 
 const SCAN_LIMIT: u32 = 512;
-const DEFAULT_TIMEOUT: Duration = Duration::from_millis(200);
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_millis(200);
 const DEFAULT_RETRIES: usize = 1;
 
 pub(crate) type FetchResult = Result<Vec<RawSafetyLabel>, ManhattanError>;

@@ -3,7 +3,6 @@ use super::{
     Sample,
 };
 use crate::config::ENV_REFERENCE;
-use crate::hydration::HYDRATION_TIMEOUT;
 use crate::metrics::Metrics;
 use crate::metrics::families::{TWEETYPIE_REFERENCE_BATCHES, TWEETYPIE_REFERENCE_COMPARISONS};
 use crate::models::{Evaluation, Placement, TweetId};
@@ -15,9 +14,8 @@ use crate::result_label::{
     state_label,
 };
 use crate::rules::SafetyLevel;
-use crate::server_deps::init_client_with_retry;
+use crate::server_deps::{XdsStratoParams, build_xds_strato, init_client_with_retry};
 use crate::treatment;
-use anyhow::Context;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::env;
@@ -33,15 +31,11 @@ use xai_strato::strato_thrift::{StratoResult, strato_decode};
 use xai_strato::{StratoGrpc, encode};
 use xai_twittercontext_proto::TwitterContextViewer;
 use xai_x_rpc::balanced_channel::LbPolicy;
-use xai_x_rpc::grpc_client::{ChannelBuilder, TlsMode};
 use xai_x_rpc::retry::RetryConfig;
-use xai_x_rpc::timed_buffer::DEFAULT_BUFFER_MAX_WAIT;
-use xai_x_rpc::total_timeout::DEFAULT_TOTAL_TIMEOUT;
 use xai_x_thrift::get_tweet_fields::{
     GetTweetFieldsOptions, GetTweetFieldsResult, VISIBILITY_POLICY_USER_VISIBLE,
 };
 use xai_x_thrift::safety_level::SafetyLevel as ThriftSafetyLevel;
-use xai_xds_client::StartFrom;
 
 pub(crate) mod quotes;
 
@@ -149,32 +143,23 @@ pub(crate) async fn connect(init_deadline: Instant, metadata: Option<&MetadataMa
         ENV_TWEETYPIE_CLIENT_ID,
     ]
     .map(required_env);
-    init_client_with_retry("tweetypie_reference", init_deadline, || async move {
-        let channel = ChannelBuilder::new("tweetypie-xds")
-            .tls(
-                TlsMode::mtls_from_env()
-                    .context("S2S cert env vars required for mTLS")?
-                    .with_domain_override(tls_domain.clone()),
-            )
-            .request_timeout(HYDRATION_TIMEOUT)
-            .connect_timeout(Duration::from_millis(400))
-            .xds(StartFrom::Lds(xds_listener.clone()))
-            .await
-            .with_context(|| format!("failed to initialize xDS for {xds_listener}"))?
-            .eager_resolution(Duration::from_secs(5))
-            .aperture(12)
-            .buffer_max_wait(DEFAULT_BUFFER_MAX_WAIT)
-            .total_timeout(DEFAULT_TOTAL_TIMEOUT)
-            .build_load_balanced(LbPolicy::least_request())
-            .await
-            .context("failed to build xDS LoadBalancedChannel for tweetypie-xds")?;
-        anyhow::Ok(StratoGrpc::from_load_balanced_channel(
-            channel,
-            metadata.cloned(),
-            Some(client_id.clone()),
-            Some(RetryConfig::for_idempotent()),
-            TWEETYPIE_MAX_BATCH_SIZE,
-        ))
+    init_client_with_retry("tweetypie_reference", init_deadline, || {
+        build_xds_strato(
+            XdsStratoParams {
+                name: "tweetypie-xds",
+                xds_listener: xds_listener.clone(),
+                tls_domain: tls_domain.clone(),
+                lb_policy: LbPolicy::least_request(),
+                client_id: client_id.clone(),
+                retry_config: Some(RetryConfig::for_idempotent()),
+                connections_per_endpoint: 1,
+                aperture_size: 12,
+                readiness_probe: None,
+                max_batch_size: TWEETYPIE_MAX_BATCH_SIZE,
+                metadata: metadata.cloned(),
+            },
+            false,
+        )
     })
     .await
     .expect("Failed to initialize Tweetypie client (reference comparator)")

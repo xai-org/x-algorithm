@@ -1,6 +1,6 @@
 use super::{CallRequest, Store};
 use crate::hydration::batch::RawHydrationBatch;
-use crate::hydration::fetcher::{AnyFetcher, Fetcher};
+use crate::hydration::fetcher::Fetcher;
 use crate::hydration::hydrator::{Edge, EdgeKey, UserPair};
 use crate::hydration::inventory::Answer;
 use crate::hydration::sources::Batches;

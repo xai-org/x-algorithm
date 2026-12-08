@@ -252,6 +252,7 @@ pub(crate) enum OutageResult {
 pub(crate) enum DeleteAttempt {
     First,
     Repeat,
+    Retry,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr)]

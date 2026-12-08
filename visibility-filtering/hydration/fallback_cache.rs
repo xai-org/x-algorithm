@@ -16,24 +16,26 @@ const OCCUPANCY_SAMPLE_INTERVAL: u64 = 1024;
 const NO_WAIT: Option<Duration> = Some(Duration::ZERO);
 
 pub(crate) trait Column {
-    type Entry: Clone;
+    type Entry: Clone + Default;
     type Value: Clone;
     type Stored;
     const NAME: &'static str;
+    const EVICTS_ENTRY_ON_NOT_FOUND: bool = false;
 
     fn store(value: &Self::Value) -> Self::Stored;
-    fn new_entry(stored: Self::Stored) -> Self::Entry;
-    fn replace(entry: &mut Self::Entry, stored: Self::Stored) -> Option<Self::Stored>;
-    fn get(entry: &Self::Entry) -> Option<Self::Value>;
-    fn holds(entry: &Self::Entry) -> bool;
-    fn others_hold(entry: &Self::Entry) -> bool;
-    fn clear(entry: &mut Self::Entry) -> Option<Self::Stored>;
+    fn read(stored: &Self::Stored) -> Self::Value;
+    fn slot(entry: &Self::Entry) -> Option<&Self::Stored>;
+    fn slot_mut(entry: &mut Self::Entry) -> &mut Option<Self::Stored>;
+    fn others_hold(_entry: &Self::Entry) -> bool {
+        false
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct FallbackCaches {
     pub(crate) tweets: Option<TweetFallbackCache>,
     pub(crate) authors: Option<AuthorFallbackCache>,
+    pub(crate) pure_core_read_through: bool,
 }
 
 pub(crate) struct FallbackCache<E> {
@@ -42,7 +44,7 @@ pub(crate) struct FallbackCache<E> {
     recorded_batches: AtomicU64,
 }
 
-impl<E: Clone> FallbackCache<E> {
+impl<E: Clone + Default> FallbackCache<E> {
     #[expect(
         clippy::expect_used,
         reason = "both options `build` requires are set, so it cannot fail"
@@ -68,6 +70,13 @@ impl<E: Clone> FallbackCache<E> {
         }
     }
 
+    pub(crate) fn get<C: Column<Entry = E>>(&self, key: u64) -> Option<C::Value> {
+        self.entries
+            .get(&key)
+            .as_ref()
+            .and_then(|entry| C::slot(entry).map(C::read))
+    }
+
     pub(crate) fn resolve_hydration_batch<C: Column<Entry = E>>(
         &self,
         metrics: &Metrics,
@@ -83,22 +92,20 @@ impl<E: Clone> FallbackCache<E> {
                 Hydrated::NotFound => {
                     counts.add(FallbackCacheResult::NotFound, Some(self.clear::<C>(key)))
                 }
-                Hydrated::Partial(_) => match self.entries.get(&key).as_ref().and_then(C::get) {
+                Hydrated::Partial(_) => match self.get::<C>(key) {
                     Some(cached) => {
                         counts.add(FallbackCacheResult::PartialStale, Some(true));
                         *hydrated = Hydrated::Found(cached);
                     }
                     None => counts.add(FallbackCacheResult::Partial, Some(false)),
                 },
-                Hydrated::Failed | Hydrated::Unanswered => {
-                    match self.entries.get(&key).as_ref().and_then(C::get) {
-                        Some(value) => {
-                            counts.add(FallbackCacheResult::Stale, None);
-                            *hydrated = Hydrated::Found(value);
-                        }
-                        None => counts.add(FallbackCacheResult::Unavailable, None),
+                Hydrated::Failed | Hydrated::Unanswered => match self.get::<C>(key) {
+                    Some(value) => {
+                        counts.add(FallbackCacheResult::Stale, None);
+                        *hydrated = Hydrated::Found(value);
                     }
-                }
+                    None => counts.add(FallbackCacheResult::Unavailable, None),
+                },
             }
         }
 
@@ -122,13 +129,19 @@ impl<E: Clone> FallbackCache<E> {
     fn set<C: Column<Entry = E>>(&self, key: u64, value: &C::Value) -> bool {
         let mut stored = Some(C::store(value));
         let written = self.entries.entry(&key, NO_WAIT, |_, entry| {
-            EntryAction::Retain(stored.take().and_then(|stored| C::replace(entry, stored)))
+            EntryAction::Retain(
+                stored
+                    .take()
+                    .and_then(|stored| C::slot_mut(entry).replace(stored)),
+            )
         });
         match written {
             EntryResult::Retained(previous) => previous.is_some(),
             EntryResult::Vacant(guard) => {
                 if let Some(stored) = stored {
-                    let _ = guard.insert(C::new_entry(stored));
+                    let mut entry = E::default();
+                    *C::slot_mut(&mut entry) = Some(stored);
+                    let _ = guard.insert(entry);
                 }
                 false
             }
@@ -140,16 +153,16 @@ impl<E: Clone> FallbackCache<E> {
         let mut seen = None;
         self.entries.remove_if(&key, |entry| {
             let others_hold = C::others_hold(entry);
-            seen = Some((C::holds(entry), others_hold));
-            !others_hold
+            seen = Some((C::slot(entry).is_some(), others_hold));
+            C::EVICTS_ENTRY_ON_NOT_FOUND || !others_hold
         });
         let Some((held, others_hold)) = seen else {
             return false;
         };
-        if held && others_hold {
+        if !C::EVICTS_ENTRY_ON_NOT_FOUND && held && others_hold {
             let mut cleared = None;
             self.entries.entry(&key, NO_WAIT, |_, entry| {
-                cleared = C::clear(entry);
+                cleared = C::slot_mut(entry).take();
                 if C::others_hold(entry) {
                     EntryAction::Retain(())
                 } else {
@@ -180,23 +193,17 @@ mod tests {
         fn store(value: &String) -> String {
             value.clone()
         }
-        fn new_entry(stored: String) -> Pair {
-            (Some(stored), None)
+        fn read(stored: &String) -> String {
+            stored.clone()
         }
-        fn replace(entry: &mut Pair, stored: String) -> Option<String> {
-            entry.0.replace(stored)
+        fn slot(entry: &Pair) -> Option<&String> {
+            entry.0.as_ref()
         }
-        fn get(entry: &Pair) -> Option<String> {
-            entry.0.clone()
-        }
-        fn holds(entry: &Pair) -> bool {
-            entry.0.is_some()
+        fn slot_mut(entry: &mut Pair) -> &mut Option<String> {
+            &mut entry.0
         }
         fn others_hold(entry: &Pair) -> bool {
             entry.1.is_some()
-        }
-        fn clear(entry: &mut Pair) -> Option<String> {
-            entry.0.take()
         }
     }
 
@@ -209,23 +216,17 @@ mod tests {
         fn store(value: &String) -> String {
             value.clone()
         }
-        fn new_entry(stored: String) -> Pair {
-            (None, Some(stored))
+        fn read(stored: &String) -> String {
+            stored.clone()
         }
-        fn replace(entry: &mut Pair, stored: String) -> Option<String> {
-            entry.1.replace(stored)
+        fn slot(entry: &Pair) -> Option<&String> {
+            entry.1.as_ref()
         }
-        fn get(entry: &Pair) -> Option<String> {
-            entry.1.clone()
-        }
-        fn holds(entry: &Pair) -> bool {
-            entry.1.is_some()
+        fn slot_mut(entry: &mut Pair) -> &mut Option<String> {
+            &mut entry.1
         }
         fn others_hold(entry: &Pair) -> bool {
             entry.0.is_some()
-        }
-        fn clear(entry: &mut Pair) -> Option<String> {
-            entry.1.take()
         }
     }
 
@@ -409,5 +410,49 @@ mod tests {
 
         cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, Hydrated::NotFound)]));
         assert!(cache.entries.is_empty());
+    }
+
+    struct EvictingRight;
+
+    impl Column for EvictingRight {
+        type Entry = Pair;
+        type Value = String;
+        type Stored = String;
+        const NAME: &'static str = "evicting_right";
+        const EVICTS_ENTRY_ON_NOT_FOUND: bool = true;
+
+        fn store(value: &String) -> String {
+            value.clone()
+        }
+        fn read(stored: &String) -> String {
+            stored.clone()
+        }
+        fn slot(entry: &Pair) -> Option<&String> {
+            entry.1.as_ref()
+        }
+        fn slot_mut(entry: &mut Pair) -> &mut Option<String> {
+            &mut entry.1
+        }
+        fn others_hold(entry: &Pair) -> bool {
+            entry.0.is_some()
+        }
+    }
+
+    #[test]
+    fn a_not_found_on_an_evicting_column_removes_the_whole_entry() {
+        let cache = cache();
+        cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, found("left"))]));
+        cache.resolve_hydration_batch::<EvictingRight>(
+            &Metrics::none(),
+            batch([(1, found("right"))]),
+        );
+
+        cache.resolve_hydration_batch::<EvictingRight>(
+            &Metrics::none(),
+            batch([(1, Hydrated::NotFound)]),
+        );
+
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.get::<Left>(1), None);
     }
 }

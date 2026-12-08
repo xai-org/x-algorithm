@@ -1,4 +1,4 @@
-// mirrored from config feature-switch defaults; last sync 2026-12-04T16:00:31Z
+// mirrored from config feature-switch defaults; last sync 2026-12-07T16:00:33Z
 use xai_feature_switches::param;
 
 param!(
@@ -443,4 +443,16 @@ param!(
     u32,
     "rust_home_mixer_vm_ranker_negativity_demotion_reference_size",
     35
+);
+param!(
+    CriticWeight,
+    f64,
+    "rust_home_mixer_vm_ranker_critic_weight",
+    0.0
+);
+param!(
+    CriticPoolTopK,
+    u32,
+    "rust_home_mixer_vm_ranker_critic_pool_top_k",
+    200
 );

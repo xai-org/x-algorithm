@@ -30,3 +30,4 @@ pub mod video_carousel_backoff_query_hydrator;
 pub mod video_carousel_ctr_model_query_hydrator;
 pub mod video_carousel_see_less_often_query_hydrator;
 pub mod video_carousel_seen_query_hydrator;
+pub mod video_carousel_tapper_query_hydrator;

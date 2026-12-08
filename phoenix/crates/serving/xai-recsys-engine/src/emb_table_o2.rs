@@ -135,7 +135,7 @@ pub async fn load_emb_table_from_ocdbt_async(
             "o2 emb_table: no shards found for key={key} (prefix={prefix})"
         )));
     }
-    shards.sort_by(|a, b| shard_sort_key(&a.name).cmp(&shard_sort_key(&b.name)));
+    shards.sort_by_key(|a| shard_sort_key(&a.name));
 
     let num_row_segments = shard_sort_key(&shards.last().unwrap().name)
         .map(|(seg, _)| seg + 1)
@@ -317,7 +317,8 @@ async fn load_row_sharded(
     }
 
     let range_requests = jobs.len();
-    let mut partials: Vec<(usize, u32, usize)> = stream::iter(jobs)
+    let futs: Vec<_> = jobs
+        .into_iter()
         .map(|(idx, fname, file_off, dst)| {
             let pacer = pacer.clone();
             async move {
@@ -337,6 +338,8 @@ async fn load_row_sharded(
                 Ok::<(usize, u32, usize), OcdbtError>((idx, sum, len))
             }
         })
+        .collect();
+    let mut partials: Vec<(usize, u32, usize)> = stream::iter(futs)
         .buffer_unordered(max_concurrent)
         .try_collect()
         .await?;

@@ -251,3 +251,125 @@ timeline_home_hydration (evaluate_tweets): allow/none
 "
     );
 }
+
+#[tokio::test]
+async fn hydrate_and_trace_matches_serving_run_across_retweets_quotes_duplicates_and_failures() {
+    use crate::models::{RetweetMerge, SafetyLabelType};
+    use crate::rules::NoTrace;
+    use std::collections::HashMap;
+    let spam = vf_pb::SafetyLabelMap {
+        labels: HashMap::from([(SafetyLabelType::SPAM.0, vf_pb::SafetyLabel::default())]),
+    };
+    let sources = Arc::new(
+        InMemorySources::default()
+            .tweet(1, 10)
+            .retweet(2, 10, 20, Some(200))
+            .tweet(20, 200)
+            .user(200, suspended())
+            .retweet(3, 10, 30, Some(300))
+            .tweet(30, 300)
+            .labels(30, spam)
+            .retweet(4, 10, 40, Some(400))
+            .tweet(40, 400)
+            .fail_key(Source::SafetyLabels, 40)
+            .tweet(9, 90)
+            .quote(9, 1, 10)
+            .tweet(11, 91)
+            .quote(11, 1, 10)
+            .user(91, suspended())
+            .tweet(12, 92)
+            .authors(&[10, 90, 92, 300, 400])
+            .viewer(VIEWER, GizmoduckUser::default())
+            .edge(Graph::Blocks, 10, 90),
+    );
+    let evaluator = PostEvaluator::new(
+        sources,
+        RuleEngine::for_tests(),
+        Arc::default(),
+        Metrics::none(),
+    );
+    let raw = |id| RawCandidate {
+        tweet_id: TweetId(id),
+        request_author_id: None,
+    };
+    let quoted = |inner, outer| PlacedCandidate {
+        candidate: raw(inner),
+        placement: Placement::InnerQuoted {
+            outer: TweetId(outer),
+        },
+    };
+    let candidates = vec![
+        PlacedCandidate::standalone(raw(1)),
+        PlacedCandidate::standalone(raw(2)),
+        PlacedCandidate::standalone(raw(3)),
+        PlacedCandidate::standalone(raw(4)),
+        PlacedCandidate::standalone(raw(2)),
+        PlacedCandidate::standalone(raw(9)),
+        quoted(1, 9),
+        PlacedCandidate::standalone(raw(11)),
+        quoted(1, 11),
+        PlacedCandidate::standalone(raw(12)),
+        quoted(1, 12),
+        PlacedCandidate::standalone(raw(999)),
+    ];
+    let client_switches = ClientSwitches::for_tests();
+    for (level, retweet_merge, endpoint) in [
+        (
+            SafetyLevel::TimelineHomeHydration,
+            RetweetMerge::Merged,
+            Endpoint::EvaluateTweets,
+        ),
+        (
+            SafetyLevel::TimelineHome,
+            RetweetMerge::Unmerged,
+            Endpoint::FilterTweets,
+        ),
+    ] {
+        let batch = || {
+            let mut batch = ingress::evaluate_tweets_batch(
+                evaluator.rule_engine(),
+                &client_switches,
+                RequestViewer::with_context(
+                    Some(VIEWER),
+                    Some(Client::Web.context(Some(VIEWER), Some("us"))),
+                ),
+                level,
+                candidates.clone(),
+            );
+            batch.retweet_merge = retweet_merge;
+            batch
+        };
+        let metrics = Metrics::none().request(endpoint, RequestLevel::Named(level));
+        let (_, served_evals, served_passes) = evaluator.run(batch(), &metrics, &mut NoTrace).await;
+        let (_, traced_evals, traced_passes, traced) =
+            post_evaluator::hydrate_and_trace(&evaluator, batch(), &metrics).await;
+        assert_eq!(served_evals.len(), traced_evals.len(), "{level:?}");
+        for (served, traced) in served_evals.iter().zip(&traced_evals) {
+            assert_eq!(served.key(), traced.key(), "{level:?}");
+            assert_eq!(served.evaluation, traced.evaluation, "{level:?}");
+            assert_eq!(
+                treatment::decided_by(served.evaluation.verdict()),
+                treatment::decided_by(traced.evaluation.verdict()),
+                "{level:?}"
+            );
+        }
+        assert_eq!(served_passes, traced_passes, "{level:?}");
+        if retweet_merge == RetweetMerge::Merged {
+            for evaluated in &traced_evals {
+                assert!(
+                    traced.selections.contains_key(&evaluated.key()),
+                    "{level:?}: missing MergeSelection for {:?}",
+                    evaluated.key()
+                );
+            }
+            for source_id in [TweetId(20), TweetId(30), TweetId(40)] {
+                assert!(
+                    traced
+                        .policies
+                        .contains_key(&EvaluationKey::retweet_source(source_id)),
+                    "{level:?}: missing traced retweet source {source_id:?}"
+                );
+            }
+        }
+    }
+}

@@ -1389,4 +1389,24 @@ rust_vf:
         );
         assert_eq!(projected(), 3, "shed reads");
     }
+
+    #[test]
+    fn serves_and_shadows_are_disjoint_for_every_ramp_configuration() {
+        let edges = [0, 1, 500, 5_000, RAMP_BUCKETS - 1, RAMP_BUCKETS, u64::MAX];
+        for serve_buckets in edges {
+            for shadow_buckets in edges {
+                let switches = RampSwitches {
+                    serve_buckets,
+                    shadow_buckets,
+                    ..RampSwitches::default()
+                };
+                for id in 0..2_000u64 {
+                    assert!(
+                        !(switches.serves(id) && switches.shadows(id)),
+                        "post {id} both served and shadowed for serve={serve_buckets} shadow={shadow_buckets}"
+                    );
+                }
+            }
+        }
+    }
 }

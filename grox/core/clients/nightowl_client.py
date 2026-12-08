@@ -6,8 +6,19 @@ import grpc
 from monitor.metrics import Metrics
 from protos.night_owl_search.night_owl_search_pb2 import SearchRequest, SearchResponse
 from protos.night_owl_search.night_owl_search_pb2_grpc import NightOwlSearchServiceStub
+from xds_grpc import xds_channel
 
 logger = logging.getLogger(__name__)
+
+_XDS_PREFIX = "xds:///"
+_CHANNEL_OPTIONS: tuple[tuple[str, int], ...] = (
+    ("grpc.max_receive_message_length", 128 * 1024 * 1024),
+    ("grpc.max_send_message_length", 128 * 1024 * 1024),
+    ("grpc.keepalive_time_ms", 10_000),
+    ("grpc.http2.ping_timeout_ms", 5_000),
+    ("grpc.keepalive_permit_without_calls", 1),
+    ("grpc.http2.max_pings_without_data", 0),
+)
 
 _LATENCY_BUCKETS_SECONDS: tuple[float, ...] = (
     0.005,
@@ -32,17 +43,14 @@ class NightOwlClient:
         self._stub: NightOwlSearchServiceStub | None = None
 
     async def _ensure_stub(self) -> NightOwlSearchServiceStub:
-        if self._channel is None:
-            self._channel = grpc.aio.insecure_channel(
-                self._endpoint,
-                options=[
-                    ("grpc.max_receive_message_length", 128 * 1024 * 1024),
-                    ("grpc.max_send_message_length", 128 * 1024 * 1024),
-                    ("grpc.keepalive_time_ms", 30000),
-                    ("grpc.keepalive_timeout_ms", 5000),
-                    ("grpc.keepalive_permit_without_calls", True),
-                ],
-            )
+        if self._stub is None:
+            if self._endpoint.startswith(_XDS_PREFIX):
+                service = self._endpoint.removeprefix(_XDS_PREFIX)
+                self._channel = xds_channel(service, options=_CHANNEL_OPTIONS)
+            else:
+                self._channel = grpc.aio.insecure_channel(
+                    self._endpoint, options=_CHANNEL_OPTIONS
+                )
             self._stub = NightOwlSearchServiceStub(self._channel)
         return self._stub
 

@@ -8,7 +8,7 @@ use xai_x_thrift::content_understanding::{NsfwConsumptionLevel, UserHistoryLabel
 use crate::clients::s2s::{S2S_CHAIN_PATH, S2S_CRT_PATH, S2S_KEY_PATH};
 
 const MH_CLUSTER: &str = "iceberg";
-const MH_APP_ID: &str = "user_understanding";
+const MH_APP_ID: &str = "home_user_understanding";
 const MH_DATASET: &str = "user_history_labels";
 const MH_TIMEOUT: Duration = Duration::from_millis(60);
 

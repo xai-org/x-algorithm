@@ -233,6 +233,30 @@ class VideoInfo(BaseModel):
                 return var
         return self.get_best_variant()
 
+    def get_highest_variants_within(
+        self, duration_ms: int, max_bytes: int
+    ) -> list[VideoVariant]:
+        if not self.variants:
+            return []
+        variants = sorted(
+            [v for v in self.variants if v.bitRate and v.url],
+            key=lambda v: v.bitRate or 0,
+            reverse=True,
+        )
+        fitting = [
+            v for v in variants if (v.bitRate / 8) * (duration_ms / 1000) <= max_bytes
+        ]
+        if not fitting:
+            best = self.get_best_variant()
+            return [best] if best and best.url else []
+        seen: set[str] = set()
+        deduped: list[VideoVariant] = []
+        for v in fitting:
+            if v.url and v.url not in seen:
+                seen.add(v.url)
+                deduped.append(v)
+        return deduped
+
     def get_highest_bitrate(self) -> int | None:
         if not self.variants:
             return None

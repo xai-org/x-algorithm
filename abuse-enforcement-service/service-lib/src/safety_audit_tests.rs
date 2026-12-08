@@ -226,10 +226,7 @@ async fn grey_badge_skips_through_full_decision_path_even_with_credibility_skip_
             xai_strato::Strato::build_default_client(&Default::default()).unwrap(),
         ))
     };
-    bed.ctx.cred_clients = strato::CredClients {
-        high_page_rank: col("hpr"),
-        grey_badge: col("grey"),
-    };
+    bed.ctx.cred_clients = strato::CredClients::uncached(col("hpr"), col("grey"));
 
     let make_msg = |entity: EntityType, uid: i64| {
         let mut s = message(

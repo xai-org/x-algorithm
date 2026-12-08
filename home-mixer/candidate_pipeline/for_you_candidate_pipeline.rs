@@ -22,6 +22,7 @@ use crate::query_hydrators::past_request_timestamps_query_hydrator::PastRequestT
 use crate::query_hydrators::served_history_query_hydrator::ServedHistoryQueryHydrator;
 use crate::query_hydrators::under_the_hood_setting_query_hydrator::UnderTheHoodSettingQueryHydrator;
 use crate::query_hydrators::user_demographics_query_hydrator::UserDemographicsQueryHydrator;
+use crate::query_hydrators::video_carousel_tapper_query_hydrator::VideoCarouselTapperQueryHydrator;
 use crate::scored_posts_server::ScoredPostsServer;
 use crate::selectors::BlenderSelector;
 use crate::side_effects::ads_injection_logging_side_effect::AdsInjectionLoggingSideEffect;
@@ -52,7 +53,9 @@ use xai_candidate_pipeline::candidate_pipeline::CandidatePipeline;
 use xai_candidate_pipeline::component_library::clients::kafka_publisher_client::{
     KafkaPublisherClient, MockKafkaPublisherClient,
 };
-use xai_candidate_pipeline::component_library::clients::redis_client::MockRedisClient;
+use xai_candidate_pipeline::component_library::clients::redis_client::{
+    MockRedisClient, RedisClient,
+};
 use xai_candidate_pipeline::component_library::clients::user_demographics_client::{
     MockUserDemographicsClient, ProdUserDemographicsClient, UserDemographicsClient,
 };
@@ -72,6 +75,7 @@ use xai_x_rpc::wily_lookup_service::ShardCoordinate;
 
 pub struct ForYouCandidatePipeline {
     query_hydrators: Vec<Box<dyn QueryHydrator<ScoredPostsQuery>>>,
+    dependent_query_hydrators: Vec<Box<dyn QueryHydrator<ScoredPostsQuery>>>,
     sources: Vec<Box<dyn Source<ScoredPostsQuery, FeedItem>>>,
     filters: Vec<Box<dyn Filter<ScoredPostsQuery, FeedItem>>>,
     selector: BlenderSelector,
@@ -104,6 +108,7 @@ impl ForYouCandidatePipeline {
             reply_mixer_client,
             strato_client,
             (phoenix_request_cache_redis_atla_client, phoenix_request_cache_redis_pdxa_client),
+            video_carousel_seen_redis_client,
             user_demographics_client,
         ) = tokio::join!(
             async {
@@ -171,6 +176,7 @@ impl ForYouCandidatePipeline {
                 ) as Arc<dyn StratoClient + Send + Sync>
             },
             super::shared_phoenix_request_cache_redis_clients(),
+            super::shared_video_carousel_seen_redis_client(datacenter),
             async {
                 let s2s = xai_manhattan::s2s::S2sConfig {
                     client_cert_path: S2S_CRT_PATH.clone(),
@@ -210,6 +216,7 @@ impl ForYouCandidatePipeline {
             reply_mixer_client,
             served_slate_cache,
             user_demographics_client,
+            video_carousel_seen_redis_client,
         )
     }
 
@@ -235,6 +242,7 @@ impl ForYouCandidatePipeline {
         reply_mixer_client: Arc<dyn ReplyMixerClient>,
         served_slate_cache: ServedSlateCacheSideEffect,
         user_demographics_client: Arc<dyn UserDemographicsClient>,
+        video_carousel_seen_redis_client: Arc<dyn RedisClient + Send + Sync>,
     ) -> Self {
         let query_hydrators: Vec<Box<dyn QueryHydrator<ScoredPostsQuery>>> = vec![
             Box::new(ServedHistoryQueryHydrator::from_client(Arc::clone(
@@ -308,8 +316,14 @@ impl ForYouCandidatePipeline {
         let post_selection_filters: Vec<Box<dyn Filter<ScoredPostsQuery, FeedItem>>> =
             vec![Box::new(AdAdjacentServedFilter)];
 
+        let dependent_query_hydrators: Vec<Box<dyn QueryHydrator<ScoredPostsQuery>>> =
+            vec![Box::new(VideoCarouselTapperQueryHydrator {
+                redis_client: video_carousel_seen_redis_client,
+            })];
+
         Self {
             query_hydrators,
+            dependent_query_hydrators,
             sources,
             filters,
             selector,
@@ -370,6 +384,7 @@ impl ForYouCandidatePipeline {
             reply_mixer_client,
             served_slate_cache,
             user_demographics_client,
+            Arc::new(MockRedisClient::default()),
         )
     }
 }
@@ -378,6 +393,10 @@ impl ForYouCandidatePipeline {
 impl CandidatePipeline<ScoredPostsQuery, FeedItem> for ForYouCandidatePipeline {
     fn query_hydrators(&self) -> &[Box<dyn QueryHydrator<ScoredPostsQuery>>] {
         &self.query_hydrators
+    }
+
+    fn dependent_query_hydrators(&self) -> &[Box<dyn QueryHydrator<ScoredPostsQuery>>] {
+        &self.dependent_query_hydrators
     }
 
     fn sources(&self) -> &[Box<dyn Source<ScoredPostsQuery, FeedItem>>] {

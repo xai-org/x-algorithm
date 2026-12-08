@@ -1,6 +1,7 @@
 pub const ENV_AUTHOR_CACHE_CAPACITY: &str = "VF_AUTHOR_CACHE_CAPACITY";
 pub const ENV_TWEET_CACHE_CAPACITY: &str = "VF_TWEET_CACHE_CAPACITY";
 pub const ENV_SAFETY_LABEL_CACHE_CAPACITY: &str = "VF_SAFETY_LABEL_CACHE_CAPACITY";
+pub const ENV_PURE_CORE_READ_THROUGH: &str = "VF_PURE_CORE_READ_THROUGH";
 pub const ENV_CACHE_WARM_ENABLED: &str = "VF_CACHE_WARM_ENABLED";
 pub const ENV_REFERENCE: &str = "VF_REFERENCE";
 pub const ENV_DARK_TRAFFIC_ENABLED: &str = "DARK_TRAFFIC_ENABLED";
@@ -115,20 +116,34 @@ pub(crate) fn cache_warm_enabled() -> bool {
     parse_env_flag(std::env::var(ENV_CACHE_WARM_ENABLED).ok().as_deref())
 }
 
+pub(crate) fn pure_core_read_through() -> bool {
+    parse_env_flag_default(
+        std::env::var(ENV_PURE_CORE_READ_THROUGH).ok().as_deref(),
+        true,
+    )
+}
+
 pub(crate) fn parse_env_flag(value: Option<&str>) -> bool {
-    value.is_some_and(|value| {
-        matches!(
-            value.to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
+    parse_env_flag_default(value, false)
+}
+
+pub(crate) fn parse_env_flag_default(value: Option<&str>, default: bool) -> bool {
+    match value {
+        None => default,
+        Some(value) => match value.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => default,
+        },
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         DEFAULT_CACHE_CAPACITY, app_env_logs_ddg_impressions, parse_capacity, parse_env_flag,
-        refuse_test_users, resolve_gizmoduck_client_id, resolve_twemcache_client_name,
+        parse_env_flag_default, refuse_test_users, resolve_gizmoduck_client_id,
+        resolve_twemcache_client_name,
     };
 
     #[test]
@@ -209,6 +224,24 @@ mod tests {
             (Some("on"), true),
         ] {
             assert_eq!(parse_env_flag(value), expected, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn default_on_environment_flags_honor_explicit_false_and_keep_default_otherwise() {
+        for (value, expected) in [
+            (None, true),
+            (Some(""), true),
+            (Some("other"), true),
+            (Some("1"), true),
+            (Some("true"), true),
+            (Some("0"), false),
+            (Some("false"), false),
+            (Some("FALSE"), false),
+            (Some("no"), false),
+            (Some("off"), false),
+        ] {
+            assert_eq!(parse_env_flag_default(value, true), expected, "{value:?}");
         }
     }
 }

@@ -785,7 +785,7 @@ class RecsysTrainer(Trainer):
 
     num_microbatch: int = 1
 
-    microbatch_iteration: typing.Literal["loop", "scan"] = "loop"
+    microbatch_iteration: typing.Literal["loop", "scan"] = "scan"
 
     forward_only: bool = False
     _forward_only_first_metrics_s: float | None = field(default=None, init=False, repr=False)
@@ -3329,6 +3329,13 @@ class RecsysTrainer(Trainer):
                 raise ValueError(
                     "num_microbatch > 1 does not support empty_history_augmentation_rate"
                 )
+            rank_logger.info(
+                "num_microbatch=%d runs with microbatch_iteration=%s (the default is %s). If the "
+                "step runs out of memory at startup under scan, set microbatch_iteration=loop.",
+                self.num_microbatch,
+                self.microbatch_iteration,
+                type(self).microbatch_iteration,
+            )
         if self.seqpack_candidate_packing:
             if not isinstance(self.model_config, RecsysAggregatedModelConfig):
                 raise ValueError("seqpack_candidate_packing supports only the ranker")

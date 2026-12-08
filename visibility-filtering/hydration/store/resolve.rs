@@ -1,6 +1,6 @@
-use super::key_origin::Names;
 use super::{RequestRow, Store};
 use crate::hydration::decode::author::{DecodedActor, DecodedAuthor};
+use crate::hydration::hydrator::Names;
 use crate::hydration::inventory::Answer;
 use crate::hydration::relation::Relation;
 use crate::hydration::sources::source;
@@ -103,12 +103,12 @@ impl Store {
             .filter(|_| self.is_on(Relation::RetweetSource))?;
         let source_id = core.source_tweet_id?;
         let shared_tweet = *tweet_misses.get(&source_id)?;
-        let shared_author = core.source_author_id.or_else(|| {
-            self.rows
-                .iter()
-                .find(|row| row.tweet_id() == Some(source_id))?
-                .author
-        });
+        let shared_author = self
+            .rows
+            .iter()
+            .find(|row| row.tweet_id() == Some(source_id))
+            .and_then(|row| row.author)
+            .or(core.source_author_id);
         Some((
             shared_tweet,
             shared_author.and_then(|author_id| self.author_miss(author_id)),
@@ -118,7 +118,7 @@ impl Store {
     fn unresolving(&self, names: Names) -> impl Iterator<Item = Hydrator> + '_ {
         self.deciding_existence
             .iter()
-            .filter(move |&node| self.origin(node).names() == names)
+            .filter(move |&node| self.spec(node).names == names)
     }
 
     pub(super) fn tweet_miss(

@@ -71,7 +71,7 @@ fn ident(s: &str) -> (&str, &str) {
     s.split_at(end)
 }
 
-fn snake(ident: &str) -> String {
+pub(crate) fn snake(ident: &str) -> String {
     let mut out = String::with_capacity(ident.len() + 4);
     for (i, c) in ident.chars().enumerate() {
         if c.is_ascii_uppercase() && i > 0 {

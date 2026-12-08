@@ -3,7 +3,7 @@ use crate::models::{
     LimitedEngagement, LimitedEngagementReason, MediaInterstitial, MediaRestriction, Notice,
     NsfwViewerDropReason, PublicInterest, TombstoneReason, Verdict, Withholding,
 };
-use crate::params::limited_actions_copy::{Prompt, PromptKind, LEARN_MORE_PLACEHOLDER};
+use crate::params::limited_actions::{Prompt, PromptKind, LEARN_MORE_PLACEHOLDER};
 use crate::params::LimitedActionsPolicies;
 use crate::rules::{RerenderReason, SafetyLevel};
 use xai_visibility_filtering::graphql_results::translate;

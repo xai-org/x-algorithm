@@ -3,7 +3,6 @@ use crate::hydration::fetcher::{FetcherId, Owner};
 use crate::hydration::inventory::{Stake, Tier};
 use crate::hydration::relation::Relation;
 use crate::hydration::sources::Source;
-use crate::hydration::store::{ControlArms, KeyOrigin, Names};
 use strum::VariantArray;
 use xai_core_entities::gizmoduck_client::QueryFields;
 
@@ -62,6 +61,14 @@ pub(crate) enum RequestRows {
     Posts,
     Users,
     ActorPosts,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::hydration) enum Names {
+    Post,
+    Author,
+    Viewer,
+    Related,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -133,50 +140,40 @@ pub(crate) enum Edge {
     OutsidePlace,
 }
 
-#[derive(Clone, Copy)]
-enum AnsweredBy {
-    Flock(Graph, EdgeDirection),
-    Viewer(Source),
-}
-
 impl Edge {
-    const fn answered_by(self) -> AnsweredBy {
-        use AnsweredBy::{Flock, Viewer};
+    pub(super) const fn flock(self) -> Option<(Graph, EdgeDirection)> {
         use EdgeDirection::{Forward, Reverse};
         match self {
-            Edge::Follows => Flock(Graph::Follows, Forward),
-            Edge::Blocks => Flock(Graph::Blocks, Forward),
-            Edge::Mutes => Flock(Graph::Mutes, Forward),
-            Edge::MuteRetweets => Flock(Graph::MuteRetweets, Forward),
-            Edge::BlockedBy => Flock(Graph::Blocks, Reverse),
-            Edge::SuperFollows => Flock(Graph::SuperFollows, Forward),
-            Edge::FollowedBy => Flock(Graph::Follows, Reverse),
-            Edge::SecondDegree => Viewer(Source::Wingman),
-            Edge::TrustedFriends => Viewer(Source::TrustedFriends),
-            Edge::OutsidePlace => Viewer(Source::UserLocation),
-        }
-    }
-
-    pub(super) const fn flock(self) -> Option<(Graph, EdgeDirection)> {
-        match self.answered_by() {
-            AnsweredBy::Flock(graph, direction) => Some((graph, direction)),
-            AnsweredBy::Viewer(_) => None,
+            Edge::Follows => Some((Graph::Follows, Forward)),
+            Edge::Blocks => Some((Graph::Blocks, Forward)),
+            Edge::Mutes => Some((Graph::Mutes, Forward)),
+            Edge::MuteRetweets => Some((Graph::MuteRetweets, Forward)),
+            Edge::BlockedBy => Some((Graph::Blocks, Reverse)),
+            Edge::SuperFollows => Some((Graph::SuperFollows, Forward)),
+            Edge::FollowedBy => Some((Graph::Follows, Reverse)),
+            Edge::SecondDegree | Edge::TrustedFriends | Edge::OutsidePlace => None,
         }
     }
 
     const fn source(self) -> Source {
-        match self.answered_by() {
-            AnsweredBy::Flock(..) => Source::Flock,
-            AnsweredBy::Viewer(source) => source,
+        match self {
+            Edge::SecondDegree => Source::Wingman,
+            Edge::TrustedFriends => Source::TrustedFriends,
+            Edge::OutsidePlace => Source::UserLocation,
+            Edge::Follows
+            | Edge::Blocks
+            | Edge::Mutes
+            | Edge::MuteRetweets
+            | Edge::BlockedBy
+            | Edge::SuperFollows
+            | Edge::FollowedBy => Source::Flock,
         }
     }
 
         pub(super) const fn answered_from_the_viewer_by(source: Source) -> Option<Edge> {
         let mut rest = Edge::VARIANTS;
         while let [edge, tail @ ..] = rest {
-            if let AnsweredBy::Viewer(answering) = edge.answered_by()
-                && answering as u8 == source as u8
-            {
+            if edge.flock().is_none() && edge.source() as u8 == source as u8 {
                 return Some(*edge);
             }
             rest = tail;
@@ -200,12 +197,72 @@ pub(crate) struct EdgeKey {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct NodeSpec {
     pub(super) part: Part,
-    pub(super) key: KeyOrigin,
     pub(super) call: &'static str,
     pub(super) declared: Stake,
+    pub(super) key_label: &'static str,
+    pub(super) input: Option<Hydrator>,
+    pub(super) also_reads: Hydrators,
+    pub(super) names: Names,
+    pub(super) needs_viewer: bool,
+    pub(super) relation: Option<Relation>,
+    pub(super) is_quote_pair: bool,
+    pub(super) quote_only_viewer_edge: bool,
 }
 
 impl NodeSpec {
+    const fn new(part: Part, call: &'static str, declared: Stake, key_label: &'static str) -> Self {
+        Self {
+            part,
+            call,
+            declared,
+            key_label,
+            input: None,
+            also_reads: Hydrators::empty(),
+            names: Names::Related,
+            needs_viewer: false,
+            relation: None,
+            is_quote_pair: false,
+            quote_only_viewer_edge: false,
+        }
+    }
+
+    const fn after(mut self, input: Hydrator) -> Self {
+        self.input = Some(input);
+        self
+    }
+
+    const fn also(mut self, reads: Hydrators) -> Self {
+        self.also_reads = reads;
+        self
+    }
+
+    const fn names(mut self, names: Names) -> Self {
+        self.names = names;
+        self
+    }
+
+    const fn viewer(mut self) -> Self {
+        self.needs_viewer = true;
+        self
+    }
+
+    const fn relation(mut self, relation: Relation) -> Self {
+        self.relation = Some(relation);
+        self
+    }
+
+    const fn quote_pair(mut self) -> Self {
+        self.relation = Some(Relation::QuoteOuter);
+        self.is_quote_pair = true;
+        self
+    }
+
+    const fn author_keyed(self) -> Self {
+        self.after(Hydrator::PureCore)
+            .also(Hydrators::of(Hydrator::QuotedTweet))
+            .names(Names::Author)
+    }
+
     pub(super) const fn source(self) -> Source {
         match self.part {
             Part::Column(source) | Part::Fields(source, _) => source,
@@ -218,7 +275,7 @@ impl NodeSpec {
     }
 
     pub(super) const fn stake(self) -> Stake {
-        let names_the_row = matches!(self.key.names(), Names::Post | Names::Author);
+        let names_the_row = matches!(self.names, Names::Post | Names::Author);
         if self.source().decides_existence() && names_the_row {
             Stake::Exists
         } else {
@@ -227,302 +284,360 @@ impl NodeSpec {
     }
 
     const fn is_viewer_edge(self) -> bool {
-        matches!(self.part, Part::Edge(_)) && !self.key.is_quote_pair()
+        matches!(self.part, Part::Edge(_)) && !self.is_quote_pair
     }
 
     pub(super) const fn fetcher(self) -> FetcherId {
-        let owner = match (self.key, self.key.relation()) {
-            (KeyOrigin::QuotedAuthor, _) => Owner::Related(Relation::QuoteOuter),
-            (_, Some(relation)) if !self.is_viewer_edge() => Owner::Related(relation),
-            (_, Some(_) | None) => Owner::Request,
+        let owner = match (self.quote_only_viewer_edge, self.relation) {
+            (true, _) => Owner::Related(Relation::QuoteOuter),
+            (false, Some(relation)) if !self.is_viewer_edge() => Owner::Related(relation),
+            (false, Some(_) | None) => Owner::Request,
         };
         FetcherId {
             source: self.source(),
             owner,
         }
     }
+
+    pub(super) const fn key_reads(self) -> Hydrators {
+        match self.input {
+            Some(input) => self.also_reads.with(input),
+            None => self.also_reads,
+        }
+    }
+
+    pub(super) const fn keys_user_rows(self) -> bool {
+        let after_at_most_the_viewer = match self.input {
+            None => true,
+            Some(input) => matches!(input.spec().names, Names::Viewer),
+        };
+        after_at_most_the_viewer && matches!(self.names, Names::Author | Names::Viewer)
+    }
+
+    pub(super) const fn keys_only_user_rows(self) -> bool {
+        self.keys_user_rows() && matches!(self.names, Names::Author)
+    }
 }
 
 impl Hydrator {
     pub(super) const fn spec(self) -> NodeSpec {
+        use Edge as E;
         use Hydrator as H;
-        use KeyOrigin as K;
+        use QueryFields as Q;
         use Source as S;
         use Stake::{Absent, BestEffort, MustHave};
-        const fn node(part: Part, key: KeyOrigin, call: &'static str, declared: Stake) -> NodeSpec {
-            NodeSpec {
-                part,
-                key,
-                call,
-                declared,
-            }
+        const fn col(s: Source, call: &'static str, stake: Stake, key: &'static str) -> NodeSpec {
+            NodeSpec::new(Part::Column(s), call, stake, key)
         }
-        const VIEWER_AUTHOR_EDGES: &str = "viewer_author_edges";
-        const QUOTE_AUTHOR_EDGES: &str = "quote_author_edges";
-        const QUOTE_FOLLOW_EDGES: &str = "quote_follow_edges";
-        const CONVERSATION_ROOT_AUTHOR_EDGES: &str = "conversation_root_author_edges";
+        const fn fields(
+            s: Source,
+            f: &'static [QueryFields],
+            call: &'static str,
+            stake: Stake,
+            key: &'static str,
+        ) -> NodeSpec {
+            NodeSpec::new(Part::Fields(s, f), call, stake, key)
+        }
+        const fn edge(e: Edge, call: &'static str, stake: Stake, key: &'static str) -> NodeSpec {
+            NodeSpec::new(Part::Edge(e), call, stake, key)
+        }
+        const VIEWER_EDGES: &str = "viewer_author_edges";
+        const ROOT_EDGES: &str = "conversation_root_author_edges";
+        const VIEWER_PROFILE_FIELDS: &[QueryFields] = &[Q::ACCOUNT, Q::EXTENDED_PROFILE, Q::SAFETY];
+
         match self {
-            H::PureCore => node(
-                Part::Column(S::TesPureCoreData),
-                K::RequestTweets,
+            H::PureCore => col(
+                S::TesPureCoreData,
                 "tweet_pure_core_data",
                 MustHave,
-            ),
-            H::Tweet => node(
-                Part::Column(S::TesTweetForVisibility),
-                K::RequestTweets,
+                "tweets",
+            )
+            .names(Names::Post),
+            H::Tweet => col(
+                S::TesTweetForVisibility,
                 "tweet_for_visibility",
                 MustHave,
-            ),
-            H::ConversationControl => node(
-                Part::Column(S::TesConversationControl),
-                K::RequestTweets,
+                "tweets",
+            )
+            .names(Names::Post),
+            H::ConversationControl => col(
+                S::TesConversationControl,
                 "tweet_conversation_control",
                 BestEffort,
-            ),
-            H::TweetSafetyLabels => node(
-                Part::Column(S::SafetyLabels),
-                K::RequestTweets,
-                "tweet_safety_labels",
-                MustHave,
-            ),
-            H::ViewerProfile => node(
-                Part::Fields(
-                    S::GizmoduckViewer,
-                    &[
-                        QueryFields::ACCOUNT,
-                        QueryFields::EXTENDED_PROFILE,
-                        QueryFields::SAFETY,
-                    ],
-                ),
-                K::Viewer,
+                "tweets",
+            )
+            .names(Names::Post),
+            H::TweetSafetyLabels => {
+                col(S::SafetyLabels, "tweet_safety_labels", MustHave, "tweets").names(Names::Post)
+            }
+            H::ViewerProfile => fields(
+                S::GizmoduckViewer,
+                VIEWER_PROFILE_FIELDS,
                 "viewer_profile",
                 MustHave,
-            ),
-            H::ViewerLabels => node(
-                Part::Fields(S::GizmoduckViewer, &[QueryFields::LABELS]),
-                K::Viewer,
+                "viewer",
+            )
+            .names(Names::Viewer)
+            .viewer(),
+            H::ViewerLabels => fields(
+                S::GizmoduckViewer,
+                &[Q::LABELS],
                 "viewer_profile",
                 MustHave,
-            ),
-            H::AuthorSafety => node(
-                Part::Fields(S::GizmoduckAuthor, &[QueryFields::SAFETY]),
-                K::PureCoreAuthor,
+                "viewer",
+            )
+            .names(Names::Viewer)
+            .viewer(),
+            H::AuthorSafety => fields(
+                S::GizmoduckAuthor,
+                &[Q::SAFETY],
                 "author_profile",
                 MustHave,
-            ),
-            H::AuthorLabels => node(
-                Part::Fields(S::GizmoduckAuthor, &[QueryFields::LABELS]),
-                K::PureCoreAuthor,
+                "author",
+            )
+            .author_keyed(),
+            H::AuthorLabels => fields(
+                S::GizmoduckAuthor,
+                &[Q::LABELS],
                 "author_profile",
                 MustHave,
-            ),
-            H::Follows => node(
-                Part::Edge(Edge::Follows),
-                K::PureCoreAuthor,
-                VIEWER_AUTHOR_EDGES,
-                BestEffort,
-            ),
-            H::Blocks => node(
-                Part::Edge(Edge::Blocks),
-                K::PureCoreAuthor,
-                VIEWER_AUTHOR_EDGES,
-                MustHave,
-            ),
-            H::Mutes => node(
-                Part::Edge(Edge::Mutes),
-                K::PureCoreAuthor,
-                VIEWER_AUTHOR_EDGES,
-                MustHave,
-            ),
-            H::MuteRetweets => node(
-                Part::Edge(Edge::MuteRetweets),
-                K::PureCoreRetweeter,
-                VIEWER_AUTHOR_EDGES,
-                MustHave,
-            ),
-            H::BlockedByAuthor => node(
-                Part::Edge(Edge::BlockedBy),
-                K::PureCoreAuthor,
-                VIEWER_AUTHOR_EDGES,
-                BestEffort,
-            ),
-            H::BlockedByReplyRoot => node(
-                Part::Edge(Edge::BlockedBy),
-                K::PureCoreReplyRoot,
-                VIEWER_AUTHOR_EDGES,
-                BestEffort,
-            ),
-            H::SuperFollowsExclusive => node(
-                Part::Edge(Edge::SuperFollows),
-                K::ExclusiveConversationAuthor,
+                "author",
+            )
+            .author_keyed(),
+            H::Follows => edge(E::Follows, VIEWER_EDGES, BestEffort, "author").author_keyed(),
+            H::Blocks => edge(E::Blocks, VIEWER_EDGES, MustHave, "author").author_keyed(),
+            H::Mutes => edge(E::Mutes, VIEWER_EDGES, MustHave, "author").author_keyed(),
+            H::MuteRetweets => {
+                edge(E::MuteRetweets, VIEWER_EDGES, MustHave, "retweeter").after(H::PureCore)
+            }
+            H::BlockedByAuthor => {
+                edge(E::BlockedBy, VIEWER_EDGES, BestEffort, "author").author_keyed()
+            }
+            H::BlockedByReplyRoot => {
+                edge(E::BlockedBy, VIEWER_EDGES, BestEffort, "reply_root").after(H::PureCore)
+            }
+            H::SuperFollowsExclusive => edge(
+                E::SuperFollows,
                 "exclusive_super_follow",
                 MustHave,
-            ),
-            H::RootFollowsViewer => node(
-                Part::Edge(Edge::FollowedBy),
-                K::ControlRoot(ControlArms::CommunityOrMyNetwork),
-                CONVERSATION_ROOT_AUTHOR_EDGES,
+                "exclusive_author",
+            )
+            .after(H::Tweet),
+            H::RootFollowsViewer => edge(
+                E::FollowedBy,
+                ROOT_EDGES,
                 BestEffort,
-            ),
-            H::RootFollowsViewerSecondDegree => node(
-                Part::Edge(Edge::SecondDegree),
-                K::MyNetworkRootNotFollowingViewer,
+                "root:Community|MyNetwork",
+            )
+            .after(H::ConversationControl),
+            H::RootFollowsViewerSecondDegree => edge(
+                E::SecondDegree,
                 "conversation_root_author_second_degree",
                 Absent(Tier::BestEffort),
-            ),
-            H::SuperFollowsRoot => node(
-                Part::Edge(Edge::SuperFollows),
-                K::ControlRoot(ControlArms::Subscribers),
-                CONVERSATION_ROOT_AUTHOR_EDGES,
-                BestEffort,
-            ),
-            H::ViewerFollowsRoot => node(
-                Part::Edge(Edge::Follows),
-                K::ControlRoot(ControlArms::Followers),
-                CONVERSATION_ROOT_AUTHOR_EDGES,
-                BestEffort,
-            ),
-            H::BlockedByConversationRoot => node(
-                Part::Edge(Edge::BlockedBy),
-                K::ConversationControlBlockAuthor,
-                CONVERSATION_ROOT_AUTHOR_EDGES,
-                BestEffort,
-            ),
-            H::ConversationRootPost => node(
-                Part::Column(S::TesPureCoreData),
-                K::RelatedTweet(Relation::ConversationRoot),
+                "root:MyNetwork:not_followed",
+            )
+            .after(H::RootFollowsViewer)
+            .also(Hydrators::of(H::ConversationControl)),
+            H::SuperFollowsRoot => {
+                edge(E::SuperFollows, ROOT_EDGES, BestEffort, "root:Subscribers")
+                    .after(H::ConversationControl)
+            }
+            H::ViewerFollowsRoot => edge(E::Follows, ROOT_EDGES, BestEffort, "root:Followers")
+                .after(H::ConversationControl),
+            H::BlockedByConversationRoot => {
+                edge(E::BlockedBy, ROOT_EDGES, BestEffort, "control_root_author")
+                    .after(H::ConversationControl)
+                    .also(Hydrators::of(H::PureCore))
+            }
+            H::ConversationRootPost => col(
+                S::TesPureCoreData,
                 "conversation_root_pure_core_data",
                 BestEffort,
-            ),
-            H::BlockedByConversationRootPost => node(
-                Part::Edge(Edge::BlockedBy),
-                K::ConversationRootPostAuthor,
+                "related_tweet",
+            )
+            .relation(Relation::ConversationRoot),
+            H::BlockedByConversationRootPost => edge(
+                E::BlockedBy,
                 "conversation_root_author_blocked_by",
                 BestEffort,
-            ),
-            H::ViewerCountry => node(
-                Part::Column(S::ViewerCountry),
-                K::ViewerForCoAllowedList,
+                "conversation_root_post_author",
+            )
+            .after(H::ConversationRootPost)
+            .relation(Relation::ConversationRoot),
+            H::ViewerCountry => col(
+                S::ViewerCountry,
                 "viewer_country",
                 BestEffort,
-            ),
-            H::CommunityModeration => node(
-                Part::Column(S::CommunityModeration),
-                K::CommunityPost,
+                "viewer:co_allowed_list",
+            )
+            .after(H::ConversationControl)
+            .names(Names::Viewer)
+            .viewer(),
+            H::CommunityModeration => col(
+                S::CommunityModeration,
                 "community_moderation",
                 MustHave,
-            ),
-            H::CommunityModerator => node(
-                Part::Column(S::CommunityModerator),
-                K::ModeratedCommunity,
+                "community_post",
+            )
+            .after(H::Tweet)
+            .also(Hydrators::of(H::PureCore)),
+            H::CommunityModerator => col(
+                S::CommunityModerator,
                 "community_moderator",
                 MustHave,
-            ),
-            H::CommunityViewerRemoved => node(
-                Part::Column(S::CommunityViewerRemoved),
-                K::TweetCommunity,
+                "moderated_community",
+            )
+            .after(H::CommunityModeration)
+            .viewer(),
+            H::CommunityViewerRemoved => col(
+                S::CommunityViewerRemoved,
                 "community_viewer_removed",
                 BestEffort,
-            ),
-            H::ArticleLifecycle => node(
-                Part::Column(S::ArticleLifecycle),
-                K::TweetArticle,
+                "tweet_community",
+            )
+            .after(H::Tweet)
+            .viewer(),
+            H::ArticleLifecycle => col(
+                S::ArticleLifecycle,
                 "article_lifecycle",
                 MustHave,
-            ),
-            H::ArticleMedia => node(
-                Part::Column(S::ArticleMedia),
-                K::TweetArticleWithoutMedia,
+                "article",
+            )
+            .after(H::Tweet),
+            H::ArticleMedia => col(
+                S::ArticleMedia,
                 "article_media",
                 Absent(Tier::MustHave),
-            ),
-            H::TrustedFriends => node(
-                Part::Edge(Edge::TrustedFriends),
-                K::TrustedFriendsList,
+                "article:no_media",
+            )
+            .after(H::Tweet),
+            H::TrustedFriends => edge(
+                E::TrustedFriends,
                 "trusted_friends_membership",
                 Absent(Tier::MustHave),
-            ),
-            H::OutsideNarrowcastPlace => node(
-                Part::Edge(Edge::OutsidePlace),
-                K::NarrowcastPlace,
+                "trusted_friends_list",
+            )
+            .after(H::Tweet),
+            H::OutsideNarrowcastPlace => edge(
+                E::OutsidePlace,
                 "viewer_location",
                 BestEffort,
-            ),
-            H::AuthorBlocksOuterAuthor => node(
-                Part::Edge(Edge::Blocks),
-                K::QuotedAuthorToQuotingAuthor,
-                QUOTE_AUTHOR_EDGES,
+                "narrowcast_place",
+            )
+            .after(H::Tweet),
+            H::AuthorBlocksOuterAuthor => edge(
+                E::Blocks,
+                "quote_author_edges",
                 MustHave,
-            ),
-            H::OuterAuthorFollowsAuthor => node(
-                Part::Edge(Edge::Follows),
-                K::QuotingAuthorToProtectedQuotedAuthor,
-                QUOTE_FOLLOW_EDGES,
+                "quoted_author>quoting_author",
+            )
+            .after(H::PureCore)
+            .also(Hydrators::of(H::QuotedTweet))
+            .quote_pair(),
+            H::OuterAuthorFollowsAuthor => edge(
+                E::Follows,
+                "quote_follow_edges",
                 BestEffort,
-            ),
-            H::QuotedTweet => node(
-                Part::Column(S::TesQuotedTweet),
-                K::OuterOfMissingQuote,
+                "quoting_author>protected_quoted_author",
+            )
+            .after(H::AuthorSafety)
+            .also(Hydrators::of(H::PureCore).with(H::QuotedTweet))
+            .quote_pair(),
+            H::QuotedTweet => col(
+                S::TesQuotedTweet,
                 "quoted_tweet",
                 BestEffort,
-            ),
-            H::ReactedToPostSafetyLabels => node(
-                Part::Column(S::SafetyLabels),
-                K::RelatedTweet(Relation::ReactedTo),
+                "outer_of_missing_quote",
+            )
+            .after(H::PureCore),
+            H::ReactedToPostSafetyLabels => col(
+                S::SafetyLabels,
                 "reacted_to_safety_labels",
                 BestEffort,
-            ),
-            H::ReactedToAuthorSafety => node(
-                Part::Fields(S::GizmoduckAuthor, &[QueryFields::SAFETY]),
-                K::RelatedAuthor(Relation::ReactedTo),
+                "related_tweet",
+            )
+            .relation(Relation::ReactedTo),
+            H::ReactedToAuthorSafety => fields(
+                S::GizmoduckAuthor,
+                &[Q::SAFETY],
                 "reacted_to_author_profile",
                 BestEffort,
-            ),
-            H::ViewerNotificationFilters => node(
-                Part::Fields(S::GizmoduckViewer, &[QueryFields::MUTE_SETTINGS]),
-                K::Viewer,
+                "related_author",
+            )
+            .relation(Relation::ReactedTo),
+            H::ViewerNotificationFilters => fields(
+                S::GizmoduckViewer,
+                &[Q::MUTE_SETTINGS],
                 "viewer_profile",
                 MustHave,
-            ),
-            H::AuthorProfile => node(
-                Part::Fields(S::GizmoduckActor, &[QueryFields::PROFILE]),
-                K::RequestUsers,
-                ACTORS,
-                MustHave,
-            ),
-            H::AuthorFollowsViewer => node(
-                Part::Edge(Edge::FollowedBy),
-                K::PureCoreAuthor,
-                VIEWER_AUTHOR_EDGES,
-                MustHave,
-            ),
-            H::AuthorConfirmedEmail => node(
-                Part::Column(S::ActorEmails),
-                K::UserIfViewerFiltersNoConfirmedEmail,
+                "viewer",
+            )
+            .names(Names::Viewer)
+            .viewer(),
+            H::AuthorProfile => fields(S::GizmoduckActor, &[Q::PROFILE], ACTORS, MustHave, "users")
+                .names(Names::Author),
+            H::AuthorFollowsViewer => {
+                edge(E::FollowedBy, VIEWER_EDGES, MustHave, "author").author_keyed()
+            }
+            H::AuthorConfirmedEmail => col(
+                S::ActorEmails,
                 "actor_emails",
                 MustHave,
-            ),
-            H::AuthorVerifiedPhone => node(
-                Part::Column(S::ActorPhones),
-                K::UserIfViewerFiltersNoConfirmedPhone,
+                "users:viewer_filters_no_confirmed_email",
+            )
+            .after(H::ViewerNotificationFilters)
+            .names(Names::Author),
+            H::AuthorVerifiedPhone => col(
+                S::ActorPhones,
                 "actor_phones",
                 MustHave,
-            ),
-            H::TweetState => node(
-                Part::Column(S::TesTweetState),
-                K::MissingRequestTweet,
+                "users:viewer_filters_no_confirmed_phone",
+            )
+            .after(H::ViewerNotificationFilters)
+            .names(Names::Author),
+            H::TweetState => col(
+                S::TesTweetState,
                 "tweet_state",
                 Absent(Tier::BestEffort),
-            ),
+                "missing_request_tweet",
+            )
+            .after(H::Tweet)
+            .names(Names::Post),
         }
     }
 
     pub(super) const fn spec_at(self, rows: RequestRows) -> NodeSpec {
-        let spec = NodeSpec {
-            key: self.spec().key.at(rows),
-            ..self.spec()
-        };
+        let mut spec = self.spec();
+        if matches!(rows, RequestRows::Users)
+            && matches!(
+                self,
+                Hydrator::AuthorSafety
+                    | Hydrator::AuthorLabels
+                    | Hydrator::Follows
+                    | Hydrator::Blocks
+                    | Hydrator::Mutes
+                    | Hydrator::BlockedByAuthor
+                    | Hydrator::AuthorFollowsViewer
+            )
+        {
+            spec.key_label = "users";
+            spec.input = None;
+            spec.also_reads = Hydrators::empty();
+        } else if matches!(rows, RequestRows::ActorPosts) {
+            if matches!(self, Hydrator::AuthorProfile) {
+                spec.key_label = "author";
+                spec.input = Some(Hydrator::PureCore);
+                spec.also_reads = Hydrators::of(Hydrator::QuotedTweet);
+            } else if matches!(self, Hydrator::AuthorConfirmedEmail) {
+                spec.key_label = "author:viewer_filters_no_confirmed_email";
+                spec.input = Some(Hydrator::PureCore);
+                spec.also_reads = Hydrators::of(Hydrator::ViewerNotificationFilters);
+            } else if matches!(self, Hydrator::AuthorVerifiedPhone) {
+                spec.key_label = "author:viewer_filters_no_confirmed_phone";
+                spec.input = Some(Hydrator::PureCore);
+                spec.also_reads = Hydrators::of(Hydrator::ViewerNotificationFilters);
+            }
+        }
         match (rows, spec.part, spec.fetcher().owner) {
             (
                 RequestRows::Users | RequestRows::ActorPosts,
@@ -539,54 +654,37 @@ impl Hydrator {
 
     pub(super) const fn spec_for(self, rows: RequestRows, quote_only: Hydrators) -> NodeSpec {
         const QUOTE_VIEWER_AND_BLOCK_EDGES: &str = "quote_viewer_and_block_edges";
-        let spec = self.spec_at(rows);
+        let mut spec = self.spec_at(rows);
         if !quote_only.contains(self) {
             return spec;
         }
-        let declared = match spec.declared {
+        spec.declared = match spec.declared {
             Stake::MustHave => Stake::BestEffort,
             Stake::Absent(Tier::MustHave) => Stake::Absent(Tier::BestEffort),
             Stake::Exists | Stake::BestEffort | Stake::Absent(Tier::BestEffort) => spec.declared,
         };
-        let (key, call) = if matches!(self, Hydrator::Blocks | Hydrator::Mutes) {
-            (KeyOrigin::QuotedAuthor, QUOTE_VIEWER_AND_BLOCK_EDGES)
+        if matches!(self, Hydrator::Blocks | Hydrator::Mutes) {
+            spec.key_label = "quoted_author";
+            spec.call = QUOTE_VIEWER_AND_BLOCK_EDGES;
+            spec.quote_only_viewer_edge = true;
         } else if matches!(self, Hydrator::AuthorBlocksOuterAuthor) {
-            (spec.key, QUOTE_VIEWER_AND_BLOCK_EDGES)
-        } else {
-            (spec.key, spec.call)
-        };
-        NodeSpec {
-            key,
-            call,
-            declared,
-            ..spec
+            spec.call = QUOTE_VIEWER_AND_BLOCK_EDGES;
         }
-    }
-
-    pub(super) const fn key_for(self, rows: RequestRows, quote_only: Hydrators) -> KeyOrigin {
-        self.spec_for(rows, quote_only).key
+        spec
     }
 
     pub(crate) const fn is_best_effort(self) -> bool {
         matches!(self.spec().declared.tier(), Tier::BestEffort)
     }
 
-    pub(super) const fn input(self) -> Option<Hydrator> {
-        self.input_at(RequestRows::Posts)
-    }
-
     pub(crate) const fn relation(self) -> Option<Relation> {
-        self.spec().key.relation()
-    }
-
-    pub(super) const fn key_at(self, rows: RequestRows) -> KeyOrigin {
-        self.spec_at(rows).key
+        self.spec().relation
     }
 
     pub(super) const fn input_at(self, rows: RequestRows) -> Option<Hydrator> {
-        let input = self.key_at(rows).input();
+        let input = self.spec_at(rows).input;
         match (input, self.relation()) {
-            (None, Some(relation)) => relation.spec().input(),
+            (None, Some(relation)) => relation.input(),
             _ => input,
         }
     }
@@ -596,9 +694,9 @@ impl Hydrator {
     }
 
     pub(super) const fn reads_at(self, rows: RequestRows) -> Hydrators {
-        let reads = self.key_at(rows).reads();
+        let reads = self.spec_at(rows).key_reads();
         match self.relation() {
-            Some(relation) => reads.union(relation.spec().reads()),
+            Some(relation) => reads.union(relation.reads()),
             None => reads,
         }
     }
@@ -622,7 +720,7 @@ impl Hydrator {
     }
 
     pub(super) const fn is_quote_pair_edge(self) -> bool {
-        self.is_edge() && self.spec().key.is_quote_pair()
+        self.is_edge() && self.spec().is_quote_pair
     }
 
     pub(crate) const fn is_viewer_edge(self) -> bool {
@@ -636,10 +734,10 @@ impl Hydrator {
     pub(crate) const fn needs_viewer(self) -> bool {
         let spec = self.spec();
         let joins_for_viewer = match self.relation() {
-            Some(relation) => relation.spec().needs_viewer(),
+            Some(relation) => relation.needs_viewer(),
             None => false,
         };
-        self.is_viewer_edge() || spec.key.needs_viewer() || joins_for_viewer
+        self.is_viewer_edge() || spec.needs_viewer || joins_for_viewer
     }
 }
 
@@ -706,12 +804,34 @@ const fn inputs_precede_nodes() -> bool {
 }
 
 const fn best_effort_inputs_key_only_best_effort_nodes() -> bool {
+    const ALL_ROWS: [RequestRows; 3] = [
+        RequestRows::Posts,
+        RequestRows::Users,
+        RequestRows::ActorPosts,
+    ];
     let mut rest = Hydrator::VARIANTS;
     while let [node, tail @ ..] = rest {
-        if let Some(input) = node.input()
-            && input.is_best_effort()
-            && !node.is_best_effort()
-        {
+        let mut rows = ALL_ROWS.as_slice();
+        while let [row, rows_tail @ ..] = rows {
+            if let Some(input) = node.input_at(*row)
+                && input.is_best_effort()
+                && !node.is_best_effort()
+            {
+                return false;
+            }
+            rows = rows_tail;
+        }
+        rest = tail;
+    }
+    true
+}
+
+const fn quote_only_overrides_preserve_reads() -> bool {
+    let mut rest = Hydrator::VARIANTS;
+    while let [node, tail @ ..] = rest {
+        let overridden = node.spec_for(RequestRows::Posts, Hydrators::of(*node));
+        let base = node.spec_at(RequestRows::Posts);
+        if overridden.key_reads().0 != base.key_reads().0 {
             return false;
         }
         rest = tail;
@@ -740,6 +860,7 @@ const fn stakes_fit_their_nodes() -> bool {
 const _: () = assert!(inputs_precede_nodes());
 const _: () = assert!(stakes_fit_their_nodes());
 const _: () = assert!(best_effort_inputs_key_only_best_effort_nodes());
+const _: () = assert!(quote_only_overrides_preserve_reads());
 const _: () = assert!(Hydrator::VARIANTS.len() <= u64::BITS as usize);
 
 impl Hydrators {

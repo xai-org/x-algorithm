@@ -1,10 +1,8 @@
-use crate::clients::strato::{self, EncodeOnlyCodec, ToThrift};
+use crate::clients::strato::{self, EncodeOnlyCodec, ThriftWriter, ToThrift};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::iter;
-use thrift::protocol::{
-    TFieldIdentifier, TInputProtocol, TOutputProtocol, TStructIdentifier, TType,
-};
+use thrift::protocol::{TInputProtocol, TOutputProtocol};
 use xai_strato::strato_thrift::{strato_decode, MValProtocol, StratoRead};
 use xai_strato::{encode, StratoGrpc};
 
@@ -54,21 +52,8 @@ struct View {
 const USER_ID_FIELD: i16 = 11846;
 
 impl ToThrift for View {
-    #[expect(
-        clippy::unwrap_used,
-        reason = "`xai_strato::encode` writes into a Vec, which cannot fail"
-    )]
     fn write(&self, proto: &mut dyn TOutputProtocol) {
-        proto
-            .write_struct_begin(&TStructIdentifier::new("View"))
-            .unwrap();
-        proto
-            .write_field_begin(&TFieldIdentifier::new("userId", TType::I64, USER_ID_FIELD))
-            .unwrap();
-        proto.write_i64(self.user_id).unwrap();
-        proto.write_field_end().unwrap();
-        proto.write_field_stop().unwrap();
-        proto.write_struct_end().unwrap();
+        ThriftWriter::write_struct(proto, |w| w.i64(USER_ID_FIELD, self.user_id));
     }
 }
 
@@ -78,6 +63,11 @@ impl StratoRead for Answer {
     fn read(i_prot: &mut MValProtocol<'_>) -> thrift::Result<Self> {
         Ok(Self(i_prot.read_bool()?))
     }
+}
+
+#[cfg(test)]
+pub(crate) fn fuzz_decode(bytes: &[u8]) {
+    drop(decode_answer(bytes));
 }
 
 #[cfg(test)]

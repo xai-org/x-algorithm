@@ -232,7 +232,7 @@ use xai_candidate_pipeline::side_effect::SideEffect;
 use xai_candidate_pipeline::source::Source;
 use xai_feature_switches::FeatureSwitches;
 use xai_geo_ip::GeoIpLocationClient;
-use xai_redis_client::{NoopRedisClient, XdsRedisClient, XdsRedisConfig};
+use xai_redis_client::{XdsRedisClient, XdsRedisConfig};
 use xai_visibility_filtering::tweet_safety_label::{
     MockTweetSafetyLabelClient, TweetSafetyLabelClient,
 };
@@ -458,9 +458,7 @@ impl PhoenixCandidatePipeline {
             )),
             Box::new(SemanticIdHydrator::new(sid_client.clone())),
             Box::new(PostEngagersHydrator::new(post_engagers_client)),
-            Box::new(SoftNsfwLabelHydrator {
-                client: vf_safety_labels_client.clone(),
-            }),
+            Box::new(SoftNsfwLabelHydrator::new(vf_safety_labels_client.clone())),
             Box::new(InNetworkCandidateHydrator),
         ];
 
@@ -508,6 +506,11 @@ impl PhoenixCandidatePipeline {
         let vm_ranker = Box::new(VMRanker {
             client: vm_ranker_client,
             xds_client: xds_vm_ranker_client,
+            phoenix_dispatch: Some(crate::util::egress::PredictionDispatch {
+                client: phoenix_client.clone(),
+                max_retries_key: "rust_home_mixer_phoenix_xds_max_retries",
+                uncompressed_clusters_key: "rust_home_mixer_phoenix_xds_uncompressed_clusters_list",
+            }),
             author_cold_start,
             strato_client: strato_client.clone(),
             safety_label_client: vf_safety_labels_client.clone(),
@@ -983,26 +986,8 @@ impl PhoenixCandidatePipeline {
                     Arc::new(NoopPostV8SearchEmbeddingClient)
                 }
             };
-        let video_carousel_seen_redis_client: Arc<dyn RedisClient + Send + Sync> =
-            match XdsRedisClient::new_with_response_timeout(
-                XdsRedisConfig {
-                    eds_resource_name: format!(
-                        "xdstp://discovery-{datacenter}/envoy.config.endpoint.v3.ClusterLoadAssignment/redis-global.video-carousel-seen-cache.prod.cache:redis"
-                    ),
-                },
-                Duration::from_millis(30),
-            )
-            .await
-            {
-                Ok(client) => Arc::new(client),
-                Err(err) => {
-                    tracing::error!(
-                        error = %err,
-                        "video carousel seen cache unavailable; carousel seen filter is a no-op"
-                    );
-                    Arc::new(NoopRedisClient)
-                }
-            };
+        let video_carousel_seen_redis_client =
+            super::shared_video_carousel_seen_redis_client(datacenter).await;
         let user_history_labels_client: Arc<dyn UserHistoryLabelsClient> =
             match ManhattanUserHistoryLabelsClient::new(datacenter).await {
                 Ok(client) => Arc::new(client),

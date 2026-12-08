@@ -1,12 +1,10 @@
-use crate::clients::strato::{self, decode_only};
+use crate::clients::strato::{self, decode_only, EncodeOnlyCodec, ThriftWriter, ToThrift};
 use crate::models::CommunityModeration;
 use crate::thrift_read::read_fields;
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
-use thrift::protocol::{
-    TFieldIdentifier, TInputProtocol, TOutputProtocol, TSerializable, TStructIdentifier, TType,
-};
-use xai_strato::{encode, Bytes, MValCodec, StratoGrpc};
+use thrift::protocol::{TFieldIdentifier, TInputProtocol, TOutputProtocol, TSerializable, TType};
+use xai_strato::{encode, Bytes, StratoGrpc};
 
 const TWEET_MODERATION: &str = "communities/moderationState.TweetCommunityRelationship";
 const AUTHOR_MODERATION: &str = "communities/moderationState.UserCommunityRelationship";
@@ -41,7 +39,10 @@ impl CommunitySource {
             };
             [
                 (TWEET_MODERATION, encode(&(post.tweet_id, ()))),
-                (AUTHOR_MODERATION, encode(&(relationship, ()))),
+                (
+                    AUTHOR_MODERATION,
+                    encode(&(EncodeOnlyCodec(relationship), ())),
+                ),
             ]
         });
         let mut replies = strato::fetch_each(&self.grpc_client, keys, None)
@@ -126,18 +127,17 @@ struct UserCommunityRelationshipId {
     community_id: u64,
 }
 
-impl UserCommunityRelationshipId {
-    fn write(&self, proto: &mut dyn TOutputProtocol) -> thrift::Result<()> {
-        proto.write_struct_begin(&TStructIdentifier::new("UserCommunityRelationshipId"))?;
-        for (id, value) in [(1, self.user_id), (2, self.community_id)] {
-            proto.write_field_begin(&TFieldIdentifier::new("", TType::I64, id))?;
-            proto.write_i64(value.cast_signed())?;
-            proto.write_field_end()?;
-        }
-        proto.write_field_stop()?;
-        proto.write_struct_end()
+impl ToThrift for UserCommunityRelationshipId {
+    fn write(&self, proto: &mut dyn TOutputProtocol) {
+        ThriftWriter::write_struct(proto, |w| {
+            w.i64(1, self.user_id.cast_signed());
+            w.i64(2, self.community_id.cast_signed());
+        });
     }
+}
 
+#[cfg(test)]
+impl UserCommunityRelationshipId {
     fn read(proto: &mut dyn TInputProtocol) -> thrift::Result<Self> {
         let mut key = Self::default();
         read_fields(proto, |proto, field| {
@@ -151,25 +151,6 @@ impl UserCommunityRelationshipId {
             Ok(true)
         })?;
         Ok(key)
-    }
-}
-
-impl MValCodec for UserCommunityRelationshipId {
-    fn thrift_type() -> TType {
-        TType::Struct
-    }
-
-    fn from_thrift(proto: &mut dyn TInputProtocol) -> Self {
-        Self::read(proto).unwrap_or_default()
-    }
-
-    #[expect(
-        clippy::expect_used,
-        reason = "the binary protocol writes into the encode buffer, which cannot fail"
-    )]
-    fn to_thrift(&self, proto: &mut dyn TOutputProtocol) {
-        self.write(proto)
-            .expect("UserCommunityRelationshipId encodes");
     }
 }
 
@@ -233,6 +214,15 @@ fn is(field: &TFieldIdentifier, id: i16, field_type: TType) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) fn fuzz_decode(bytes: &[u8]) {
+    drop(strato::decode::<UnionArm>(bytes));
+    drop(strato::decode::<ViewerIsModerator>(bytes));
+    drop(strato::decode::<IsRemoved>(bytes));
+    let mut proto = thrift::protocol::TBinaryInputProtocol::new(bytes, true);
+    drop(UserCommunityRelationshipId::read(&mut proto));
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::clients::strato::answer::Thrift::{Bool, Struct, I32};
@@ -291,8 +281,7 @@ mod tests {
             community_id: 7,
         };
         let mut bytes = Vec::new();
-        key.write(&mut TBinaryOutputProtocol::new(&mut bytes, true))
-            .unwrap();
+        key.write(&mut TBinaryOutputProtocol::new(&mut bytes, true));
         assert_eq!(
             bytes,
             [

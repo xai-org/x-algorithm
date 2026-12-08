@@ -147,6 +147,35 @@ pub(crate) async fn shared_phoenix_request_cache_redis_clients(
         .clone()
 }
 
+pub(crate) async fn shared_video_carousel_seen_redis_client(datacenter: &str) -> SharedRedisClient {
+    static VIDEO_CAROUSEL_SEEN_REDIS_CLIENT: tokio::sync::OnceCell<SharedRedisClient> =
+        tokio::sync::OnceCell::const_new();
+    VIDEO_CAROUSEL_SEEN_REDIS_CLIENT
+        .get_or_init(|| async {
+            match XdsRedisClient::new_with_response_timeout(
+                XdsRedisConfig {
+                    eds_resource_name: format!(
+                        "xdstp://discovery-{datacenter}/envoy.config.endpoint.v3.ClusterLoadAssignment/redis-global.video-carousel-seen-cache.prod.cache:redis"
+                    ),
+                },
+                std::time::Duration::from_millis(30),
+            )
+            .await
+            {
+                Ok(client) => Arc::new(client) as SharedRedisClient,
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        "video carousel seen cache unavailable; carousel seen filter is a no-op"
+                    );
+                    Arc::new(xai_redis_client::NoopRedisClient)
+                }
+            }
+        })
+        .await
+        .clone()
+}
+
 pub(crate) async fn shared_author_brand_safety_client(
     datacenter: &str,
 ) -> Arc<dyn AuthorBrandSafetyClient> {

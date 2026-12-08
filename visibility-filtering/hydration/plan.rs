@@ -1,8 +1,8 @@
 use crate::clients::socialgraph_client::{EdgeDirection, Graph};
-use crate::hydration::fetcher::{AskedFields, FetcherId};
+use crate::hydration::fetcher::FetcherId;
 use crate::hydration::hydrator::{Edge, Part, RequestRows};
 use crate::hydration::inventory::{Stake, Tier};
-use crate::hydration::relation::{Joins, Relation};
+use crate::hydration::relation::Relation;
 use crate::hydration::{Hydrator, Hydrators, BEST_EFFORT_HYDRATION_TIMEOUT, HYDRATION_TIMEOUT};
 use crate::rules::{Rpc, SafetyLevel};
 use std::fmt;
@@ -166,13 +166,13 @@ impl HydrationPlan {
     pub(crate) fn keys_only_user_rows_or_viewer(&self) -> bool {
         self.nodes
             .iter()
-            .all(|node| node.key_at(self.rows).keys_user_rows())
+            .all(|node| node.spec_at(self.rows).keys_user_rows())
     }
 
     pub(crate) fn keys_a_node_only_user_rows_give(&self) -> bool {
         self.nodes
             .iter()
-            .any(|node| node.key_at(self.rows).keys_only_user_rows())
+            .any(|node| node.spec_at(self.rows).keys_only_user_rows())
     }
 
     pub(super) fn reads_viewer_profile(&self) -> bool {
@@ -181,6 +181,10 @@ impl HydrationPlan {
 
     pub(super) fn reads_viewer_labels(&self) -> bool {
         self.nodes.contains(Hydrator::ViewerLabels)
+    }
+
+    pub(super) fn reads_tweet(&self) -> bool {
+        self.nodes.contains(Hydrator::Tweet)
     }
 
     pub(super) fn callable(&self, viewer_id: Option<u64>) -> Hydrators {
@@ -203,16 +207,14 @@ impl HydrationPlan {
     }
 
     fn relations(&self) -> impl Iterator<Item = Relation> + '_ {
-        Relation::VARIANTS
-            .iter()
-            .copied()
-            .filter(|&relation| match relation.spec() {
-                joins @ Joins::Judged(_) => {
-                    self.level.is_carried_by(Rpc::EvaluateTweets)
-                        && !self.nodes.intersection(joins.reads()).is_empty()
-                }
-                Joins::Read(_) | Joins::Paired => relation.is_read_by(self.nodes),
-            })
+        Relation::VARIANTS.iter().copied().filter(|&relation| {
+            if relation.is_judged() {
+                self.level.is_carried_by(Rpc::EvaluateTweets)
+                    && !self.nodes.intersection(relation.reads()).is_empty()
+            } else {
+                relation.is_read_by(self.nodes)
+            }
+        })
     }
 
     pub(super) fn readers<'a>(&'a self, landed: &'a Group) -> impl Iterator<Item = &'a Group> {
@@ -272,13 +274,14 @@ fn fields(
     rows: RequestRows,
     quote_only: Hydrators,
 ) -> Vec<QueryFields> {
-    let nodes = match fetcher.asked_fields() {
-        AskedFields::EveryLevel => Hydrator::VARIANTS
+    let nodes = if fetcher.asks_every_field() {
+        Hydrator::VARIANTS
             .iter()
             .copied()
             .filter(|node| node.spec_for(rows, quote_only).fetcher() == fetcher)
-            .fold(Hydrators::empty(), Hydrators::with),
-        AskedFields::Planned => nodes,
+            .fold(Hydrators::empty(), Hydrators::with)
+    } else {
+        nodes
     };
     let mut fields = Vec::new();
     for node in nodes.iter() {
@@ -346,9 +349,9 @@ impl fmt::Display for HydrationPlan {
             }
             for &(_, graph, direction, nodes) in group.edges() {
                 let direction = direction_label(direction);
-                let keys: Vec<String> = nodes
+                let keys: Vec<&str> = nodes
                     .iter()
-                    .map(|node| node.key_for(self.rows, self.quote_only).to_string())
+                    .map(|node| node.spec_for(self.rows, self.quote_only).key_label)
                     .collect();
                 write!(
                     f,
@@ -467,7 +470,7 @@ mod tests {
     }
 
     #[test]
-    fn groups_of_one_fetcher_claim_each_others_keys_only_through_an_edge() {
+    fn groups_of_one_fetcher_claim_each_others_keys_only_through_a_flock_edge() {
         let engine = RuleEngine::for_tests();
         for &level in SafetyLevel::VARIANTS {
             for plan in level_plans(&engine, level) {
@@ -479,9 +482,65 @@ mod tests {
                         }
                         let nodes = group.nodes.union(other.nodes);
                         assert!(
-                            nodes.iter().all(|node| node.edge().is_some()),
-                            "{level:?} {:?}: two groups claim one fetcher's keys",
+                            nodes
+                                .iter()
+                                .all(|node| node.edge().is_some_and(|edge| edge.flock().is_some())),
+                            "{level:?} {:?}: two groups claim one fetcher's keys without Flock edge_ceilings",
                             group.fetcher
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quote_only_nodes_are_best_effort_isolated_and_every_planned_reader_wakes_its_group() {
+        use crate::hydration::fetcher::Owner;
+        use crate::hydration::inventory::{Stake, Tier};
+        use crate::hydration::relation::Relation;
+        use crate::hydration::sources::Source;
+        let engine = RuleEngine::for_tests();
+        for &level in SafetyLevel::VARIANTS {
+            for plan in level_plans(&engine, level) {
+                for node in plan.quote_only.iter() {
+                    let spec = node.spec_for(plan.rows, plan.quote_only);
+                    assert_eq!(
+                        spec.stake().tier(),
+                        Tier::BestEffort,
+                        "{level:?} quote_only {node:?} must not be must-have"
+                    );
+                    assert_ne!(
+                        spec.stake(),
+                        Stake::Exists,
+                        "{level:?} quote_only {node:?} must not decide post existence"
+                    );
+                    if spec.source() == Source::Flock {
+                        assert_eq!(
+                            spec.fetcher().owner,
+                            Owner::Related(Relation::QuoteOuter),
+                            "{level:?} quote_only Flock {node:?} must stay isolated on QuoteOuter"
+                        );
+                    }
+                }
+                for group in plan.groups() {
+                    let mut triggers = Hydrators::empty();
+                    if let Some(input) = group.input {
+                        triggers = triggers.with(input);
+                    }
+                    for node in group.nodes.iter() {
+                        triggers = triggers.union(node.reads_at(plan.rows));
+                    }
+                    for trigger in triggers.intersection(plan.nodes).iter() {
+                        let source_group = plan
+                            .groups()
+                            .find(|candidate| candidate.nodes.contains(trigger))
+                            .expect("every planned trigger belongs to a group");
+                        assert!(
+                            plan.readers(source_group)
+                                .any(|reader| reader.position == group.position),
+                            "{level:?}: landing {trigger:?} fails to wake {:?}",
+                            group.label()
                         );
                     }
                 }

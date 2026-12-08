@@ -4,9 +4,10 @@ use crate::models::{
     TweetFeatures, TweetId,
 };
 use std::num::NonZeroU64;
+use std::sync::Arc;
 use xai_core_entities::entities::{PureCoreData, TakedownReason};
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct CachedTweet {
     pure_core: Option<PureCore>,
     row: Option<CachedTweetRow>,
@@ -29,32 +30,17 @@ impl Column for PureCoreColumn {
     fn store(value: &PureCore) -> PureCore {
         *value
     }
-
-    fn new_entry(stored: PureCore) -> CachedTweet {
-        CachedTweet {
-            pure_core: Some(stored),
-            row: None,
-        }
+    fn read(stored: &PureCore) -> PureCore {
+        *stored
     }
-
-    fn replace(entry: &mut CachedTweet, stored: PureCore) -> Option<PureCore> {
-        entry.pure_core.replace(stored)
+    fn slot(entry: &CachedTweet) -> Option<&PureCore> {
+        entry.pure_core.as_ref()
     }
-
-    fn get(entry: &CachedTweet) -> Option<PureCore> {
-        entry.pure_core
+    fn slot_mut(entry: &mut CachedTweet) -> &mut Option<PureCore> {
+        &mut entry.pure_core
     }
-
-    fn holds(entry: &CachedTweet) -> bool {
-        entry.pure_core.is_some()
-    }
-
     fn others_hold(entry: &CachedTweet) -> bool {
         entry.row.is_some()
-    }
-
-    fn clear(entry: &mut CachedTweet) -> Option<PureCore> {
-        entry.pure_core.take()
     }
 }
 
@@ -65,36 +51,22 @@ impl Column for TweetRowColumn {
     type Value = TweetFeatures;
     type Stored = CachedTweetRow;
     const NAME: &'static str = "tweet_row";
+    const EVICTS_ENTRY_ON_NOT_FOUND: bool = true;
 
     fn store(value: &TweetFeatures) -> CachedTweetRow {
         CachedTweetRow::new(value)
     }
-
-    fn new_entry(stored: CachedTweetRow) -> CachedTweet {
-        CachedTweet {
-            pure_core: None,
-            row: Some(stored),
-        }
+    fn read(stored: &CachedTweetRow) -> TweetFeatures {
+        stored.features()
     }
-
-    fn replace(entry: &mut CachedTweet, stored: CachedTweetRow) -> Option<CachedTweetRow> {
-        entry.row.replace(stored)
+    fn slot(entry: &CachedTweet) -> Option<&CachedTweetRow> {
+        entry.row.as_ref()
     }
-
-    fn get(entry: &CachedTweet) -> Option<TweetFeatures> {
-        entry.row.as_ref().map(CachedTweetRow::features)
+    fn slot_mut(entry: &mut CachedTweet) -> &mut Option<CachedTweetRow> {
+        &mut entry.row
     }
-
-    fn holds(entry: &CachedTweet) -> bool {
-        entry.row.is_some()
-    }
-
     fn others_hold(entry: &CachedTweet) -> bool {
         entry.pure_core.is_some()
-    }
-
-    fn clear(entry: &mut CachedTweet) -> Option<CachedTweetRow> {
-        entry.row.take()
     }
 }
 
@@ -113,7 +85,7 @@ pub(crate) struct CachedTweetRow {
     exclusive_conversation_author_id: Option<NonZeroU64>,
     article_id: Option<NonZeroU64>,
     quoted_tweet_id: Option<NonZeroU64>,
-    sparse: Option<Box<Sparse>>,
+    sparse: Option<Arc<Sparse>>,
 }
 
 #[derive(Clone, Default)]
@@ -126,6 +98,16 @@ struct Sparse {
 }
 
 impl CachedTweetRow {
+    #[cfg(test)]
+    pub(crate) fn from_features_for_test(tweet: &TweetFeatures) -> Self {
+        Self::new(tweet)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn features_for_test(&self) -> TweetFeatures {
+        self.features()
+    }
+
     fn new(tweet: &TweetFeatures) -> Self {
         let TweetFeatures {
             text: _,
@@ -169,7 +151,7 @@ impl CachedTweetRow {
             article_id: *article_id,
             quoted_tweet_id: *quoted_tweet_id,
             sparse: is_sparse.then(|| {
-                Box::new(Sparse {
+                Arc::new(Sparse {
                     geo_allow_list: geo_allow_list.clone(),
                     geo_deny_list: geo_deny_list.clone(),
                     takedown_reasons: takedown_reasons.clone(),

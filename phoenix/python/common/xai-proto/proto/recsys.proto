@@ -322,11 +322,15 @@ message VmRankSpec {
   string vmRankerHost = 1;
   float eta = 2;
   float priorTau = 3;
+  uint32 cacheTopK = 4;
+  bytes cachedCriticBlob = 5;
+  bytes cachedRankRequest = 6;
 }
 
 message VmRankResult {
   bytes rankResponse = 1;
   string error = 2;
+  bytes criticCacheBlob = 3;
 }
 
 message ConvAssetIds {
@@ -1915,6 +1919,8 @@ message AdInfo {
   EngagementCounts advertiser_engagement_counts = 37;
 
   optional float app_purchase_value_mean_usd = 38;
+
+  bytes gender_age_country_features = 39;
 }
 
 message AdTargeting {

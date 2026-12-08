@@ -144,7 +144,7 @@ pub struct Config {
 
     #[arg(
         long,
-        default_value_t = 250,
+        default_value_t = 35,
         env = "KAFKA_FETCH_TIMEOUT_MS",
         value_parser = clap::value_parser!(u64).range(1..=60_000)
     )]
@@ -217,6 +217,22 @@ pub struct Config {
         env = "GREY_BADGE_COLUMN"
     )]
     pub grey_badge_column: String,
+
+    #[arg(
+        long,
+        default_value_t = 300,
+        env = "CRED_CACHE_TTL_SECS",
+        value_parser = clap::value_parser!(u64).range(0..=3600)
+    )]
+    pub cred_cache_ttl_secs: u64,
+
+    #[arg(
+        long,
+        default_value_t = 200_000,
+        env = "CRED_CACHE_CAPACITY",
+        value_parser = clap::value_parser!(u64).range(1..=2_000_000)
+    )]
+    pub cred_cache_capacity: u64,
 
     #[arg(
         long,
@@ -511,7 +527,9 @@ mod tests {
         assert_eq!(config.ais_pool_size, 64);
         assert_eq!(config.ais_connect_retries, 2);
         assert_eq!(config.ais_client_id(), None);
-        assert_eq!(config.kafka_fetch_timeout_ms, 250);
+        assert_eq!(config.kafka_fetch_timeout_ms, 35);
+        assert_eq!(config.cred_cache_ttl_secs, 300);
+        assert_eq!(config.cred_cache_capacity, 200_000);
         assert_eq!(config.retry_max_concurrency, 16);
     }
 
@@ -527,6 +545,8 @@ mod tests {
             "--ais-connect-retries=0",
             "--ais-client-id= svc.test ",
             "--kafka-fetch-timeout-ms=100",
+            "--cred-cache-ttl-secs=120",
+            "--cred-cache-capacity=50000",
             "--retry-max-concurrency=4",
         ]);
         assert_eq!(config.ais_request_timeout_ms, 1500);
@@ -537,6 +557,8 @@ mod tests {
         assert_eq!(config.ais_connect_retries, 0);
         assert_eq!(config.ais_client_id().as_deref(), Some("svc.test"));
         assert_eq!(config.kafka_fetch_timeout_ms, 100);
+        assert_eq!(config.cred_cache_ttl_secs, 120);
+        assert_eq!(config.cred_cache_capacity, 50_000);
         assert_eq!(config.retry_max_concurrency, 4);
     }
 
@@ -608,6 +630,9 @@ mod tests {
             "--ais-connect-retries=-1",
             "--kafka-fetch-timeout-ms=0",
             "--kafka-fetch-timeout-ms=60001",
+            "--cred-cache-ttl-secs=3601",
+            "--cred-cache-capacity=0",
+            "--cred-cache-capacity=2000001",
             "--retry-max-concurrency=0",
             "--retry-max-concurrency=1025",
             "--ais-pool-size=many",
@@ -643,6 +668,8 @@ mod tests {
             ("ais_connect_retries", "AIS_CONNECT_RETRIES"),
             ("ais_client_id", "AIS_CLIENT_ID"),
             ("kafka_fetch_timeout_ms", "KAFKA_FETCH_TIMEOUT_MS"),
+            ("cred_cache_ttl_secs", "CRED_CACHE_TTL_SECS"),
+            ("cred_cache_capacity", "CRED_CACHE_CAPACITY"),
             ("retry_max_concurrency", "RETRY_MAX_CONCURRENCY"),
         ] {
             assert_eq!(env_of(field).as_deref(), Some(env), "{field}");

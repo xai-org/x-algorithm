@@ -594,6 +594,7 @@ fn prod_sources() -> ProdSources {
     };
     ProdSources::new(Backends {
         tes: Arc::new(Tes(tes)),
+        conversation_control_hedge: conversation_control_hedge_budget(),
         tweets: TweetSource {
             grpc_client: Arc::new(strato()),
         },

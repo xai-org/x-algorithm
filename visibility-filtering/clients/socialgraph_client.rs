@@ -659,4 +659,36 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(dropped.load(Ordering::SeqCst), 2);
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_failure_under_with_budget_never_outlives_caller_deadline() {
+        use xai_x_rpc::WithBudget;
+        for primary_fails_first in [true, false] {
+            let budget = funded_hedge_budget(1);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let dropped = Arc::new(AtomicUsize::new(0));
+            let start = Instant::now();
+            let result = run_hedged(&budget, || {
+                let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                let dropped_ref = Arc::clone(&dropped);
+                async move {
+                    let _guard = DropCounter(dropped_ref);
+                    if (attempt == 0) == primary_fails_first {
+                        let delay = if attempt == 0 { 25 } else { 5 };
+                        sleep(Duration::from_millis(delay)).await;
+                        Err::<(), _>(tonic::Status::unavailable("boom"))
+                    } else {
+                        pending::<Result<(), tonic::Status>>().await
+                    }
+                }
+            })
+            .with_budget(Duration::from_millis(40))
+            .await;
+
+            assert!(result.is_err(), "primary_fails_first={primary_fails_first}");
+            assert_eq!(start.elapsed(), Duration::from_millis(40));
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            assert_eq!(dropped.load(Ordering::SeqCst), 2);
+        }
+    }
 }

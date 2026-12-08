@@ -5,10 +5,10 @@ use std::sync::LazyLock;
 use xai_x_thrift::action::{self, Action, AnyInterstitial, MediaInterstitial};
 use xai_x_thrift::safety_result::{FilteredReason, SafetyResult};
 
-static TRANSLATIONS: Dir = include_dir!("$CARGO_MANIFEST_DIR/resources/translations");
+pub(crate) static TRANSLATIONS: Dir = include_dir!("$CARGO_MANIFEST_DIR/resources/translations");
 const DEFAULT_LANG: &str = "en";
 
-static COPY: LazyLock<HashMap<String, HashMap<String, String>>> = LazyLock::new(|| {
+pub(crate) static COPY: LazyLock<HashMap<String, HashMap<String, String>>> = LazyLock::new(|| {
     #[derive(serde::Deserialize)]
     struct Catalog {
         data: Vec<Entry>,
@@ -42,17 +42,25 @@ static COPY: LazyLock<HashMap<String, HashMap<String, String>>> = LazyLock::new(
     by_lang
 });
 
-fn ascii_lowercase(lang: &str) -> Cow<'_, str> {
-    if lang.bytes().any(|b| b.is_ascii_uppercase()) {
-        Cow::Owned(lang.to_ascii_lowercase())
+fn normalize_lang(lang: &str) -> Cow<'_, str> {
+    if lang.bytes().any(|b| b.is_ascii_uppercase() || b == b'_') {
+        let mut out = String::with_capacity(lang.len());
+        for c in lang.chars() {
+            out.push(if c == '_' {
+                '-'
+            } else {
+                c.to_ascii_lowercase()
+            });
+        }
+        Cow::Owned(out)
     } else {
         Cow::Borrowed(lang)
     }
 }
 
 pub fn translate(resname: &str, lang: &str) -> Option<&'static str> {
-    let lang = ascii_lowercase(lang);
-    let primary = lang.split(['-', '_']).next().unwrap_or(&lang);
+    let lang = normalize_lang(lang);
+    let primary = lang.split('-').next().unwrap_or(&lang);
     [&*lang, primary, DEFAULT_LANG]
         .into_iter()
         .find_map(|l| COPY.get(l).and_then(|m| m.get(resname)))
@@ -77,8 +85,8 @@ static RTL_LANGS: LazyLock<HashMap<String, bool>> = LazyLock::new(|| {
 });
 
 pub fn is_rtl(lang: &str) -> bool {
-    let lang = ascii_lowercase(lang);
-    let primary = lang.split(['-', '_']).next().unwrap_or(&lang);
+    let lang = normalize_lang(lang);
+    let primary = lang.split('-').next().unwrap_or(&lang);
     [&*lang, primary]
         .into_iter()
         .find_map(|l| RTL_LANGS.get(l).copied())
@@ -158,20 +166,14 @@ pub fn get_media_interstitial(sr: &SafetyResult) -> Option<&MediaInterstitial> {
 }
 
 fn has_media_blur_reason(ti: &action::TweetInterstitial) -> bool {
-    let candidates = [
-        ti.interstitial.as_ref().and_then(|any| match any {
-            AnyInterstitial::Interstitial(i) => i.reason.as_ref(),
-            _ => None,
-        }),
-        ti.media_action.as_ref().and_then(|ma| match ma {
-            action::MediaAction::Interstitial(i) => i.reason.as_ref(),
-            _ => None,
-        }),
-    ];
-    candidates
-        .into_iter()
-        .flatten()
-        .any(|reason| blurred_image_interstitial_resnames(reason).is_some())
+    let is_blur = |i: &action::Interstitial| {
+        i.reason
+            .as_ref()
+            .and_then(blurred_image_interstitial_resnames)
+            .is_some()
+    };
+    matches!(&ti.interstitial, Some(AnyInterstitial::Interstitial(i)) if is_blur(i))
+        || matches!(&ti.media_action, Some(action::MediaAction::Interstitial(i)) if is_blur(i))
 }
 
 pub fn resolve_blurred_image_interstitial(
@@ -218,39 +220,22 @@ pub fn is_tombstone(reason: &FilteredReason) -> bool {
     get_tombstone(reason).and_then(|t| t.reason).is_some()
 }
 
-pub fn is_drop_exclusive_tweet(reason: &FilteredReason) -> bool {
-    matches!(
-        drop_reason(reason),
-        Some(action::DropReason::ExclusiveTweet(true))
-    )
+macro_rules! drop_reason_predicate {
+    ($($fn_name:ident => $variant:ident),* $(,)?) => {
+        $(
+            pub fn $fn_name(reason: &FilteredReason) -> bool {
+                matches!(drop_reason(reason), Some(action::DropReason::$variant(true)))
+            }
+        )*
+    };
 }
 
-pub fn is_nsfw_viewer_is_underage(reason: &FilteredReason) -> bool {
-    matches!(
-        drop_reason(reason),
-        Some(action::DropReason::NsfwViewerIsUnderage(true))
-    )
-}
-
-pub fn is_nsfw_viewer_has_no_stated_age(reason: &FilteredReason) -> bool {
-    matches!(
-        drop_reason(reason),
-        Some(action::DropReason::NsfwViewerHasNoStatedAge(true))
-    )
-}
-
-pub fn is_nsfw_logged_out(reason: &FilteredReason) -> bool {
-    matches!(
-        drop_reason(reason),
-        Some(action::DropReason::NsfwLoggedOut(true))
-    )
-}
-
-pub fn is_drop_premium_tweet(reason: &FilteredReason) -> bool {
-    matches!(
-        drop_reason(reason),
-        Some(action::DropReason::PremiumTweet(true))
-    )
+drop_reason_predicate! {
+    is_drop_exclusive_tweet => ExclusiveTweet,
+    is_nsfw_viewer_is_underage => NsfwViewerIsUnderage,
+    is_nsfw_viewer_has_no_stated_age => NsfwViewerHasNoStatedAge,
+    is_nsfw_logged_out => NsfwLoggedOut,
+    is_drop_premium_tweet => PremiumTweet,
 }
 
 pub fn blurred_image_interstitial_resnames(

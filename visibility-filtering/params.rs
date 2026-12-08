@@ -1,11 +1,10 @@
 mod client_switches;
-pub(crate) mod limited_actions_copy;
-pub(crate) mod limited_actions_policy;
+pub(crate) mod limited_actions;
 
 use crate::metrics::families::FEATURE_SWITCH_LOAD_FAILURES;
 use crate::metrics::Metrics;
 use arc_swap::ArcSwap;
-use limited_actions_copy::DriftCheck;
+use limited_actions::DriftCheck;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -21,7 +20,7 @@ use xai_feature_switches::{
 use xai_safety_label_source::{LabelCachePolicy, RampSwitches, SafetyLabelSource};
 
 pub(crate) use client_switches::{ClientSwitches, RequestedSwitches};
-pub(crate) use limited_actions_policy::LimitedActionsPolicies;
+pub(crate) use limited_actions::LimitedActionsPolicies;
 
 const SCALA_FILES: [&str; 7] = [
     "age_verification.yml",

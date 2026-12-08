@@ -91,231 +91,181 @@ pub enum FilteredReason {
     ViewerBlocksAuthor,
 }
 
-impl MValCodec for KeywordMatch {
-    fn thrift_type() -> TType {
-        TType::Struct
-    }
-
-    fn from_thrift(proto: &mut dyn TInputProtocol) -> Self {
-        proto.read_struct_begin().unwrap();
-        let mut keyword = String::new();
-        loop {
-            let field = proto.read_field_begin().unwrap();
-            if field.field_type == TType::Stop {
-                break;
-            }
-            match field.id {
-                Some(1) => {
-                    keyword = proto.read_string().unwrap();
-                }
-                _ => {
-                    proto.skip(field.field_type).unwrap();
-                }
-            }
-            proto.read_field_end().unwrap();
-        }
-        proto.read_struct_end().unwrap();
-        KeywordMatch { keyword }
-    }
-
-    fn to_thrift(&self, _proto: &mut dyn TOutputProtocol) {
-        panic!("Not implemented: to_thrift for KeywordMatch")
-    }
+enum ThriftField {
+    Consumed,
+    Skip,
 }
 
-impl MValCodec for SafetyResult {
-    fn thrift_type() -> TType {
-        TType::Struct
-    }
-
-    fn from_thrift(proto: &mut dyn TInputProtocol) -> Self {
-        proto.read_struct_begin().unwrap();
-        let mut reason: Option<SafetyResultReason> = None;
-        let mut action = Action::default();
-        loop {
-            let field = proto.read_field_begin().unwrap();
-            if field.field_type == TType::Stop {
-                break;
-            }
-            match field.id {
-                Some(1) => {
-                    let reason_value = usize::try_from(proto.read_i32().unwrap()).ok();
-                    reason = Some(
-                        reason_value
-                            .and_then(SafetyResultReason::from_repr)
-                            .unwrap_or(SafetyResultReason::Episodic),
-                    );
-                }
-                Some(2) => {
-                    action = Action::from_thrift(proto);
-                }
-                _ => {
-                    proto.skip(field.field_type).unwrap();
-                }
-            }
-            proto.read_field_end().unwrap();
+fn read_thrift_struct(
+    proto: &mut dyn TInputProtocol,
+    mut on_field: impl FnMut(Option<i16>, &mut dyn TInputProtocol) -> ThriftField,
+) {
+    proto.read_struct_begin().unwrap();
+    loop {
+        let field = proto.read_field_begin().unwrap();
+        if field.field_type == TType::Stop {
+            break;
         }
-        proto.read_struct_end().unwrap();
-        SafetyResult { reason, action }
+        if matches!(on_field(field.id, proto), ThriftField::Skip) {
+            proto.skip(field.field_type).unwrap();
+        }
+        proto.read_field_end().unwrap();
     }
-
-    fn to_thrift(&self, _proto: &mut dyn TOutputProtocol) {
-        panic!("Not implemented: to_thrift for SafetyResult")
-    }
+    proto.read_struct_end().unwrap();
 }
 
-impl MValCodec for Action {
-    fn thrift_type() -> TType {
-        TType::Struct
-    }
-
-    fn from_thrift(proto: &mut dyn TInputProtocol) -> Self {
-        proto.read_struct_begin().unwrap();
-        let mut result = Action::NotEvaluated;
-        loop {
-            let field = proto.read_field_begin().unwrap();
-            if field.field_type == TType::Stop {
-                break;
+macro_rules! mval_decode_struct {
+    ($ty:ty, |$proto:ident| $body:block) => {
+        impl MValCodec for $ty {
+            fn thrift_type() -> TType {
+                TType::Struct
             }
-            match field.id {
-                Some(1) => {
-                    proto.skip(field.field_type).unwrap();
-                    result = Action::NotEvaluated;
-                }
-                Some(2) => {
-                    proto.skip(field.field_type).unwrap();
-                    result = Action::Allow;
-                }
-                Some(3) => {
-                    result = Action::Drop(DropReason::from_thrift(proto));
-                }
-                Some(15) => {
-                    proto.skip(field.field_type).unwrap();
+
+            fn from_thrift($proto: &mut dyn TInputProtocol) -> Self $body
+
+            fn to_thrift(&self, _proto: &mut dyn TOutputProtocol) {
+                panic!(concat!("Not implemented: to_thrift for ", stringify!($ty)))
+            }
+        }
+    };
+}
+
+mval_decode_struct!(KeywordMatch, |proto| {
+    let mut keyword = String::new();
+    read_thrift_struct(proto, |id, proto| match id {
+        Some(1) => {
+            keyword = proto.read_string().unwrap();
+            ThriftField::Consumed
+        }
+        _ => ThriftField::Skip,
+    });
+    KeywordMatch { keyword }
+});
+
+mval_decode_struct!(SafetyResult, |proto| {
+    let mut reason = None;
+    let mut action = Action::default();
+    read_thrift_struct(proto, |id, proto| match id {
+        Some(1) => {
+            reason = usize::try_from(proto.read_i32().unwrap())
+                .ok()
+                .and_then(SafetyResultReason::from_repr);
+            ThriftField::Consumed
+        }
+        Some(2) => {
+            action = Action::from_thrift(proto);
+            ThriftField::Consumed
+        }
+        _ => ThriftField::Skip,
+    });
+    SafetyResult { reason, action }
+});
+
+mval_decode_struct!(Action, |proto| {
+    let mut result = Action::NotEvaluated;
+    read_thrift_struct(proto, |id, proto| match id {
+        Some(3) => {
+            result = Action::Drop(DropReason::from_thrift(proto));
+            ThriftField::Consumed
+        }
+        Some(13) => {
+            read_thrift_struct(proto, |sub_id, _| {
+                if sub_id == Some(5) {
                     result = Action::Avoid;
                 }
-                Some(13) => {
-                    proto.read_struct_begin().unwrap();
-                    let mut has_avoid = false;
-                    loop {
-                        let sub_field = proto.read_field_begin().unwrap();
-                        if sub_field.field_type == TType::Stop {
-                            break;
-                        }
-                        if sub_field.id == Some(5) {
-                            has_avoid = true;
-                        }
-                        proto.skip(sub_field.field_type).unwrap();
-                        proto.read_field_end().unwrap();
-                    }
-                    proto.read_struct_end().unwrap();
-                    if has_avoid {
-                        result = Action::Avoid;
-                    }
-                }
-                _ => {
-                    proto.skip(field.field_type).unwrap();
-                }
-            }
-            proto.read_field_end().unwrap();
+                ThriftField::Skip
+            });
+            ThriftField::Consumed
         }
-        proto.read_struct_end().unwrap();
-        result
-    }
-
-    fn to_thrift(&self, _proto: &mut dyn TOutputProtocol) {
-        panic!("Not implemented: to_thrift for Action")
-    }
-}
-
-impl MValCodec for DropReason {
-    fn thrift_type() -> TType {
-        TType::Struct
-    }
-
-    fn from_thrift(proto: &mut dyn TInputProtocol) -> Self {
-        proto.read_struct_begin().unwrap();
-        loop {
-            let field = proto.read_field_begin().unwrap();
-            if field.field_type == TType::Stop {
-                break;
+        other => {
+            if let Some(action) = match other {
+                Some(1) => Some(Action::NotEvaluated),
+                Some(2) => Some(Action::Allow),
+                Some(6) => Some(Action::Tombstone),
+                Some(15) => Some(Action::Avoid),
+                _ => None,
+            } {
+                result = action;
             }
-            proto.skip(field.field_type).unwrap();
-            proto.read_field_end().unwrap();
+            ThriftField::Skip
         }
-        proto.read_struct_end().unwrap();
-        DropReason {}
-    }
+    });
+    result
+});
 
-    fn to_thrift(&self, _proto: &mut dyn TOutputProtocol) {
-        panic!("Not implemented: to_thrift for DropReason")
-    }
-}
+mval_decode_struct!(DropReason, |proto| {
+    read_thrift_struct(proto, |_, _| ThriftField::Skip);
+    DropReason {}
+});
 
-impl FilteredReason {
-    fn of_bool_field(id: i16) -> Option<Self> {
-        Some(match id {
-            1 => Self::ContainNsfwMedia,
-            2 => Self::AuthorBlockViewer,
-            3 => Self::PossiblyUndesirable,
-            4 => Self::UnspecifiedReason,
-            5 => Self::AuthorAccountIsInactive,
-            6 => Self::AuthorIsProtected,
-            7 => Self::AuthorIsUnsafe,
-            8 => Self::ReportedTweet,
-            10 => Self::TweetIsBounced,
-            12 => Self::AuthorIsDeactivated,
-            13 => Self::AuthorIsSuspended,
-            14 => Self::ViewerMutesAuthor,
-            15 => Self::TweetIsNullcast,
-            16 => Self::ExclusiveTweet,
-            _ => return None,
-        })
-    }
-}
-
-impl MValCodec for FilteredReason {
-    fn thrift_type() -> TType {
-        TType::Struct
-    }
-
-    fn from_thrift(proto: &mut dyn TInputProtocol) -> Self {
-        proto.read_struct_begin().unwrap();
-        let mut result = FilteredReason::UnspecifiedReason;
-        loop {
-            let field = proto.read_field_begin().unwrap();
-            if field.field_type == TType::Stop {
-                break;
-            }
-            result = match field.id {
-                Some(9) => {
+mval_decode_struct!(FilteredReason, |proto| {
+    let mut result = FilteredReason::UnspecifiedReason;
+    read_thrift_struct(proto, |id, proto| {
+        match id {
+            Some(9) => {
+                result =
                     FilteredReason::TweetMatchesViewerMutedKeyword(KeywordMatch::from_thrift(proto))
-                }
-                Some(11) => FilteredReason::SafetyResult(SafetyResult::from_thrift(proto)),
-                id => match id.and_then(FilteredReason::of_bool_field) {
-                    Some(reason) => {
-                        proto.read_bool().unwrap();
-                        reason
-                    }
-                    None => {
-                        proto.skip(field.field_type).unwrap();
-                        result
-                    }
-                },
-            };
-            proto.read_field_end().unwrap();
+            }
+            Some(11) => result = FilteredReason::SafetyResult(SafetyResult::from_thrift(proto)),
+            Some(id) if let Some(reason) = Self::of_bool_field(id) => {
+                proto.read_bool().unwrap();
+                result = reason;
+            }
+            _ => return ThriftField::Skip,
         }
-        proto.read_struct_end().unwrap();
-        result
-    }
+        ThriftField::Consumed
+    });
+    result
+});
 
-    fn to_thrift(&self, _proto: &mut dyn TOutputProtocol) {
-        panic!("Not implemented: to_thrift for FilteredReason")
-    }
+macro_rules! proto_oneof {
+    (
+        $model:ident <-> $proto:path { $field:ident: $oneof:path },
+        default: $default:ident,
+        $(thrift_bools: [$($tid:literal => $t_unit:ident),* $(,)?],)?
+        bool_variants: [$($unit:ident),* $(,)?],
+        payload_variants: [$($payload:ident),* $(,)?] $(,)?
+    ) => {
+        $(
+            impl $model {
+                fn of_bool_field(id: i16) -> Option<Self> {
+                    Some(match id {
+                        $($tid => Self::$t_unit,)*
+                        _ => return None,
+                    })
+                }
+            }
+        )?
+
+        impl From<$proto> for $model {
+            fn from(value: $proto) -> Self {
+                use $oneof as P;
+                match value.$field {
+                    $($(Some(P::$t_unit(_)) => Self::$t_unit,)*)?
+                    $(Some(P::$unit(_)) => Self::$unit,)*
+                    $(Some(P::$payload(v)) => Self::$payload(v.into()),)*
+                    None => Self::$default,
+                }
+            }
+        }
+
+        impl From<$model> for $proto {
+            fn from(value: $model) -> Self {
+                use $oneof as P;
+                let $field = Some(match value {
+                    $($($model::$t_unit => P::$t_unit(true),)*)?
+                    $($model::$unit => P::$unit(true),)*
+                    $($model::$payload(v) => P::$payload(v.into()),)*
+                });
+                $proto { $field }
+            }
+        }
+    };
 }
 
 impl From<vf_pb::KeywordMatch> for KeywordMatch {
     fn from(value: vf_pb::KeywordMatch) -> Self {
-        KeywordMatch {
+        Self {
             keyword: value.keyword,
         }
     }
@@ -323,188 +273,69 @@ impl From<vf_pb::KeywordMatch> for KeywordMatch {
 
 impl From<KeywordMatch> for vf_pb::KeywordMatch {
     fn from(value: KeywordMatch) -> Self {
-        vf_pb::KeywordMatch {
+        Self {
             keyword: value.keyword,
         }
     }
 }
 
 impl From<vf_pb::DropReason> for DropReason {
-    fn from(_value: vf_pb::DropReason) -> Self {
-        DropReason {}
+    fn from(_: vf_pb::DropReason) -> Self {
+        Self {}
     }
 }
 
 impl From<DropReason> for vf_pb::DropReason {
-    fn from(_value: DropReason) -> Self {
-        vf_pb::DropReason {}
-    }
-}
-
-impl From<vf_pb::Action> for Action {
-    fn from(value: vf_pb::Action) -> Self {
-        match value.kind {
-            Some(vf_pb::action::Kind::NotEvaluated(_)) => Action::NotEvaluated,
-            Some(vf_pb::action::Kind::Allow(_)) => Action::Allow,
-            Some(vf_pb::action::Kind::Drop(reason)) => Action::Drop(reason.into()),
-            Some(vf_pb::action::Kind::Interstitial(_)) => Action::Interstitial,
-            Some(vf_pb::action::Kind::Downrank(_)) => Action::Downrank,
-            Some(vf_pb::action::Kind::Tombstone(_)) => Action::Tombstone,
-            Some(vf_pb::action::Kind::Avoid(_)) => Action::Avoid,
-            None => Action::NotEvaluated,
-        }
-    }
-}
-
-impl From<Action> for vf_pb::Action {
-    fn from(value: Action) -> Self {
-        let kind = match value {
-            Action::NotEvaluated => Some(vf_pb::action::Kind::NotEvaluated(true)),
-            Action::Allow => Some(vf_pb::action::Kind::Allow(true)),
-            Action::Drop(reason) => Some(vf_pb::action::Kind::Drop(reason.into())),
-            Action::Interstitial => Some(vf_pb::action::Kind::Interstitial(true)),
-            Action::Downrank => Some(vf_pb::action::Kind::Downrank(true)),
-            Action::Tombstone => Some(vf_pb::action::Kind::Tombstone(true)),
-            Action::Avoid => Some(vf_pb::action::Kind::Avoid(true)),
-        };
-        vf_pb::Action { kind }
+    fn from(_: DropReason) -> Self {
+        Self {}
     }
 }
 
 impl From<vf_pb::SafetyResult> for SafetyResult {
     fn from(value: vf_pb::SafetyResult) -> Self {
-        let action = value.action.map(Action::from).unwrap_or_default();
-        SafetyResult {
+        Self {
             reason: None,
-            action,
+            action: value.action.map(Action::from).unwrap_or_default(),
         }
     }
 }
 
 impl From<SafetyResult> for vf_pb::SafetyResult {
     fn from(value: SafetyResult) -> Self {
-        vf_pb::SafetyResult {
+        Self {
             action: Some(value.action.into()),
         }
     }
 }
 
-impl From<vf_pb::FilteredReason> for FilteredReason {
-    fn from(value: vf_pb::FilteredReason) -> Self {
-        match value.reason {
-            Some(vf_pb::filtered_reason::Reason::ContainNsfwMedia(_)) => {
-                FilteredReason::ContainNsfwMedia
-            }
-            Some(vf_pb::filtered_reason::Reason::AuthorBlockViewer(_)) => {
-                FilteredReason::AuthorBlockViewer
-            }
-            Some(vf_pb::filtered_reason::Reason::PossiblyUndesirable(_)) => {
-                FilteredReason::PossiblyUndesirable
-            }
-            Some(vf_pb::filtered_reason::Reason::UnspecifiedReason(_)) => {
-                FilteredReason::UnspecifiedReason
-            }
-            Some(vf_pb::filtered_reason::Reason::AuthorAccountIsInactive(_)) => {
-                FilteredReason::AuthorAccountIsInactive
-            }
-            Some(vf_pb::filtered_reason::Reason::AuthorIsProtected(_)) => {
-                FilteredReason::AuthorIsProtected
-            }
-            Some(vf_pb::filtered_reason::Reason::AuthorIsUnsafe(_)) => {
-                FilteredReason::AuthorIsUnsafe
-            }
-            Some(vf_pb::filtered_reason::Reason::ReportedTweet(_)) => FilteredReason::ReportedTweet,
-            Some(vf_pb::filtered_reason::Reason::TweetMatchesViewerMutedKeyword(keyword_match)) => {
-                FilteredReason::TweetMatchesViewerMutedKeyword(keyword_match.into())
-            }
-            Some(vf_pb::filtered_reason::Reason::TweetIsBounced(_)) => {
-                FilteredReason::TweetIsBounced
-            }
-            Some(vf_pb::filtered_reason::Reason::SafetyResult(safety_result)) => {
-                FilteredReason::SafetyResult(safety_result.into())
-            }
-            Some(vf_pb::filtered_reason::Reason::AuthorIsDeactivated(_)) => {
-                FilteredReason::AuthorIsDeactivated
-            }
-            Some(vf_pb::filtered_reason::Reason::AuthorIsSuspended(_)) => {
-                FilteredReason::AuthorIsSuspended
-            }
-            Some(vf_pb::filtered_reason::Reason::ViewerMutesAuthor(_)) => {
-                FilteredReason::ViewerMutesAuthor
-            }
-            Some(vf_pb::filtered_reason::Reason::TweetIsNullcast(_)) => {
-                FilteredReason::TweetIsNullcast
-            }
-            Some(vf_pb::filtered_reason::Reason::ExclusiveTweet(_)) => {
-                FilteredReason::ExclusiveTweet
-            }
-            Some(vf_pb::filtered_reason::Reason::ViewerBlocksAuthor(_)) => {
-                FilteredReason::ViewerBlocksAuthor
-            }
-            None => FilteredReason::UnspecifiedReason,
-        }
-    }
+proto_oneof! {
+    Action <-> vf_pb::Action { kind: vf_pb::action::Kind },
+    default: NotEvaluated,
+    bool_variants: [NotEvaluated, Allow, Interstitial, Downrank, Tombstone, Avoid],
+    payload_variants: [Drop],
 }
 
-impl From<FilteredReason> for vf_pb::FilteredReason {
-    fn from(value: FilteredReason) -> Self {
-        let reason = match value {
-            FilteredReason::ContainNsfwMedia => {
-                Some(vf_pb::filtered_reason::Reason::ContainNsfwMedia(true))
-            }
-            FilteredReason::AuthorBlockViewer => {
-                Some(vf_pb::filtered_reason::Reason::AuthorBlockViewer(true))
-            }
-            FilteredReason::PossiblyUndesirable => {
-                Some(vf_pb::filtered_reason::Reason::PossiblyUndesirable(true))
-            }
-            FilteredReason::UnspecifiedReason => {
-                Some(vf_pb::filtered_reason::Reason::UnspecifiedReason(true))
-            }
-            FilteredReason::AuthorAccountIsInactive => Some(
-                vf_pb::filtered_reason::Reason::AuthorAccountIsInactive(true),
-            ),
-            FilteredReason::AuthorIsProtected => {
-                Some(vf_pb::filtered_reason::Reason::AuthorIsProtected(true))
-            }
-            FilteredReason::AuthorIsUnsafe => {
-                Some(vf_pb::filtered_reason::Reason::AuthorIsUnsafe(true))
-            }
-            FilteredReason::ReportedTweet => {
-                Some(vf_pb::filtered_reason::Reason::ReportedTweet(true))
-            }
-            FilteredReason::TweetMatchesViewerMutedKeyword(keyword_match) => Some(
-                vf_pb::filtered_reason::Reason::TweetMatchesViewerMutedKeyword(
-                    keyword_match.into(),
-                ),
-            ),
-            FilteredReason::TweetIsBounced => {
-                Some(vf_pb::filtered_reason::Reason::TweetIsBounced(true))
-            }
-            FilteredReason::SafetyResult(safety_result) => Some(
-                vf_pb::filtered_reason::Reason::SafetyResult(safety_result.into()),
-            ),
-            FilteredReason::AuthorIsDeactivated => {
-                Some(vf_pb::filtered_reason::Reason::AuthorIsDeactivated(true))
-            }
-            FilteredReason::AuthorIsSuspended => {
-                Some(vf_pb::filtered_reason::Reason::AuthorIsSuspended(true))
-            }
-            FilteredReason::ViewerMutesAuthor => {
-                Some(vf_pb::filtered_reason::Reason::ViewerMutesAuthor(true))
-            }
-            FilteredReason::TweetIsNullcast => {
-                Some(vf_pb::filtered_reason::Reason::TweetIsNullcast(true))
-            }
-            FilteredReason::ExclusiveTweet => {
-                Some(vf_pb::filtered_reason::Reason::ExclusiveTweet(true))
-            }
-            FilteredReason::ViewerBlocksAuthor => {
-                Some(vf_pb::filtered_reason::Reason::ViewerBlocksAuthor(true))
-            }
-        };
-        vf_pb::FilteredReason { reason }
-    }
+proto_oneof! {
+    FilteredReason <-> vf_pb::FilteredReason { reason: vf_pb::filtered_reason::Reason },
+    default: UnspecifiedReason,
+    thrift_bools: [
+        1 => ContainNsfwMedia,
+        2 => AuthorBlockViewer,
+        3 => PossiblyUndesirable,
+        4 => UnspecifiedReason,
+        5 => AuthorAccountIsInactive,
+        6 => AuthorIsProtected,
+        7 => AuthorIsUnsafe,
+        8 => ReportedTweet,
+        10 => TweetIsBounced,
+        12 => AuthorIsDeactivated,
+        13 => AuthorIsSuspended,
+        14 => ViewerMutesAuthor,
+        15 => TweetIsNullcast,
+        16 => ExclusiveTweet,
+    ],
+    bool_variants: [ViewerBlocksAuthor],
+    payload_variants: [TweetMatchesViewerMutedKeyword, SafetyResult],
 }
 
 #[cfg(test)]

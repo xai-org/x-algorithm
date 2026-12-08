@@ -662,7 +662,7 @@ impl Backfill {
                 effective(r, hold, stop)
             })
             .collect();
-        runs.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+        runs.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
         Ok(runs)
     }
 

@@ -1250,7 +1250,7 @@ mod tests {
             .lists()
             .post_rules()
             .filter(|rule| {
-                matches!(rule.action.spec(), ActionSpec::MediaRestriction(_))
+                matches!(rule.action, ActionSpec::MediaRestriction(_))
                     && rule
                         .when
                         .conjuncts()

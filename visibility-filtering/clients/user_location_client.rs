@@ -1,10 +1,7 @@
-use crate::clients::strato::{self, EncodeOnlyCodec, ToThrift};
+use crate::clients::strato::{self, EncodeOnlyCodec, ThriftWriter, ToThrift};
 use crate::thrift_read::read_fields;
 use std::collections::HashSet;
-use thrift::protocol::{
-    TFieldIdentifier, TInputProtocol, TListIdentifier, TOutputProtocol, TSetIdentifier,
-    TStructIdentifier, TType,
-};
+use thrift::protocol::{TInputProtocol, TOutputProtocol, TType};
 use xai_strato::strato_thrift::{strato_decode, MValProtocol, StratoRead};
 use xai_strato::{encode, StratoGrpc};
 
@@ -12,11 +9,7 @@ const USER_LOCATION_COLUMN: &str = "geo/service/userLocation";
 
 const PLACE_TYPES: [i32; 5] = [4, 3, 7, 9, 1];
 
-const GEODUCK_IDL_DEFAULT_FLAGS: [(&str, i16, bool); 3] = [
-    ("simple_reverse_geocode", 3, false),
-    ("include_debug_information", 4, false),
-    ("filter_by_confidence", 5, true),
-];
+const GEODUCK_IDL_DEFAULT_FLAGS: [(i16, bool); 3] = [(3, false), (4, false), (5, true)];
 
 const FOUND: i16 = 1;
 const PLACE_MAP: i16 = 5;
@@ -50,53 +43,14 @@ struct UserLocationRequest {
 }
 
 impl ToThrift for UserLocationRequest {
-    #[expect(
-        clippy::unwrap_used,
-        reason = "`xai_strato::encode` writes into a Vec, which cannot fail, and five place types fit an i32"
-    )]
     fn write(&self, proto: &mut dyn TOutputProtocol) {
-        proto
-            .write_struct_begin(&TStructIdentifier::new("UserLocationRequest"))
-            .unwrap();
-        proto
-            .write_field_begin(&TFieldIdentifier::new("userIds", TType::List, 1))
-            .unwrap();
-        proto
-            .write_list_begin(&TListIdentifier::new(TType::I64, 1))
-            .unwrap();
-        proto.write_i64(self.user_id).unwrap();
-        proto.write_list_end().unwrap();
-        proto.write_field_end().unwrap();
-        proto
-            .write_field_begin(&TFieldIdentifier::new("place_query", TType::Struct, 2))
-            .unwrap();
-        proto
-            .write_struct_begin(&TStructIdentifier::new("PlaceQuery"))
-            .unwrap();
-        proto
-            .write_field_begin(&TFieldIdentifier::new("place_types", TType::Set, 1))
-            .unwrap();
-        let place_types = i32::try_from(PLACE_TYPES.len()).unwrap();
-        proto
-            .write_set_begin(&TSetIdentifier::new(TType::I32, place_types))
-            .unwrap();
-        for place_type in PLACE_TYPES {
-            proto.write_i32(place_type).unwrap();
-        }
-        proto.write_set_end().unwrap();
-        proto.write_field_end().unwrap();
-        proto.write_field_stop().unwrap();
-        proto.write_struct_end().unwrap();
-        proto.write_field_end().unwrap();
-        for (name, id, value) in GEODUCK_IDL_DEFAULT_FLAGS {
-            proto
-                .write_field_begin(&TFieldIdentifier::new(name, TType::Bool, id))
-                .unwrap();
-            proto.write_bool(value).unwrap();
-            proto.write_field_end().unwrap();
-        }
-        proto.write_field_stop().unwrap();
-        proto.write_struct_end().unwrap();
+        ThriftWriter::write_struct(proto, |w| {
+            w.i64_list(1, &[self.user_id.cast_unsigned()]);
+            w.sub_struct(2, |w| w.i32_set(1, &PLACE_TYPES));
+            for (id, value) in GEODUCK_IDL_DEFAULT_FLAGS {
+                w.bool(id, value);
+            }
+        });
     }
 }
 
@@ -145,6 +99,11 @@ fn read_place_ids(i_prot: &mut MValProtocol<'_>) -> thrift::Result<HashSet<u64>>
         Ok(true)
     })?;
     Ok(places)
+}
+
+#[cfg(test)]
+pub(crate) fn fuzz_decode(bytes: &[u8]) {
+    drop(decode_places(bytes, 7));
 }
 
 #[cfg(test)]

@@ -152,6 +152,19 @@ impl CachedGetSafetyLabelsResponse {
         }
         uint64::encode_packed(2, &self.failed_ids, buf);
     }
+    #[cfg(test)]
+    pub(crate) fn encode_for_test(
+        results: Vec<(u64, Arc<vf_pb::SafetyLabelMap>)>,
+        failed_ids: Vec<u64>,
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        Self {
+            results,
+            failed_ids,
+        }
+        .encode(&mut buf);
+        buf
+    }
 }
 
 #[derive(Clone, Copy)]

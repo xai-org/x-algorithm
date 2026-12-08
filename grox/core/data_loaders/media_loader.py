@@ -5,6 +5,7 @@ import random
 import traceback
 from urllib.parse import urlparse
 
+import httpx
 from blobstore_http.cdn_downloader import CDNDownloader
 from broadcast_tools.broadcast import BroadcastLoader
 from grox.config.config import grox_config
@@ -85,11 +86,15 @@ class MediaLoader:
     def _ton_vid_url(cls, url: str) -> str | None:
         parsed = urlparse(url)
         path_parts = parsed.path.strip("/").split("/")
+        if len(path_parts) < 2:
+            return None
         media_type, blob_id = path_parts[0], path_parts[1]
         if not str.isdigit(blob_id):
             return None
         remaining_path = [part for part in path_parts[2:] if part != "pu"]
-        ext = remaining_path[-1].split(".")[-1] if remaining_path else "mp4"
+        if not remaining_path:
+            return None
+        ext = remaining_path[-1].split(".")[-1]
         remaining_path[-1] = f"{blob_id}.{ext}"
         new_path = "/".join([media_type, blob_id] + remaining_path)
         return f"https://bs.atla.twitter.com/{new_path}"
@@ -536,6 +541,31 @@ class MediaLoader:
             image.convo_image = ConvoImage(content=resize_tile(bs, image_tile_size))
 
     @classmethod
+    async def _download_video(
+        cls, url: str, fallback_on_cdn_5xx: bool = False
+    ) -> tuple[bytes | None, str]:
+        ton_url = cls._ton_vid_url(url)
+        try:
+            video_bytes = await cls._download(url)
+        except httpx.HTTPStatusError as e:
+            if not fallback_on_cdn_5xx or e.response.status_code < 500 or not ton_url:
+                raise
+            logger.warning(
+                f"video returned HTTP {e.response.status_code}, falling back to internal blobstore: {ton_url}"
+            )
+            Metrics.counter("media_loader.hydrate_video_ton_fallback.count").add(
+                1,
+                attributes={
+                    **cls._metrics_attributes(),
+                    "status": str(e.response.status_code),
+                },
+            )
+            video_bytes = None
+        if not video_bytes and ton_url:
+            return await cls._download(ton_url), ton_url
+        return video_bytes, url
+
+    @classmethod
     async def hydrate_video(
         cls,
         video: Video,
@@ -543,7 +573,8 @@ class MediaLoader:
         is_high_fav: bool = False,
         enable_clahe_enhancement: bool = False,
     ) -> None:
-        url = None
+        candidate_urls: list[str] = []
+        high_bitrate = False
         if video.videoInfo and video.videoInfo.durationMillis:
             duration_ms = video.videoInfo.durationMillis
             if duration_ms < 1000 * 60 * 30:
@@ -561,16 +592,18 @@ class MediaLoader:
 
             duration_limit_ms = _VIDEO_DURATION_LIMIT_MINUTES * 60 * 1000
             if duration_ms <= duration_limit_ms:
-                best_variant = (
-                    video.videoInfo.get_highest_variant_within(
+                if (
+                    is_main_post and is_high_fav
+                ) or grox_config.media_hydration.highest_video_bitrate:
+                    variants = video.videoInfo.get_highest_variants_within(
                         duration_ms, _VIDEO_MAX_ESTIMATED_BYTES
                     )
-                    if (is_main_post and is_high_fav)
-                    or grox_config.media_hydration.highest_video_bitrate
-                    else video.videoInfo.get_best_variant()
-                )
-                if best_variant and best_variant.url:
-                    url = best_variant.url
+                    candidate_urls = [v.url for v in variants if v.url]
+                    high_bitrate = True
+                else:
+                    best_variant = video.videoInfo.get_best_variant()
+                    if best_variant and best_variant.url:
+                        candidate_urls = [best_variant.url]
             else:
                 logger.info(
                     f"Skipping video download since duration is {duration_ms} and limit is {duration_limit_ms}"
@@ -587,20 +620,19 @@ class MediaLoader:
                 else video.animatedGifInfo.get_best_variant()
             )
             if best_variant and best_variant.url:
-                url = best_variant.url
-        else:
-            url = video.url
-        if not url:
+                candidate_urls = [best_variant.url]
+        elif video.url:
+            candidate_urls = [video.url]
+        if not candidate_urls:
             return
+        url = candidate_urls[0]
         Metrics.counter("media_loader.hydrate_video.count").add(
             1, attributes=cls._metrics_attributes()
         )
         try:
-            video_bytes = await cls._download(url)
-            if not video_bytes:
-                url = cls._ton_vid_url(url)
-                if url:
-                    video_bytes = await cls._download(url)
+            video_bytes, url = await cls._download_video(
+                candidate_urls[0], fallback_on_cdn_5xx=high_bitrate
+            )
             if not video_bytes:
                 Metrics.counter("media_loader.hydrate_video_failed.count").add(
                     1, attributes=cls._metrics_attributes()

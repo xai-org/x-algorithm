@@ -1,7 +1,6 @@
-use super::proto::proto_action;
 use super::thrift::{rerendered_state, thrift_result_state};
 use crate::hydration::Lookup;
-use crate::models::{Decided, Deletion, Evaluation, Verdict, VerdictAction};
+use crate::models::{Decided, Deletion, Evaluation, Verdict, VerdictAction, Withholding};
 use crate::params::LimitedActionsPolicies;
 use crate::post_evaluator::PostEvaluation;
 use crate::quote::Rerendered;
@@ -9,8 +8,43 @@ use crate::rules::{RuleId, SafetyLevel};
 use std::sync::Arc;
 use vf_pb::tweet_evaluation::Outcome as TweetEvaluationOutcome;
 use vf_pb::NotificationDropReason;
+use xai_visibility_filtering::models::FilteredReason;
 use xai_visibility_filtering_proto as vf_pb;
 use xai_x_thrift::tweet_service::{TweetFieldsResultNotFound, TweetFieldsResultState};
+
+pub(crate) fn proto_action(verdict: &Verdict) -> (vf_pb::Action, Option<vf_pb::FilteredReason>) {
+    let (kind, filtered_reason) = match verdict {
+        Verdict::Withheld(Decided {
+            value: Withholding::Drop(reason),
+            ..
+        }) => (
+            vf_pb::action::Kind::Drop(vf_pb::DropReason {}),
+            Some(reason.legacy().clone().into()),
+        ),
+        Verdict::Withheld(Decided {
+            value: Withholding::Tombstone(_),
+            ..
+        }) => (
+            vf_pb::action::Kind::Drop(vf_pb::DropReason {}),
+            Some(FilteredReason::UnspecifiedReason.into()),
+        ),
+        Verdict::Shown {
+            label_interstitial: None | Some(_),
+            media: Some(_),
+            engagement: None | Some(_),
+        } => (
+            vf_pb::action::Kind::Interstitial(true),
+            Some(FilteredReason::ContainNsfwMedia.into()),
+        ),
+        Verdict::Fosnr(_)
+        | Verdict::Shown {
+            label_interstitial: None | Some(_),
+            media: None,
+            engagement: None | Some(_),
+        } => (vf_pb::action::Kind::Allow(true), None),
+    };
+    (vf_pb::Action { kind: Some(kind) }, filtered_reason)
+}
 
 pub(crate) fn verdict_action(verdict: &Verdict) -> VerdictAction {
     match verdict {

@@ -1,4 +1,3 @@
-use crate::hydration::store::KeyOrigin;
 use crate::hydration::{Hydrator, Hydrators};
 use crate::models::{AuthorId, PureCore, RetweetMerge, TweetFeatures, TweetId};
 use std::fmt;
@@ -18,36 +17,39 @@ pub(super) struct Related {
     pub(super) author: Option<AuthorId>,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Joins {
-    Judged(Trigger),
-    Read(Trigger),
-    Paired,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum Trigger {
-    PureCore(fn(&PureCore) -> Option<Related>),
-    Tweet(fn(&TweetFeatures) -> Option<Related>),
-    Key(KeyOrigin),
-}
-
 impl Relation {
-    pub(super) const fn spec(self) -> Joins {
+    pub(super) const fn is_judged(self) -> bool {
+        matches!(self, Self::RetweetSource)
+    }
+
+    pub(super) const fn input(self) -> Option<Hydrator> {
         match self {
-            Relation::RetweetSource => Joins::Judged(Trigger::PureCore(retweet_source)),
-            Relation::ConversationRoot => {
-                Joins::Read(Trigger::Key(KeyOrigin::ConversationRootToFetch))
+            Self::RetweetSource | Self::ConversationRoot | Self::QuoteOuter => {
+                Some(Hydrator::PureCore)
             }
-            Relation::ReactedTo => Joins::Read(Trigger::Tweet(reacted_to)),
-            Relation::QuoteOuter => Joins::Paired,
+            Self::ReactedTo => Some(Hydrator::Tweet),
         }
     }
 
+    pub(super) const fn reads(self) -> Hydrators {
+        match self {
+            Self::RetweetSource | Self::QuoteOuter => Hydrators::of(Hydrator::PureCore),
+            Self::ReactedTo => Hydrators::of(Hydrator::Tweet),
+            Self::ConversationRoot => {
+                Hydrators::of(Hydrator::PureCore).with(Hydrator::ConversationControl)
+            }
+        }
+    }
+
+    pub(super) const fn needs_viewer(self) -> bool {
+        matches!(self, Self::ConversationRoot)
+    }
+
     pub(super) fn is_on(self, retweet_merge: RetweetMerge, planned: Hydrators) -> bool {
-        match self.spec() {
-            Joins::Judged(_) => retweet_merge == RetweetMerge::Merged,
-            Joins::Read(_) | Joins::Paired => self.is_read_by(planned),
+        if self.is_judged() {
+            retweet_merge == RetweetMerge::Merged
+        } else {
+            self.is_read_by(planned)
         }
     }
 
@@ -56,39 +58,7 @@ impl Relation {
     }
 }
 
-impl Joins {
-    pub(super) const fn trigger(self) -> Option<Trigger> {
-        match self {
-            Joins::Judged(trigger) | Joins::Read(trigger) => Some(trigger),
-            Joins::Paired => None,
-        }
-    }
-
-    pub(super) const fn input(self) -> Option<Hydrator> {
-        match self.trigger() {
-            Some(Trigger::PureCore(_)) | None => Some(Hydrator::PureCore),
-            Some(Trigger::Tweet(_)) => Some(Hydrator::Tweet),
-            Some(Trigger::Key(origin)) => origin.input(),
-        }
-    }
-
-    pub(super) const fn reads(self) -> Hydrators {
-        match self.trigger() {
-            Some(Trigger::PureCore(_)) | None => Hydrators::of(Hydrator::PureCore),
-            Some(Trigger::Tweet(_)) => Hydrators::of(Hydrator::Tweet),
-            Some(Trigger::Key(origin)) => origin.reads(),
-        }
-    }
-
-    pub(super) const fn needs_viewer(self) -> bool {
-        match self.trigger() {
-            Some(Trigger::PureCore(_) | Trigger::Tweet(_)) | None => false,
-            Some(Trigger::Key(origin)) => origin.needs_viewer(),
-        }
-    }
-}
-
-fn retweet_source(core: &PureCore) -> Option<Related> {
+pub(super) fn retweet_source(core: &PureCore) -> Option<Related> {
     Some(Related {
         tweet_id: core.source_tweet_id?,
         author: core.source_author_id,
@@ -103,7 +73,7 @@ pub(super) fn quoting_author(core: &PureCore) -> Option<AuthorId> {
     }
 }
 
-fn reacted_to(tweet: &TweetFeatures) -> Option<Related> {
+pub(super) fn reacted_to(tweet: &TweetFeatures) -> Option<Related> {
     let context = tweet.reaction_context?;
     Some(Related {
         tweet_id: TweetId(context.reacted_to_post_id),
@@ -113,19 +83,19 @@ fn reacted_to(tweet: &TweetFeatures) -> Option<Related> {
 
 impl fmt::Display for Relation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let joins = self.spec();
-        let reads: Vec<&str> = joins.reads().iter().map(<&str>::from).collect();
+        let reads: Vec<&str> = self.reads().iter().map(<&str>::from).collect();
         write!(
             f,
             "expand {} after: {}",
             <&str>::from(self),
             reads.join(",")
         )?;
-        match joins {
-            Joins::Judged(_) => f.write_str(" role: judged (retweet merge)")?,
-            Joins::Read(_) | Joins::Paired => f.write_str(" role: read")?,
+        if self.is_judged() {
+            f.write_str(" role: judged (retweet merge)")?;
+        } else {
+            f.write_str(" role: read")?;
         }
-        if joins.needs_viewer() {
+        if self.needs_viewer() {
             f.write_str(" (skipped logged out)")?;
         }
         Ok(())

@@ -816,4 +816,57 @@ mod tests {
         assert_eq!(fills("written"), 3);
         assert_eq!(fills("failed"), 0);
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn duplicate_ids_under_a_label_cache_outage_spend_one_budget_token_per_distinct_post() {
+        let w = world_every_post(LabelCachePolicy::default());
+        w.manhattan.set_spam(1, 0.5);
+        w.manhattan.set_spam(2, 0.9);
+        w.dragonfly.failing.store(true, Ordering::SeqCst);
+
+        let mut ids = vec![1u64; OUTAGE_MANHATTAN_KEYS_PER_SEC as usize + 1];
+        ids.push(2);
+        let answers = w.source.get(&ids, None).await;
+
+        assert_eq!(labels(&answers, 1), spam(0.5));
+        assert_eq!(
+            labels(&answers, 2),
+            spam(0.9),
+            "repeating post 1 must not exhaust the outage budget for post 2"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_remote_get_spends_one_outage_token_per_distinct_post() {
+        use crate::remote::{RemoteLabels, RemoteSource, StaleEntries};
+
+        let built = build(
+            LabelCachePolicy::default(),
+            ServingMode::EveryPost,
+            None,
+            None,
+        );
+        let w = built.world;
+        w.manhattan.set_spam(1, 0.5);
+        w.manhattan.set_spam(2, 0.9);
+        w.dragonfly.failing.store(true, Ordering::SeqCst);
+
+        let metrics = LabelMetrics::default();
+        let remote = RemoteSource::new(
+            Some(Arc::clone(&w.twemcache) as _),
+            None,
+            Arc::clone(&w.manhattan) as _,
+            metrics,
+        );
+        let (remote, _) = remote.with_test_dragonfly(
+            built.label_cache,
+            ServingMode::EveryPost,
+            Arc::new(|| BASE_MS),
+        );
+        let mut ids = vec![1u64; OUTAGE_MANHATTAN_KEYS_PER_SEC as usize + 1];
+        ids.push(2);
+        let answers = remote.get(&ids, &StaleEntries::default(), None).await;
+        assert_eq!(answers[&1].as_ref().unwrap(), &spam(0.5));
+        assert_eq!(answers[&2].as_ref().unwrap(), &spam(0.9));
+    }
 }

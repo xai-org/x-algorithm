@@ -44,73 +44,71 @@ fn slice_has_nonfinite(bytes: &[u8], dtype: FloatDtype) -> bool {
     match dtype {
         FloatDtype::Bf16 => {
             const EXP_MASK: u16 = 0x7F80;
-            let mut iter = bytes.chunks_exact(64);
-            for block in &mut iter {
+            let (blocks, rem) = bytes.as_chunks::<64>();
+            for block in blocks {
                 let mut bad = false;
-                for pair in block.chunks_exact(2) {
-                    bad |= (u16::from_ne_bytes([pair[0], pair[1]]) & EXP_MASK) == EXP_MASK;
+                for &pair in block.as_chunks::<2>().0 {
+                    bad |= (u16::from_ne_bytes(pair) & EXP_MASK) == EXP_MASK;
                 }
                 if bad {
                     return true;
                 }
             }
-            iter.remainder()
-                .chunks_exact(2)
-                .any(|pair| (u16::from_ne_bytes([pair[0], pair[1]]) & EXP_MASK) == EXP_MASK)
+            rem.as_chunks::<2>()
+                .0
+                .iter()
+                .any(|&pair| (u16::from_ne_bytes(pair) & EXP_MASK) == EXP_MASK)
         }
         FloatDtype::F16 => {
             const EXP_MASK: u16 = 0x7C00;
-            let mut iter = bytes.chunks_exact(64);
-            for block in &mut iter {
+            let (blocks, rem) = bytes.as_chunks::<64>();
+            for block in blocks {
                 let mut bad = false;
-                for pair in block.chunks_exact(2) {
-                    bad |= (u16::from_ne_bytes([pair[0], pair[1]]) & EXP_MASK) == EXP_MASK;
+                for &pair in block.as_chunks::<2>().0 {
+                    bad |= (u16::from_ne_bytes(pair) & EXP_MASK) == EXP_MASK;
                 }
                 if bad {
                     return true;
                 }
             }
-            iter.remainder()
-                .chunks_exact(2)
-                .any(|pair| (u16::from_ne_bytes([pair[0], pair[1]]) & EXP_MASK) == EXP_MASK)
+            rem.as_chunks::<2>()
+                .0
+                .iter()
+                .any(|&pair| (u16::from_ne_bytes(pair) & EXP_MASK) == EXP_MASK)
         }
         FloatDtype::F32 => {
             const EXP_MASK: u32 = 0x7F80_0000;
-            let mut iter = bytes.chunks_exact(64);
-            for block in &mut iter {
+            let (blocks, rem) = bytes.as_chunks::<64>();
+            for block in blocks {
                 let mut bad = false;
-                for word in block.chunks_exact(4) {
-                    let bits = u32::from_ne_bytes([word[0], word[1], word[2], word[3]]);
+                for &word in block.as_chunks::<4>().0 {
+                    let bits = u32::from_ne_bytes(word);
                     bad |= (bits & EXP_MASK) == EXP_MASK;
                 }
                 if bad {
                     return true;
                 }
             }
-            iter.remainder().chunks_exact(4).any(|word| {
-                let bits = u32::from_ne_bytes([word[0], word[1], word[2], word[3]]);
+            rem.as_chunks::<4>().0.iter().any(|&word| {
+                let bits = u32::from_ne_bytes(word);
                 (bits & EXP_MASK) == EXP_MASK
             })
         }
         FloatDtype::F64 => {
             const EXP_MASK: u64 = 0x7FF0_0000_0000_0000;
-            let mut iter = bytes.chunks_exact(64);
-            for block in &mut iter {
+            let (blocks, rem) = bytes.as_chunks::<64>();
+            for block in blocks {
                 let mut bad = false;
-                for word in block.chunks_exact(8) {
-                    let bits = u64::from_ne_bytes([
-                        word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7],
-                    ]);
+                for &word in block.as_chunks::<8>().0 {
+                    let bits = u64::from_ne_bytes(word);
                     bad |= (bits & EXP_MASK) == EXP_MASK;
                 }
                 if bad {
                     return true;
                 }
             }
-            iter.remainder().chunks_exact(8).any(|word| {
-                let bits = u64::from_ne_bytes([
-                    word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7],
-                ]);
+            rem.as_chunks::<8>().0.iter().any(|&word| {
+                let bits = u64::from_ne_bytes(word);
                 (bits & EXP_MASK) == EXP_MASK
             })
         }
@@ -489,7 +487,7 @@ mod tests {
         }
         let split = |vals: &[f32]| -> (Vec<u8>, Vec<u8>) {
             let (mut s0, mut s1) = (Vec::new(), Vec::new());
-            for row in vals.chunks_exact(4) {
+            for row in vals.as_chunks::<4>().0 {
                 s0.extend_from_slice(&f32_bytes(&row[0..2]));
                 s1.extend_from_slice(&f32_bytes(&row[2..4]));
             }

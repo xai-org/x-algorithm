@@ -419,7 +419,7 @@ mod tests {
     }
 
     fn retweet_world(share_names_author: bool) -> InMemorySources {
-        let share = |source_user_id| Some(source_user_id).filter(|_| share_names_author);
+        let share = |source_user_id| share_names_author.then_some(source_user_id);
         let community = |root| control(ConversationControlArm::Community, root, &[]);
         InMemorySources::default()
             .retweet(1, 10, 5, share(20))
@@ -816,7 +816,7 @@ Flock follows-rev[80] super_follows-fwd[] follows-fwd[] blocks-rev[80]",
         shared_author: Answer,
         share_names_author: bool,
     ) -> InMemorySources {
-        let source_user_id = Some(20).filter(|_| share_names_author);
+        let source_user_id = share_names_author.then_some(20);
         let sources = InMemorySources::default().retweet(1, 10, 5, source_user_id);
         let sources = match shared_tweet {
             Answer::Found => sources.tweet(5, 20),
@@ -1317,5 +1317,219 @@ Flock blocks-rev[30]"
         let evaluated = plain.evaluate(&requested(&[1, 2, 3, 4])).await;
         assert_eq!(evaluated.retweet_sources, NoSource);
         assert_eq!(<&str>::from(NoSource), "none");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_conversation_root_landing_does_not_drop_an_in_flight_retweet_sources_community_moderator_lookup(
+    ) {
+        use crate::metrics::families::HYDRATOR_UNASKED_KEYS;
+        use crate::metrics::Metrics;
+        use crate::models::CommunityModeration;
+        use crate::rules::fixtures::dropped;
+        let ms = Duration::from_millis;
+        let nested = PureCoreData {
+            author_id: 30,
+            conversation_id: Some(100),
+            in_reply_to_tweet_id: Some(101),
+            in_reply_to_user_id: Some(99),
+            ..Default::default()
+        };
+        let world = || {
+            InMemorySources::default()
+                .retweet(1, 10, 5, Some(20))
+                .tweet(5, 20)
+                .community_post(5, 500)
+                .community_moderation(
+                    5,
+                    CommunityModeration {
+                        is_hidden: true,
+                        is_author_removed: false,
+                    },
+                )
+                .pure_core(2, nested.clone())
+                .tweet(100, 40)
+                .authors(&[10, 20, 30, 40])
+                .key_latency(Source::TesPureCoreData, 5, ms(50))
+                .key_latency(Source::TesTweetForVisibility, 5, ms(5))
+                .key_latency(Source::CommunityModeration, 5, ms(20))
+                .key_latency(
+                    (Relation::ConversationRoot, Source::TesPureCoreData),
+                    100,
+                    ms(15),
+                )
+        };
+        for (is_moderator, expected) in [
+            (true, Evaluation::complete(allow())),
+            (
+                false,
+                Evaluation::complete(dropped(
+                    FilteredReason::UnspecifiedReason,
+                    "hidden_community_tweet/drop/unspecified",
+                )),
+            ),
+        ] {
+            let sources = if is_moderator {
+                world().moderator_of(500)
+            } else {
+                world()
+            };
+            let (metrics, recording) = Metrics::recording();
+            let scenario = evaluate_tweets(sources).metrics(metrics);
+            let evaluated = scenario.evaluate(&requested(&[1, 2])).await;
+            assert_eq!(evaluated.evaluations()[0], expected, "{is_moderator}");
+            assert_eq!(
+                scenario.sources().keys(Source::CommunityModerator),
+                [vec![500]],
+                "{is_moderator}"
+            );
+            assert!(
+                recording.take(&HYDRATOR_UNASKED_KEYS.family).is_empty(),
+                "{is_moderator}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn retweet_with_stale_share_author_resolves_author_from_in_batch_source() {
+        let world = InMemorySources::default()
+            .tweet(2, 13)
+            .retweet(3, 100, 2, Some(10))
+            .authors(&[10, 13, 100]);
+        let scenario = evaluate_tweets(world);
+        let batch = scenario.evaluate(&requested(&[2, 3])).await.evaluations();
+        let alone = scenario.evaluate(&requested(&[3])).await.evaluations();
+        assert_eq!(batch[1], Evaluation::complete(allow()));
+        assert_eq!(batch[1], alone[0]);
+    }
+
+    #[tokio::test]
+    async fn unauthored_retweet_whose_source_is_also_a_quote_outer_resolves_author_from_pure_core()
+    {
+        use crate::hydration::fallback_cache::FallbackCaches;
+        use crate::metrics::{Endpoint, Metrics, RequestLevel};
+        use crate::models::{PlacedCandidate, Placement, RawCandidate, RequestViewer, TweetId};
+        use crate::params::ClientSwitches;
+        use crate::post_evaluator::PostEvaluator;
+        use crate::rules::{NoTrace, RuleEngine};
+        use std::sync::Arc;
+
+        let world = || {
+            InMemorySources::default()
+                .tweet(3, 30)
+                .tweet(4, 40)
+                .quote(3, 4, 40)
+                .retweet(5, 50, 3, None)
+                .authors(&[30, 40, 50])
+        };
+        let caches = Arc::new(FallbackCaches {
+            tweets: Some(crate::hydration::tweet_fallback_cache(16)),
+            authors: None,
+            pure_core_read_through: true,
+        });
+        let switches = ClientSwitches::for_tests();
+        let metrics = Metrics::none().request(
+            Endpoint::EvaluateTweets,
+            RequestLevel::Named(SafetyLevel::TimelineHomeHydration),
+        );
+        let eval_items = |items: Vec<PlacedCandidate>| {
+            let evaluator = PostEvaluator::new(
+                Arc::new(world()),
+                RuleEngine::for_tests(),
+                Arc::clone(&caches),
+                Metrics::none(),
+            );
+            let switches = &switches;
+            let metrics = &metrics;
+            async move {
+                let batch = crate::ingress::evaluate_tweets_batch(
+                    evaluator.rule_engine(),
+                    switches,
+                    RequestViewer::default(),
+                    SafetyLevel::TimelineHomeHydration,
+                    items,
+                );
+                let (_, outcomes, _) = evaluator.run(batch, metrics, &mut NoTrace).await;
+                outcomes
+                    .into_iter()
+                    .map(|o| o.evaluation)
+                    .collect::<Vec<_>>()
+            }
+        };
+        let inner_quoted = PlacedCandidate {
+            candidate: RawCandidate {
+                tweet_id: TweetId(4),
+                request_author_id: None,
+            },
+            placement: Placement::InnerQuoted { outer: TweetId(3) },
+        };
+        let _ = eval_items(vec![inner_quoted]).await;
+        let evals = eval_items(vec![
+            inner_quoted,
+            PlacedCandidate::standalone(RawCandidate {
+                tweet_id: TweetId(5),
+                request_author_id: None,
+            }),
+        ])
+        .await;
+        assert_eq!(evals[1], Evaluation::complete(allow()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quoted_tweet_landing_does_not_wipe_in_flight_retweet_source_author() {
+        use crate::hydration::Lookup;
+        use crate::metrics::{Endpoint, Metrics, RequestLevel};
+        use crate::models::{PlacedCandidate, Placement, RawCandidate, RequestViewer, TweetId};
+        use crate::params::ClientSwitches;
+        use crate::post_evaluator::PostEvaluator;
+        use crate::rules::{NoTrace, RuleEngine};
+        use std::sync::Arc;
+
+        let world = InMemorySources::default()
+            .tweet(9, 90)
+            .tweet(6, 60)
+            .quote(9, 4, 40)
+            .retweet(5, 50, 6, Some(60))
+            .authors(&[40, 50, 90])
+            .key_latency(Source::TesPureCoreData, 6, Duration::from_millis(50))
+            .fail_key(Source::TesPureCoreData, 6);
+        let evaluator = PostEvaluator::new(
+            Arc::new(world),
+            RuleEngine::for_tests(),
+            Arc::default(),
+            Metrics::none(),
+        );
+        let switches = ClientSwitches::for_tests();
+        let batch = crate::ingress::evaluate_tweets_batch(
+            evaluator.rule_engine(),
+            &switches,
+            RequestViewer::default(),
+            SafetyLevel::TimelineHomeHydration,
+            vec![
+                PlacedCandidate::standalone(RawCandidate {
+                    tweet_id: TweetId(9),
+                    request_author_id: None,
+                }),
+                PlacedCandidate {
+                    candidate: RawCandidate {
+                        tweet_id: TweetId(4),
+                        request_author_id: None,
+                    },
+                    placement: Placement::InnerQuoted { outer: TweetId(9) },
+                },
+                PlacedCandidate::standalone(RawCandidate {
+                    tweet_id: TweetId(5),
+                    request_author_id: None,
+                }),
+            ],
+        );
+        let metrics = Metrics::none().request(
+            Endpoint::EvaluateTweets,
+            RequestLevel::Named(SafetyLevel::TimelineHomeHydration),
+        );
+        let (_, outcomes, _) = evaluator.run(batch, &metrics, &mut NoTrace).await;
+        assert_eq!(
+            outcomes[2].evaluation,
+            Evaluation::NotFound(Lookup::SharedAuthor)
+        );
     }
 }

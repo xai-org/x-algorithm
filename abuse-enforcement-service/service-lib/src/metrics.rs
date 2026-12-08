@@ -535,6 +535,15 @@ lazy_static! {
             .unwrap();
 }
 
+lazy_static! {
+    pub static ref STRATO_CACHE_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "abuse_enforcement_strato_cache_total",
+        "Per-pod author Strato cache lookup outcomes.",
+        &["cache", "result"]
+    )
+    .unwrap();
+}
+
 pub fn ais_latency_buckets() -> Vec<f64> {
     exponential_buckets(0.01, 2.0, 14).unwrap()
 }
@@ -571,6 +580,7 @@ pub fn init() {
     let _ = &*INVITED_REPLY_TOTAL;
     let _ = &*GIZMODUCK_LATENCY;
     let _ = &*STRATO_RETRIES;
+    let _ = &*STRATO_CACHE_TOTAL;
     let _ = &*RETRY_ATTEMPTS;
     let _ = &*RETRY_QUEUE_SIZE;
     let _ = &*RETRY_OLDEST_AGE_SECONDS;

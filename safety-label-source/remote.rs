@@ -320,7 +320,10 @@ impl RemoteLabels for RemoteSource {
         let mut fill_ids = FxHashSet::default();
         let mut outage_ids = FxHashSet::default();
         for (tweet_id, read) in served_reads {
-            if results.contains_key(&tweet_id) || fill_ids.contains(&tweet_id) {
+            if results.contains_key(&tweet_id)
+                || fill_ids.contains(&tweet_id)
+                || outage_ids.contains(&tweet_id)
+            {
                 continue;
             }
             match read {

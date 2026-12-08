@@ -198,6 +198,12 @@ pub(crate) const FALLBACK_CACHE_RESIDENT_KEYS: Counter<3, Plain> = Counter::plai
 pub(crate) const FALLBACK_CACHE_ENTRIES: Gauge<1> =
     Gauge::new("vf_fallback_cache_entries", &["cache"]);
 
+pub(crate) const PURE_CORE_CACHE_BATCHES: Counter<1, ByRequest> =
+    Counter::by_request("vf_pure_core_cache_batches", &["outcome"]);
+
+pub(crate) const PURE_CORE_CACHE_KEYS: Counter<1, ByRequest> =
+    Counter::by_request("vf_pure_core_cache_keys", &["result"]);
+
 pub(crate) const VIEWER_COUNTRY_LOOKUPS: Counter<1, ByRequest> =
     Counter::by_request("vf_viewer_country_lookups", &["result"]);
 
@@ -347,6 +353,8 @@ pub(crate) const FAMILIES: &[Family] = &[
     LIMITED_ACTIONS_POLICY_MISSES.family,
     NOTIFICATIONS.family,
     PHASE_LATENCY_MS.family,
+    PURE_CORE_CACHE_BATCHES.family,
+    PURE_CORE_CACHE_KEYS.family,
     QUOTE_PASS_ENTRIES.family,
     REQUEST_ENTRIES.family,
     REQUEST_LATENCY_BY_CALLER_MS.family,
@@ -401,6 +409,26 @@ mod tests {
     fn families_are_sorted_by_name_and_named_once() {
         let names: Vec<&str> = FAMILIES.iter().map(|family| family.name).collect();
         assert!(names.is_sorted_by(|a, b| a < b), "{names:?}");
+    }
+
+    #[test]
+    fn each_family_follows_naming_convention() {
+        const NON_MS_HISTOGRAMS: &[&str] = &["vf_request_entries"];
+        for family in FAMILIES {
+            assert!(
+                family.name.starts_with("vf_"),
+                "{} must start with vf_",
+                family.name
+            );
+            let ends_ms = family.name.ends_with("_ms");
+            let expects_ms =
+                matches!(family.kind, Kind::Histogram) && !NON_MS_HISTOGRAMS.contains(&family.name);
+            assert_eq!(
+                ends_ms, expects_ms,
+                "{}: _ms suffix belongs iff the family is a latency histogram",
+                family.name
+            );
+        }
     }
 
     #[test]

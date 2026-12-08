@@ -25,6 +25,12 @@ val postLabels = Map(
     effect =
       "Post shown behind content warning and hidden from recommendations to non-followers and hidden from underage users, users without a stated age and logged out users.",
   },
+  "SOFT_NSFW" -> {
+    about =
+      "Post detected by automated systems as one that may contain sexually suggestive content.",
+    effect =
+      "Post hidden from recommendations to non-followers for new accounts with limited activity.",
+  },
   "GORE_AND_VIOLENCE_HIGH_PRECISION" -> {
     about =
       "Post detected by automated systems or in response to a user report as likely to contain content subject to X's Violent Content policy.",

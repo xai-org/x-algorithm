@@ -41,6 +41,13 @@ pub struct Held {
     pub prefix: String,
     pub serving_seq: u64,
     pub nfs_path: Option<String>,
+    pub checkpoint_uri: Option<String>,
+}
+
+impl Held {
+    pub fn checkpoint_location(&self) -> Option<&str> {
+        self.checkpoint_uri.as_deref().or(self.nfs_path.as_deref())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,10 +216,14 @@ impl Policy {
                 let nfs_path = field(h, "nfsPath")
                     .and_then(Value::as_str)
                     .map(str::to_string);
+                let checkpoint_uri = field(h, "checkpointUri")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 Some(Held {
                     prefix: normalize_prefix(&prefix),
                     serving_seq,
                     nfs_path,
+                    checkpoint_uri,
                 })
             }
         };
@@ -312,20 +323,27 @@ impl Policy {
                     .unwrap_or(false),
             });
         }
-        let nfs = match field(obj, "nfs") {
+        let nfs = match field(obj, "fallback").or_else(|| field(obj, "nfs")) {
             None => None,
             Some(v) => {
-                let n = object(v, "nfs")?;
+                let key_name = if field(obj, "fallback").is_some() {
+                    "fallback"
+                } else {
+                    "nfs"
+                };
+                let n = object(v, key_name)?;
                 let offered = field(n, "offered").and_then(Value::as_str);
                 if let Some(offered) = offered {
-                    check_serving_name(offered, "nfs.offered")?;
+                    check_serving_name(offered, &format!("{key_name}.offered"))?;
                 }
+                let offered_path = field(n, "offeredUri")
+                    .or_else(|| field(n, "offeredPath"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 Some(NfsPolicy {
-                    dir: str_field(n, "dir", "nfs")?,
+                    dir: str_field(n, "dir", key_name)?,
                     offered: offered.map(normalize_prefix),
-                    offered_path: field(n, "offeredPath")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
+                    offered_path,
                 })
             }
         };

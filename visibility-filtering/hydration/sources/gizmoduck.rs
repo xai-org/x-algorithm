@@ -143,6 +143,7 @@ mod tests {
         let caches = FallbackCaches {
             tweets: None,
             authors: Some(fallback_cache(8)),
+            ..FallbackCaches::default()
         };
         let scenario = executor(sources, SafetyLevel::TimelineHomeHydration, Some(VIEWER))
             .retweet_merge(RetweetMerge::Merged)
@@ -180,6 +181,7 @@ mod tests {
         let caches = FallbackCaches {
             tweets: None,
             authors: Some(fallback_cache(8)),
+            ..FallbackCaches::default()
         };
         let scenario = executor(sources, SafetyLevel::TimelineHome, None).fallback_caches(caches);
         let sources = scenario.sources();
@@ -206,10 +208,7 @@ mod tests {
             RequestRows::Users,
             Hydrators::of(Hydrator::AuthorSafety).with(Hydrator::Blocks),
         );
-        let caches = FallbackCaches {
-            tweets: None,
-            authors: None,
-        };
+        let caches = FallbackCaches::default();
         let users = [10, 20, 10, 30].map(AuthorId).to_vec();
         let (metrics, recording) = Metrics::recording();
         let hydration = plan

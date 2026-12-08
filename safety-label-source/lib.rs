@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), deny(clippy::allow_attributes))]
 #![deny(
     clippy::allow_attributes_without_reason,
+    clippy::await_holding_lock,
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
@@ -65,3 +66,6 @@ pub use dragonfly::{LabelCacheInvalidator, LabelCachePolicy, RampSwitches, Servi
 pub use remote::{FailureKind, LookupError};
 pub use source::{LabelResults, SafetyLabelSource};
 pub use warmer::WarmFetcher;
+
+#[cfg(test)]
+mod proptest;

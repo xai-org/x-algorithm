@@ -9,10 +9,10 @@ use xai_candidate_pipeline::component_library::clients::redis_client::RedisClien
 use xai_candidate_pipeline::query_hydrator::QueryHydrator;
 use xai_stats_receiver::global_stats_receiver;
 
-const TAP_KEY_PREFIX: &str = "vcct:1:";
-const SEEN_KEY_PREFIX: &str = "vcs:1:";
+pub(crate) const TAP_KEY_PREFIX: &str = "vcct:1:";
+pub(crate) const SEEN_KEY_PREFIX: &str = "vcs:1:";
 const SEEN_WINDOW_MS: i64 = 3 * 24 * 60 * 60 * 1000;
-const CAROUSEL_GAP_MS: i64 = 10 * 60 * 1000;
+pub(crate) const CAROUSEL_GAP_MS: i64 = 10 * 60 * 1000;
 const MAX_VIEWS: u32 = 2_000;
 const BACKED_OFF_METRIC: &str = "VideoCarouselBackoff.backed_off";
 
@@ -35,7 +35,7 @@ impl QueryHydrator<ScoredPostsQuery> for VideoCarouselBackoffQueryHydrator {
             .and_then(|value| std::str::from_utf8(&value).ok()?.parse::<i64>().ok());
         let since_ms = (query.request_time_ms - SEEN_WINDOW_MS)
             .max(query.params.get(VideoCarouselBackoffViewsSinceMs))
-            .max(tapped_ms.map_or(i64::MIN, |tapped_ms| tapped_ms + 1));
+            .max(tapped_ms.map_or(i64::MIN, |tapped_ms| tapped_ms + CAROUSEL_GAP_MS));
         let seen_ms: Vec<i64> = self
             .redis_client
             .zrevrangebyscore(
