@@ -14,7 +14,7 @@ pub(super) enum ConversationRootAuthor {
     Unresolved,
 }
 
-impl Store {
+impl Store<'_> {
     pub(super) fn root_author_block(&self, row: &RequestRow) -> (Hydrators, Hydrators) {
         let all = Hydrators::BLOCKED_BY_CONVERSATION_ROOT_AUTHOR;
         if self.callable.intersection(all).is_empty() {

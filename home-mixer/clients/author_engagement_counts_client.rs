@@ -6,6 +6,7 @@ use tracing::warn;
 use xai_engagement_counts::config::AggregationConfig;
 use xai_engagement_counts::cpu_pool::CpuPool;
 use xai_engagement_counts::feature_group::{FeatureGroup, FeatureGroupReader};
+use xai_engagement_counts::keys::Key;
 use xai_engagement_counts::reader::{BytesCache, CachedCountsStore, CountsStore, ReadOptions};
 use xai_engagement_counts::store::dragonfly_eds_resource;
 use xai_organic_engagement_counts::shipped;
@@ -106,9 +107,10 @@ async fn read_with(
     author_ids: &[i64],
     now_ms: i64,
 ) -> Vec<Result<EngagementCounts, String>> {
+    let keys: Vec<Key> = author_ids.iter().map(|&id| Key::from(id)).collect();
     reader
         .read_batch_within_with(
-            author_ids,
+            &keys,
             now_ms,
             reader.timeout(),
             ReadOptions { history: false },

@@ -72,7 +72,9 @@ pub fn decode_stored(bytes: &[u8]) -> Result<StoredPopularAuthors, String> {
         ));
     }
     let authors = body
-        .chunks_exact(16)
+        .as_chunks::<16>()
+        .0
+        .iter()
         .map(|c| PopularAuthor {
             author_id: u64::from_be_bytes(c[..8].try_into().unwrap()),
             follower_count: u64::from_be_bytes(c[8..].try_into().unwrap()),

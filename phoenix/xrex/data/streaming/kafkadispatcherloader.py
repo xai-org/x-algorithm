@@ -25,8 +25,9 @@ from xai_proto.recsys_kafka_pb2 import (
     SeekRequest,
 )
 from xai_proto.recsys_kafka_pb2_grpc import KafkaDispatcherStub
+from xrex.data.recsys import teacher_ad_table as teacher_ad
 from xrex.data.recsys.recsys_batch import RecsysFeaturesBatch
-from xrex.data.streaming.kafkaconsumer import deserialize_arrow_ipc
+from xrex.data.streaming.kafkaconsumer import deserialize_arrow_ipc, with_kafka_timestamp
 from xrex.data.streaming.kafkaloader import PhoenixKafkaDataset
 
 log_level_str = os.environ.get("LOG_LEVEL", "INFO")
@@ -141,6 +142,7 @@ async def consume_messages(
     example_queue: queue.Queue[tuple[RecsysFeaturesBatch, dict[int, int]]],
     _stop_event: threading.Event | None = None,
     grpc_timeout: float = 30.0,
+    kafka_timestamp_column: str | None = None,
 ):
     (
         server_index,
@@ -208,6 +210,10 @@ async def consume_messages(
                         for kafka_msg, record_batch in zip(valid_msgs, record_batches):
                             if isinstance(record_batch, Exception):
                                 continue
+                            if kafka_timestamp_column is not None:
+                                record_batch = with_kafka_timestamp(
+                                    record_batch, kafka_timestamp_column, kafka_msg.timeMs
+                                )
 
                             count += 1
                             if kafka_msg.offset > current_offsets.get(kafka_msg.partition, -1):
@@ -298,6 +304,9 @@ class PhoenixKafkaDispatcherDataset(PhoenixKafkaDataset):
                     example_queue,
                     stop_event,
                     self.grpc_timeout,
+                    kafka_timestamp_column=(
+                        teacher_ad.RECORD_TIME_COLUMN if self.teacher_ad_emb_dim else None
+                    ),
                 )
             except Exception as e:
                 rank_logger.error(f"Failed to connect to gRPC protobuf service: {e}")

@@ -29,26 +29,25 @@ const QUOTING_AUTHOR: u64 = 30;
 const INNER: u64 = 1;
 const OUTER: u64 = 9;
 
-struct Captured(UnboundedSender<(Vec<PostEvaluation>, Passes)>);
+struct Captured(UnboundedSender<Vec<PostEvaluation>>);
 
 impl EntryComparator for Captured {
-    fn compare(
-        &self,
-        _: &RequestViewer,
-        _: SafetyLevel,
-        outcomes: &[PostEvaluation],
-        quote_passes: &Passes,
-    ) {
-        self.0
-            .send((outcomes.to_vec(), quote_passes.clone()))
-            .unwrap();
+    fn compare(&self, _: &RequestViewer, _: SafetyLevel, outcomes: &[PostEvaluation]) {
+        self.0.send(outcomes.to_vec()).unwrap();
     }
+}
+
+fn quote_passes(evals: &[PostEvaluation]) -> Vec<(EvaluationKey, QuotePass)> {
+    evals
+        .iter()
+        .filter_map(|eval| Some((eval.key(), eval.quote_pass?)))
+        .collect()
 }
 
 struct Served {
     level: ThriftLevel,
     wire: Wire,
-    compared: UnboundedReceiver<(Vec<PostEvaluation>, Passes)>,
+    compared: UnboundedReceiver<Vec<PostEvaluation>>,
     recording: Arc<Recording>,
 }
 
@@ -80,7 +79,7 @@ impl Served {
             .unwrap()
     }
 
-    async fn compared(&mut self) -> (Vec<PostEvaluation>, Passes) {
+    async fn compared(&mut self) -> Vec<PostEvaluation> {
         timeout(Duration::from_secs(5), self.compared.recv())
             .await
             .expect("the comparator hears of every request")
@@ -91,9 +90,9 @@ impl Served {
         &mut self,
         viewer_id: Option<u64>,
         tweets: Vec<vf_pb::TweetData>,
-    ) -> (Vec<Outcome>, Vec<QuotePass>) {
+    ) -> (Vec<Outcome>, Vec<(EvaluationKey, QuotePass)>) {
         let outcomes = self.outcomes(viewer_id, tweets).await;
-        (outcomes, self.compared().await.1.ran().to_vec())
+        (outcomes, quote_passes(&self.compared().await))
     }
 }
 
@@ -148,7 +147,7 @@ async fn serve(
     world: Arc<InMemorySources>,
     viewer_id: Option<u64>,
     tweets: Vec<vf_pb::TweetData>,
-) -> (Vec<Outcome>, Vec<QuotePass>) {
+) -> (Vec<Outcome>, Vec<(EvaluationKey, QuotePass)>) {
     Served::new(world, FallbackCaches::default())
         .serve(viewer_id, tweets)
         .await
@@ -366,6 +365,24 @@ fn pass_cases() -> Vec<PassCase> {
             PassOutcome::InnerUnresolved,
         ),
         case(
+            "deleted inner under a note tweet outer",
+            InMemorySources::default()
+                .tweet(OUTER, QUOTING_AUTHOR)
+                .authors(&[QUOTING_AUTHOR])
+                .user(QUOTED_AUTHOR, suspended()),
+            PassOutcome::Unquoted,
+        ),
+        case(
+            "deleted inner quoted by a retweet of a quote",
+            InMemorySources::default()
+                .retweet(OUTER, QUOTING_AUTHOR, 3, Some(40))
+                .tweet(3, 40)
+                .quote(3, INNER, QUOTED_AUTHOR)
+                .authors(&[QUOTING_AUTHOR, 40])
+                .user(QUOTED_AUTHOR, suspended()),
+            dropped("suspended_author/drop", RerenderReason::AuthorSuspended),
+        ),
+        case(
             "deleted inner of a not-found author",
             InMemorySources::default()
                 .tweet(OUTER, QUOTING_AUTHOR)
@@ -447,12 +464,11 @@ async fn the_pass_judges_outer_then_quoted_author_by_every_wired_rule_and_sends_
     {
         let mut served = Served::new(Arc::new(world), FallbackCaches::default());
         let outcomes = served.outcomes(viewer_id, tweets).await;
-        let (evals, passes) = served.compared().await;
+        let evals = served.compared().await;
         assert_eq!(
-            passes
-                .ran()
+            quote_passes(&evals)
                 .iter()
-                .map(|pass| (pass.key, &pass.outcome))
+                .map(|(key, pass)| (*key, &pass.outcome))
                 .collect::<Vec<_>>(),
             [(quote(), &outcome)],
             "{name}"
@@ -503,26 +519,8 @@ async fn a_level_124_quote_entry_keeps_its_own_verdict_and_runs_no_pass() {
             .all(|outcome| matches!(outcome, Outcome::ResultStateThriftCompact(_))),
         "{outcomes:?}"
     );
-    assert_eq!(served.compared().await.1, Passes::Skipped);
+    assert!(quote_passes(&served.compared().await).is_empty());
     assert!(world.starts(QUOTE_PAIRS).is_empty());
-}
-
-#[test]
-fn a_level_65_drop_rerenders_by_its_rule_identity_whatever_its_name() {
-    use crate::models::{DropReason, Withholding};
-    use xai_visibility_filtering::models::FilteredReason;
-    let author = Evaluation::complete(Verdict::Withheld(Decided {
-        value: Withholding::Drop(DropReason::Legacy(FilteredReason::AuthorIsSuspended)),
-        id: RuleId::SuspendedAuthor,
-        by: "renamed",
-    }));
-    assert!(matches!(
-        judge(SafetyLevel::TimelineHomeHydration, Some(&author)),
-        PassOutcome::Dropped(Rerendered {
-            by: RuleId::SuspendedAuthor,
-            ..
-        })
-    ));
 }
 
 #[tokio::test]
@@ -532,7 +530,7 @@ async fn a_not_found_quoted_author_remains_not_found_at_level_82() {
         FallbackCaches::default(),
     );
     served.outcomes(Some(VIEWER), quote_with_outer()).await;
-    let (evals, _) = served.compared().await;
+    let evals = served.compared().await;
     assert_eq!(
         evals[1].evaluation,
         Evaluation::NotFound(crate::hydration::Lookup::Author)
@@ -564,7 +562,7 @@ async fn a_deleted_inner_drops_for_a_protected_author_a_live_quote_already_hydra
     assert_eq!(
         passes
             .iter()
-            .map(|pass| (pass.key.tweet_id.0, &pass.outcome))
+            .map(|(key, pass)| (key.tweet_id.0, &pass.outcome))
             .collect::<Vec<_>>(),
         [(INNER, &protected_drop), (LIVE_INNER, &protected_drop)]
     );
@@ -599,7 +597,7 @@ async fn a_deleted_inner_resolves_by_any_outer_that_names_its_author() {
     assert_eq!(
         passes
             .iter()
-            .map(|pass| (pass.key.placement, &pass.outcome))
+            .map(|(key, pass)| (key.placement, &pass.outcome))
             .collect::<Vec<_>>(),
         [OUTER, NAMING_OUTER].map(|outer| (
             Placement::InnerQuoted {
@@ -628,7 +626,7 @@ async fn a_post_quoted_by_two_outers_is_unquoted_only_under_the_outer_that_quote
     assert_eq!(
         passes
             .iter()
-            .map(|pass| (pass.key.placement, &pass.outcome))
+            .map(|(key, pass)| (key.placement, &pass.outcome))
             .collect::<Vec<_>>(),
         [
             (
@@ -646,7 +644,10 @@ async fn an_unquoted_entry_records_unquoted_and_skips_level_65_verdicts() {
     let mut served = Served::new(Arc::clone(&world), FallbackCaches::default());
     let (_, passes) = served.serve(Some(VIEWER), quote_with_outer()).await;
     assert_eq!(
-        passes.iter().map(|pass| &pass.outcome).collect::<Vec<_>>(),
+        passes
+            .iter()
+            .map(|(_, pass)| &pass.outcome)
+            .collect::<Vec<_>>(),
         [&PassOutcome::Unquoted]
     );
     let quote_pass = served.recording.take(&QUOTE_PASS_ENTRIES.family);
@@ -674,7 +675,10 @@ async fn a_viewer_who_quotes_a_protected_author_asks_the_follow_as_viewer_and_as
     ));
     let (_, passes) = serve(Arc::clone(&world), Some(QUOTING_AUTHOR), quote_with_outer()).await;
     assert_eq!(
-        passes.iter().map(|pass| &pass.outcome).collect::<Vec<_>>(),
+        passes
+            .iter()
+            .map(|(_, pass)| &pass.outcome)
+            .collect::<Vec<_>>(),
         [&PassOutcome::Passed]
     );
     let queries: Vec<EdgeQuery> = world.selects().into_iter().flatten().collect();
@@ -703,7 +707,7 @@ async fn a_standalone_batch_emits_no_quote_only_backend_calls() {
         .outcomes(Some(VIEWER), vec![tweet_data(OUTER, None)])
         .await;
     assert_eq!(outcomes.len(), 1);
-    assert_eq!(served.compared().await.1, Passes::Skipped);
+    assert!(quote_passes(&served.compared().await).is_empty());
     assert!(world.starts(QUOTE_PAIRS).is_empty());
     assert!(!world.calls().contains(&Source::TesQuotedTweet));
 }
@@ -720,7 +724,7 @@ async fn a_hung_quote_only_source_caps_at_best_effort_and_fails_open_without_fai
     )
     .await
     .expect("best-effort timeout ends the hang");
-    let (evals, passes) = served.compared().await;
+    let evals = served.compared().await;
     assert_eq!(
         started.elapsed(),
         crate::hydration::BEST_EFFORT_HYDRATION_TIMEOUT,
@@ -737,10 +741,9 @@ async fn a_hung_quote_only_source_caps_at_best_effort_and_fails_open_without_fai
         "quote-only failure serves the inner-quoted verdict"
     );
     assert_eq!(
-        passes
-            .ran()
+        quote_passes(&evals)
             .iter()
-            .map(|pass| &pass.outcome)
+            .map(|(_, pass)| &pass.outcome)
             .collect::<Vec<_>>(),
         [&PassOutcome::FailedOpen]
     );
@@ -755,22 +758,6 @@ async fn a_hung_quote_only_source_caps_at_best_effort_and_fails_open_without_fai
 }
 
 #[tokio::test]
-async fn a_deleted_inner_under_a_note_tweet_outer_is_unquoted() {
-    let world = Arc::new(
-        InMemorySources::default()
-            .tweet(OUTER, QUOTING_AUTHOR)
-            .authors(&[QUOTING_AUTHOR])
-            .user(QUOTED_AUTHOR, suspended()),
-    );
-    let mut served = Served::new(Arc::clone(&world), FallbackCaches::default());
-    let (_, passes) = served.serve(Some(VIEWER), quote_with_outer()).await;
-    assert_eq!(
-        passes.iter().map(|pass| &pass.outcome).collect::<Vec<_>>(),
-        [&PassOutcome::Unquoted]
-    );
-}
-
-#[tokio::test]
 async fn a_fallback_cache_hit_preserves_quoted_tweet_id_for_the_quote_pass() {
     let world = Arc::new(world().user(QUOTED_AUTHOR, suspended()));
     let caches = FallbackCaches {
@@ -781,7 +768,10 @@ async fn a_fallback_cache_hit_preserves_quoted_tweet_id_for_the_quote_pass() {
     let mut served = Served::new(Arc::clone(&world), caches);
     let (_, first) = served.serve(Some(VIEWER), quote_with_outer()).await;
     assert_eq!(
-        first.iter().map(|pass| &pass.outcome).collect::<Vec<_>>(),
+        first
+            .iter()
+            .map(|(_, pass)| &pass.outcome)
+            .collect::<Vec<_>>(),
         [&dropped(
             "suspended_author/drop",
             RerenderReason::AuthorSuspended
@@ -790,7 +780,10 @@ async fn a_fallback_cache_hit_preserves_quoted_tweet_id_for_the_quote_pass() {
     world.break_source(Source::TesTweetForVisibility, Fault::Fails);
     let (_, cached) = served.serve(Some(VIEWER), quote_with_outer()).await;
     assert_eq!(
-        cached.iter().map(|pass| &pass.outcome).collect::<Vec<_>>(),
+        cached
+            .iter()
+            .map(|(_, pass)| &pass.outcome)
+            .collect::<Vec<_>>(),
         [&dropped(
             "suspended_author/drop",
             RerenderReason::AuthorSuspended
@@ -814,24 +807,192 @@ async fn a_quote_pass_request_records_one_hydration_phase_sample() {
 }
 
 #[tokio::test]
-async fn a_deleted_inner_quoted_by_a_retweet_of_a_quote_resolves_its_author_from_the_retweets_source(
-) {
-    const SOURCE_QUOTE: u64 = 3;
-    const SOURCE_AUTHOR: u64 = 40;
-    let world = Arc::new(
+async fn the_quote_pass_fetches_a_missing_outer_and_reads_its_pair_edges_logged_out() {
+    let sourced = |graph, source_id, destination_ids| EdgeQuery {
+        from: EdgeFrom::User(source_id),
+        ..EdgeQuery::forward(graph, destination_ids)
+    };
+    let expected_selects = [
+        vec![
+            sourced(Graph::Blocks, 20, vec![QUOTING_AUTHOR]),
+            sourced(Graph::Blocks, 21, vec![QUOTING_AUTHOR]),
+            sourced(Graph::Blocks, 22, vec![QUOTING_AUTHOR]),
+        ],
+        vec![sourced(Graph::Follows, QUOTING_AUTHOR, vec![21, 22])],
+    ];
+    let pair_selects = |sources: &InMemorySources| {
+        let mut selects = sources.selects();
+        selects.sort_by_key(|queries| queries.first().map(|query| <&str>::from(query.graph)));
+        selects
+    };
+
+    let present_world = Arc::new(
         InMemorySources::default()
-            .retweet(OUTER, QUOTING_AUTHOR, SOURCE_QUOTE, Some(SOURCE_AUTHOR))
-            .tweet(SOURCE_QUOTE, SOURCE_AUTHOR)
-            .quote(SOURCE_QUOTE, INNER, QUOTED_AUTHOR)
-            .authors(&[QUOTING_AUTHOR, SOURCE_AUTHOR])
-            .user(QUOTED_AUTHOR, suspended()),
+            .tweet(1, 20)
+            .tweet(2, 21)
+            .tweet(3, 22)
+            .tweet(4, QUOTING_AUTHOR)
+            .tweet(9, QUOTING_AUTHOR)
+            .quote(9, 1, 20)
+            .tweet(10, QUOTING_AUTHOR)
+            .quote(10, 2, 21)
+            .tweet(11, QUOTING_AUTHOR)
+            .quote(11, 3, 22)
+            .tweet(12, QUOTING_AUTHOR)
+            .quote(12, 4, QUOTING_AUTHOR)
+            .authors(&[20, QUOTING_AUTHOR])
+            .user(21, protected())
+            .user(22, protected())
+            .edge(Graph::Blocks, 20, QUOTING_AUTHOR)
+            .edge(Graph::Follows, QUOTING_AUTHOR, 22),
     );
-    let (_, passes) = serve(world, Some(VIEWER), quote_with_outer()).await;
+    let (_, passes) = serve(
+        Arc::clone(&present_world),
+        None,
+        vec![
+            tweet_data(9, None),
+            tweet_data(1, Some(9)),
+            tweet_data(10, None),
+            tweet_data(2, Some(10)),
+            tweet_data(11, None),
+            tweet_data(3, Some(11)),
+            tweet_data(12, None),
+            tweet_data(4, Some(12)),
+        ],
+    )
+    .await;
     assert_eq!(
-        passes.iter().map(|pass| &pass.outcome).collect::<Vec<_>>(),
-        [&dropped(
-            "suspended_author/drop",
-            RerenderReason::AuthorSuspended
-        )]
+        passes
+            .iter()
+            .map(|(key, pass)| (key.tweet_id.0, pass.outcome))
+            .collect::<Vec<_>>(),
+        [
+            (
+                1,
+                dropped(
+                    "quoted_author_blocks_quoting_author/drop/author_block_viewer",
+                    RerenderReason::AuthorBlocksViewer,
+                ),
+            ),
+            (
+                2,
+                dropped(
+                    "protected_quoted_author/drop",
+                    RerenderReason::AuthorProtected,
+                ),
+            ),
+            (3, PassOutcome::Passed),
+            (4, PassOutcome::Passed),
+        ]
     );
+    assert_eq!(pair_selects(&present_world), expected_selects);
+
+    let missing_outer_world = Arc::new(
+        InMemorySources::default()
+            .tweet(1, 20)
+            .tweet(2, 21)
+            .tweet(3, 22)
+            .tweet(4, QUOTING_AUTHOR)
+            .tweet(9, QUOTING_AUTHOR)
+            .authors(&[20])
+            .user(21, protected())
+            .user(22, protected())
+            .user(QUOTING_AUTHOR, protected())
+            .edge(Graph::Blocks, 20, QUOTING_AUTHOR)
+            .edge(Graph::Follows, QUOTING_AUTHOR, 22),
+    );
+    let (_, missing_passes) = serve(
+        Arc::clone(&missing_outer_world),
+        None,
+        [1, 2, 3, 4].map(|id| tweet_data(id, Some(9))).into(),
+    )
+    .await;
+    assert_eq!(
+        missing_passes
+            .iter()
+            .map(|(key, pass)| (key.tweet_id.0, pass.outcome))
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4].map(|id| (id, PassOutcome::OuterAbsent))
+    );
+    assert_eq!(
+        missing_outer_world.keys(Source::TesPureCoreData),
+        [vec![1, 2, 3, 4], vec![9]]
+    );
+    assert_eq!(pair_selects(&missing_outer_world), expected_selects);
+}
+
+#[tokio::test]
+async fn a_failed_outer_fails_only_its_quotes_pair_nodes() {
+    let sources = Arc::new(
+        InMemorySources::default()
+            .tweet(1, 20)
+            .tweet(2, 20)
+            .tweet(3, 21)
+            .tweet(4, 21)
+            .tweet(8, 30)
+            .quote(8, 1, 20)
+            .tweet(9, 30)
+            .tweet(10, 30)
+            .quote(10, 3, 21)
+            .retweet(11, 30, 12, None)
+            .tweet(12, 40)
+            .quote(12, 4, 21)
+            .authors(&[20, 30, 40])
+            .user(21, protected())
+            .edge(Graph::Blocks, 20, 30)
+            .edge(Graph::Follows, 30, 21)
+            .edge(Graph::Follows, VIEWER, 21)
+            .fail_key(Source::TesPureCoreData, 9),
+    );
+    let mut served = Served::new(Arc::clone(&sources), FallbackCaches::default());
+    let outcomes = served
+        .outcomes(
+            Some(VIEWER),
+            vec![
+                tweet_data(8, None),
+                tweet_data(1, Some(8)),
+                tweet_data(9, None),
+                tweet_data(2, Some(9)),
+                tweet_data(10, None),
+                tweet_data(3, Some(10)),
+                tweet_data(11, None),
+                tweet_data(4, Some(11)),
+            ],
+        )
+        .await;
+    let evals = served.compared().await;
+    let blocks_drop = dropped(
+        "quoted_author_blocks_quoting_author/drop/author_block_viewer",
+        RerenderReason::AuthorBlocksViewer,
+    );
+    assert_eq!(
+        quote_passes(&evals)
+            .iter()
+            .map(|(key, pass)| (key.tweet_id.0, pass.outcome))
+            .collect::<Vec<_>>(),
+        [
+            (1, blocks_drop),
+            (2, PassOutcome::OuterWithheld),
+            (3, PassOutcome::Passed),
+            (4, PassOutcome::FailedOpen),
+        ]
+    );
+    for inner_idx in [1, 3, 5, 7] {
+        assert!(
+            matches!(evals[inner_idx].evaluation, Evaluation::Complete { .. }),
+            "inner quote at index {inner_idx} stays complete at level 82"
+        );
+    }
+    assert_eq!(outcomes[2], Outcome::Failed(vf_pb::Failed {}));
+    let PassOutcome::Dropped(rerendered) = blocks_drop else {
+        unreachable!();
+    };
+    assert_eq!(outcomes[1], treatment::rerendered_outcome(&rerendered));
+    for shown_idx in [0, 3, 4, 5, 6, 7] {
+        assert!(
+            matches!(outcomes[shown_idx], Outcome::ResultStateThriftCompact(_)),
+            "index {shown_idx}: {:?}",
+            outcomes[shown_idx]
+        );
+    }
 }

@@ -23,9 +23,10 @@ pub(crate) trait Column {
     const EVICTS_ENTRY_ON_NOT_FOUND: bool = false;
 
     fn store(value: &Self::Value) -> Self::Stored;
-    fn read(stored: &Self::Stored) -> Self::Value;
-    fn slot(entry: &Self::Entry) -> Option<&Self::Stored>;
-    fn slot_mut(entry: &mut Self::Entry) -> &mut Option<Self::Stored>;
+    fn read(entry: &Self::Entry) -> Option<Self::Value>;
+    fn write(entry: &mut Self::Entry, stored: Self::Stored) -> Option<Self::Stored>;
+    fn clear(entry: &mut Self::Entry) -> Option<Self::Stored>;
+    fn holds(entry: &Self::Entry) -> bool;
     fn others_hold(_entry: &Self::Entry) -> bool {
         false
     }
@@ -71,10 +72,7 @@ impl<E: Clone + Default> FallbackCache<E> {
     }
 
     pub(crate) fn get<C: Column<Entry = E>>(&self, key: u64) -> Option<C::Value> {
-        self.entries
-            .get(&key)
-            .as_ref()
-            .and_then(|entry| C::slot(entry).map(C::read))
+        self.entries.get(&key).as_ref().and_then(C::read)
     }
 
     pub(crate) fn resolve_hydration_batch<C: Column<Entry = E>>(
@@ -129,18 +127,14 @@ impl<E: Clone + Default> FallbackCache<E> {
     fn set<C: Column<Entry = E>>(&self, key: u64, value: &C::Value) -> bool {
         let mut stored = Some(C::store(value));
         let written = self.entries.entry(&key, NO_WAIT, |_, entry| {
-            EntryAction::Retain(
-                stored
-                    .take()
-                    .and_then(|stored| C::slot_mut(entry).replace(stored)),
-            )
+            EntryAction::Retain(stored.take().and_then(|stored| C::write(entry, stored)))
         });
         match written {
             EntryResult::Retained(previous) => previous.is_some(),
             EntryResult::Vacant(guard) => {
                 if let Some(stored) = stored {
                     let mut entry = E::default();
-                    *C::slot_mut(&mut entry) = Some(stored);
+                    let _ = C::write(&mut entry, stored);
                     let _ = guard.insert(entry);
                 }
                 false
@@ -153,7 +147,7 @@ impl<E: Clone + Default> FallbackCache<E> {
         let mut seen = None;
         self.entries.remove_if(&key, |entry| {
             let others_hold = C::others_hold(entry);
-            seen = Some((C::slot(entry).is_some(), others_hold));
+            seen = Some((C::holds(entry), others_hold));
             C::EVICTS_ENTRY_ON_NOT_FOUND || !others_hold
         });
         let Some((held, others_hold)) = seen else {
@@ -162,7 +156,7 @@ impl<E: Clone + Default> FallbackCache<E> {
         if !C::EVICTS_ENTRY_ON_NOT_FOUND && held && others_hold {
             let mut cleared = None;
             self.entries.entry(&key, NO_WAIT, |_, entry| {
-                cleared = C::slot_mut(entry).take();
+                cleared = C::clear(entry);
                 if C::others_hold(entry) {
                     EntryAction::Retain(())
                 } else {
@@ -193,14 +187,17 @@ mod tests {
         fn store(value: &String) -> String {
             value.clone()
         }
-        fn read(stored: &String) -> String {
-            stored.clone()
+        fn read(entry: &Pair) -> Option<String> {
+            entry.0.clone()
         }
-        fn slot(entry: &Pair) -> Option<&String> {
-            entry.0.as_ref()
+        fn write(entry: &mut Pair, stored: String) -> Option<String> {
+            entry.0.replace(stored)
         }
-        fn slot_mut(entry: &mut Pair) -> &mut Option<String> {
-            &mut entry.0
+        fn clear(entry: &mut Pair) -> Option<String> {
+            entry.0.take()
+        }
+        fn holds(entry: &Pair) -> bool {
+            entry.0.is_some()
         }
         fn others_hold(entry: &Pair) -> bool {
             entry.1.is_some()
@@ -216,14 +213,17 @@ mod tests {
         fn store(value: &String) -> String {
             value.clone()
         }
-        fn read(stored: &String) -> String {
-            stored.clone()
+        fn read(entry: &Pair) -> Option<String> {
+            entry.1.clone()
         }
-        fn slot(entry: &Pair) -> Option<&String> {
-            entry.1.as_ref()
+        fn write(entry: &mut Pair, stored: String) -> Option<String> {
+            entry.1.replace(stored)
         }
-        fn slot_mut(entry: &mut Pair) -> &mut Option<String> {
-            &mut entry.1
+        fn clear(entry: &mut Pair) -> Option<String> {
+            entry.1.take()
+        }
+        fn holds(entry: &Pair) -> bool {
+            entry.1.is_some()
         }
         fn others_hold(entry: &Pair) -> bool {
             entry.0.is_some()
@@ -257,7 +257,7 @@ mod tests {
         let failed =
             cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, failed())]));
 
-        assert_eq!(failed.get(&1), Some(&"new".to_string()));
+        assert_eq!(failed.hydrated(&1), Some(&found("new")));
     }
 
     #[test]
@@ -359,18 +359,6 @@ mod tests {
     }
 
     #[test]
-    fn authoritative_not_found_invalidates_stale_value() {
-        let cache = cache();
-        cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, found("cached"))]));
-
-        cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, Hydrated::NotFound)]));
-        let failed =
-            cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, failed())]));
-
-        assert!(matches!(failed.hydrated(&1), Some(Hydrated::Failed)));
-    }
-
-    #[test]
     fn each_column_serves_only_what_its_own_source_wrote() {
         let cache = cache();
         cache.resolve_hydration_batch::<Left>(
@@ -410,6 +398,8 @@ mod tests {
 
         cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, Hydrated::NotFound)]));
         assert!(cache.entries.is_empty());
+        let left = cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, failed())]));
+        assert_eq!(left.hydrated(&1), Some(&failed()));
     }
 
     struct EvictingRight;
@@ -424,14 +414,17 @@ mod tests {
         fn store(value: &String) -> String {
             value.clone()
         }
-        fn read(stored: &String) -> String {
-            stored.clone()
+        fn read(entry: &Pair) -> Option<String> {
+            entry.1.clone()
         }
-        fn slot(entry: &Pair) -> Option<&String> {
-            entry.1.as_ref()
+        fn write(entry: &mut Pair, stored: String) -> Option<String> {
+            entry.1.replace(stored)
         }
-        fn slot_mut(entry: &mut Pair) -> &mut Option<String> {
-            &mut entry.1
+        fn clear(entry: &mut Pair) -> Option<String> {
+            entry.1.take()
+        }
+        fn holds(entry: &Pair) -> bool {
+            entry.1.is_some()
         }
         fn others_hold(entry: &Pair) -> bool {
             entry.0.is_some()

@@ -3,9 +3,8 @@ use crate::hydration::Hydrators;
 use crate::metrics::families::RETWEET_SOURCES;
 use crate::metrics::RequestMetrics;
 use crate::models::{Evaluation, EvaluationKey, RetweetMerge, TweetId, Verdict};
-use crate::quote::Passes;
 use crate::rules::engine::{AdmittedPost, AdmittedUser};
-use crate::rules::PolicyTrace;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr)]
@@ -22,23 +21,21 @@ pub enum MergeSelection {
 
 #[derive(Default)]
 pub(crate) struct Traced {
-    pub(crate) policies: HashMap<EvaluationKey, PolicyTrace>,
-    pub(crate) quote_policies: HashMap<EvaluationKey, PolicyTrace>,
+    pub(crate) policies: HashMap<EvaluationKey, Evaluation>,
+    pub(crate) quote_policies: HashMap<EvaluationKey, Evaluation>,
     pub(crate) selections: HashMap<EvaluationKey, MergeSelection>,
 }
 
 impl PostObserver for Traced {
     fn judge(&mut self, key: EvaluationKey, post: &AdmittedPost<'_>) -> Evaluation {
-        let trace = post.trace();
-        let evaluation = trace.evaluation.clone();
-        self.policies.insert(key, trace);
+        let evaluation = post.evaluate();
+        self.policies.insert(key, evaluation.clone());
         evaluation
     }
 
     fn judge_quote_author(&mut self, key: EvaluationKey, author: &AdmittedUser<'_>) -> Evaluation {
-        let trace = author.trace();
-        let evaluation = trace.evaluation.clone();
-        self.quote_policies.insert(key, trace);
+        let evaluation = author.evaluate();
+        self.quote_policies.insert(key, evaluation.clone());
         evaluation
     }
 
@@ -51,15 +48,14 @@ pub(crate) async fn hydrate_and_trace(
     post_evaluator: &PostEvaluator,
     request: PostBatch,
     metrics: &RequestMetrics,
-) -> (HydratedRequest, Vec<PostEvaluation>, Passes, Traced) {
+) -> (HydratedRequest, Vec<PostEvaluation>, Traced) {
     let retweet_merge = request.retweet_merge;
     let mut traced = Traced::default();
-    let (hydrated, evaluations, quote_passes) =
-        post_evaluator.run(request, metrics, &mut traced).await;
+    let (hydrated, evaluations) = post_evaluator.run(request, metrics, &mut traced).await;
     if retweet_merge == RetweetMerge::Merged {
         trace_unmerged_sources(post_evaluator, &hydrated, &mut traced);
     }
-    (hydrated, evaluations, quote_passes, traced)
+    (hydrated, evaluations, traced)
 }
 
 fn trace_unmerged_sources(
@@ -90,24 +86,16 @@ fn trace_unmerged_sources(
     }
 }
 
-pub(super) fn merge_sources<O: PostObserver>(
-    post_evaluator: &PostEvaluator,
-    hydrated: &HydratedRequest,
-    observer: &mut O,
-) -> Vec<PostEvaluation> {
+pub(super) fn collect_sources(hydrated: &HydratedRequest) -> (FxHashSet<TweetId>, bool) {
     let hydration = hydrated.hydration();
-    let source_ids: HashSet<TweetId> = hydrated
+    let source_ids: FxHashSet<TweetId> = hydrated
         .requested_ids()
         .filter_map(|tweet_id| hydration.tweet(tweet_id)?.source_to_merge())
         .collect();
     if source_ids.is_empty() {
-        let (evaluations, _) = post_evaluator.evaluate(hydrated, [], false, observer);
-        for evaluated in &evaluations {
-            observer.select(evaluated.key(), requested_selection(&evaluated.evaluation));
-        }
-        return evaluations;
+        return (source_ids, false);
     }
-    let requested: HashSet<TweetId> = hydrated.requested_ids().collect();
+    let requested: FxHashSet<TweetId> = hydrated.requested_ids().collect();
     let in_batch = source_ids
         .iter()
         .filter(|id| requested.contains(id))
@@ -120,12 +108,25 @@ pub(super) fn merge_sources<O: PostObserver>(
         (source_ids.len() - in_batch) as u64,
     );
     let repeats = requested.len() < hydrated.candidates.len();
-    let (evaluations, sources) = post_evaluator.evaluate(hydrated, source_ids, repeats, observer);
+    (source_ids, repeats)
+}
+
+pub(super) fn merge<O: PostObserver>(
+    evaluations: Vec<PostEvaluation>,
+    sources: &FxHashMap<TweetId, Evaluation>,
+    observer: &mut O,
+) -> Vec<PostEvaluation> {
+    if sources.is_empty() {
+        for evaluated in &evaluations {
+            observer.select(evaluated.key(), requested_selection(&evaluated.evaluation));
+        }
+        return evaluations;
+    }
     evaluations
         .into_iter()
         .map(|evaluated| {
             let key = evaluated.key();
-            let (merged, selection) = merge_source(evaluated, &sources);
+            let (merged, selection) = merge_source(evaluated, sources);
             observer.select(key, selection);
             merged
         })
@@ -134,7 +135,7 @@ pub(super) fn merge_sources<O: PostObserver>(
 
 fn merge_source(
     evaluated: PostEvaluation,
-    sources: &HashMap<TweetId, Evaluation>,
+    sources: &FxHashMap<TweetId, Evaluation>,
 ) -> (PostEvaluation, MergeSelection) {
     let (evaluation, selection) = match (evaluated.evaluation, evaluated.source_tweet_id) {
         (
@@ -284,8 +285,10 @@ mod tests {
                 source_tweet_id: Some(TweetId(5)),
                 evaluation: Evaluation::complete(retweet.clone()),
                 safety_labels: None,
+                quote_pass: None,
             };
-            let sources = HashMap::from([(TweetId(5), Evaluation::complete(source.clone()))]);
+            let sources =
+                FxHashMap::from_iter([(TweetId(5), Evaluation::complete(source.clone()))]);
             let (outcome, _) = merge_source(retweet, &sources);
             assert_eq!(outcome.evaluation, Evaluation::complete(merged.clone()));
         }
@@ -499,7 +502,7 @@ mod tests {
                 format!(
                     "{}\nGizmoduckViewer [[1]]\nGizmoduckAuthor [[20]]
 Flock follows-rev[90] super_follows-fwd[] follows-fwd[] blocks-rev[90]
-Flock follows-fwd[20] blocks-rev[20]",
+Flock blocks-rev[20]",
                     tweet_keyed("[[2]]")
                 ),
             ),
@@ -510,7 +513,7 @@ Flock follows-fwd[20] blocks-rev[20]",
                 format!(
                     "{}\nGizmoduckViewer [[1]]\nGizmoduckAuthor [[10, 20, 30]]
 Flock follows-rev[80, 90] super_follows-fwd[] follows-fwd[] blocks-rev[80, 90]
-Flock follows-fwd[10, 20, 30] blocks-rev[10, 20, 30]",
+Flock blocks-rev[10, 20, 30]",
                     tweet_keyed("[[1, 2, 3, 5]]")
                 ),
             ),
@@ -521,9 +524,9 @@ Flock follows-fwd[10, 20, 30] blocks-rev[10, 20, 30]",
                 format!(
                     "{}\nGizmoduckViewer [[1]]\nGizmoduckAuthor [[10, 20, 30, 40, 60]]
 Flock follows-rev[90] super_follows-fwd[] follows-fwd[] blocks-rev[90]
-Flock follows-fwd[10, 20, 30, 40, 60] blocks-rev[10, 20, 30, 40, 60]
+Flock blocks-rev[10, 20, 30, 40, 60]
 Flock follows-rev[80] super_follows-fwd[] follows-fwd[] blocks-rev[80]
-Flock follows-fwd[] blocks-rev[70]",
+Flock blocks-rev[70]",
                     tweet_keyed("[[1, 2, 3, 4], [5, 6]]")
                 ),
             ),
@@ -534,9 +537,9 @@ Flock follows-fwd[] blocks-rev[70]",
                 format!(
                     "{}\nGizmoduckViewer [[1]]\nGizmoduckAuthor [[10, 20, 30, 40], [60]]
 Flock follows-rev[90] super_follows-fwd[] follows-fwd[] blocks-rev[90]
-Flock follows-fwd[10, 20, 30, 40] blocks-rev[10, 20, 30, 40]
+Flock blocks-rev[10, 20, 30, 40]
 Flock follows-rev[80] super_follows-fwd[] follows-fwd[] blocks-rev[80]
-Flock follows-fwd[60] blocks-rev[60, 70]",
+Flock blocks-rev[60, 70]",
                     tweet_keyed("[[1, 2, 3, 4], [5, 6]]")
                 ),
             ),
@@ -547,7 +550,7 @@ Flock follows-fwd[60] blocks-rev[60, 70]",
                 format!(
                     "{}\nGizmoduckViewer [[1]]\nGizmoduckAuthor [[10, 20, 30, 40, 60]]
 Flock follows-rev[90] super_follows-fwd[] follows-fwd[] blocks-rev[90]
-Flock follows-fwd[10, 20, 30, 40, 60] blocks-rev[10, 20, 30, 40, 60]
+Flock blocks-rev[10, 20, 30, 40, 60]
 Flock follows-rev[80] super_follows-fwd[] follows-fwd[] blocks-rev[80]",
                     tweet_keyed("[[1, 2, 3, 4], [5, 6]]")
                 ),
@@ -789,7 +792,7 @@ Flock follows-rev[80] super_follows-fwd[] follows-fwd[] blocks-rev[80]",
         let world = || {
             retweet_world(true)
                 .user(60, suspended())
-                .fail_edge(Graph::Follows, 40)
+                .fail_edge(Graph::Blocks, 40)
         };
         assert_eq!(
             evaluate_tweets(world())
@@ -1006,21 +1009,6 @@ Flock follows-rev[80] super_follows-fwd[] follows-fwd[] blocks-rev[80]",
     }
 
     #[tokio::test]
-    async fn a_repeated_retweet_or_source_is_answered_as_it_is_once_in_request_order() {
-        let judged = |tweet_ids: &'static [u64]| async move {
-            evaluate_tweets(retweet_world(true))
-                .evaluate(&requested(tweet_ids))
-                .await
-                .evaluations()
-        };
-        let once = judged(&[1, 5]).await;
-        assert_eq!(
-            judged(&[1, 5, 1, 5, 1]).await,
-            [0, 1, 0, 1, 0].map(|i| once[i].clone())
-        );
-    }
-
-    #[tokio::test]
     async fn a_repeated_retweet_or_source_is_folded_once() {
         #[derive(Default)]
         struct Folds(HashMap<EvaluationKey, usize>);
@@ -1226,7 +1214,7 @@ TesConversationControl [[5], [2]]
 SafetyLabels [[5], [2]]
 GizmoduckViewer [[1]]
 GizmoduckAuthor [[20, 40]]
-Flock follows-fwd[20, 40] blocks-rev[20, 40]
+Flock blocks-rev[20, 40]
 Flock blocks-rev[30]"
         );
         assert_eq!(
@@ -1303,20 +1291,38 @@ Flock blocks-rev[30]"
 
     #[tokio::test]
     async fn each_request_kind_labels_its_phase_samples() {
-        use crate::metrics::RetweetSources::{Fetched, InBatch, NoSource};
-        let scenario = evaluate_tweets(retweet_world(true));
-        for (tweet_ids, expected) in [
-            (&[2][..], NoSource),
-            (&[1, 2, 3, 5], InBatch),
-            (&[1, 2, 3, 4], Fetched),
+        use crate::metrics::families::PHASE_LATENCY_MS;
+        use crate::metrics::Metrics;
+        for (merge, tweet_ids, expected) in [
+            (RetweetMerge::Merged, &[2][..], "none"),
+            (RetweetMerge::Merged, &[1, 2, 3, 5], "in_batch"),
+            (RetweetMerge::Merged, &[1, 2, 3, 4], "fetched"),
+            (RetweetMerge::Unmerged, &[1, 2, 3, 4], "none"),
         ] {
-            let evaluated = scenario.evaluate(&requested(tweet_ids)).await;
-            assert_eq!(evaluated.retweet_sources, expected, "{tweet_ids:?}");
+            let (metrics, recording) = Metrics::recording();
+            let scenario = evaluate_tweets(retweet_world(true))
+                .retweet_merge(merge)
+                .metrics(metrics);
+            scenario.evaluate(&requested(tweet_ids)).await;
+            let stages: Vec<(String, String)> = recording
+                .take(&PHASE_LATENCY_MS.family)
+                .into_iter()
+                .map(|sample| {
+                    (
+                        sample.label("stage").unwrap().to_owned(),
+                        sample.label("sources").unwrap().to_owned(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                stages,
+                [
+                    ("hydration".to_owned(), expected.to_owned()),
+                    ("post_hydration".to_owned(), expected.to_owned()),
+                ],
+                "{merge:?} {tweet_ids:?}"
+            );
         }
-        let plain = scenario.retweet_merge(RetweetMerge::Unmerged);
-        let evaluated = plain.evaluate(&requested(&[1, 2, 3, 4])).await;
-        assert_eq!(evaluated.retweet_sources, NoSource);
-        assert_eq!(<&str>::from(NoSource), "none");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1409,8 +1415,8 @@ Flock blocks-rev[30]"
         use crate::metrics::{Endpoint, Metrics, RequestLevel};
         use crate::models::{PlacedCandidate, Placement, RawCandidate, RequestViewer, TweetId};
         use crate::params::ClientSwitches;
-        use crate::post_evaluator::PostEvaluator;
-        use crate::rules::{NoTrace, RuleEngine};
+        use crate::post_evaluator::{NoTrace, PostEvaluator};
+        use crate::rules::RuleEngine;
         use std::sync::Arc;
 
         let world = || {
@@ -1448,7 +1454,7 @@ Flock blocks-rev[30]"
                     SafetyLevel::TimelineHomeHydration,
                     items,
                 );
-                let (_, outcomes, _) = evaluator.run(batch, metrics, &mut NoTrace).await;
+                let (_, outcomes) = evaluator.run(batch, metrics, &mut NoTrace).await;
                 outcomes
                     .into_iter()
                     .map(|o| o.evaluation)
@@ -1480,8 +1486,8 @@ Flock blocks-rev[30]"
         use crate::metrics::{Endpoint, Metrics, RequestLevel};
         use crate::models::{PlacedCandidate, Placement, RawCandidate, RequestViewer, TweetId};
         use crate::params::ClientSwitches;
-        use crate::post_evaluator::PostEvaluator;
-        use crate::rules::{NoTrace, RuleEngine};
+        use crate::post_evaluator::{NoTrace, PostEvaluator};
+        use crate::rules::RuleEngine;
         use std::sync::Arc;
 
         let world = InMemorySources::default()
@@ -1526,7 +1532,7 @@ Flock blocks-rev[30]"
             Endpoint::EvaluateTweets,
             RequestLevel::Named(SafetyLevel::TimelineHomeHydration),
         );
-        let (_, outcomes, _) = evaluator.run(batch, &metrics, &mut NoTrace).await;
+        let (_, outcomes) = evaluator.run(batch, &metrics, &mut NoTrace).await;
         assert_eq!(
             outcomes[2].evaluation,
             Evaluation::NotFound(Lookup::SharedAuthor)

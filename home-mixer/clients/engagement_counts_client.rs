@@ -12,6 +12,8 @@ const CACHE_ENVIRONMENT: &str = "prod";
 const CACHE_NAMESPACE: &str = "cache";
 const RESPONSE_TIMEOUT: Duration = Duration::from_millis(200);
 const MGET_NODE_TIMEOUT: Duration = Duration::from_millis(100);
+const READY_TIMEOUT: Duration = Duration::from_secs(20);
+const READY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 #[async_trait]
 pub trait EngagementCountsClient: Send + Sync {
@@ -37,10 +39,17 @@ impl ProdEngagementCountsClient {
         .await
         .map_err(|e| anyhow::anyhow!("ProdEngagementCountsClient build failed: {e}"))?;
 
-        anyhow::ensure!(
-            client.is_ready(),
-            "ProdEngagementCountsClient EDS has no ready endpoints after warmup: {eds_resource_name}",
-        );
+        tokio::time::timeout(READY_TIMEOUT, async {
+            while !client.is_ready() {
+                tokio::time::sleep(READY_POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "ProdEngagementCountsClient EDS has no ready endpoints {READY_TIMEOUT:?} after warmup: {eds_resource_name}"
+            )
+        })?;
 
         Ok(Self {
             client: Arc::new(client),

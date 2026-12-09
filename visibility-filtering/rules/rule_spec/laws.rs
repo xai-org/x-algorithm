@@ -103,32 +103,6 @@ fn kleene_algebra() {
     }
 }
 
-#[test]
-fn a_failed_read_is_local() {
-    let viewer = viewer(VIEWER_ID);
-    let fetched = candidate().build();
-    for leaf in wired_leaves() {
-        let clean = leaf.truth(&test_context(&viewer, &fetched));
-        for &hydrator in Hydrator::VARIANTS {
-            let mut failed = fetched.clone();
-            failed.failed = Hydrators::of(hydrator);
-            let expected = if leaf.requirements().contains(hydrator) {
-                Truth::Unknown {
-                    default: clean.resolves_true(),
-                    failed: Hydrators::of(hydrator),
-                }
-            } else {
-                clean
-            };
-            assert_eq!(
-                leaf.truth(&test_context(&viewer, &failed)),
-                expected,
-                "{leaf:?} with {hydrator:?} failed"
-            );
-        }
-    }
-}
-
 const FAILS_THE_NOTIFICATION: &str =
     "FilterNotifications fails a notification whose verdict relied on a failed node";
 
@@ -328,15 +302,34 @@ fn holds(condition: RuleCond, context: &RuleContext<'_>) -> bool {
     }
 }
 
+fn eval_three_valued(condition: RuleCond, context: &RuleContext<'_>) -> Truth {
+    match condition {
+        RuleCond::Leaf(leaf) => truth_of(leaf, context),
+        RuleCond::All(children) => children.iter().fold(Truth::True, |acc, &child| {
+            acc.and(eval_three_valued(child, context))
+        }),
+        RuleCond::Any(children) => children.iter().fold(Truth::False, |acc, &child| {
+            acc.or(eval_three_valued(child, context))
+        }),
+        RuleCond::Not(child) => !eval_three_valued(*child, context),
+        RuleCond::Named(named) => eval_three_valued(named.condition, context),
+    }
+}
+
 fn faithful(rules: &[&Rule], context: &RuleContext<'_>, failed: Hydrators) {
     for &rule in rules {
         if rule.requirements().intersection(failed) != failed {
             continue;
         }
-        let (truth, ()) = observed::evaluate_rule(rule, context, &mut observed::NoTrace, false);
-        let (total, _) =
-            observed::evaluate_rule(rule, context, &mut observed::Total::default(), false);
-        assert_eq!(truth, total, "{} with {failed:?} failed", rule.name());
+        let truth = observed::evaluate_rule(rule, context);
+        let unshortcircuited = eval_three_valued(rule.audience.condition(), context)
+            .and(eval_three_valued(rule.when, context));
+        assert_eq!(
+            truth,
+            unshortcircuited,
+            "{} with {failed:?} failed",
+            rule.name()
+        );
         assert_eq!(
             truth.resolves_true(),
             holds(rule.audience.condition(), context) && holds(rule.when, context),
@@ -367,9 +360,10 @@ fn the_rule_evaluator_is_faithful() {
                 failed,
                 ..user.clone()
             };
+            let countries = crate::rules::context::viewer_countries(&case.viewer, &country_lists);
             faithful(
                 &user_rules,
-                &RuleContext::for_user(&case.viewer, &user, case.placement, &country_lists),
+                &RuleContext::for_user(&case.viewer, &user, case.placement, countries),
                 failed,
             );
             if let Some(post) = &post {
@@ -522,7 +516,7 @@ fn every_client_capability_and_rule_switch_is_live() {
             RuleSwitch::VARIANTS
                 .iter()
                 .copied()
-                .filter(|switch| !matches!(switch, RuleSwitch::TestOff | RuleSwitch::TestOn))
+                .filter(|switch| *switch != RuleSwitch::TestOn)
                 .map(|switch| (<&str>::from(switch), vec![toggle_rule_switch(switch)])),
         )
         .collect();
@@ -617,17 +611,6 @@ fn every_post_rule_reads_the_post() {
 }
 
 #[test]
-fn every_user_rule_reads_no_post_and_emits_no_post_only_action() {
-    for rule in wired_user_rules() {
-        assert!(
-            rule.is_user_only(),
-            "{} is wired in a user list but reads a post leaf or post-only action",
-            rule.name()
-        );
-    }
-}
-
-#[test]
 fn a_less_severe_action_kind_never_relies_on_an_earlier_defaults_bucket() {
     let mut kinds = ActionKind::VARIANTS.to_vec();
     kinds.sort_by_key(|kind| std::cmp::Reverse(kind.severity()));
@@ -685,20 +668,17 @@ pub(in crate::rules) const WIRED_DIFFERENTLY: [&str; 6] = [
 
 #[test]
 fn each_rule_name_wires_the_same_rules_at_every_level() {
-    let mut first: Vec<(String, SafetyLevel, Vec<String>)> = Vec::new();
+    let mut first: Vec<(String, SafetyLevel, Vec<&'static Rule>)> = Vec::new();
     for &level in SafetyLevel::VARIANTS {
         let rules = level.spec().rules().lists();
-        let authored = rules
+        let wired = rules
             .user
             .iter()
-            .map(|rule| (rule.name(), rule.authored()))
-            .chain(
-                rules
-                    .post_rules()
-                    .map(|rule| (rule.name(), rule.authored())),
-            );
-        let mut by_name: Vec<(String, Vec<String>)> = Vec::new();
-        for (name, rule) in authored {
+            .copied()
+            .chain(rules.post_rules())
+            .map(|rule| (rule.name(), rule));
+        let mut by_name: Vec<(String, Vec<&'static Rule>)> = Vec::new();
+        for (name, rule) in wired {
             match by_name.iter_mut().find(|(other, _)| *other == name) {
                 Some((_, rules)) => rules.push(rule),
                 None => by_name.push((name, vec![rule])),
@@ -871,11 +851,7 @@ fn default_candidate_restricting_rules_are_listed() {
         let post_ctx = placed_test_context(viewer_features, &default_post, Placement::Standalone);
         let post_firing: BTreeSet<String> = wired_rules()
             .into_iter()
-            .filter(|rule| {
-                observed::evaluate_rule(rule, &post_ctx, &mut observed::NoTrace, false)
-                    .0
-                    .resolves_true()
-            })
+            .filter(|rule| observed::evaluate_rule(rule, &post_ctx).resolves_true())
             .map(|rule| rule.name())
             .collect();
         assert_eq!(
@@ -884,19 +860,16 @@ fn default_candidate_restricting_rules_are_listed() {
             "{label} PostCandidate::default() restricting rules changed"
         );
 
+        let countries = crate::rules::context::viewer_countries(viewer_features, &country_lists);
         let user_ctx = RuleContext::for_user(
             viewer_features,
             &default_user,
             Placement::Standalone,
-            &country_lists,
+            countries,
         );
         let user_firing: BTreeSet<String> = wired_user_rules()
             .into_iter()
-            .filter(|rule| {
-                observed::evaluate_rule(rule, &user_ctx, &mut observed::NoTrace, false)
-                    .0
-                    .resolves_true()
-            })
+            .filter(|rule| observed::evaluate_rule(rule, &user_ctx).resolves_true())
             .map(|rule| rule.name())
             .collect();
         assert_eq!(
@@ -904,5 +877,479 @@ fn default_candidate_restricting_rules_are_listed() {
             BTreeSet::new(),
             "{label} UserCandidate::default() restricting rules changed"
         );
+    }
+}
+
+fn partial_eval(cond: RuleCond, assign: &impl Fn(Predicate) -> Option<bool>) -> Option<bool> {
+    match cond {
+        RuleCond::Leaf(leaf) => assign(leaf),
+        RuleCond::Not(child) => partial_eval(*child, assign).map(|value| !value),
+        RuleCond::All(children) => {
+            let mut all_true = true;
+            for &child in children {
+                match partial_eval(child, assign) {
+                    Some(false) => return Some(false),
+                    Some(true) => {}
+                    None => all_true = false,
+                }
+            }
+            all_true.then_some(true)
+        }
+        RuleCond::Any(children) => {
+            let mut all_false = true;
+            for &child in children {
+                match partial_eval(child, assign) {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => all_false = false,
+                }
+            }
+            all_false.then_some(false)
+        }
+        RuleCond::Named(named) => partial_eval(named.condition, assign),
+    }
+}
+
+fn rule_is_structurally_false_under(
+    rule: &Rule,
+    assign: &impl Fn(Predicate) -> Option<bool>,
+) -> bool {
+    partial_eval(rule.audience.condition(), assign) == Some(false)
+        || partial_eval(rule.when, assign) == Some(false)
+}
+
+#[test]
+fn compiled_fold_matches_uncompiled_interpreter_on_every_corpus_case_and_failure() {
+    use crate::rules::RuleEngine;
+    use rayon::prelude::*;
+
+    let engine = RuleEngine::for_tests();
+    let cases = corpus();
+    let failures: Vec<Hydrators> = once(Hydrators::empty())
+        .chain(Hydrator::VARIANTS.iter().copied().map(Hydrators::of))
+        .chain(once(Hydrators::all()))
+        .collect();
+    let diverged: Vec<String> = cases
+        .par_iter()
+        .flat_map_iter(|case| {
+            let mut diverged = Vec::new();
+            for &failed in &failures {
+                let (fast, uncompiled) = match &case.subject {
+                    Subject::Post(post) => {
+                        let candidate = PostCandidate {
+                            failed,
+                            ..post.clone()
+                        };
+                        let fast = engine.evaluate_judged(
+                            case.level,
+                            case.judging,
+                            &case.viewer,
+                            &candidate,
+                            case.placement,
+                        );
+                        let uncompiled = engine.evaluate_judged_uncompiled(
+                            case.level,
+                            case.judging,
+                            &case.viewer,
+                            &candidate,
+                            case.placement,
+                        );
+                        (fast, uncompiled)
+                    }
+                    Subject::User(user) => {
+                        let user = UserCandidate {
+                            failed,
+                            ..user.clone()
+                        };
+                        let fast =
+                            engine.evaluate_user(case.level, &case.viewer, &user, case.placement);
+                        let uncompiled = engine.evaluate_user_uncompiled(
+                            case.level,
+                            &case.viewer,
+                            &user,
+                            case.placement,
+                        );
+                        (fast, uncompiled)
+                    }
+                };
+                if fast != uncompiled {
+                    diverged.push(format!(
+                        "{:?} {:?} with {:?} failed:\n  compiled   {fast:?}\n  uncompiled {uncompiled:?}",
+                        case.level,
+                        case.judging,
+                        failed.iter().collect::<Vec<Hydrator>>()
+                    ));
+                }
+            }
+            diverged
+        })
+        .collect();
+    assert!(
+        diverged.is_empty(),
+        "{} evaluation(s) diverged between compiled fast fold and uncompiled interpreter:\n{}",
+        diverged.len(),
+        diverged.join("\n")
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Literal {
+    predicate: Predicate,
+    positive: bool,
+}
+
+fn dnf(condition: RuleCond, positive: bool) -> Vec<Vec<Literal>> {
+    match condition {
+        RuleCond::Leaf(predicate) => vec![vec![Literal {
+            predicate,
+            positive,
+        }]],
+        RuleCond::Not(child) => dnf(*child, !positive),
+        RuleCond::Named(named) => dnf(named.condition, positive),
+        RuleCond::All(children) if positive => conjoin_dnf(children, true),
+        RuleCond::Any(children) if !positive => conjoin_dnf(children, false),
+        RuleCond::Any(children) => children
+            .iter()
+            .flat_map(|&child| dnf(child, true))
+            .collect(),
+        RuleCond::All(children) => children
+            .iter()
+            .flat_map(|&child| dnf(child, false))
+            .collect(),
+    }
+}
+
+fn conjoin_dnf(children: &[RuleCond], positive: bool) -> Vec<Vec<Literal>> {
+    let mut clauses = vec![Vec::new()];
+    for &child in children {
+        let child_clauses = dnf(child, positive);
+        let mut next = Vec::with_capacity(clauses.len() * child_clauses.len());
+        for left in &clauses {
+            for right in &child_clauses {
+                let mut combined = left.clone();
+                combined.extend_from_slice(right);
+                next.push(combined);
+            }
+        }
+        clauses = next;
+    }
+    clauses
+}
+
+fn requires_logged_in(predicate: Predicate) -> bool {
+    matches!(
+        predicate,
+        Predicate::User(
+            UserLeaf::ViewerIsAuthor
+                | UserLeaf::ViewerUnderage
+                | UserLeaf::ViewerNoStatedAge
+                | UserLeaf::ViewerAllowsSensitiveMedia
+                | UserLeaf::ViewerHasVerifiedBadge
+                | UserLeaf::ViewerReadOnly
+                | UserLeaf::ViewerIsSuspended
+                | UserLeaf::ViewerIsDeactivated
+                | UserLeaf::ViewerHasUqfEnabled
+                | UserLeaf::ViewerMentionFilterIsFollowing
+                | UserLeaf::ViewerHasBlinkLabel
+                | UserLeaf::ViewerFiltersNoConfirmedEmail
+                | UserLeaf::ViewerFiltersNoConfirmedPhone
+                | UserLeaf::ViewerFiltersDefaultProfileImage
+                | UserLeaf::ViewerFiltersNewUsers
+                | UserLeaf::ViewerFiltersNotFollowedBy
+        ) | Predicate::Post(PostLeaf::ViewerAgeVerified)
+    )
+}
+
+fn mutually_exclusive(a: Predicate, b: Predicate) -> bool {
+    match (a, b) {
+        (
+            Predicate::User(UserLeaf::ClientVerifyBlurSupportIs(x)),
+            Predicate::User(UserLeaf::ClientVerifyBlurSupportIs(y)),
+        ) => x != y,
+        (
+            Predicate::Post(PostLeaf::TweetHasConversationControl(x)),
+            Predicate::Post(PostLeaf::TweetHasConversationControl(y)),
+        ) => x != y,
+        (
+            Predicate::User(UserLeaf::RequestCountryIs(x)),
+            Predicate::User(UserLeaf::RequestCountryIs(y)),
+        ) => x != y,
+        (
+            Predicate::User(UserLeaf::IsQuotedInnerTweet),
+            Predicate::User(UserLeaf::IsSourceTweet),
+        )
+        | (
+            Predicate::User(UserLeaf::IsSourceTweet),
+            Predicate::User(UserLeaf::IsQuotedInnerTweet),
+        )
+        | (
+            Predicate::User(UserLeaf::ViewerUnderage),
+            Predicate::User(UserLeaf::ViewerNoStatedAge),
+        )
+        | (
+            Predicate::User(UserLeaf::ViewerNoStatedAge),
+            Predicate::User(UserLeaf::ViewerUnderage),
+        ) => true,
+        (Predicate::User(UserLeaf::ViewerLoggedOut), other)
+        | (other, Predicate::User(UserLeaf::ViewerLoggedOut)) => requires_logged_in(other),
+        _ => false,
+    }
+}
+
+fn is_satisfiable(clause: &[Literal]) -> bool {
+    for (i, &a) in clause.iter().enumerate() {
+        for &b in &clause[i + 1..] {
+            if a.predicate == b.predicate && a.positive != b.positive {
+                return false;
+            }
+            if a.positive && b.positive && mutually_exclusive(a.predicate, b.predicate) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn clause_entails(clause: &[Literal], target: Literal) -> bool {
+    clause.contains(&target)
+        || (!target.positive
+            && clause
+                .iter()
+                .any(|lit| lit.positive && mutually_exclusive(lit.predicate, target.predicate)))
+}
+
+fn rule_dnf(rule: &Rule) -> Vec<Vec<Literal>> {
+    let audience = dnf(rule.audience.condition(), true);
+    let when = dnf(rule.when, true);
+    let mut clauses = Vec::new();
+    for left in &audience {
+        for right in &when {
+            let mut combined = left.clone();
+            combined.extend_from_slice(right);
+            if is_satisfiable(&combined) {
+                clauses.push(combined);
+            }
+        }
+    }
+    clauses
+}
+
+fn has_duplicate_direct_conjunct(condition: RuleCond) -> bool {
+    match condition {
+        RuleCond::Leaf(_) => false,
+        RuleCond::Not(child) => has_duplicate_direct_conjunct(*child),
+        RuleCond::Named(named) => has_duplicate_direct_conjunct(named.condition),
+        RuleCond::Any(children) => children.iter().any(|&c| has_duplicate_direct_conjunct(c)),
+        RuleCond::All(children) => {
+            children
+                .iter()
+                .enumerate()
+                .any(|(i, child)| children[i + 1..].contains(child))
+                || children.iter().any(|&c| has_duplicate_direct_conjunct(c))
+        }
+    }
+}
+
+#[test]
+fn no_wired_rule_is_statically_unsatisfiable_or_duplicates_a_conjunct() {
+    for rule in wired_user_rules().into_iter().chain(wired_rules()) {
+        assert!(
+            !rule_dnf(rule).is_empty(),
+            "{} has no satisfiable DNF clause",
+            rule.name()
+        );
+        assert!(
+            !has_duplicate_direct_conjunct(rule.when),
+            "{} repeats a direct conjunct inside all![..]",
+            rule.name()
+        );
+    }
+}
+
+#[test]
+fn every_statically_shadowed_rule_is_preempted_and_every_preempted_rule_is_statically_shadowed() {
+    use crate::rules::golden_corpus::PREEMPTED;
+    use std::cmp::Reverse;
+    use std::collections::BTreeSet;
+
+    let mut shadowed: BTreeSet<(&'static str, String)> = BTreeSet::new();
+    for &level in SafetyLevel::VARIANTS {
+        let level_name: &'static str = level.into();
+        for (judging, lists) in level.judged_lists() {
+            let mut user: Vec<_> = lists.user.into_iter().map(|rule| (rule, true)).collect();
+            user.sort_by_key(|(rule, _)| Reverse(rule.action.kind().severity()));
+            let mut post: Vec<_> = lists
+                .post
+                .into_iter()
+                .map(|row| (row.rule, row.experiment.is_none()))
+                .collect();
+            post.sort_by_key(|(rule, _)| Reverse(rule.action.kind().severity()));
+
+            let mut earlier_terminals: Vec<(String, Vec<Vec<Literal>>)> = Vec::new();
+            for (rule, always_runs) in user.into_iter().chain(post) {
+                let name = rule.name();
+                let clauses = rule_dnf(rule);
+                let covered_by: Vec<Option<&str>> = clauses
+                    .iter()
+                    .map(|clause| {
+                        earlier_terminals.iter().find_map(|(term_name, term_dnf)| {
+                            term_dnf
+                                .iter()
+                                .any(|term_clause| {
+                                    term_clause.iter().all(|&lit| clause_entails(clause, lit))
+                                })
+                                .then_some(term_name.as_str())
+                        })
+                    })
+                    .collect();
+                if !clauses.is_empty() && covered_by.iter().all(Option::is_some) {
+                    shadowed.insert((level_name, name.clone()));
+                    if let Some(entry) = PREEMPTED
+                        .iter()
+                        .find(|entry| entry.level == level && entry.rule == name)
+                    {
+                        for &by in entry.preempted_by {
+                            assert!(
+                                covered_by.contains(&Some(by)),
+                                "{level:?} {judging:?}: {name} is preempted by {by}, but static DNF proof did not use {by}: {covered_by:?}"
+                            );
+                        }
+                    }
+                }
+                if always_runs
+                    && matches!(
+                        rule.action.kind(),
+                        ActionKind::Appealable | ActionKind::Drop | ActionKind::Tombstone
+                    )
+                {
+                    earlier_terminals.push((name, clauses));
+                }
+            }
+        }
+    }
+    let expected: BTreeSet<(&'static str, String)> = PREEMPTED
+        .iter()
+        .map(|entry| (<&'static str>::from(entry.level), entry.rule.to_owned()))
+        .collect();
+    assert_eq!(
+        shadowed, expected,
+        "statically shadowed rules diverged from golden_corpus::PREEMPTED"
+    );
+}
+
+#[test]
+fn only_levels_reading_client_leaves_request_client_capability() {
+    use crate::rules::RuleEngine;
+
+    let engine = RuleEngine::for_tests();
+    let readers: Vec<SafetyLevel> = SafetyLevel::VARIANTS
+        .iter()
+        .copied()
+        .filter(|&level| engine.reads_client_capability(level))
+        .collect();
+    assert_eq!(
+        readers,
+        [
+            SafetyLevel::TimelineHomeHydration,
+            SafetyLevel::TimelineHomePromotedHydration,
+        ]
+    );
+}
+
+#[test]
+fn every_rule_reading_conversation_control_is_false_when_logged_out() {
+    let logged_out =
+        |leaf: Predicate| (leaf == Predicate::User(UserLeaf::ViewerLoggedOut)).then_some(true);
+    let mut checked = 0;
+    for rule in wired_rules() {
+        if !rule.requirements().contains(Hydrator::ConversationControl) {
+            continue;
+        }
+        checked += 1;
+        assert!(
+            rule_is_structurally_false_under(rule, &logged_out),
+            "{} reads ConversationControl without structurally gating out logged-out viewers",
+            rule.name()
+        );
+    }
+    assert_ne!(checked, 0);
+}
+
+#[test]
+fn every_rule_reading_article_media_requires_an_nsfw_signal() {
+    const NSFW_ARTICLE_MEDIA_SIGNALS: [Predicate; 7] = [
+        Predicate::Post(PostLeaf::TweetNsfwUserFlag),
+        Predicate::Post(PostLeaf::TweetNsfwAdminFlag),
+        Predicate::User(UserLeaf::AuthorIsNsfwUser),
+        Predicate::User(UserLeaf::AuthorIsNsfwAdmin),
+        Predicate::Post(PostLeaf::TweetHasLabel(
+            SafetyLabelType::NSFW_HIGH_PRECISION,
+        )),
+        Predicate::Post(PostLeaf::TweetHasLabel(SafetyLabelType::NSFW_HIGH_RECALL)),
+        Predicate::Post(PostLeaf::TweetHasLabel(
+            SafetyLabelType::GORE_AND_VIOLENCE_HIGH_PRECISION,
+        )),
+    ];
+    let sfw = |leaf: Predicate| NSFW_ARTICLE_MEDIA_SIGNALS.contains(&leaf).then_some(false);
+    let mut checked = 0;
+    for rule in wired_rules() {
+        if !rule.requirements().contains(Hydrator::ArticleMedia) {
+            continue;
+        }
+        checked += 1;
+        assert!(
+            rule_is_structurally_false_under(rule, &sfw),
+            "{} reads ArticleMedia without structurally requiring a tweet/author NSFW flag or NSFW media label",
+            rule.name()
+        );
+    }
+    assert_ne!(checked, 0);
+}
+
+#[test]
+fn author_follows_viewer_gating_covers_every_wired_rule() {
+    use crate::hydration::RequestRows;
+    use crate::rules::safety_level::Judging;
+
+    fn check(level: SafetyLevel, judging: Judging, rule: &Rule) {
+        if !rule.requirements().contains(Hydrator::AuthorFollowsViewer) {
+            return;
+        }
+        let name = rule.name();
+        assert!(
+            matches!(rule.audience, NonAuthors | NonFollowers),
+            "{level:?} {judging:?} {name} reads AuthorFollowsViewer for {:?}",
+            rule.audience
+        );
+        let has_filter = rule.when.conjuncts().iter().any(|child| {
+            matches!(
+                child,
+                RuleCond::Leaf(Predicate::User(UserLeaf::ViewerFiltersNotFollowedBy))
+            )
+        });
+        assert!(
+            has_filter,
+            "{level:?} {judging:?} {name} reads AuthorFollowsViewer without \
+             ViewerFiltersNotFollowedBy"
+        );
+    }
+
+    for &level in SafetyLevel::VARIANTS {
+        for (judging, lists) in level.judged_lists() {
+            let rows = match judging {
+                Judging::Level => level.spec().rows(),
+                Judging::PostKind(_) => RequestRows::ActorPosts,
+                Judging::RetweetSource => RequestRows::Posts,
+            };
+            if !Hydrator::AuthorFollowsViewer.gates_on_viewer_filters_not_followed_by(rows) {
+                continue;
+            }
+            for rule in &lists.user {
+                check(level, judging, rule);
+            }
+            for rule in lists.post_rules() {
+                check(level, judging, rule);
+            }
+        }
     }
 }

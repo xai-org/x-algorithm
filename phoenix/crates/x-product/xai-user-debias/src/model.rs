@@ -142,8 +142,10 @@ impl UserDebiasModel {
         for (name, shape) in &meta.tensors {
             let count = shape.iter().product::<usize>();
             let data: Vec<f32> = payload[offset..offset + count * 4]
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
                 .collect();
             offset += count * 4;
             by_name.insert(name.clone(), (shape.clone(), data));

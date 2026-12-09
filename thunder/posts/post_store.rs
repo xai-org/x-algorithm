@@ -3,6 +3,7 @@ use dashmap::DashMap;
 use log::info;
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::time::MissedTickBehavior;
 use xai_thunder_proto::{LightPost, TweetDeleteEvent};
@@ -12,10 +13,19 @@ use crate::config::{
     MAX_VIDEO_POSTS_PER_AUTHOR, TRIM_FRACTION,
 };
 use crate::metrics::{
-    POST_STORE_DELETED_POSTS, POST_STORE_ENTITY_COUNT, POST_STORE_POSTS_RETURNED,
-    POST_STORE_POSTS_RETURNED_RATIO, POST_STORE_REQUEST_TIMEOUTS, POST_STORE_REQUESTS,
-    POST_STORE_TOTAL_POSTS, POST_STORE_USER_COUNT,
+    POST_STORE_DELETED_POSTS, POST_STORE_ENTITY_COUNT, POST_STORE_FUTURE_POSTS_DROPPED,
+    POST_STORE_POSTS_RETURNED, POST_STORE_POSTS_RETURNED_RATIO, POST_STORE_REQUEST_TIMEOUTS,
+    POST_STORE_REQUESTS, POST_STORE_TOTAL_POSTS, POST_STORE_USER_COUNT,
 };
+
+const FUTURE_CLOCK_SKEW_SECS: i64 = 5;
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TinyPost {
@@ -84,6 +94,41 @@ impl From<CompactPost> for LightPost {
     }
 }
 
+fn push_capped(
+    timeline: &mut VecDeque<TinyPost>,
+    tiny_post: TinyPost,
+    sorted: bool,
+    evicted: &mut Vec<i64>,
+) {
+    if sorted {
+        if timeline.len() >= MAX_POSTING_LIST_SIZE
+            && timeline
+                .front()
+                .is_some_and(|oldest| tiny_post.created_at < oldest.created_at)
+        {
+            evicted.push(tiny_post.post_id);
+            return;
+        }
+        while timeline.len() >= MAX_POSTING_LIST_SIZE {
+            if let Some(oldest) = timeline.pop_front() {
+                evicted.push(oldest.post_id);
+            }
+        }
+        let position = timeline
+            .iter()
+            .rposition(|p| p.created_at <= tiny_post.created_at)
+            .map_or(0, |i| i + 1);
+        timeline.insert(position, tiny_post);
+        return;
+    }
+    while timeline.len() >= MAX_POSTING_LIST_SIZE {
+        if let Some(oldest) = timeline.pop_front() {
+            evicted.push(oldest.post_id);
+        }
+    }
+    timeline.push_back(tiny_post);
+}
+
 #[derive(Clone)]
 pub struct PostStore {
         posts: Arc<DashMap<i64, Arc<CompactPost>>>,
@@ -91,6 +136,7 @@ pub struct PostStore {
         secondary_posts_by_user: Arc<DashMap<i64, VecDeque<TinyPost>>>,
         video_posts_by_user: Arc<DashMap<i64, VecDeque<TinyPost>>>,
     deleted_posts: Arc<DashMap<i64, bool>>,
+            initialized: Arc<AtomicBool>,
         retention_seconds: u64,
         request_timeout: Duration,
 }
@@ -103,6 +149,7 @@ impl PostStore {
             secondary_posts_by_user: Arc::new(DashMap::new()),
             video_posts_by_user: Arc::new(DashMap::new()),
             deleted_posts: Arc::new(DashMap::new()),
+            initialized: Arc::new(AtomicBool::new(false)),
             retention_seconds,
             request_timeout: Duration::from_millis(request_timeout_ms),
         }
@@ -130,8 +177,11 @@ impl PostStore {
             .unwrap_or_default()
             .as_secs() as i64;
         posts.retain(|p| {
-            p.created_at < current_time
-                && current_time - p.created_at <= (self.retention_seconds as i64)
+            if p.created_at > current_time + FUTURE_CLOCK_SKEW_SECS {
+                POST_STORE_FUTURE_POSTS_DROPPED.inc();
+                return false;
+            }
+            current_time.saturating_sub(p.created_at) <= (self.retention_seconds as i64)
         });
 
         posts.sort_unstable_by_key(|p| p.created_at);
@@ -141,6 +191,7 @@ impl PostStore {
 
     pub async fn finalize_init(&self) -> Result<()> {
         self.sort_all_user_posts().await;
+        self.initialized.store(true, Ordering::Release);
 
         for trim_iter in 0..TRIM_FRACTION {
             self.trim_old_posts(trim_iter).await;
@@ -174,26 +225,19 @@ impl PostStore {
             let tiny_post = TinyPost::new(post_id, created_at);
 
             let mut posts_to_remove = Vec::new();
+            let initialized = self.initialized.load(Ordering::Acquire);
 
-            if is_original {
-                let mut user_posts_entry =
-                    self.original_posts_by_user.entry(author_id).or_default();
-                while user_posts_entry.len() >= MAX_POSTING_LIST_SIZE {
-                    if let Some(oldest) = user_posts_entry.pop_front() {
-                        posts_to_remove.push(oldest.post_id);
-                    }
-                }
-                user_posts_entry.push_back(tiny_post.clone());
+            let timelines = if is_original {
+                &self.original_posts_by_user
             } else {
-                let mut user_posts_entry =
-                    self.secondary_posts_by_user.entry(author_id).or_default();
-                while user_posts_entry.len() >= MAX_POSTING_LIST_SIZE {
-                    if let Some(oldest) = user_posts_entry.pop_front() {
-                        posts_to_remove.push(oldest.post_id);
-                    }
-                }
-                user_posts_entry.push_back(tiny_post.clone());
-            }
+                &self.secondary_posts_by_user
+            };
+            push_capped(
+                &mut timelines.entry(author_id).or_default(),
+                tiny_post.clone(),
+                initialized,
+                &mut posts_to_remove,
+            );
 
             let mut video_eligible = post.has_video;
 
@@ -210,13 +254,12 @@ impl PostStore {
             }
 
             if video_eligible {
-                let mut user_posts_entry = self.video_posts_by_user.entry(author_id).or_default();
-                while user_posts_entry.len() >= MAX_POSTING_LIST_SIZE {
-                    if let Some(oldest) = user_posts_entry.pop_front() {
-                        posts_to_remove.push(oldest.post_id);
-                    }
-                }
-                user_posts_entry.push_back(tiny_post);
+                push_capped(
+                    &mut self.video_posts_by_user.entry(author_id).or_default(),
+                    tiny_post,
+                    initialized,
+                    &mut posts_to_remove,
+                );
             }
 
             for post_id in posts_to_remove {
@@ -233,7 +276,8 @@ impl PostStore {
         start_time: Instant,
         request_user_id: i64,
     ) -> Vec<LightPost> {
-        let video_posts = self.get_posts_from_map(
+        POST_STORE_REQUESTS.inc();
+        let (video_posts, timed_out_at) = self.get_posts_from_map(
             &self.video_posts_by_user,
             user_ids,
             MAX_VIDEO_POSTS_PER_AUTHOR,
@@ -242,6 +286,7 @@ impl PostStore {
             start_time,
             request_user_id,
         );
+        Self::record_timeout(timed_out_at, "video", user_ids.len(), request_user_id);
 
         POST_STORE_POSTS_RETURNED.observe(video_posts.len() as f64);
         video_posts
@@ -256,9 +301,11 @@ impl PostStore {
         max_original_per_author: usize,
         max_secondary_per_author: usize,
     ) -> Vec<LightPost> {
+        POST_STORE_REQUESTS.inc();
+
         let following_users_set: HashSet<i64> = user_ids.iter().copied().collect();
 
-        let mut all_posts = self.get_posts_from_map(
+        let (mut all_posts, mut timed_out_at) = self.get_posts_from_map(
             &self.original_posts_by_user,
             user_ids,
             max_original_per_author,
@@ -267,9 +314,10 @@ impl PostStore {
             start_time,
             request_user_id,
         );
+        let mut stage = "original";
 
-        if max_secondary_per_author > 0 {
-            let secondary_posts = self.get_posts_from_map(
+        if max_secondary_per_author > 0 && timed_out_at.is_none() {
+            let (secondary_posts, secondary_timed_out_at) = self.get_posts_from_map(
                 &self.secondary_posts_by_user,
                 user_ids,
                 max_secondary_per_author,
@@ -279,13 +327,35 @@ impl PostStore {
                 request_user_id,
             );
             all_posts.extend(secondary_posts);
+            timed_out_at = secondary_timed_out_at;
+            stage = "secondary";
         }
+        Self::record_timeout(timed_out_at, stage, user_ids.len(), request_user_id);
+
         POST_STORE_POSTS_RETURNED.observe(all_posts.len() as f64);
         all_posts
     }
 
+        fn record_timeout(
+        timed_out_at: Option<usize>,
+        stage: &str,
+        user_count: usize,
+        request_user_id: i64,
+    ) {
+        if let Some(processed) = timed_out_at {
+            log::error!(
+                "Timed out fetching posts for user={}; Processed: {}/{}. Stage: {}",
+                request_user_id,
+                processed,
+                user_count,
+                stage
+            );
+            POST_STORE_REQUEST_TIMEOUTS.inc();
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub fn get_posts_from_map(
+    fn get_posts_from_map(
         &self,
         posts_map: &Arc<DashMap<i64, VecDeque<TinyPost>>>,
         user_ids: &[i64],
@@ -294,26 +364,16 @@ impl PostStore {
         following_users: &HashSet<i64>,
         start_time: Instant,
         request_user_id: i64,
-    ) -> Vec<LightPost> {
-        POST_STORE_REQUESTS.inc();
+    ) -> (Vec<LightPost>, Option<usize>) {
         let mut light_posts = Vec::new();
+        let mut timed_out_at = None;
 
         let mut total_eligible: usize = 0;
+        let oldest_retained = now_secs().saturating_sub(self.retention_seconds as i64);
 
         for (i, user_id) in user_ids.iter().enumerate() {
             if !self.request_timeout.is_zero() && start_time.elapsed() >= self.request_timeout {
-                log::error!(
-                    "Timed out fetching posts for user={}; Processed: {}/{}. Stage: {}",
-                    request_user_id,
-                    i,
-                    user_ids.len(),
-                    if following_users.is_empty() {
-                        "original"
-                    } else {
-                        "secondary"
-                    }
-                );
-                POST_STORE_REQUEST_TIMEOUTS.inc();
+                timed_out_at = Some(i);
                 break;
             }
 
@@ -324,6 +384,7 @@ impl PostStore {
                 let tiny_posts_iter = user_posts
                     .iter()
                     .rev()
+                    .take_while(|post| post.created_at >= oldest_retained)
                     .filter(|post| !exclude_tweet_ids.contains(&post.post_id))
                     .take(MAX_TINY_POSTS_PER_USER_SCAN);
 
@@ -373,7 +434,7 @@ impl PostStore {
             POST_STORE_POSTS_RETURNED_RATIO.observe(ratio);
         }
 
-        light_posts
+        (light_posts, timed_out_at)
     }
 
         pub fn start_stats_logger(self: Arc<Self>) {
@@ -382,98 +443,87 @@ impl PostStore {
 
             loop {
                 interval.tick().await;
-
-                let user_count = self.original_posts_by_user.len();
-                let total_posts = self.posts.len();
-                let deleted_posts = self.deleted_posts.len();
-
-                let original_posts_count: usize = self
-                    .original_posts_by_user
-                    .iter()
-                    .map(|entry| entry.value().len())
-                    .sum();
-                let secondary_posts_count: usize = self
-                    .secondary_posts_by_user
-                    .iter()
-                    .map(|entry| entry.value().len())
-                    .sum();
-                let video_posts_count: usize = self
-                    .video_posts_by_user
-                    .iter()
-                    .map(|entry| entry.value().len())
-                    .sum();
-
-                POST_STORE_USER_COUNT.set(user_count as f64);
-                POST_STORE_TOTAL_POSTS.set(total_posts as f64);
-                POST_STORE_DELETED_POSTS.set(deleted_posts as f64);
-
-                POST_STORE_ENTITY_COUNT
-                    .with_label_values(&["users"])
-                    .set(user_count as f64);
-                POST_STORE_ENTITY_COUNT
-                    .with_label_values(&["posts"])
-                    .set(total_posts as f64);
-                POST_STORE_ENTITY_COUNT
-                    .with_label_values(&["original_posts"])
-                    .set(original_posts_count as f64);
-                POST_STORE_ENTITY_COUNT
-                    .with_label_values(&["secondary_posts"])
-                    .set(secondary_posts_count as f64);
-                POST_STORE_ENTITY_COUNT
-                    .with_label_values(&["video_posts"])
-                    .set(video_posts_count as f64);
-                POST_STORE_ENTITY_COUNT
-                    .with_label_values(&["deleted_posts"])
-                    .set(deleted_posts as f64);
-
-                let posts_capacity = self.posts.capacity();
-                let original_capacity = self.original_posts_by_user.capacity();
-                let secondary_capacity = self.secondary_posts_by_user.capacity();
-                let video_capacity = self.video_posts_by_user.capacity();
-                let deleted_capacity = self.deleted_posts.capacity();
-
-                let original_vecdeque_capacity: usize = self
-                    .original_posts_by_user
-                    .iter()
-                    .map(|entry| entry.value().capacity())
-                    .sum();
-                let secondary_vecdeque_capacity: usize = self
-                    .secondary_posts_by_user
-                    .iter()
-                    .map(|entry| entry.value().capacity())
-                    .sum();
-                let video_vecdeque_capacity: usize = self
-                    .video_posts_by_user
-                    .iter()
-                    .map(|entry| entry.value().capacity())
-                    .sum();
-
-                info!(
-                    "PostStore Stats: \
-                     posts(len={}, cap={}), \
-                     original_posts_by_user(users={}, dashmap_cap={}, items={}, vecdeque_cap={}), \
-                     secondary_posts_by_user(users={}, dashmap_cap={}, items={}, vecdeque_cap={}), \
-                     video_posts_by_user(users={}, dashmap_cap={}, items={}, vecdeque_cap={}), \
-                     deleted_posts(len={}, cap={})",
-                    total_posts,
-                    posts_capacity,
-                    user_count,
-                    original_capacity,
-                    original_posts_count,
-                    original_vecdeque_capacity,
-                    self.secondary_posts_by_user.len(),
-                    secondary_capacity,
-                    secondary_posts_count,
-                    secondary_vecdeque_capacity,
-                    self.video_posts_by_user.len(),
-                    video_capacity,
-                    video_posts_count,
-                    video_vecdeque_capacity,
-                    deleted_posts,
-                    deleted_capacity,
-                );
+                let store = Arc::clone(&self);
+                if let Err(e) = tokio::task::spawn_blocking(move || store.log_stats()).await {
+                    log::error!("PostStore stats task failed: {}", e);
+                }
             }
         });
+    }
+
+    fn log_stats(&self) {
+        let user_count = self.original_posts_by_user.len()
+            - usize::from(self.original_posts_by_user.contains_key(&DELETE_EVENT_KEY));
+        let total_posts = self.posts.len();
+        let deleted_posts = self.deleted_posts.len();
+
+        let timeline_sizes = |posts_by_user: &DashMap<i64, VecDeque<TinyPost>>| {
+            posts_by_user
+                .iter()
+                .fold((0_usize, 0_usize), |(len, cap), entry| {
+                    (len + entry.value().len(), cap + entry.value().capacity())
+                })
+        };
+        let (original_posts_count, original_vecdeque_capacity) =
+            timeline_sizes(&self.original_posts_by_user);
+        let (secondary_posts_count, secondary_vecdeque_capacity) =
+            timeline_sizes(&self.secondary_posts_by_user);
+        let (video_posts_count, video_vecdeque_capacity) =
+            timeline_sizes(&self.video_posts_by_user);
+
+        POST_STORE_USER_COUNT.set(user_count as f64);
+        POST_STORE_TOTAL_POSTS.set(total_posts as f64);
+        POST_STORE_DELETED_POSTS.set(deleted_posts as f64);
+
+        POST_STORE_ENTITY_COUNT
+            .with_label_values(&["users"])
+            .set(user_count as f64);
+        POST_STORE_ENTITY_COUNT
+            .with_label_values(&["posts"])
+            .set(total_posts as f64);
+        POST_STORE_ENTITY_COUNT
+            .with_label_values(&["original_posts"])
+            .set(original_posts_count as f64);
+        POST_STORE_ENTITY_COUNT
+            .with_label_values(&["secondary_posts"])
+            .set(secondary_posts_count as f64);
+        POST_STORE_ENTITY_COUNT
+            .with_label_values(&["video_posts"])
+            .set(video_posts_count as f64);
+        POST_STORE_ENTITY_COUNT
+            .with_label_values(&["deleted_posts"])
+            .set(deleted_posts as f64);
+
+        let posts_capacity = self.posts.capacity();
+        let original_capacity = self.original_posts_by_user.capacity();
+        let secondary_capacity = self.secondary_posts_by_user.capacity();
+        let video_capacity = self.video_posts_by_user.capacity();
+        let deleted_capacity = self.deleted_posts.capacity();
+
+        info!(
+            "PostStore Stats: \
+             posts(len={}, cap={}), \
+             original_posts_by_user(users={}, dashmap_cap={}, items={}, vecdeque_cap={}), \
+             secondary_posts_by_user(users={}, dashmap_cap={}, items={}, vecdeque_cap={}), \
+             video_posts_by_user(users={}, dashmap_cap={}, items={}, vecdeque_cap={}), \
+             deleted_posts(len={}, cap={})",
+            total_posts,
+            posts_capacity,
+            user_count,
+            original_capacity,
+            original_posts_count,
+            original_vecdeque_capacity,
+            self.secondary_posts_by_user.len(),
+            secondary_capacity,
+            secondary_posts_count,
+            secondary_vecdeque_capacity,
+            self.video_posts_by_user.len(),
+            video_capacity,
+            video_posts_count,
+            video_vecdeque_capacity,
+            deleted_posts,
+            deleted_capacity,
+        );
     }
 
         pub fn start_auto_trim(self: Arc<Self>, interval_minutes: u64) {
@@ -526,7 +576,9 @@ impl PostStore {
                 if let Some(mut entry) = posts_by_user.get_mut(&DELETE_EVENT_KEY) {
                     let user_posts = entry.value_mut();
                     while let Some(oldest_post) = user_posts.front() {
-                        if current_time - (oldest_post.created_at as u64) > retention_seconds {
+                        if current_time.saturating_sub(oldest_post.created_at.max(0) as u64)
+                            > retention_seconds
+                        {
                             let trimmed_post = user_posts.pop_front().unwrap();
                             posts_to_remove.push(trimmed_post.post_id);
                             deleted_posts_to_remove.push(trimmed_post.post_id);
@@ -537,22 +589,36 @@ impl PostStore {
                     }
                 }
 
-                for mut entry in posts_by_user.iter_mut() {
-                    let user_id = *entry.key();
+                let is_expired = |post: &TinyPost| {
+                    current_time.saturating_sub(post.created_at.max(0) as u64) > retention_seconds
+                };
 
-                    if user_id == DELETE_EVENT_KEY {
+                let users_to_trim: Vec<i64> = posts_by_user
+                    .iter()
+                    .filter(|entry| {
+                        let user_id = *entry.key();
+                        user_id != DELETE_EVENT_KEY
+                            && user_id as usize % TRIM_FRACTION == trim_iter % TRIM_FRACTION
+                    })
+                    .filter(|entry| {
+                        let user_posts = entry.value();
+                        user_posts.len() > MAX_POSTING_LIST_SIZE
+                            || user_posts.front().is_some_and(is_expired)
+                            || user_posts.capacity() > user_posts.len() * 2
+                    })
+                    .map(|entry| *entry.key())
+                    .collect();
+
+                for user_id in users_to_trim {
+                    let Some(mut entry) = posts_by_user.get_mut(&user_id) else {
                         continue;
-                    }
-
-                    if user_id as usize % TRIM_FRACTION != trim_iter % TRIM_FRACTION {
-                        continue;
-                    }
-
+                    };
                     let user_posts = entry.value_mut();
 
                     while let Some(oldest_post) = user_posts.front() {
                         if user_posts.len() > MAX_POSTING_LIST_SIZE
-                            || current_time - (oldest_post.created_at as u64) > retention_seconds
+                            || current_time.saturating_sub(oldest_post.created_at.max(0) as u64)
+                                > retention_seconds
                         {
                             let trimmed_post = user_posts.pop_front().unwrap();
                             posts_to_remove.push(trimmed_post.post_id);
@@ -661,7 +727,8 @@ mod tests {
         assert_eq!(store.posts.len(), 0);
 
         assert_eq!(
-            store.get_posts_from_map(
+            scan(
+                &store,
                 &store.original_posts_by_user,
                 &[123],
                 100,
@@ -674,7 +741,8 @@ mod tests {
         );
 
         assert_eq!(
-            store.get_posts_from_map(
+            scan(
+                &store,
                 &store.original_posts_by_user,
                 &[123, 456, 789],
                 100,
@@ -715,7 +783,8 @@ mod tests {
 
         store.insert_posts(posts);
 
-        let result = store.get_posts_from_map(
+        let result = scan(
+            &store,
             &store.original_posts_by_user,
             &[100],
             5,
@@ -733,7 +802,8 @@ mod tests {
         assert!(post_ids.contains(&10));
 
         let exclude_tweet_ids: HashSet<i64> = vec![8, 9, 10].into_iter().collect();
-        let result_with_exclude = store.get_posts_from_map(
+        let result_with_exclude = scan(
+            &store,
             &store.original_posts_by_user,
             &[100],
             5,
@@ -860,7 +930,8 @@ mod tests {
         store.insert_posts(posts);
 
         let following_users: HashSet<i64> = vec![2, 3, 4, 5].into_iter().collect();
-        let result = store.get_posts_from_map(
+        let result = scan(
+            &store,
             &store.secondary_posts_by_user,
             &[2, 3, 4, 5],
             10,
@@ -878,5 +949,186 @@ mod tests {
         assert!(!post_ids.contains(&1_003));
         assert!(!post_ids.contains(&1_005));
         assert!(!post_ids.contains(&1_006));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan(
+        store: &PostStore,
+        posts_map: &Arc<DashMap<i64, VecDeque<TinyPost>>>,
+        user_ids: &[i64],
+        max_per_user: usize,
+        exclude_tweet_ids: &HashSet<i64>,
+        following_users: &HashSet<i64>,
+        start_time: Instant,
+        request_user_id: i64,
+    ) -> Vec<LightPost> {
+        store
+            .get_posts_from_map(
+                posts_map,
+                user_ids,
+                max_per_user,
+                exclude_tweet_ids,
+                following_users,
+                start_time,
+                request_user_id,
+            )
+            .0
+    }
+
+    fn originals(store: &PostStore, user_ids: &[i64], max_per_user: usize) -> Vec<i64> {
+        scan(
+            store,
+            &store.original_posts_by_user,
+            user_ids,
+            max_per_user,
+            &HashSet::new(),
+            &HashSet::new(),
+            Instant::now(),
+            1,
+        )
+        .iter()
+        .map(|p| p.post_id)
+        .collect()
+    }
+
+    fn test_post(post_id: i64, author_id: i64, created_at: i64) -> LightPost {
+        LightPost {
+            post_id,
+            author_id,
+            created_at,
+            in_reply_to_post_id: None,
+            in_reply_to_user_id: None,
+            is_retweet: false,
+            is_reply: false,
+            source_post_id: None,
+            source_user_id: None,
+            has_video: false,
+            conversation_id: None,
+        }
+    }
+
+    #[test]
+    fn test_late_arriving_older_post_does_not_displace_newer_one() {
+        let store = PostStore::new(2 * 24 * 60 * 60, 0);
+        store.initialized.store(true, Ordering::Release);
+        let now = now_secs();
+
+        store.insert_posts(vec![test_post(1, 7, now - 5)]);
+        store.insert_posts(vec![test_post(2, 7, now - 60)]);
+
+        assert_eq!(originals(&store, &[7], 1), vec![1]);
+    }
+
+    #[test]
+    fn test_late_arriving_old_post_at_cap_is_evicted_itself() {
+        let store = PostStore::new(2 * 24 * 60 * 60, 0);
+        store.initialized.store(true, Ordering::Release);
+        let now = now_secs();
+        let posts: Vec<_> = (0..MAX_POSTING_LIST_SIZE as i64)
+            .map(|i| test_post(1 + i, 7, now - 10_000 + i))
+            .collect();
+        store.insert_posts(posts);
+
+        store.insert_posts(vec![test_post(999_999, 7, now - 20_000)]);
+
+        let timeline = store.original_posts_by_user.get(&7).unwrap();
+        assert_eq!(timeline.len(), MAX_POSTING_LIST_SIZE);
+        assert_eq!(timeline.front().unwrap().post_id, 1);
+        assert!(!store.posts.contains_key(&999_999));
+    }
+
+    #[test]
+    fn test_expired_posts_are_not_served_before_trim() {
+        let store = PostStore::new(3, 0);
+        let now = now_secs();
+        store
+            .posts
+            .insert(1, Arc::new(CompactPost::from(test_post(1, 7, now - 4))));
+        store
+            .original_posts_by_user
+            .entry(7)
+            .or_default()
+            .push_back(TinyPost::new(1, now - 4));
+
+        assert!(originals(&store, &[7], 10).is_empty());
+    }
+
+    #[test]
+    fn test_request_past_its_deadline_returns_no_posts_and_counts_a_timeout() {
+        let store = PostStore::new(2 * 24 * 60 * 60, 1);
+        let now = now_secs();
+        store.insert_posts(vec![test_post(1, 7, now - 1)]);
+        let start_time = Instant::now() - Duration::from_millis(10);
+        let timeouts = POST_STORE_REQUEST_TIMEOUTS.get();
+
+        let posts = store.get_all_posts_by_users(&[7], &HashSet::new(), start_time, 1, 10, 10);
+
+        assert!(posts.is_empty());
+        assert!(POST_STORE_REQUEST_TIMEOUTS.get() >= timeouts + 1.0);
+    }
+
+        fn user_in_other_shard(
+        map: &DashMap<i64, VecDeque<TinyPost>>,
+        other: i64,
+        fraction: usize,
+    ) -> i64 {
+        (1..)
+            .map(|i: i64| i * TRIM_FRACTION as i64 + fraction as i64)
+            .find(|&id| map.determine_map(&id) != map.determine_map(&other))
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_trim_does_not_write_lock_shards_of_users_it_leaves_alone() {
+        let store = PostStore::new(100, 0);
+        let now = now_secs();
+        let fresh_user = TRIM_FRACTION as i64;
+        let stale_user = user_in_other_shard(&store.original_posts_by_user, fresh_user, 0);
+
+        store.insert_posts(vec![
+            test_post(1, fresh_user, now - 1),
+            test_post(3, fresh_user, now - 2),
+        ]);
+        store.posts.insert(
+            2,
+            Arc::new(CompactPost::from(test_post(2, stale_user, now - 1_000))),
+        );
+        store
+            .original_posts_by_user
+            .entry(stale_user)
+            .or_default()
+            .push_back(TinyPost::new(2, now - 1_000));
+
+        let reader = store.original_posts_by_user.get(&fresh_user).unwrap();
+        let trimmed = tokio::time::timeout(Duration::from_secs(10), store.trim_old_posts(0))
+            .await
+            .expect("trim waited for a shard it had nothing to trim in");
+        drop(reader);
+
+        assert_eq!(trimmed, 1);
+        assert!(!store.posts.contains_key(&2));
+        assert!(!store.original_posts_by_user.contains_key(&stale_user));
+        assert_eq!(originals(&store, &[fresh_user], 10), vec![1, 3]);
+    }
+
+    #[tokio::test]
+    async fn test_trim_only_visits_users_in_this_fraction() {
+        let store = PostStore::new(100, 0);
+        let now = now_secs();
+        for (post_id, user_id) in [(1, TRIM_FRACTION as i64), (2, TRIM_FRACTION as i64 + 1)] {
+            store.posts.insert(
+                post_id,
+                Arc::new(CompactPost::from(test_post(post_id, user_id, now - 1_000))),
+            );
+            store
+                .original_posts_by_user
+                .entry(user_id)
+                .or_default()
+                .push_back(TinyPost::new(post_id, now - 1_000));
+        }
+
+        assert_eq!(store.trim_old_posts(0).await, 1);
+        assert!(!store.posts.contains_key(&1));
+        assert!(store.posts.contains_key(&2));
     }
 }

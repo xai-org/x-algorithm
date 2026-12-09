@@ -1,3 +1,4 @@
+use crate::clients::hedge::HedgeBudget;
 use crate::clients::socialgraph_client::{EdgeQuery, SocialgraphClient};
 use crate::clients::wingman_client::WingmanClient;
 use crate::hydration::batch::{Hydrated, HydrationBatch, RawHydrationBatch};
@@ -19,7 +20,6 @@ use std::hash::Hash;
 use std::sync::Arc;
 use strum::VariantArray;
 use tonic::metadata::{MetadataMap, MetadataValue};
-use tower::retry::budget::TpsBudget;
 use xai_core_entities::gizmoduck_client::{GizmoduckClient, QueryFields};
 use xai_core_entities::tweet_entity_service_client::TESClient;
 use xai_safety_label_source::SafetyLabelSource;
@@ -49,7 +49,7 @@ pub(crate) trait SourceFetch: 'static {
         reply
     }
 
-    fn fall_back(_: &CallContext<'_>, reply: Self::Reply) -> Self::Reply {
+    fn fall_back(_: &CallContext<'_>, _: &Input<'_>, reply: Self::Reply) -> Self::Reply {
         reply
     }
 
@@ -208,7 +208,7 @@ macro_rules! sources {
         }
 
         impl Reply {
-            pub(super) fn land(self, store: &mut Store, call: &CallRequest<'_>) {
+            pub(super) fn land(self, store: &mut Store<'_>, call: &CallRequest<'_>) {
                 match self {
                     $(Reply::$source(reply) => store.land_reply::<source::$source>(call, reply),)*
                 }
@@ -275,13 +275,14 @@ sources! {
     ActorPhones => "notifinfra",
 }
 
-pub(crate) use tes::conversation_control_hedge_budget;
-
 pub(crate) struct Backends {
     pub(crate) tes: Arc<dyn TESClient + Send + Sync>,
-    pub(crate) conversation_control_hedge: TpsBudget,
+    pub(crate) conversation_control_hedge: HedgeBudget,
+    pub(crate) tweet_for_visibility_hedge: HedgeBudget,
     pub(crate) tweets: TweetSource,
     pub(crate) gizmoduck: Arc<dyn GizmoduckClient + Send + Sync>,
+    pub(crate) gizmoduck_viewer_hedge: HedgeBudget,
+    pub(crate) gizmoduck_users_hedge: HedgeBudget,
     pub(crate) socialgraph: Arc<dyn SocialgraphClient + Send + Sync>,
     pub(crate) strato: StratoGrpc,
     pub(crate) wingman: Arc<dyn WingmanClient>,

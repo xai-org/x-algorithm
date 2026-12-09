@@ -121,7 +121,6 @@ fn read<T: TSerializable>(
     Ok(strato::decode::<T>(&bytes)?.is_some_and(holds))
 }
 
-#[derive(Default)]
 struct UserCommunityRelationshipId {
     user_id: u64,
     community_id: u64,
@@ -133,24 +132,6 @@ impl ToThrift for UserCommunityRelationshipId {
             w.i64(1, self.user_id.cast_signed());
             w.i64(2, self.community_id.cast_signed());
         });
-    }
-}
-
-#[cfg(test)]
-impl UserCommunityRelationshipId {
-    fn read(proto: &mut dyn TInputProtocol) -> thrift::Result<Self> {
-        let mut key = Self::default();
-        read_fields(proto, |proto, field| {
-            if is(field, 1, TType::I64) {
-                key.user_id = proto.read_i64()?.cast_unsigned();
-            } else if is(field, 2, TType::I64) {
-                key.community_id = proto.read_i64()?.cast_unsigned();
-            } else {
-                return Ok(false);
-            }
-            Ok(true)
-        })?;
-        Ok(key)
     }
 }
 
@@ -214,20 +195,11 @@ fn is(field: &TFieldIdentifier, id: i16, field_type: TType) -> bool {
 }
 
 #[cfg(test)]
-pub(crate) fn fuzz_decode(bytes: &[u8]) {
-    drop(strato::decode::<UnionArm>(bytes));
-    drop(strato::decode::<ViewerIsModerator>(bytes));
-    drop(strato::decode::<IsRemoved>(bytes));
-    let mut proto = thrift::protocol::TBinaryInputProtocol::new(bytes, true);
-    drop(UserCommunityRelationshipId::read(&mut proto));
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::clients::strato::answer::Thrift::{Bool, Struct, I32};
     use crate::clients::strato::answer::{found, no_row, strato_error};
-    use thrift::protocol::{TBinaryInputProtocol, TBinaryOutputProtocol};
+    use thrift::protocol::TBinaryOutputProtocol;
 
     fn answered(bytes: Vec<u8>) -> Option<Result<Bytes>> {
         Some(Ok(Bytes::from(bytes)))
@@ -292,15 +264,6 @@ mod tests {
                 &[0x00],
             ]
             .concat()
-        );
-        let read = UserCommunityRelationshipId::read(&mut TBinaryInputProtocol::new(
-            bytes.as_slice(),
-            true,
-        ))
-        .unwrap();
-        assert_eq!(
-            (read.user_id, read.community_id),
-            (key.user_id, key.community_id)
         );
     }
 }

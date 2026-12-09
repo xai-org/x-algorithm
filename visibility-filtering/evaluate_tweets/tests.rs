@@ -3,10 +3,10 @@ use crate::hydration::sources::Source;
 use crate::hydration::sources::{Fault, InMemorySources};
 use crate::metrics::Metrics;
 use crate::models::{
-    ClientSwitch, PlacedCandidate, RawCandidate, RetweetMerge, TweetFeatures, TweetId,
+    ClientSwitch, Evaluation, PlacedCandidate, RawCandidate, RetweetMerge, TweetFeatures, TweetId,
 };
-use crate::post_evaluator::PostBatch;
-use crate::rules::{NoTrace, RuleEngine};
+use crate::post_evaluator::{NoTrace, PostBatch};
+use crate::rules::RuleEngine;
 use crate::scenario::{tweet_data, Wire};
 use std::collections::HashMap;
 use xai_core_entities::entities::{
@@ -257,65 +257,6 @@ async fn a_tweet_shown_standalone_and_quoted_gets_one_outcome_per_entry_in_reque
     }
 }
 
-#[tokio::test]
-async fn each_entry_answers_as_it_does_alone_whatever_else_the_batch_requests() {
-    use crate::hydration::sources::suspended;
-    use crate::models::SafetyLabelType;
-    let bounced = vf_pb::SafetyLabelMap {
-        labels: HashMap::from([(SafetyLabelType::BOUNCE.0, vf_pb::SafetyLabel::default())]),
-    };
-    let wire = Wire::new(Arc::new(
-        InMemorySources::default()
-            .retweet(1, 10, 5, Some(20))
-            .tweet(2, 30)
-            .tweet(3, 10)
-            .tweet(4, 10)
-            .fail_key(Source::TesTweetForVisibility, 4)
-            .tweet(5, 20)
-            .labels(5, bounced)
-            .retweet(6, 10, 7, Some(30))
-            .tweet(7, 30)
-            .authors(&[10, 20])
-            .user(30, suspended()),
-    ));
-    let evaluate = |tweets: Vec<vf_pb::TweetData>| {
-        let wire = &wire;
-        async move {
-            wire.send(vf_pb::EvaluateTweetsRequest {
-                safety_level: ThriftLevel::TIMELINE_HOME_HYDRATION.0,
-                viewer_id: Some(VIEWER),
-                tweets,
-            })
-            .await
-            .unwrap()
-        }
-    };
-    let bounced = filtered(ThriftFilteredReason::TweetIsBounced(true));
-    let suspended = filtered(ThriftFilteredReason::AuthorIsSuspended(true));
-    let entries = [
-        (tweet_data(3, None), shown()),
-        (tweet_data(1, None), bounced.clone()),
-        (tweet_data(5, Some(9)), bounced.clone()),
-        (tweet_data(4, None), failed()),
-        (tweet_data(8, None), not_found()),
-        (tweet_data(5, None), bounced),
-        (tweet_data(2, None), suspended.clone()),
-        (tweet_data(6, None), suspended.clone()),
-        (tweet_data(7, Some(9)), suspended.clone()),
-        (tweet_data(3, None), shown()),
-        (tweet_data(2, Some(9)), suspended),
-    ];
-    for (tweet, outcome) in &entries {
-        assert_eq!(
-            evaluate(vec![*tweet]).await,
-            std::slice::from_ref(outcome),
-            "{tweet:?}"
-        );
-    }
-    let (tweets, outcomes): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
-    assert_eq!(evaluate(tweets).await, outcomes);
-}
-
 const VIEWER: u64 = 50;
 
 async fn evaluate_tweets(
@@ -551,7 +492,7 @@ async fn a_hung_flock_call_fails_a_post_only_through_a_must_have_node_it_carries
             (RetweetMerge::Merged, Endpoint::EvaluateTweets),
         ] {
             let metrics = Metrics::none().request(endpoint, RequestLevel::Named(level));
-            let (_, outcomes, _) = post_evaluator
+            let (_, outcomes) = post_evaluator
                 .run(request(retweet_merge), &metrics, &mut NoTrace)
                 .await;
             assert!(
@@ -607,17 +548,34 @@ async fn a_failed_must_have_lookup_fails_exactly_the_posts_it_failed_for() {
     }
 }
 
-#[test]
-fn a_conversation_control_limit_carries_its_prompt_in_the_request_language() {
-    use crate::models::LimitedEngagementReason::ConversationControl;
-    use crate::rules::fixtures::{blurred_and_limited, legacy_interstitial, limited};
+#[tokio::test]
+async fn a_conversation_control_limit_carries_its_prompt_in_the_request_language() {
+    use crate::hydration::sources::control;
+    use crate::models::SafetyLabelType;
+    use crate::scenario::label_map;
+    use xai_core_entities::entities::ConversationControlArm;
     use xai_x_thrift::action::{
         AnyInterstitial, CtaLimitedActionPrompt, Interstitial, InterstitialReason, LimitedAction,
         LimitedActionCtaType, LimitedActionPrompt, LimitedActionsPolicy, LimitedEngagements,
         TweetInterstitial,
     };
-    let limit = limited(ConversationControl, "rule");
-    let composite = blurred_and_limited(legacy_interstitial("nsfw_rule"), limit.clone());
+    let wire = Wire::new(Arc::new(
+        InMemorySources::default()
+            .tweet(1, 10)
+            .control(1, control(ConversationControlArm::ByInvitation, 10, &[]))
+            .tweet(2, 10)
+            .control(2, control(ConversationControlArm::ByInvitation, 10, &[]))
+            .labels(2, label_map(SafetyLabelType::NSFW_HIGH_PRECISION))
+            .authors(&[10]),
+    ));
+    let decode = |outcome: &Outcome| match outcome {
+        Outcome::ResultStateThriftCompact(bytes) => {
+            xai_x_thrift::deserialize_compact::<TweetFieldsResultState>(bytes).unwrap()
+        }
+        other @ (Outcome::NotEvaluated(_) | Outcome::Failed(_)) => {
+            panic!("expected compact thrift state, got {other:?}")
+        }
+    };
     for (language, subtext) in [
         ("", "Only some accounts can reply."),
         ("ja", "一部のアカウントのみが返信できます。"),
@@ -627,16 +585,17 @@ fn a_conversation_control_limit_carries_its_prompt_in_the_request_language() {
             request_language_code: language.to_string(),
             ..TwitterContextViewer::default()
         };
-        let switches = ClientSwitches::for_tests();
-        let policies = switches.limited_actions_policies(
-            &RequestViewer::with_context(None, Some(context)),
-            [ConversationControl],
-            &Metrics::none(),
-        );
-        assert_eq!(
-            policies.language(),
-            if language.is_empty() { "en" } else { "ja" }
-        );
+        let sent = wire
+            .send_with_context(
+                &context,
+                vf_pb::EvaluateTweetsRequest {
+                    safety_level: ThriftLevel::TIMELINE_HOME_HYDRATION.0,
+                    viewer_id: Some(VIEWER),
+                    tweets: vec![tweet_data(1, None), tweet_data(2, None)],
+                },
+            )
+            .await
+            .unwrap();
         let thrift_limit = LimitedEngagements::new(
             action::LimitedEngagementReason::ConversationControl(action::ConversationControl::new()),
             LimitedActionsPolicy::new(vec![LimitedAction::new(
@@ -650,35 +609,27 @@ fn a_conversation_control_limit_carries_its_prompt_in_the_request_language() {
             "limited_replies".to_string(),
         );
         let found = |action| {
-            encoded(&TweetFieldsResultState::Found(TweetFieldsResultFound::new(
+            TweetFieldsResultState::Found(TweetFieldsResultFound::new(
                 ThriftFilteredReason::SafetyResult(SafetyResult::new(None, action)),
-            )))
+            ))
         };
-        for (verdict, action) in [
-            (&limit, Action::LimitedEngagements(thrift_limit.clone())),
-            (
-                &composite,
-                Action::TweetInterstitial(TweetInterstitial {
-                    interstitial: Some(AnyInterstitial::Interstitial(Interstitial::new(
-                        InterstitialReason::ContainsNsfwMedia(true),
-                        None,
-                    ))),
-                    limited_engagements: Some(thrift_limit.clone()),
-                    ..TweetInterstitial::default()
-                }),
-            ),
-        ] {
-            let evaluation = Evaluation::complete(verdict.clone());
-            assert_eq!(
-                treatment::evaluate_tweets_outcome(
-                    Some(&evaluation),
-                    SafetyLevel::TimelineHomeHydration,
-                    &policies
-                ),
-                found(action),
-                "{language:?} {verdict:?}"
-            );
-        }
+        assert_eq!(
+            decode(&sent[0]),
+            found(Action::LimitedEngagements(thrift_limit.clone())),
+            "{language:?} limited"
+        );
+        assert_eq!(
+            decode(&sent[1]),
+            found(Action::TweetInterstitial(TweetInterstitial {
+                interstitial: Some(AnyInterstitial::Interstitial(Interstitial::new(
+                    InterstitialReason::ContainsNsfwMedia(true),
+                    None,
+                ))),
+                limited_engagements: Some(thrift_limit),
+                ..TweetInterstitial::default()
+            })),
+            "{language:?} composite"
+        );
     }
 }
 

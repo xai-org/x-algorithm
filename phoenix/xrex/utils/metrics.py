@@ -88,7 +88,7 @@ def split_metrics(
 
 
 def _find_moment_state(state):
-    if hasattr(state, "mu") and hasattr(state, "nu"):
+    if hasattr(state, "mu") or hasattr(state, "nu"):
         return state
     if isinstance(state, (tuple, list)):
         for sub in state:
@@ -120,10 +120,19 @@ def norm_metrics(params, opt_state, gradients, updates):
     metrics = {}
 
     if not isinstance(opt_state.inner_state, optax._src.combine.MultiTransformState):
-        optimizer_state = opt_state.inner_state[1]
-        if isinstance(optimizer_state, optax._src.combine.MultiTransformState):
-            for masked in optimizer_state.inner_states.values():
-                metrics.update(_moment_metrics(masked.inner_state[0]))
+        partitioned_state = next(
+            (
+                sub_state
+                for sub_state in opt_state.inner_state
+                if isinstance(sub_state, optax._src.combine.MultiTransformState)
+            ),
+            None,
+        )
+        if partitioned_state is not None:
+            for masked_state in partitioned_state.inner_states.values():
+                moment_state = _find_moment_state(masked_state.inner_state)
+                if moment_state is not None:
+                    metrics.update(_moment_metrics(moment_state))
         else:
             _adam_state = _find_moment_state(opt_state.inner_state)
             if _adam_state is not None:

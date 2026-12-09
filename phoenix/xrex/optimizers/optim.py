@@ -2,6 +2,7 @@
 # Copyright 2026 X.AI Corp.
 import functools
 import inspect
+import math
 import re
 from collections.abc import Sequence
 from typing import Any, Callable, Iterable, NamedTuple, Union
@@ -100,6 +101,53 @@ def apply_updates(
     )
 
 
+def parse_norm_gain_rms_caps(spec: str) -> dict[str, tuple[float, ...]]:
+    caps = {}
+    for item in filter(None, (s.strip() for s in spec.split(","))):
+        pattern, sep, values = item.rpartition(":")
+        try:
+            cap = tuple(float(v) for v in values.split("/"))
+        except ValueError:
+            cap = ()
+        if not sep or not pattern or not cap or min(cap) <= 0:
+            raise ValueError(
+                f"norm gain cap {item!r} is not <path substring>:<positive RMS>[/<RMS>...]"
+            )
+        caps[pattern] = cap
+    return caps
+
+
+def cap_norm_gain_rms(params, caps: dict[str, tuple[float, ...]]) -> tuple[Any, dict[str, Any]]:
+    if not caps:
+        return params, {}
+    capped = {}
+
+    def _cap(path, x):
+        *modules, leaf = [k.key for k in path if isinstance(k, jax.tree_util.DictKey)]
+        module = "/".join(modules)
+        pattern = next((p for p in caps if p in module), None)
+        if leaf != "scale" or pattern is None:
+            return x
+        num_gains = math.prod(x.shape[:-1])
+        if len(caps[pattern]) not in (1, num_gains):
+            raise ValueError(
+                f"{len(caps[pattern])} caps for {pattern!r}, but {module} holds {num_gains} gains"
+            )
+        cap = jnp.asarray(caps[pattern], jnp.float32)
+        if cap.size > 1:
+            cap = cap.reshape(*x.shape[:-1], 1)
+        rms = jnp.sqrt(jnp.mean(jnp.square(x.astype(jnp.float32)), axis=-1, keepdims=True))
+        capped.setdefault(pattern, []).append((rms > cap).reshape(-1).astype(jnp.int32))
+        return (x * jnp.minimum(1.0, cap / jnp.maximum(rms, 1e-12))).astype(x.dtype)
+
+    params = jax.tree_util.tree_map_with_path(_cap, params)
+    flags = {pattern: jnp.concatenate(f) for pattern, f in capped.items()}
+    metrics = {"norm_gains_capped": sum((jnp.sum(f) for f in flags.values()), jnp.int32(0))}
+    for pattern, f in flags.items():
+        metrics |= {f"norm_gains_capped/{pattern}/{i}": f[i] for i in range(f.shape[0])}
+    return params, metrics
+
+
 class EmptyState(NamedTuple):
     pass
 
@@ -186,6 +234,15 @@ class OptimConfig(Config):
             return clip_by_global_norm_partitioned(self.clip_by_global_norm, self.clip_partitions)
         return optax.clip_by_global_norm(self.clip_by_global_norm)
 
+    def make_base_optim_transforms(
+        self,
+        learning_rate,
+        b1,
+        b2,
+        weight_decay,
+    ) -> tuple[optax.GradientTransformation, ...]:
+        return (optax.adamw(learning_rate, b1=b1, b2=b2, weight_decay=weight_decay),)
+
     def make(self, mesh: jax.sharding.Mesh | None = None):
         optim = _OPTIM_ALIASES.get(self.optim, self.optim)
         if optim not in ("adam",):
@@ -193,10 +250,9 @@ class OptimConfig(Config):
 
         @inject_hyperparams
         def schedule_optim(learning_rate, b1, b2, weight_decay):
-            core = optax.adamw(learning_rate, b1=b1, b2=b2, weight_decay=weight_decay)
             return optax.chain(
                 self.make_clip(),
-                core,
+                *self.make_base_optim_transforms(learning_rate, b1, b2, weight_decay),
                 scale_by_lr_multiplier(),
             )
 

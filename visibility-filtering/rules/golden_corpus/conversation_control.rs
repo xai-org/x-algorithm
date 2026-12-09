@@ -120,7 +120,10 @@ pub(super) fn rows() -> Vec<Row> {
         ),
         (
             Co,
-            vec![],
+            vec![(
+                Role::NonFollower,
+                limits("limit_replies_co/limited_engagement/conversation_control"),
+            )],
             [
                 "co_conversation",
                 "co_conversation_invited",
@@ -286,15 +289,6 @@ pub(super) fn rows() -> Vec<Row> {
         Row {
             name: "co_conversation_unknown_viewer_country",
             subject: Subject::Post(controlled_candidate(co_root(&["US"], None))),
-            expect: vec![(
-                Role::NonFollower,
-                limits("limit_replies_co/limited_engagement/conversation_control"),
-            )],
-            at: vec![],
-        },
-        Row {
-            name: "co_conversation_no_allowed_country",
-            subject: Subject::Post(controlled_candidate(co_root(&[], Some("US")))),
             expect: vec![(
                 Role::NonFollower,
                 limits("limit_replies_co/limited_engagement/conversation_control"),

@@ -1,6 +1,7 @@
 use crate::clients::socialgraph_client::{EdgeDirection, Graph};
+use crate::hydration::demand::EdgeDemand;
 use crate::hydration::fetcher::FetcherId;
-use crate::hydration::hydrator::{Edge, Part, RequestRows};
+use crate::hydration::hydrator::{Edge, NodeSpec, Part, RequestRows};
 use crate::hydration::inventory::{Stake, Tier};
 use crate::hydration::relation::Relation;
 use crate::hydration::{Hydrator, Hydrators, BEST_EFFORT_HYDRATION_TIMEOUT, HYDRATION_TIMEOUT};
@@ -20,6 +21,8 @@ pub(crate) struct HydrationPlan {
     quote_only: Hydrators,
     logged_out_nodes: Hydrators,
     deciding_existence: Hydrators,
+    viewer_labels_only_age_gate: bool,
+    follows_demand: Option<EdgeDemand>,
 }
 
 pub(super) struct Group {
@@ -31,17 +34,28 @@ pub(super) struct Group {
     ceiling: Duration,
     edges: Vec<(Edge, Graph, EdgeDirection, Hydrators)>,
     fields: Vec<QueryFields>,
+    fields_without_labels: Vec<QueryFields>,
     readers: Vec<usize>,
 }
 
 impl HydrationPlan {
+    #[cfg(test)]
     pub(crate) fn new(level: SafetyLevel, hydrators: Hydrators) -> Self {
+        Self::new_with_demand(level, hydrators, None)
+    }
+
+    pub(crate) fn new_with_demand(
+        level: SafetyLevel,
+        hydrators: Hydrators,
+        follows_demand: Option<EdgeDemand>,
+    ) -> Self {
         let rows = level.spec().rows();
         Self::build(
             level,
             rows,
             with_tweet_state(level, rows, hydrators),
             Hydrators::empty(),
+            follows_demand,
         )
     }
 
@@ -49,16 +63,32 @@ impl HydrationPlan {
         level: SafetyLevel,
         hydrators: Hydrators,
         quote_hydrators: Hydrators,
+        follows_demand: Option<EdgeDemand>,
     ) -> Self {
         let rows = level.spec().rows();
         let level_closed = with_tweet_state(level, rows, hydrators).closed(rows);
         let quote_closed = quote_hydrators.closed(rows);
         let quote_only = quote_closed.difference(level_closed);
-        Self::build(level, rows, level_closed.union(quote_closed), quote_only)
+        Self::build(
+            level,
+            rows,
+            level_closed.union(quote_closed),
+            quote_only,
+            follows_demand,
+        )
     }
 
     pub(crate) fn with_rows(level: SafetyLevel, rows: RequestRows, hydrators: Hydrators) -> Self {
-        Self::build(level, rows, hydrators, Hydrators::empty())
+        Self::with_rows_and_demand(level, rows, hydrators, None)
+    }
+
+    pub(crate) fn with_rows_and_demand(
+        level: SafetyLevel,
+        rows: RequestRows,
+        hydrators: Hydrators,
+        follows_demand: Option<EdgeDemand>,
+    ) -> Self {
+        Self::build(level, rows, hydrators, Hydrators::empty(), follows_demand)
     }
 
     fn build(
@@ -66,16 +96,25 @@ impl HydrationPlan {
         rows: RequestRows,
         hydrators: Hydrators,
         quote_only: Hydrators,
+        follows_demand: Option<EdgeDemand>,
     ) -> Self {
         let nodes = hydrators.closed(rows);
+        let demand_of = |node: Hydrator| {
+            follows_demand
+                .as_ref()
+                .filter(|_| node == Hydrator::Follows)
+        };
+        let spec_of =
+            |node: Hydrator| node_spec_with(node, rows, quote_only, demand_of(node).is_some());
         let mut groups: Vec<Group> = Vec::new();
         for node in nodes.iter() {
-            let spec = node.spec_for(rows, quote_only);
-            let input = node.input_at(rows);
-            match groups
-                .iter_mut()
-                .find(|group| group.fetcher == spec.fetcher() && group.input == input)
-            {
+            let spec = spec_of(node);
+            let input = demand_of(node).map_or_else(|| node.input_at(rows), EdgeDemand::input);
+            match groups.iter_mut().find(|group| {
+                group.fetcher == spec.fetcher()
+                    && group.input == input
+                    && group.label == spec.label()
+            }) {
                 Some(group) => {
                     group.nodes = group.nodes.with(node);
                 }
@@ -88,6 +127,7 @@ impl HydrationPlan {
                     ceiling: BEST_EFFORT_HYDRATION_TIMEOUT,
                     edges: Vec::new(),
                     fields: Vec::new(),
+                    fields_without_labels: Vec::new(),
                     readers: Vec::new(),
                 }),
             }
@@ -96,7 +136,7 @@ impl HydrationPlan {
             let has_must_have = group
                 .nodes
                 .iter()
-                .any(|node| node.spec_for(rows, quote_only).stake().tier() == Tier::MustHave);
+                .any(|node| spec_of(node).stake().tier() == Tier::MustHave);
             group.ceiling = if has_must_have {
                 HYDRATION_TIMEOUT
             } else {
@@ -107,7 +147,9 @@ impl HydrationPlan {
             .iter()
             .map(|group| {
                 group.nodes.iter().fold(Hydrators::empty(), |reads, node| {
-                    reads.union(node.reads_at(rows))
+                    let node_reads =
+                        demand_of(node).map_or_else(|| node.reads_at(rows), EdgeDemand::reads);
+                    reads.union(node_reads)
                 })
             })
             .collect();
@@ -137,7 +179,13 @@ impl HydrationPlan {
         }
         for (group, readers) in groups.iter_mut().zip(readers) {
             group.edges = edges(group.nodes);
-            group.fields = fields(group.fetcher, group.nodes, rows, quote_only);
+            group.fields = fields(group.nodes);
+            group.fields_without_labels = group
+                .fields
+                .iter()
+                .copied()
+                .filter(|&field| field != QueryFields::LABELS)
+                .collect();
             group.readers = readers;
         }
         Self {
@@ -150,9 +198,20 @@ impl HydrationPlan {
             logged_out_nodes: nodes.without_viewer(),
             deciding_existence: nodes
                 .iter()
-                .filter(|node| node.spec_for(rows, quote_only).stake() == Stake::Exists)
+                .filter(|node| spec_of(*node).stake() == Stake::Exists)
                 .fold(Hydrators::empty(), Hydrators::with),
+            viewer_labels_only_age_gate: false,
+            follows_demand,
         }
+    }
+
+    pub(crate) fn with_viewer_labels_only_age_gate(mut self, only_age_gate: bool) -> Self {
+        self.viewer_labels_only_age_gate = only_age_gate;
+        self
+    }
+
+    pub(super) fn viewer_labels_only_age_gate(&self) -> bool {
+        self.viewer_labels_only_age_gate
     }
 
     pub(crate) fn level(&self) -> SafetyLevel {
@@ -176,11 +235,19 @@ impl HydrationPlan {
     }
 
     pub(super) fn reads_viewer_profile(&self) -> bool {
-        self.nodes.contains(Hydrator::ViewerProfile)
+        !self
+            .nodes
+            .intersection(Hydrators::VIEWER_GIZMODUCK)
+            .is_empty()
     }
 
-    pub(super) fn reads_viewer_labels(&self) -> bool {
-        self.nodes.contains(Hydrator::ViewerLabels)
+    pub(super) fn reads_viewer_safety(&self) -> bool {
+        self.nodes.contains(Hydrator::ViewerSafety)
+    }
+
+    pub(super) fn reads_age_verification(&self) -> bool {
+        self.nodes.intersection(Hydrators::VIEWER_AGE_VERIFICATION)
+            == Hydrators::VIEWER_AGE_VERIFICATION
     }
 
     pub(super) fn reads_tweet(&self) -> bool {
@@ -202,8 +269,38 @@ impl HydrationPlan {
         self.quote_only
     }
 
+    pub(super) fn demand(&self, node: Hydrator) -> Option<&EdgeDemand> {
+        self.follows_demand
+            .as_ref()
+            .filter(|_| node == Hydrator::Follows)
+    }
+
+    pub(super) fn node_spec(&self, node: Hydrator) -> NodeSpec {
+        node_spec_with(
+            node,
+            self.rows,
+            self.quote_only,
+            self.demand(node).is_some(),
+        )
+    }
+
+    pub(super) fn node_input(&self, node: Hydrator) -> Option<Hydrator> {
+        self.demand(node)
+            .map_or_else(|| node.input_at(self.rows), EdgeDemand::input)
+    }
+
+    #[cfg(test)]
+    fn node_reads(&self, node: Hydrator) -> Hydrators {
+        self.demand(node)
+            .map_or_else(|| node.reads_at(self.rows), EdgeDemand::reads)
+    }
+
     pub(super) fn groups(&self) -> impl Iterator<Item = &Group> {
         self.groups.iter()
+    }
+
+    pub(super) fn inputless(&self) -> impl Iterator<Item = &Group> {
+        self.groups.iter().filter(|group| group.input.is_none())
     }
 
     fn relations(&self) -> impl Iterator<Item = Relation> + '_ {
@@ -217,7 +314,10 @@ impl HydrationPlan {
         })
     }
 
-    pub(super) fn readers<'a>(&'a self, landed: &'a Group) -> impl Iterator<Item = &'a Group> {
+    pub(super) fn readers<'p, 'g>(
+        &'p self,
+        landed: &'g Group,
+    ) -> impl Iterator<Item = &'p Group> + use<'p, 'g> {
         landed
             .readers
             .iter()
@@ -253,9 +353,27 @@ impl Group {
         &self.fields
     }
 
+    pub(super) fn fields_without_labels(&self) -> &[QueryFields] {
+        &self.fields_without_labels
+    }
+
     pub(super) fn edges(&self) -> &[(Edge, Graph, EdgeDirection, Hydrators)] {
         &self.edges
     }
+}
+
+fn node_spec_with(
+    node: Hydrator,
+    rows: RequestRows,
+    quote_only: Hydrators,
+    has_demand: bool,
+) -> NodeSpec {
+    const FOLLOWS_ON_DEMAND: &str = "follows_on_demand";
+    let mut spec = node.spec_for(rows, quote_only);
+    if has_demand {
+        spec.call = FOLLOWS_ON_DEMAND;
+    }
+    spec
 }
 
 fn with_tweet_state(level: SafetyLevel, rows: RequestRows, hydrators: Hydrators) -> Hydrators {
@@ -268,21 +386,7 @@ fn with_tweet_state(level: SafetyLevel, rows: RequestRows, hydrators: Hydrators)
     }
 }
 
-fn fields(
-    fetcher: FetcherId,
-    nodes: Hydrators,
-    rows: RequestRows,
-    quote_only: Hydrators,
-) -> Vec<QueryFields> {
-    let nodes = if fetcher.asks_every_field() {
-        Hydrator::VARIANTS
-            .iter()
-            .copied()
-            .filter(|node| node.spec_for(rows, quote_only).fetcher() == fetcher)
-            .fold(Hydrators::empty(), Hydrators::with)
-    } else {
-        nodes
-    };
+fn fields(nodes: Hydrators) -> Vec<QueryFields> {
     let mut fields = Vec::new();
     for node in nodes.iter() {
         if let Part::Fields(_, node_fields) = node.spec().part {
@@ -349,9 +453,18 @@ impl fmt::Display for HydrationPlan {
             }
             for &(_, graph, direction, nodes) in group.edges() {
                 let direction = direction_label(direction);
-                let keys: Vec<&str> = nodes
+                let keys: Vec<String> = nodes
                     .iter()
-                    .map(|node| node.spec_for(self.rows, self.quote_only).key_label)
+                    .map(|node| {
+                        self.demand(node).map_or_else(
+                            || {
+                                node.spec_for(self.rows, self.quote_only)
+                                    .key_label
+                                    .to_owned()
+                            },
+                            ToString::to_string,
+                        )
+                    })
                     .collect();
                 write!(
                     f,
@@ -389,7 +502,7 @@ impl fmt::Display for HydrationPlan {
 #[cfg(test)]
 mod tests {
     use super::{Group, HydrationPlan, RequestRows};
-    use crate::hydration::{Hydrator, Hydrators};
+    use crate::hydration::Hydrators;
     use crate::rules::{RuleEngine, SafetyLevel};
     use strum::VariantArray;
 
@@ -442,7 +555,7 @@ mod tests {
                 for group in plan.groups() {
                     for node in group.nodes.iter() {
                         assert_eq!(
-                            node.spec_for(plan.rows, plan.quote_only).label(),
+                            plan.node_spec(node).label(),
                             group.label(),
                             "{level:?} {node:?}"
                         );
@@ -529,7 +642,7 @@ mod tests {
                         triggers = triggers.with(input);
                     }
                     for node in group.nodes.iter() {
-                        triggers = triggers.union(node.reads_at(plan.rows));
+                        triggers = triggers.union(plan.node_reads(node));
                     }
                     for trigger in triggers.intersection(plan.nodes).iter() {
                         let source_group = plan
@@ -546,25 +659,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn a_level_of_user_rows_plans_no_pure_core_and_asks_the_actor_source_by_user() {
-        let nodes = Hydrators::of(Hydrator::ViewerProfile)
-            .with(Hydrator::AuthorSafety)
-            .with(Hydrator::Follows)
-            .with(Hydrator::Blocks);
-        let plan =
-            HydrationPlan::with_rows(SafetyLevel::QuotedTweetRules, RequestRows::Users, nodes);
-        assert_eq!(
-            plan.to_string(),
-            "\
-quoted_tweet_rules: 3 calls
-gizmoduck/viewer_profile after: - nodes: viewer_profile fields: ACCOUNT|EXTENDED_PROFILE|SAFETY (skipped logged out)
-gizmoduck/actor_profile after: - nodes: author_safety fields: SAFETY|LABELS|PROFILE
-socialgraph/viewer_author_edges after: - nodes: follows,blocks follows-fwd[users] blocks-fwd[users] (skipped logged out)
-"
-        );
-        assert!(plan.keys_only_user_rows_or_viewer());
     }
 }

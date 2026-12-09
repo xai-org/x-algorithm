@@ -189,6 +189,11 @@ impl EdgeSet {
     pub fn with(self, node: Hydrator) -> Self {
         Self(self.0.with(node))
     }
+
+    #[inline]
+    pub fn intersects(self, nodes: Hydrators) -> bool {
+        !self.0.intersection(nodes).is_empty()
+    }
 }
 
 #[derive(Clone, Debug, Default)]

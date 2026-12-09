@@ -13,8 +13,7 @@ use xai_x_thrift::tweet_safety_label::{SafetyLabel, SafetyLabelType};
 
 use crate::decode::RawSafetyLabel;
 use crate::metrics::LabelMetrics;
-use crate::mh_client::{FetchResult, ManhattanLabelFetcher};
-use crate::remote::{cache_key, CacheRead, RemoteSource};
+use crate::remote::{cache_key, CacheRead, FetchResult, ManhattanLabelFetcher, RemoteSource};
 use crate::source::SafetyLabelSource;
 
 const EXPIRED_CAPACITY: usize = 1024;
@@ -177,6 +176,10 @@ impl StatsReceiverExt for RecordedStats {
 
 pub async fn settle() {
     tokio::time::sleep(Duration::from_millis(1)).await;
+}
+
+pub fn fuzz_warm_decode(bytes: &[u8]) {
+    crate::strato_warm::fuzz_decode(bytes);
 }
 
 pub(crate) fn mval(label: &SafetyLabel) -> thrift::Result<Vec<u8>> {

@@ -9,6 +9,7 @@ pub mod popular_posts;
 pub mod post_annotations;
 pub mod post_engagers;
 pub mod rescore;
+pub mod retry;
 pub mod shadow;
 pub mod shadow_scores;
 pub mod strato_context;

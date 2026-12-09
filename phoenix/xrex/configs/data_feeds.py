@@ -70,6 +70,7 @@ GROUP_IDS: dict[str, str] = {
     "xrecsys_two_tower_combined": "user_action_sequence_xrecsys_two_tower_combined",
     "xrecsys_two_tower_combined_gb300": "user_action_sequence_xrecsys_two_tower_combined",
     "xrecsys_two_tower_home_only": "user_action_sequence_xrecsys_two_tower_home_only",
+    "xrecsys_two_tower_home_only_gb300": "user_action_sequence_xrecsys_two_tower_home_only",
     "xrecsys_two_tower_immersive_only": "user_action_sequence_xrecsys_two_tower_immersive_only",
     "xrecsys_two_tower_immersive_only_gb300": "user_action_sequence_xrecsys_two_tower_immersive_only",
     "xrecsys_two_tower_nano": "user_action_sequence_xrecsys_two_tower_nano",
@@ -150,6 +151,7 @@ def _ranking_aggregated_kafka(mparams, hash_table, use_post_sid, sid_num_levels,
         read_ad_side_ids=mparams.get("read_ad_side_ids", False),
         ad_side_fields=mparams.get("ad_side_fields", "campaign,line_item,creative"),
         page_records=_page_records(mparams),
+        teacher_ad_table_refresh_s=600.0,
     )
 
 
@@ -187,6 +189,7 @@ def _ranking_rust_kafka(mparams, hash_table, use_post_sid, sid_num_levels, confi
         read_ad_side_ids=mparams.get("read_ad_side_ids", False),
         ad_side_fields=mparams.get("ad_side_fields", "campaign,line_item,creative"),
         page_records=_page_records(mparams),
+        teacher_ad_table_refresh_s=600.0,
     )
 
 
@@ -226,6 +229,7 @@ def _ranking_kafka_dispatcher(mparams, hash_table, use_post_sid, sid_num_levels,
         read_ad_side_ids=mparams.get("read_ad_side_ids", False),
         ad_side_fields=mparams.get("ad_side_fields", "campaign,line_item,creative"),
         page_records=_page_records(mparams),
+        teacher_ad_table_refresh_s=600.0,
     )
 
 

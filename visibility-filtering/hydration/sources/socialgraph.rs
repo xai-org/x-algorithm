@@ -4,12 +4,12 @@ use crate::hydration::batch::{Hydrated, HydrationBatch, RawHydrationBatch};
 use crate::hydration::hydrator::EdgeKey;
 use crate::hydration::metrics::record_flock_missing_keys;
 use rustc_hash::FxHashSet;
-use std::collections::HashSet;
 use std::iter;
 #[cfg(test)]
 use {
     super::InMemoryCall,
     crate::clients::socialgraph_client::{EdgeDirection, Graph},
+    std::collections::HashSet,
 };
 
 impl SourceFetch for source::Flock {
@@ -50,7 +50,7 @@ fn expired(status: &tonic::Status) -> bool {
 }
 
 fn select_result(
-    sets: Result<&[Option<HashSet<u64>>], &tonic::Status>,
+    sets: Result<&[Option<FxHashSet<u64>>], &tonic::Status>,
     edges: Vec<RawHydrationBatch<bool>>,
 ) -> Result<Vec<RawHydrationBatch<bool>>, Expired> {
     match sets {
@@ -61,7 +61,7 @@ fn select_result(
 
 fn edge_batches(
     queries: &[EdgeQuery],
-    sets: Result<&[Option<HashSet<u64>>], &tonic::Status>,
+    sets: Result<&[Option<FxHashSet<u64>>], &tonic::Status>,
 ) -> Vec<RawHydrationBatch<bool>> {
     queries
         .iter()
@@ -185,7 +185,7 @@ mod tests {
         let sources = InMemorySources::default()
             .tweet(1, 10)
             .authors(&[10])
-            .edge(Graph::Follows, VIEWER, 10)
+            .edge(Graph::Blocks, VIEWER, 10)
             .edge(Graph::Mutes, VIEWER, 10)
             .miss_graph(Graph::Mutes);
         let hydrated = executor(sources, SafetyLevel::TimelineHome, Some(VIEWER))
@@ -193,7 +193,7 @@ mod tests {
             .await;
         assert_eq!(
             hydrated.candidates[0].edges,
-            crate::models::EdgeSet::default().with(Hydrator::Follows)
+            crate::models::EdgeSet::default().with(Hydrator::Blocks)
         );
         assert!(hydrated.failed_ids.is_empty());
     }

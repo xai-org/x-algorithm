@@ -1,6 +1,6 @@
 use anyhow::anyhow;
 use std::collections::HashMap;
-use xai_core_entities::entities::{GizmoduckUser, GizmoduckUserResult, UserResponseState};
+use xai_core_entities::entities::{GizmoduckUserResult, UserResponseState};
 use xai_core_entities::gizmoduck_client::{GizmoduckClient, LookupContext, QueryFields};
 
 fn author_hydration_lookup_context() -> LookupContext {
@@ -27,21 +27,18 @@ pub async fn get_users(
     gizmoduck: &(dyn GizmoduckClient + Send + Sync),
     user_ids: &[u64],
     fields: &[QueryFields],
-) -> HashMap<u64, anyhow::Result<Option<GizmoduckUserResult>>> {
+) -> HashMap<i64, anyhow::Result<Option<GizmoduckUserResult>>> {
     let ids: Vec<i64> = user_ids.iter().map(|&id| id.cast_signed()).collect();
     gizmoduck
         .get_users_with_context(ids, Some(author_hydration_lookup_context()), fields)
         .await
-        .into_iter()
-        .map(|(id, result)| (id.cast_unsigned(), result))
-        .collect()
 }
 
 pub async fn get_viewer(
     gizmoduck: &(dyn GizmoduckClient + Send + Sync),
     viewer_id: u64,
     fields: &[QueryFields],
-) -> anyhow::Result<Option<GizmoduckUser>> {
+) -> anyhow::Result<Option<GizmoduckUserResult>> {
     let viewer_id = viewer_id.cast_signed();
     let result = gizmoduck
         .get_users_with_context(
@@ -58,7 +55,7 @@ pub async fn get_viewer(
             response_state: Some(state @ (UserResponseState::Failed | UserResponseState::Filtered)),
             ..
         }) => Err(anyhow!("Gizmoduck answered the viewer {state:?}")),
-        result => Ok(result.and_then(|result| result.user)),
+        result => Ok(result),
     }
 }
 

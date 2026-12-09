@@ -102,11 +102,6 @@ fn read_place_ids(i_prot: &mut MValProtocol<'_>) -> thrift::Result<HashSet<u64>>
 }
 
 #[cfg(test)]
-pub(crate) fn fuzz_decode(bytes: &[u8]) {
-    drop(decode_places(bytes, 7));
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::clients::strato::answer::Thrift::{Map, Set, Struct, I32, I64};

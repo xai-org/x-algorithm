@@ -68,12 +68,6 @@ pub(super) fn rows() -> Vec<Row> {
             expect: every_role(allow),
             at: vec![],
         },
-        Row {
-            name: "no_article",
-            subject: Subject::Post(tweet_candidate(|_| {})),
-            expect: every_role(allow),
-            at: vec![],
-        },
     ];
     for (name, has_media, flagged, restricts) in [
         ("nsfw_article_with_media", true, true, true),

@@ -639,7 +639,7 @@ class MediaLoader:
                 )
                 return
             subtitles = None
-            if video.id:
+            if grox_config.media_hydration.enable_video_subtitles and video.id:
                 try:
                     subtitles = await cls.fetch_video_subtitles(video.id)
                 except Exception:
@@ -831,6 +831,7 @@ class MediaLoader:
             enable_motion_reveal=enable_motion_reveal,
             max_duration=max_duration,
             sharp_frames=grox_config.media_hydration.video_sharp_frames,
+            even_sampling=grox_config.media_hydration.video_even_sampling,
         )
         times = [frame.time_sec for frame in video_data.frames]
         frames = [frame.frame for frame in video_data.frames]

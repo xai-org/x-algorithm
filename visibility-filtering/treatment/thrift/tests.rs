@@ -566,20 +566,35 @@ fn entity_mixer_resolves_the_blur_and_its_prompt_from_both_media_arms() {
 
 #[test]
 fn drop_reasons_without_a_canonical_form_drop_without_a_reason() {
-    assert_eq!(
-        drop_reason(
-            &DropReason::Legacy(FilteredReason::AuthorIsProtected),
-            TimelineHome
+    let policies = LimitedActionsPolicies::default();
+    for (reason, level, expected) in [
+        (
+            FilteredReason::ViewerBlocksAuthor,
+            TimelineHome,
+            action::DropReason::ViewerBlocksAuthor(true),
         ),
-        Some(action::DropReason::ProtectedAuthor(true))
-    );
-    assert_eq!(
-        drop_reason(
-            &DropReason::Legacy(FilteredReason::UnspecifiedReason),
-            FilterAll
+        (
+            FilteredReason::ViewerMutesAuthor,
+            TimelineHome,
+            action::DropReason::ViewerMutesAuthor(true),
         ),
-        Some(action::DropReason::Unspecified(true))
-    );
+        (
+            FilteredReason::ExclusiveTweet,
+            TimelineHome,
+            action::DropReason::ExclusiveTweet(true),
+        ),
+        (
+            FilteredReason::UnspecifiedReason,
+            FilterAll,
+            action::DropReason::Unspecified(true),
+        ),
+    ] {
+        assert_eq!(
+            sent_action(&dropped(reason.clone(), "rule"), level, &policies),
+            Some(Action::Drop(action::Drop::new(Some(expected), None))),
+            "{reason:?} {level:?}"
+        );
+    }
     let lossy = [
         FilteredReason::UnspecifiedReason,
         FilteredReason::ContainNsfwMedia,
@@ -590,14 +605,16 @@ fn drop_reasons_without_a_canonical_form_drop_without_a_reason() {
         FilteredReason::TweetMatchesViewerMutedKeyword(KeywordMatch {
             keyword: "kw".into(),
         }),
-        FilteredReason::TweetIsBounced,
         FilteredReason::SafetyResult(SafetyResult::default()),
         FilteredReason::AuthorIsDeactivated,
         FilteredReason::TweetIsNullcast,
     ];
     for reason in lossy {
-        let reason = DropReason::Legacy(reason);
-        assert_eq!(drop_reason(&reason, TimelineHome), None, "{reason:?}");
+        assert_eq!(
+            sent_action(&dropped(reason.clone(), "rule"), TimelineHome, &policies),
+            Some(Action::Drop(action::Drop::new(None, None))),
+            "{reason:?}"
+        );
     }
 }
 

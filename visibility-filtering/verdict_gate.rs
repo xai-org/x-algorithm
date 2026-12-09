@@ -702,29 +702,51 @@ mod tests {
                     | Rpc::FilterNotifications { .. }
                     | Rpc::GetSafetyLabels => None,
                 };
+                let metadata = call.metadata().unwrap();
+                let ctx = xai_twittercontext::extract_twitter_context(&metadata).unwrap();
                 (
                     call.name.as_str(),
                     call.request(EvaluateLevel::TimelineHomeHydration).viewer_id,
                     filter_country,
-                    (call.country.as_str(), call.client),
+                    (
+                        ctx.request_country_code,
+                        ctx.client_application_id,
+                        ctx.user_agent,
+                        ctx.user_id,
+                    ),
                 )
             })
             .collect();
-        let us_web = ("us", Client::Web);
-        let gb_ios = ("gb", Client::IosOutdated);
+        let expected_viewer = |client: Client, viewer_id, country| {
+            let ctx = client.context(viewer_id, Some(country));
+            (
+                ctx.request_country_code,
+                ctx.client_application_id,
+                ctx.user_agent,
+                ctx.user_id,
+            )
+        };
+        let us_web = expected_viewer(Client::Web, Some(1), "us");
+        let gb_ios = expected_viewer(Client::IosOutdated, None, "gb");
+        assert_eq!(us_web.0, "us");
+        assert_eq!(us_web.3, 1);
+        assert_eq!(gb_ios.0, "gb");
+        assert_eq!(gb_ios.3, 0);
+        assert_ne!(us_web.1, gb_ios.1);
+        assert_ne!(us_web.2, gb_ios.2);
         let gb_case = "logged_out x p from gb on IosOutdated";
         let gb_filter = format!("{gb_case} on filter_tweets/timeline_home");
         assert_eq!(
             sent,
             [
-                ("v x p", Some(1), None, us_web),
+                ("v x p", Some(1), None, us_web.clone()),
                 (
                     "v x p on filter_tweets/timeline_home",
                     Some(1),
                     Some("US".to_string()),
                     us_web
                 ),
-                (gb_case, None, None, gb_ios),
+                (gb_case, None, None, gb_ios.clone()),
                 (gb_filter.as_str(), None, Some("GB".to_string()), gb_ios),
             ]
         );

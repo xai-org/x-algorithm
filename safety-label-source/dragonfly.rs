@@ -12,7 +12,7 @@ pub use shadow::RampSwitches;
 
 pub(crate) use cache::{DragonflySource, EntryRead, FillJob, FillLabels};
 pub(crate) use envelope::{Fill, ReadContext, millis};
-pub(crate) use shadow::{ShadowComparator, maybe_log_replay};
+pub(crate) use shadow::{RAMP_BUCKETS, ShadowComparator, maybe_log_replay};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServingMode {
@@ -23,6 +23,18 @@ pub enum ServingMode {
 impl Default for ServingMode {
     fn default() -> Self {
         Self::Ramp(RampSwitches::default())
+    }
+}
+
+pub(super) fn read_u64_switches(
+    feature_switches: &xai_feature_switches::FeatureSwitches,
+) -> impl Fn(&str) -> Option<u64> {
+    let results =
+        feature_switches.match_recipient(&xai_feature_switches::RecipientBuilder::new().build());
+    move |key| {
+        results
+            .get_i64_no_impression(key)
+            .and_then(|value| u64::try_from(value).ok())
     }
 }
 
@@ -46,9 +58,9 @@ pub(super) mod test_support {
     use crate::decode::RawSafetyLabel;
     use crate::decode::tests::{cached_value_found_mval, minimal_mval, mval_with_score, raw_label};
     use crate::metrics::LabelMetrics;
-    use crate::mh_client::{FetchResult, ManhattanLabelFetcher};
     use crate::remote::{
-        self, CacheOpResult, CacheWrite, LookupError, NowMs, RemoteLabels, RemoteSource,
+        self, CacheOpResult, CacheWrite, FetchResult, LookupError, ManhattanLabelFetcher, NowMs,
+        RemoteLabels, RemoteSource,
     };
     use crate::source::SafetyLabelSource;
     use crate::testing::RecordedStats;
@@ -67,11 +79,14 @@ pub(super) mod test_support {
     pub(super) struct FakeDragonfly {
         pub(super) entries: Mutex<HashMap<Key, (Value, u32)>>,
         pub(super) failing: AtomicBool,
+        pub(super) fail_sets: AtomicBool,
         pub(super) fail_deletes_remaining: AtomicUsize,
         failing_keys: Mutex<FxHashSet<Key>>,
         pub(super) keys_read: AtomicUsize,
         deleted: Mutex<Vec<Key>>,
         pub(super) delete_latency: Mutex<Duration>,
+        in_flight_deletes: AtomicUsize,
+        pub(super) max_in_flight_deletes: AtomicUsize,
         set_gate: Mutex<Option<Arc<Semaphore>>>,
     }
 
@@ -145,6 +160,9 @@ pub(super) mod test_support {
             if let Some(gate) = gate {
                 assert!(gate.acquire().await.is_err(), "the gate only closes");
             }
+            if self.fail_sets.load(Ordering::SeqCst) {
+                return Err(KVCacheError::Timeout("set".into()));
+            }
             self.entries
                 .lock()
                 .unwrap()
@@ -153,21 +171,27 @@ pub(super) mod test_support {
         }
 
         async fn delete(&self, key: &Key) -> CacheOpResult<()> {
+            let active = self.in_flight_deletes.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight_deletes
+                .fetch_max(active, Ordering::SeqCst);
             self.deleted.lock().unwrap().push(key.clone());
             let latency = *self.delete_latency.lock().unwrap();
             if !latency.is_zero() {
                 tokio::time::sleep(latency).await;
             }
-            if self.failing.load(Ordering::SeqCst)
+            let result = if self.failing.load(Ordering::SeqCst)
                 || self
                     .fail_deletes_remaining
                     .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                     .is_ok()
             {
-                return Err(KVCacheError::Timeout("delete".into()));
-            }
-            self.entries.lock().unwrap().remove(key);
-            Ok(())
+                Err(KVCacheError::Timeout("delete".into()))
+            } else {
+                self.entries.lock().unwrap().remove(key);
+                Ok(())
+            };
+            self.in_flight_deletes.fetch_sub(1, Ordering::SeqCst);
+            result
         }
     }
 
@@ -175,12 +199,16 @@ pub(super) mod test_support {
     pub(super) struct FakeTwemcache {
         pub(super) found: Mutex<FxHashSet<u64>>,
         pub(super) keys_read: AtomicUsize,
+        pub(super) hanging: AtomicBool,
     }
 
     #[async_trait]
     impl remote::CacheRead for FakeTwemcache {
         async fn multi_get(&self, keys: &[Key]) -> HashMap<Key, CacheOpResult<Option<Value>>> {
             self.keys_read.fetch_add(keys.len(), Ordering::SeqCst);
+            if self.hanging.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             let found: Vec<Key> = self
                 .found
                 .lock()
@@ -391,7 +419,7 @@ pub(super) mod test_support {
                 .collect(),
             Status::NotFound => Vec::new(),
         };
-        encode_entry(envelope.fill, items)
+        encode_entry(envelope.fill, &items)
     }
 
     fn manhattan_label(label: &vf_pb::SafetyLabel) -> SafetyLabel {

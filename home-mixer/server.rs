@@ -18,6 +18,7 @@ use crate::params;
 use crate::phoenix_scores_server::{build_query_builder_input, PhoenixScoresServer};
 use crate::ranked_following_feed_server::RankedFollowingFeedServer;
 use crate::scored_posts_server::{build_debug_json, ScoredPostsServer};
+use crate::util::retry::connect_with_retry;
 use crate::util::strato_context;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -851,18 +852,20 @@ impl xai_x_service_builder::XService for HomeMixerServer {
         let (xai_vf_client, vf_safety_labels_client) = tokio::join!(
             async {
                 Arc::new(
-                    XaiVfClient::connect(&datacenter)
+                    connect_with_retry("XaiVfClient", || XaiVfClient::connect(&datacenter))
                         .await
                         .expect("Failed to create XAI VF client"),
                 ) as Arc<dyn VfClient + Send + Sync>
             },
             async {
                 Arc::new(
-                    ProdTweetSafetyLabelClient::new(&datacenter)
-                        .await
-                        .expect("Failed to create VF SafetyLabels client")
-                        .with_timeout_ms(500)
-                        .with_max_batch_size(100),
+                    connect_with_retry("ProdTweetSafetyLabelClient", || {
+                        ProdTweetSafetyLabelClient::new(&datacenter)
+                    })
+                    .await
+                    .expect("Failed to create VF SafetyLabels client")
+                    .with_timeout_ms(500)
+                    .with_max_batch_size(100),
                 ) as Arc<dyn TweetSafetyLabelClient>
             },
         );

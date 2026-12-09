@@ -23,7 +23,7 @@ pub async fn start_tweet_event_processing_v2(
     post_store: Arc<PostStore>,
     args: &Args,
     tx: tokio::sync::mpsc::Sender<i64>,
-) {
+) -> usize {
     let base_config = base_config.into();
     let num_partitions = args.kafka_tweet_events_v2_num_partitions;
     let kafka_num_threads = args.kafka_num_threads;
@@ -36,7 +36,7 @@ pub async fn start_tweet_event_processing_v2(
         kafka_num_threads, num_partitions, partitions_per_thread
     );
 
-    spawn_processing_threads_v2(base_config, partitions_to_use, post_store, args, tx);
+    spawn_processing_threads_v2(base_config, partitions_to_use, post_store, args, tx)
 }
 
 fn spawn_processing_threads_v2(
@@ -45,12 +45,13 @@ fn spawn_processing_threads_v2(
     post_store: Arc<PostStore>,
     args: &Args,
     tx: tokio::sync::mpsc::Sender<i64>,
-) {
+) -> usize {
     let total_partitions = partitions_to_use.len();
     let partitions_per_thread = total_partitions.div_ceil(args.kafka_num_threads);
 
     let semaphore = Arc::new(Semaphore::new(1));
 
+    let mut num_spawned = 0;
     for thread_id in 0..args.kafka_num_threads {
         let start_idx = thread_id * partitions_per_thread;
         let end_idx = ((thread_id + 1) * partitions_per_thread).min(total_partitions);
@@ -107,7 +108,9 @@ fn spawn_processing_threads_v2(
                 }
             }
         });
+        num_spawned += 1;
     }
+    num_spawned
 }
 
 fn deserialize_batch(
@@ -133,7 +136,12 @@ fn deserialize_batch(
     let mut delete_tweets = Vec::with_capacity(10);
 
     for tweet_event in results {
-        match tweet_event.event_variant.unwrap() {
+        let Some(event_variant) = tweet_event.event_variant else {
+            log::error!("Skipping InNetworkEvent with no known event_variant");
+            metrics::KAFKA_MESSAGES_FAILED_PARSE.inc();
+            continue;
+        };
+        match event_variant {
             in_network_event::EventVariant::TweetCreateEvent(create_event) => {
                 create_tweets.push(LightPost {
                     post_id: create_event.post_id,
@@ -179,13 +187,13 @@ async fn process_tweet_events_v2(
 
         match poll_result {
             Ok(messages) => {
-                let catchup_sender = if !init_data_downloaded {
+                let caught_up_lag = if !init_data_downloaded {
                     let consumer_lock = consumer.read().await;
                     if let Ok(lags) = consumer_lock.get_partition_lags().await {
                         let total_lag: i64 = lags.iter().map(|l| l.lag).sum();
                         if total_lag < (lags.len() * batch_size) as i64 {
                             init_data_downloaded = true;
-                            Some((tx.clone(), total_lag))
+                            Some(total_lag)
                         } else {
                             None
                         }
@@ -198,7 +206,9 @@ async fn process_tweet_events_v2(
 
                 message_buffer.extend(messages);
 
-                if message_buffer.len() >= batch_size {
+                if message_buffer.len() >= batch_size
+                    || (caught_up_lag.is_some() && !message_buffer.is_empty())
+                {
                     batch_count += 1;
                     let messages = std::mem::take(&mut message_buffer);
                     let post_store_clone = Arc::clone(&post_store);
@@ -220,12 +230,12 @@ async fn process_tweet_events_v2(
                         };
                     })
                     .await;
+                }
 
-                    if let Some((sender, lag)) = catchup_sender {
-                        info!("Completed kafka init for a single thread");
-                        if let Err(e) = sender.send(lag).await {
-                            log::error!("error sending {}", e);
-                        }
+                if let Some(lag) = caught_up_lag {
+                    info!("Completed kafka init for a single thread");
+                    if let Err(e) = tx.send(lag).await {
+                        log::error!("error sending {}", e);
                     }
                 }
             }
@@ -235,5 +245,47 @@ async fn process_tweet_events_v2(
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prost::Message;
+    use xai_thunder_proto::{InNetworkEvent, TweetCreateEvent};
+
+    fn kafka_message(payload: Vec<u8>) -> KafkaMessage {
+        KafkaMessage {
+            payload: Some(payload),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_deserialize_batch_skips_events_without_a_known_variant() {
+        let create = InNetworkEvent {
+            event_variant: Some(in_network_event::EventVariant::TweetCreateEvent(
+                TweetCreateEvent {
+                    post_id: 1,
+                    author_id: 2,
+                    created_at: 3,
+                    ..Default::default()
+                },
+            )),
+        };
+        let unknown_variant = vec![0x7a, 0x00];
+
+        let (create_tweets, delete_tweets) = deserialize_batch(vec![
+            kafka_message(Vec::new()),
+            kafka_message(unknown_variant),
+            kafka_message(create.encode_to_vec()),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            create_tweets.iter().map(|p| p.post_id).collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert!(delete_tweets.is_empty());
     }
 }

@@ -30,50 +30,26 @@ pub(in crate::rules) enum RuleCond {
 
 macro_rules! all {
     ($($operand:tt)*) => {
-        $crate::rules::rule_spec::rule::RuleCond::All(
-            &$crate::rules::rule_spec::rule::conds!(@ [] $($operand)*),
-        )
+        const {
+            $crate::rules::rule_spec::rule::RuleCond::All(
+                &$crate::rules::rule_spec::rule::conds!(@ [] $($operand)*),
+            )
+        }
     };
 }
 
 macro_rules! any {
     ($($operand:tt)*) => {
-        $crate::rules::rule_spec::rule::RuleCond::Any(
-            &$crate::rules::rule_spec::rule::conds!(@ [] $($operand)*),
-        )
+        const {
+            $crate::rules::rule_spec::rule::RuleCond::Any(
+                &$crate::rules::rule_spec::rule::conds!(@ [] $($operand)*),
+            )
+        }
     };
 }
 
 macro_rules! conds {
     (@ [$($done:expr),*]) => { [$($done),*] };
-    (@ [$($done:expr),*] all ! [$($list:tt)*] $(, $($rest:tt)*)?) => {
-        $crate::rules::rule_spec::rule::conds!(
-            @ [$($done,)* $crate::rules::rule_spec::rule::all![$($list)*]]
-            $($($rest)*)?
-        )
-    };
-    (@ [$($done:expr),*] any ! [$($list:tt)*] $(, $($rest:tt)*)?) => {
-        $crate::rules::rule_spec::rule::conds!(
-            @ [$($done,)* $crate::rules::rule_spec::rule::any![$($list)*]]
-            $($($rest)*)?
-        )
-    };
-    (@ [$($done:expr),*] ! all ! [$($list:tt)*] $(, $($rest:tt)*)?) => {
-        $crate::rules::rule_spec::rule::conds!(
-            @ [$($done,)* $crate::rules::rule_spec::rule::RuleCond::Not(
-                &$crate::rules::rule_spec::rule::all![$($list)*],
-            )]
-            $($($rest)*)?
-        )
-    };
-    (@ [$($done:expr),*] ! any ! [$($list:tt)*] $(, $($rest:tt)*)?) => {
-        $crate::rules::rule_spec::rule::conds!(
-            @ [$($done,)* $crate::rules::rule_spec::rule::RuleCond::Not(
-                &$crate::rules::rule_spec::rule::any![$($list)*],
-            )]
-            $($($rest)*)?
-        )
-    };
     (@ [$($done:expr),*] ! $operand:expr $(, $($rest:tt)*)?) => {
         $crate::rules::rule_spec::rule::conds!(
             @ [$($done,)* $crate::rules::rule_spec::rule::RuleCond::Not(&$operand.leaf())]
@@ -302,14 +278,26 @@ impl Rule {
     pub(in crate::rules) fn name(&self) -> String {
         rule_name(self.id, &self.action)
     }
+}
 
-    pub(in crate::rules) fn authored(&self) -> String {
-        format!(
-            "{} | audience={:?} | when={} | {:?}",
-            self.name(),
-            self.audience,
-            self.when.spelled(),
-            self.action
-        )
+#[cfg(test)]
+mod tests {
+    use super::super::leaves::*;
+    use super::*;
+
+    #[test]
+    fn cond_macros_nest_positive_and_negated_groups_in_const() {
+        const NESTED: RuleCond = all![
+            ViewerLoggedOut,
+            any![ViewerIsAuthor, !ViewerFollowsAuthor],
+            !any![AuthorIsSuspended, AuthorIsDeactivated],
+            !all![AuthorIsProtected, ViewerMutesAuthor],
+        ];
+        assert_eq!(
+            NESTED.spelled(),
+            "all[viewer_logged_out & any[viewer_is_author | not(viewer_follows_author)] \
+             & not(any[author_is_suspended | author_is_deactivated]) \
+             & not(all[author_is_protected & viewer_mutes_author])]"
+        );
     }
 }

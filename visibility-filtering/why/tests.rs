@@ -1,14 +1,18 @@
 use super::*;
 use crate::clients::socialgraph_client::Graph;
+use crate::evaluate_tweets::EvaluateTweetsEndpoint;
 use crate::filter_tweets::FilterTweetsEndpoint;
-use crate::hydration::sources::Source;
-use crate::hydration::sources::{suspended, InMemorySources};
-use crate::rules::WireLevel;
-use crate::scenario::{tweet_data, Wire};
+use crate::hydration::sources::{suspended, InMemorySources, Source};
+use crate::post_evaluator::NoTrace;
+use crate::proptest::world::{
+    post_levels, proto_level_for, thrift_level_for, SwappableSources, WorldSpec,
+};
+use crate::proptest::{check_async_prop, Rng, Shrink};
+use crate::scenario::tweet_data;
+use tonic::Request;
 use vf_pb::tweet_evaluation::Outcome;
 use xai_core_entities::entities::GizmoduckUser;
 use xai_visibility_filtering_proto as vf_pb;
-use xai_x_thrift::safety_level::SafetyLevel as ThriftLevel;
 
 const VIEWER: u64 = 50;
 
@@ -42,8 +46,7 @@ async fn judge_ask(sources: Arc<InMemorySources>, ask: Ask) -> Vec<LevelWhy> {
 }
 
 #[tokio::test]
-async fn a_retweet_of_a_suspended_author_is_answered_at_every_post_level_as_its_handler_serves_it()
-{
+async fn a_retweet_of_a_suspended_author_is_answered_at_every_post_level() {
     let sources = Arc::new(
         InMemorySources::default()
             .retweet(4, 40, 6, Some(60))
@@ -53,7 +56,8 @@ async fn a_retweet_of_a_suspended_author_is_answered_at_every_post_level_as_its_
             .viewer(VIEWER, GizmoduckUser::default())
             .edge(Graph::Follows, VIEWER, 40),
     );
-    let why = judge(Arc::clone(&sources), VIEWER, &[]).await;
+    let why = judge(sources, VIEWER, &[]).await;
+    assert_eq!(why.len(), post_levels().len());
 
     let hydration = why
         .iter()
@@ -70,66 +74,6 @@ timeline_home_hydration (evaluate_tweets): drop/author_is_suspended
   retweet of 6: source_withheld, source rule: suspended_author/drop
 "
     );
-
-    let wire = Wire::new(sources);
-    let filter_tweets = FilterTweetsEndpoint::new(
-        Arc::clone(wire.post_evaluator()),
-        ClientSwitches::for_tests(),
-    );
-    for answer in &why {
-        let Route { level, rpc } = answer.route;
-        let served = &answer.served;
-        match rpc {
-            Rpc::FilterTweets => {
-                let proto = (0..=255)
-                    .filter_map(|number| vf_pb::SafetyLevel::try_from(number).ok())
-                    .find(|&proto| SafetyLevel::parse(WireLevel::FilterTweets(proto)) == Ok(level))
-                    .unwrap();
-                let response = filter_tweets
-                    .handle(tonic::Request::new(vf_pb::VisibilityFilterRequest {
-                        safety_level: proto.into(),
-                        tweets: vec![vf_pb::TweetInput {
-                            tweet_id: 4,
-                            author_id: None,
-                        }],
-                        viewer_id: Some(VIEWER),
-                        country_code: Some("us".to_owned()),
-                    }))
-                    .await
-                    .unwrap()
-                    .into_inner();
-                let [result] = &response.results[..] else {
-                    panic!("{response:?}");
-                };
-                assert_eq!(&filter_label(result), served, "{level:?}");
-            }
-            Rpc::EvaluateTweets => {
-                let thrift = ThriftLevel::ENUM_VALUES
-                    .iter()
-                    .copied()
-                    .find(|&thrift| {
-                        SafetyLevel::parse(WireLevel::EvaluateTweets(thrift.0)) == Ok(level)
-                    })
-                    .unwrap();
-                let sent = wire
-                    .send_with_context(
-                        &Client::Web.context(Some(VIEWER), Some("us")),
-                        vf_pb::EvaluateTweetsRequest {
-                            safety_level: thrift.0,
-                            viewer_id: Some(VIEWER),
-                            tweets: vec![tweet_data(4, None)],
-                        },
-                    )
-                    .await
-                    .unwrap();
-                let [Outcome::ResultStateThriftCompact(bytes)] = &sent[..] else {
-                    panic!("{sent:?}");
-                };
-                let state = xai_x_thrift::deserialize_compact(bytes).unwrap();
-                assert_eq!(&state_label(&state), served, "{level:?}");
-            }
-        }
-    }
 }
 
 #[tokio::test]
@@ -150,7 +94,7 @@ async fn a_failed_lookup_is_printed_with_the_default_it_put_in() {
 timeline_home (filter_tweets): allow/none
   rule: none
   viewer: found
-  failed lookups: follows, blocks, mutes
+  failed lookups: blocks, mutes
   fail-open defaults: blocks, mutes
 "
     );
@@ -252,124 +196,302 @@ timeline_home_hydration (evaluate_tweets): allow/none
     );
 }
 
-#[tokio::test]
-async fn hydrate_and_trace_matches_serving_run_across_retweets_quotes_duplicates_and_failures() {
-    use crate::models::{RetweetMerge, SafetyLabelType};
-    use crate::rules::NoTrace;
-    use std::collections::HashMap;
-    let spam = vf_pb::SafetyLabelMap {
-        labels: HashMap::from([(SafetyLabelType::SPAM.0, vf_pb::SafetyLabel::default())]),
-    };
-    let sources = Arc::new(
-        InMemorySources::default()
-            .tweet(1, 10)
-            .retweet(2, 10, 20, Some(200))
-            .tweet(20, 200)
-            .user(200, suspended())
-            .retweet(3, 10, 30, Some(300))
-            .tweet(30, 300)
-            .labels(30, spam)
-            .retweet(4, 10, 40, Some(400))
-            .tweet(40, 400)
-            .fail_key(Source::SafetyLabels, 40)
-            .tweet(9, 90)
-            .quote(9, 1, 10)
-            .tweet(11, 91)
-            .quote(11, 1, 10)
-            .user(91, suspended())
-            .tweet(12, 92)
-            .authors(&[10, 90, 92, 300, 400])
-            .viewer(VIEWER, GizmoduckUser::default())
-            .edge(Graph::Blocks, 10, 90),
-    );
-    let evaluator = PostEvaluator::new(
-        sources,
+#[derive(Clone, Debug)]
+struct WhyCase {
+    world: WorldSpec,
+    post: u64,
+    quoted_by: Option<u64>,
+    levels: Vec<SafetyLevel>,
+}
+
+impl WhyCase {
+    fn generate(rng: &mut Rng) -> Self {
+        let mut world = WorldSpec::generate(rng, true);
+        let mut pool = world.tweet_ids();
+        pool.push(99);
+        let post = *rng.choose(&pool);
+        let quoted_by = match rng.next_usize(4) {
+            0 => None,
+            1 => Some(post),
+            _ => Some(*rng.choose(&pool)),
+        };
+        match rng.next_usize(10) {
+            0 => world.viewer.id = Some(u64::MAX),
+            1 => world.viewer.country = Some(String::new()),
+            2 => world.viewer.country = Some("GB".to_owned()),
+            _ => {}
+        }
+        let all_post_levels = post_levels();
+        let levels = if rng.weighted(1, 4) {
+            all_post_levels
+        } else {
+            let n = rng.range_usize(1, 3);
+            let mut chosen = Vec::with_capacity(n);
+            for _ in 0..n {
+                let l = *rng.choose(&all_post_levels);
+                if !chosen.contains(&l) {
+                    chosen.push(l);
+                }
+            }
+            chosen
+        };
+        Self {
+            world,
+            post,
+            quoted_by,
+            levels,
+        }
+    }
+}
+
+impl Shrink for WhyCase {
+    fn shrink(&self) -> Vec<Self> {
+        let mut out = Vec::new();
+        if self.levels.len() > 1 {
+            for &level in &self.levels {
+                out.push(Self {
+                    levels: vec![level],
+                    ..self.clone()
+                });
+            }
+        }
+        if self.quoted_by.is_some() {
+            out.push(Self {
+                quoted_by: None,
+                ..self.clone()
+            });
+        }
+        for world in self.world.shrink() {
+            out.push(Self {
+                world,
+                ..self.clone()
+            });
+        }
+        out
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn vf_why_agrees_with_serving_evaluator_and_wire_endpoints() {
+    let sources = Arc::new(SwappableSources::new());
+    let switches = ClientSwitches::for_tests();
+    let why = Arc::new(Why::new(
+        Arc::clone(&sources),
+        FallbackCaches::default(),
+        Arc::new(CountryLists::starting_at_default()),
+        switches.clone(),
+        Metrics::none(),
+    ));
+    let evaluator = Arc::new(PostEvaluator::new(
+        Arc::clone(&sources) as _,
         RuleEngine::for_tests(),
         Arc::default(),
         Metrics::none(),
-    );
-    let raw = |id| RawCandidate {
-        tweet_id: TweetId(id),
-        request_author_id: None,
-    };
-    let quoted = |inner, outer| PlacedCandidate {
-        candidate: raw(inner),
-        placement: Placement::InnerQuoted {
-            outer: TweetId(outer),
+    ));
+    let filter_tweets = Arc::new(FilterTweetsEndpoint::new(
+        Arc::clone(&evaluator),
+        switches.clone(),
+    ));
+    let evaluate_tweets = Arc::new(EvaluateTweetsEndpoint::new(
+        Arc::clone(&evaluator),
+        switches.clone(),
+        None,
+    ));
+
+    check_async_prop(
+        "vf_why_agrees_with_serving_evaluator_and_wire_endpoints",
+        80,
+        WhyCase::generate,
+        |case| {
+            let sources = Arc::clone(&sources);
+            let switches = switches.clone();
+            let why = Arc::clone(&why);
+            let evaluator = Arc::clone(&evaluator);
+            let filter_tweets = Arc::clone(&filter_tweets);
+            let evaluate_tweets = Arc::clone(&evaluate_tweets);
+            async move {
+                let country = case
+                    .world
+                    .viewer
+                    .country
+                    .clone()
+                    .unwrap_or_else(|| "us".to_owned());
+                sources.set(case.world.build_sources());
+                let ask = Ask {
+                    post: case.post,
+                    viewer: case.world.viewer.id,
+                    country: country.clone(),
+                    client: case.world.viewer.client,
+                    levels: case.levels.iter().copied().filter_map(Route::of).collect(),
+                    quoted_by: case.quoted_by,
+                };
+                let answers = why.judge(&ask).await;
+                if answers.len() != case.levels.len() {
+                    return Err(format!(
+                        "Why::judge returned {} answers for {} levels",
+                        answers.len(),
+                        case.levels.len()
+                    ));
+                }
+
+                for answer in &answers {
+                    let level = answer.route.level;
+                    let rpc = answer.route.rpc;
+                    let _rendered = answer.to_string();
+
+                    match rpc {
+                        Rpc::FilterTweets => {
+                            sources.set(case.world.build_sources());
+                            let raw = RawCandidate {
+                                tweet_id: TweetId(case.post),
+                                request_author_id: None,
+                            };
+                            let post = PlacedCandidate::standalone(raw);
+                            let mut batch = ingress::filter_tweets_batch(
+                                evaluator.rule_engine(),
+                                &switches,
+                                RequestViewer::new(case.world.viewer.id, Some(country.clone())),
+                                level,
+                                vec![post],
+                            );
+                            batch.facts =
+                                batch.facts.with_experiments(RequestExperiments::default());
+                            let metrics = Metrics::none()
+                                .request(Endpoint::FilterTweets, RequestLevel::Named(level));
+                            let (_, outcomes) =
+                                evaluator.run(batch, &metrics, &mut NoTrace).await;
+                            let serving_eval = &outcomes[0].evaluation;
+                            if &answer.evaluation != serving_eval {
+                                return Err(format!(
+                                    "vf-why vs PostEvaluator mismatch on {level:?} (FilterTweets):\n  why:     {:?}\n  serving: {:?}",
+                                    answer.evaluation, serving_eval
+                                ));
+                            }
+
+                            sources.set(case.world.build_sources());
+                            let resp = filter_tweets
+                                .handle(Request::new(vf_pb::VisibilityFilterRequest {
+                                    safety_level: proto_level_for(level).unwrap().into(),
+                                    tweets: vec![vf_pb::TweetInput {
+                                        tweet_id: case.post,
+                                        author_id: None,
+                                    }],
+                                    viewer_id: case.world.viewer.id,
+                                    country_code: Some(country.clone()),
+                                }))
+                                .await
+                                .unwrap()
+                                .into_inner();
+                            let wire_label = filter_label(&resp.results[0]);
+                            if answer.served != wire_label {
+                                return Err(format!(
+                                    "vf-why served label vs FilterTweets wire mismatch on {level:?}:\n  why:  {:?}\n  wire: {:?}",
+                                    answer.served, wire_label
+                                ));
+                            }
+                        }
+                        Rpc::EvaluateTweets => {
+                            sources.set(case.world.build_sources());
+                            let raw = |tid| RawCandidate {
+                                tweet_id: TweetId(tid),
+                                request_author_id: None,
+                            };
+                            let (requested, candidates, wire_tweets) = match case.quoted_by {
+                                Some(outer) => {
+                                    let inner = PlacedCandidate {
+                                        candidate: raw(case.post),
+                                        placement: Placement::InnerQuoted {
+                                            outer: TweetId(outer),
+                                        },
+                                    };
+                                    (
+                                        inner,
+                                        vec![PlacedCandidate::standalone(raw(outer)), inner],
+                                        vec![
+                                            tweet_data(outer, None),
+                                            tweet_data(case.post, Some(outer)),
+                                        ],
+                                    )
+                                }
+                                None => {
+                                    let post = PlacedCandidate::standalone(raw(case.post));
+                                    (post, vec![post], vec![tweet_data(case.post, None)])
+                                }
+                            };
+                            let ctx = case
+                                .world
+                                .viewer
+                                .client
+                                .context(case.world.viewer.id, Some(country.as_str()));
+                            let batch = ingress::evaluate_tweets_batch(
+                                evaluator.rule_engine(),
+                                &switches,
+                                RequestViewer::with_context(
+                                    case.world.viewer.id,
+                                    Some(ctx.clone()),
+                                ),
+                                level,
+                                candidates,
+                            );
+                            let metrics = Metrics::none()
+                                .request(Endpoint::EvaluateTweets, RequestLevel::Named(level));
+                            let (_, outcomes) =
+                                evaluator.run(batch, &metrics, &mut NoTrace).await;
+                            let serving_outcome = outcomes
+                                .iter()
+                                .find(|o| o.key() == requested.key())
+                                .unwrap();
+                            if answer.evaluation != serving_outcome.evaluation {
+                                return Err(format!(
+                                    "vf-why vs PostEvaluator mismatch on {level:?} (EvaluateTweets):\n  why:     {:?}\n  serving: {:?}",
+                                    answer.evaluation, serving_outcome.evaluation
+                                ));
+                            }
+                            let serving_quote_outcome = case.quoted_by.and_then(|_| {
+                                serving_outcome
+                                    .quote_pass
+                                    .map(|p| <&'static str>::from(&p.outcome))
+                            });
+                            let why_quote_outcome = answer.quote.as_ref().map(|q| q.outcome);
+                            if why_quote_outcome != serving_quote_outcome {
+                                return Err(format!(
+                                    "quote pass outcome mismatch on {level:?}: why={why_quote_outcome:?} serving={serving_quote_outcome:?}"
+                                ));
+                            }
+
+                            sources.set(case.world.build_sources());
+                            let mut req = Request::new(vf_pb::EvaluateTweetsRequest {
+                                safety_level: thrift_level_for(level).unwrap(),
+                                viewer_id: case.world.viewer.id,
+                                tweets: wire_tweets,
+                            });
+                            req.metadata_mut().insert(
+                                "twittercontext",
+                                xai_twittercontext::hydrate_twitter_context(&ctx).unwrap(),
+                            );
+                            let resp = evaluate_tweets.handle(req).await.unwrap().into_inner();
+                            let target_outcome =
+                                resp.results.last().unwrap().outcome.as_ref().unwrap();
+                            let wire_label = match target_outcome {
+                                Outcome::ResultStateThriftCompact(bytes) => {
+                                    let state = xai_x_thrift::deserialize_compact(bytes).unwrap();
+                                    state_label(&state)
+                                }
+                                Outcome::Failed(_) => label(Class::Failed, NONE),
+                                Outcome::NotEvaluated(_) => label(Class::Missing, NONE),
+                            };
+                            if answer.served != wire_label {
+                                return Err(format!(
+                                    "vf-why served label vs EvaluateTweets wire mismatch on {level:?} (quoted_by={:?}):\n  why:  {:?}\n  wire: {:?}",
+                                    case.quoted_by, answer.served, wire_label
+                                ));
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
         },
-    };
-    let candidates = vec![
-        PlacedCandidate::standalone(raw(1)),
-        PlacedCandidate::standalone(raw(2)),
-        PlacedCandidate::standalone(raw(3)),
-        PlacedCandidate::standalone(raw(4)),
-        PlacedCandidate::standalone(raw(2)),
-        PlacedCandidate::standalone(raw(9)),
-        quoted(1, 9),
-        PlacedCandidate::standalone(raw(11)),
-        quoted(1, 11),
-        PlacedCandidate::standalone(raw(12)),
-        quoted(1, 12),
-        PlacedCandidate::standalone(raw(999)),
-    ];
-    let client_switches = ClientSwitches::for_tests();
-    for (level, retweet_merge, endpoint) in [
-        (
-            SafetyLevel::TimelineHomeHydration,
-            RetweetMerge::Merged,
-            Endpoint::EvaluateTweets,
-        ),
-        (
-            SafetyLevel::TimelineHome,
-            RetweetMerge::Unmerged,
-            Endpoint::FilterTweets,
-        ),
-    ] {
-        let batch = || {
-            let mut batch = ingress::evaluate_tweets_batch(
-                evaluator.rule_engine(),
-                &client_switches,
-                RequestViewer::with_context(
-                    Some(VIEWER),
-                    Some(Client::Web.context(Some(VIEWER), Some("us"))),
-                ),
-                level,
-                candidates.clone(),
-            );
-            batch.retweet_merge = retweet_merge;
-            batch
-        };
-        let metrics = Metrics::none().request(endpoint, RequestLevel::Named(level));
-        let (_, served_evals, served_passes) = evaluator.run(batch(), &metrics, &mut NoTrace).await;
-        let (_, traced_evals, traced_passes, traced) =
-            post_evaluator::hydrate_and_trace(&evaluator, batch(), &metrics).await;
-        assert_eq!(served_evals.len(), traced_evals.len(), "{level:?}");
-        for (served, traced) in served_evals.iter().zip(&traced_evals) {
-            assert_eq!(served.key(), traced.key(), "{level:?}");
-            assert_eq!(served.evaluation, traced.evaluation, "{level:?}");
-            assert_eq!(
-                treatment::decided_by(served.evaluation.verdict()),
-                treatment::decided_by(traced.evaluation.verdict()),
-                "{level:?}"
-            );
-        }
-        assert_eq!(served_passes, traced_passes, "{level:?}");
-        if retweet_merge == RetweetMerge::Merged {
-            for evaluated in &traced_evals {
-                assert!(
-                    traced.selections.contains_key(&evaluated.key()),
-                    "{level:?}: missing MergeSelection for {:?}",
-                    evaluated.key()
-                );
-            }
-            for source_id in [TweetId(20), TweetId(30), TweetId(40)] {
-                assert!(
-                    traced
-                        .policies
-                        .contains_key(&EvaluationKey::retweet_source(source_id)),
-                    "{level:?}: missing traced retweet source {source_id:?}"
-                );
-            }
-        }
-    }
+    )
+    .await;
 }

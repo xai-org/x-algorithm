@@ -89,11 +89,18 @@ async fn main() -> Result<()> {
 
     let start = Instant::now();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<i64>(args.kafka_num_threads);
-    kafka_utils::start_kafka(&args, post_store.clone(), &xai_user, tx).await?;
+    let num_catchup_signals =
+        kafka_utils::start_kafka(&args, post_store.clone(), &xai_user, tx).await?;
 
     if args.is_serving {
-        for _ in 0..args.kafka_num_threads {
-            rx.recv().await;
+        let terminated = async {
+            while !http_server.is_terminated() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
+        if !wait_for_catchup(&mut rx, num_catchup_signals, terminated).await {
+            info!("Server terminated during Kafka catchup");
+            return Ok(());
         }
         info!("Kafka catchup took {:?}", start.elapsed());
 
@@ -127,6 +134,22 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+async fn wait_for_catchup(
+    rx: &mut tokio::sync::mpsc::Receiver<i64>,
+    num_signals: usize,
+    terminated: impl Future<Output = ()>,
+) -> bool {
+    let catchup = async {
+        for _ in 0..num_signals {
+            rx.recv().await;
+        }
+    };
+    tokio::select! {
+        _ = catchup => true,
+        _ = terminated => false,
+    }
+}
+
 fn record_s2s_client_cert_resolution() {
     let mut builder = xai_s2s::S2sConfig::builder();
     if let (Ok(crt), Ok(key), Ok(chain)) = (
@@ -142,5 +165,25 @@ fn record_s2s_client_cert_resolution() {
             paths.cert.display()
         ),
         Err(e) => warn!("S2S client cert resolution failed (metrics only): {e:#}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_shutdown_during_catchup_stops_waiting() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<i64>(2);
+        tx.send(0).await.unwrap();
+        assert!(!wait_for_catchup(&mut rx, 2, std::future::ready(())).await);
+    }
+
+    #[tokio::test]
+    async fn test_catchup_completes_without_shutdown() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<i64>(2);
+        tx.send(0).await.unwrap();
+        tx.send(0).await.unwrap();
+        assert!(wait_for_catchup(&mut rx, 2, std::future::pending()).await);
     }
 }

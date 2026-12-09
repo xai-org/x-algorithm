@@ -8,6 +8,7 @@ from pathlib import Path
 
 import xrex.configs.xrecsys_two_tower_evals
 from xai_proto import recsys_pb2
+from xrex import settings
 from xrex.configs import config_registry, data_feeds
 from xrex.data.parquet_recsys import (
     PhoenixDataset,
@@ -427,6 +428,29 @@ def _immersive_only_base() -> dict:
     }
 
 
+def _home_retrieval_base() -> dict:
+    return {
+        **_xrecsys_two_tower_combined_base(),
+        "num_candidate_heads": 2,
+        "head_names": ["home", "ld"],
+        "head_dataset_mapping": {"HOME": 0, "HOME_COLD": 0, "HOME_HOT": 0},
+        "checkpoint_dataset_names": ["HOME"],
+        "ld_label_exclude_clicks": True,
+        "attn_impl": "cutedsl_ranker_varlen_attn",
+        "num_microbatch": 6,
+        "continuous_metrics_mae_mean": True,
+        "unroll_layer_stack": True,
+        "overlap_step_host_work": True,
+        "use_async_emb": True,
+        "use_row_emb": True,
+        "mol_fused_gate": True,
+        "sid_embed_dim": 128,
+        "mol_serving_kernel": True,
+        "eval_bs_per_device": 64,
+        "train_topic_name": settings.HOME_RETRIEVAL_RUST_KAFKA_TOPIC,
+    }
+
+
 _H100_OVERRIDES = {
     "bs_per_device": 480,
     "ep": 128,
@@ -434,6 +458,17 @@ _H100_OVERRIDES = {
 }
 
 _GB300_OVERRIDES = {"bs_per_device": 960, "ep": 64, "attn_impl": "cutedsl_ranker_varlen_attn"}
+
+_HOME_RETRIEVAL_H100_OVERRIDES = {
+    "bs_per_device": 960,
+    "ep": 64,
+    "remat_policy": RematType.SAVE_H100_RECSYS,
+}
+
+_HOME_RETRIEVAL_GB300_OVERRIDES = {
+    "bs_per_device": 1920,
+    "ep": 32,
+}
 
 
 MODEL_CFGS = {
@@ -520,15 +555,14 @@ MODEL_CFGS = {
         author_vocab_size=30_000_000,
     ),
     "xrecsys_two_tower_home_only": _make_cfg(
-        {
-            **_xrecsys_two_tower_combined_base(),
-            **_H100_OVERRIDES,
-            "num_candidate_heads": 2,
-            "head_names": ["home", "ld"],
-            "head_dataset_mapping": {"HOME": 0, "HOME_COLD": 0, "HOME_HOT": 0},
-            "checkpoint_dataset_names": ["HOME"],
-            "ld_label_exclude_clicks": True,
-        },
+        {**_home_retrieval_base(), **_HOME_RETRIEVAL_H100_OVERRIDES},
+        user_vocab_size=0,
+        item_vocab_size=0,
+        item_hash_vocab_size=100_000_000,
+        author_vocab_size=30_000_000,
+    ),
+    "xrecsys_two_tower_home_only_gb300": _make_cfg(
+        {**_home_retrieval_base(), **_HOME_RETRIEVAL_GB300_OVERRIDES},
         user_vocab_size=0,
         item_vocab_size=0,
         item_hash_vocab_size=100_000_000,
@@ -632,6 +666,9 @@ for config in configs:
     use_user_features = _has_user_features_token(mparams)
 
     dataset = _make_dataset(mparams, dataset_type, hash_table, config_name)
+    train_topic_name = mparams.get("train_topic_name")
+    if train_topic_name is not None and dataset_type == "rust_kafka":
+        dataset = replace(dataset, topic_name=train_topic_name)
     evals = []
     for _build_evals in config_registry.RETRIEVAL_EVAL_BUILDERS:
         evals += _build_evals(mparams, dataset, _has_user_features_token)
@@ -859,6 +896,7 @@ for config in configs:
                 user_features=user_features_config,
                 feature_prep_enabled=mparams.get("feature_prep_enabled", False),
                 feature_prep=_make_feature_prep_config(mparams, scale_config),
+                continuous_metrics_mae_mean=mparams.get("continuous_metrics_mae_mean", False),
                 num_continuous_actions=mparams["num_continuous_actions"],
                 use_user_embedding=use_user_embedding,
                 use_post_embedding=mparams.get("use_post_embedding", True),
@@ -942,6 +980,10 @@ for config in configs:
             ),
         ),
         bs_per_device=mparams["bs_per_device"],
+        num_microbatch=mparams.get("num_microbatch", 1),
+        use_async_emb=mparams.get("use_async_emb", False),
+        use_row_emb=mparams.get("use_row_emb", False),
+        overlap_step_host_work=mparams.get("overlap_step_host_work", False),
         dataset=dataset,
         empty_history_user_dropout_rate=mparams.get("empty_history_user_dropout_rate", 0.0),
         seqpack_distribution=mparams.get("seqpack_distribution"),

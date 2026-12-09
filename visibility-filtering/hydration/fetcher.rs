@@ -5,7 +5,6 @@ use crate::hydration::sources::Source;
 #[cfg(test)]
 use crate::hydration::Hydrator;
 use rustc_hash::FxHashMap;
-use std::collections::hash_map::Entry;
 use std::fmt;
 use std::hash::Hash;
 use strum::VariantArray;
@@ -53,13 +52,12 @@ impl<V, K: Copy + Eq + Hash> Fetcher<V, K> {
     }
 
     pub(super) fn claim_by<S>(&mut self, mut keys: Vec<S>, key: impl Fn(&S) -> K) -> Vec<S> {
+        keys.retain(|claimed| !self.states.contains_key(&key(claimed)));
         self.states.reserve(keys.len());
-        keys.retain(|claimed| match self.states.entry(key(claimed)) {
-            Entry::Occupied(_) => false,
-            Entry::Vacant(entry) => {
-                entry.insert(Hydrated::Unanswered);
-                true
-            }
+        keys.retain(|claimed| {
+            self.states
+                .insert(key(claimed), Hydrated::Unanswered)
+                .is_none()
         });
         keys
     }
@@ -128,16 +126,6 @@ impl FetcherId {
             }
         }
         all.into_iter()
-    }
-
-    pub(super) const fn asks_every_field(self) -> bool {
-        matches!(
-            (self.owner, self.source),
-            (
-                Owner::Request,
-                Source::GizmoduckAuthor | Source::GizmoduckActor
-            )
-        )
     }
 }
 
@@ -233,18 +221,6 @@ mod tests {
             .collect();
         assert_eq!(incomplete, [3, 4, 5]);
         assert_eq!(fetcher.get(3), Some(&7));
-    }
-
-    #[test]
-    fn a_claimed_key_the_answer_leaves_out_lands_unanswered() {
-        let mut fetcher = Fetcher::default();
-        assert_eq!(fetcher.claim(vec![1, 2]), [1, 2]);
-        fetcher.land(HydrationBatch::from_hydrated(FxHashMap::from_iter([(
-            1,
-            Hydrated::Found(7),
-        )])));
-
-        assert!(fetcher.is_incomplete(2));
-        assert_eq!(fetcher.answer(2), Answer::Unanswered);
+        assert_eq!(fetcher.answer(5), Answer::Unanswered);
     }
 }

@@ -1,9 +1,9 @@
 use super::util::MIN_REQUESTED_GAP;
 use crate::models::query::{RequestType, ScoredPostsQuery};
 use crate::params::{
-    AdsPageScoreHighThreshold, AdsPageScoreKeepPct, AdsPageScoreLowThreshold, AdsPageScoreSpacing,
-    AdsPageScoreTopK, AdsUserLoadEvenSpread, AdsUserStateKeepPct, AdsUserStateSpacing,
-    ValueModelMode,
+    AdsLaterKeepPct, AdsPageScoreHighThreshold, AdsPageScoreKeepPct, AdsPageScoreLowThreshold,
+    AdsPageScoreSpacing, AdsPageScoreTopK, AdsTopFirstAdAfterPosts, AdsUserLoadEvenSpread,
+    AdsUserStateFirstAdAfterPosts, AdsUserStateKeepPct, AdsUserStateSpacing, ValueModelMode,
 };
 use xai_core_entities::entities::SubscriptionLevel;
 use xai_home_mixer_proto::ScoredPost;
@@ -21,6 +21,8 @@ pub(crate) struct UserAdLoad {
     pub(crate) keep_rate: f64,
     pub(crate) spacing: Option<usize>,
     pub(crate) even_spread: bool,
+    pub(crate) first_slot: usize,
+    protect_first: bool,
     seed: u64,
     state: Option<&'static str>,
     page: Option<PageScoreTiers>,
@@ -32,6 +34,8 @@ impl Default for UserAdLoad {
             keep_rate: 1.0,
             spacing: None,
             even_spread: false,
+            first_slot: 0,
+            protect_first: false,
             seed: 0,
             state: None,
             page: None,
@@ -99,13 +103,16 @@ impl PageScoreTiers {
 pub(crate) fn is_enabled(query: &ScoredPostsQuery) -> bool {
     query.request_type == RequestType::ForYou
         && (!query.params.get(AdsUserStateKeepPct).is_empty()
-            || !query.params.get(AdsUserStateSpacing).is_empty())
+            || !query.params.get(AdsUserStateSpacing).is_empty()
+            || !query.params.get(AdsUserStateFirstAdAfterPosts).is_empty())
 }
 
 impl UserAdLoad {
     pub(crate) fn for_request(query: &ScoredPostsQuery) -> Self {
         let page = PageScoreTiers::from_query(query);
-        if !is_enabled(query) && page.is_none() {
+        let first_slot = top_first_slot(query);
+        let later_keep_pct = later_keep_pct(query);
+        if !is_enabled(query) && page.is_none() && first_slot == 0 && later_keep_pct >= 100 {
             return Self::default();
         }
         if matches!(
@@ -115,11 +122,26 @@ impl UserAdLoad {
             record_request("premium", "skipped");
             return Self::default();
         }
+        if first_slot > 0 {
+            record_request("top_page", "delayed");
+        }
         let base = Self {
             seed: query.request_id,
             even_spread: query.params.get(AdsUserLoadEvenSpread),
+            first_slot,
             page,
             ..Self::default()
+        };
+        let base = if later_keep_pct < 100 {
+            record_request("later_thin", "active");
+            Self {
+                keep_rate: later_keep_pct.max(MIN_KEEP_PCT) as f64 / 100.0,
+                protect_first: !query.is_bottom_request,
+                state: Some("later_thin"),
+                ..base
+            }
+        } else {
+            base
         };
         if !is_enabled(query) {
             return base;
@@ -143,11 +165,22 @@ impl UserAdLoad {
             .copied()
             .filter(|&s| s > 0)
             .map(|s| (s as usize).max(MIN_REQUESTED_GAP));
+        let first_slot = query
+            .params
+            .get(AdsUserStateFirstAdAfterPosts)
+            .get(index)
+            .map(|&posts| top_page_slot(query, posts))
+            .filter(|&slot| slot > 0)
+            .unwrap_or(base.first_slot);
+        if base.first_slot == 0 && first_slot > 0 {
+            record_request("top_page", "delayed");
+        }
         let state = state_name(user_state);
         record_request(state, "active");
         Self {
             keep_rate: keep_pct as f64 / 100.0,
             spacing,
+            first_slot,
             state: Some(state),
             ..base
         }
@@ -181,7 +214,12 @@ impl UserAdLoad {
             let expected = planned as f64 * self.keep_rate;
             let floor = expected.floor();
             let round_up = unit_hash(self.seed, u64::MAX) < expected - floor;
-            (floor as usize + usize::from(round_up)).min(planned)
+            let kept = (floor as usize + usize::from(round_up)).min(planned);
+            if self.protect_first {
+                kept.max(planned.min(1))
+            } else {
+                kept
+            }
         };
         if let Some(state) = self.state {
             record_slots(state, kept, planned - kept);
@@ -197,7 +235,10 @@ impl UserAdLoad {
             slots
                 .into_iter()
                 .enumerate()
-                .filter(|&(k, _)| unit_hash(self.seed, k as u64) < self.keep_rate)
+                .filter(|&(k, _)| {
+                    (self.protect_first && k == 0)
+                        || unit_hash(self.seed, k as u64) < self.keep_rate
+                })
                 .map(|(_, slot)| slot)
                 .collect()
         };
@@ -206,6 +247,24 @@ impl UserAdLoad {
         }
         kept
     }
+}
+
+fn later_keep_pct(query: &ScoredPostsQuery) -> u64 {
+    if query.request_type != RequestType::ForYou {
+        return 100;
+    }
+    query.params.get(AdsLaterKeepPct).min(100)
+}
+
+fn top_first_slot(query: &ScoredPostsQuery) -> usize {
+    top_page_slot(query, u64::from(query.params.get(AdsTopFirstAdAfterPosts)))
+}
+
+fn top_page_slot(query: &ScoredPostsQuery, posts_before_first_ad: u64) -> usize {
+    if query.request_type != RequestType::ForYou || query.is_bottom_request {
+        return 0;
+    }
+    (posts_before_first_ad as usize).saturating_sub(1)
 }
 
 fn unit_hash(seed: u64, slot: u64) -> f64 {

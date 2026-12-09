@@ -136,6 +136,17 @@ message EngagementCounts {
   repeated int32 collected_actions = 6;
 }
 
+message GenderAgeCountryTaxonomies {
+  uint32 layout_version = 1;
+  repeated fixed64 taxonomy_ids = 2;
+  repeated float values = 3;
+}
+
+message GenderAgeCountryPost {
+  uint32 layout_version = 1;
+  repeated float values = 2;
+}
+
 message ConversionHistoryContext {
   float hist_user_total_convs = 1;
   float hist_user_unique_advs = 2;
@@ -225,6 +236,8 @@ message PredictNextActionsRequest {
   ReplyRankingContext reply_ranking_context = 33;
 
   bool returnTeacherembExport = 34;
+
+  GenderAgeCountryTaxonomies gender_age_country = 35;
 }
 
 message ReplyRankingContext {
@@ -285,6 +298,7 @@ message PageDecodeParams {
   optional float priorTau = 10;
   optional float notDwelledPowerExponent = 11;
   optional float notDwelledPowerOffset = 12;
+  optional float notDwelledLinearWeight = 17;
   optional float engageBias = 13;
   optional float multiplicative = 14;
   optional float expectedWatchWeight = 15;
@@ -807,6 +821,7 @@ enum ContinuousActionName {
 enum AdsContinuousActionName {
   ADS_SLOT_DWELL_TIME_SECS = 0;
   ADS_SLOT_CLICK_DWELL_TIME_SECS = 2;
+  ADS_SLOT_HISTORY_WEB_CONV_VALUE_RATIO = 3;
   ADS_SLOT_PURCHASE_VALUE = 5;
   ADS_SLOT_VIDEO_WATCH_TIME_SECS = 6;
   ADS_SLOT_VIDEO_LENGTH_SECS = 7;
@@ -1492,6 +1507,7 @@ message AuthorInfo {
   bool isFollowedByUser = 2;
   optional uint64 followers = 3;
   optional bool isFollowingUser = 4;
+  optional uint64 accountAgeSecs = 5;
 }
 
 message TweetBoolFeatures {
@@ -1920,7 +1936,10 @@ message AdInfo {
 
   optional float app_purchase_value_mean_usd = 38;
 
-  bytes gender_age_country_features = 39;
+  reserved 39;
+  reserved "gender_age_country_features";
+
+  GenderAgeCountryPost gender_age_country = 40;
 }
 
 message AdTargeting {

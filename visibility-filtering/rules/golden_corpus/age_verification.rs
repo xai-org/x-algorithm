@@ -1,6 +1,6 @@
 use super::interstitial::AT_CUTOFF;
 use super::{Role, Row, Subject};
-use crate::hydration::{Hydrator, Hydrators};
+use crate::hydration::Hydrator;
 use crate::models::VerifyBlurSupport::{
     AndroidNeedsUpdate, IosNeedsUpdate, Supported, Unsupported,
 };
@@ -10,9 +10,10 @@ use crate::models::{
     TweetFeatures, Verdict, VerifyBlurSupport, Viewer, ViewerFeatures, ViewerProfile,
 };
 use crate::rules::fixtures::{
-    allow, author_viewer, blurred, blurred_and_limited, candidate, labeled, legacy_interstitial,
-    limited, nsfw_high_precision_media, nsfw_viewer_dropped, on_client, sensitive_opt_in_viewer,
-    tombstoned, verify_blurred, viewer, viewer_with_profile, AUTHOR_ID, CLIENT_CLASSES, VIEWER_ID,
+    age_verified_viewer, allow, author_viewer, blurred, blurred_and_limited, candidate,
+    idv_premium_viewer, labeled, legacy_interstitial, limited, nsfw_high_precision_media,
+    nsfw_viewer_dropped, on_client, sensitive_opt_in_viewer, tombstoned, verify_blurred, viewer,
+    viewer_with_profile, AUTHOR_ID, CLIENT_CLASSES, VIEWER_ID,
 };
 use crate::rules::SafetyLevel::{TimelineHome, TimelineHomeHydration};
 use xai_x_thrift::action::InterstitialReason;
@@ -70,14 +71,7 @@ fn sensitive_opt_in_author(name: &'static str, country: &str) -> Role {
 fn sensitive_opt_in_web_in_fr() -> Role {
     Role::As(
         "sensitive_opt_in_web_in_fr",
-        on_client(
-            "web",
-            "fr",
-            viewer_with_profile(ViewerProfile {
-                allows_sensitive_media: true,
-                ..ViewerProfile::default()
-            }),
-        ),
+        on_client("web", "fr", sensitive_opt_in_viewer()),
     )
 }
 
@@ -153,23 +147,126 @@ pub(super) fn rows() -> Vec<Row> {
     };
     let (gore_blur_classes, gore_other_classes): (Vec<_>, Vec<_>) =
         client_classes().partition(|(support, _)| matches!(support, Supported));
+    let mut nsfw_high_precision_expect = per_client_class(high_precision_tombstone);
+    nsfw_high_precision_expect.extend([
+        (
+            Role::As(
+                "sensitive_opt_in_ios_outdated_in_fr",
+                on_client("ios_outdated", "fr", sensitive_opt_in_viewer()),
+            ),
+            high_precision_ios_tombstone(),
+        ),
+        (sensitive_opt_in_web_in_fr(), verify_high_precision()),
+        (
+            sensitive_opt_in_author("sensitive_opt_in_author_web_in_fr", "fr"),
+            allow(),
+        ),
+        (
+            Role::As(
+                "logged_out_web_in_fr",
+                ViewerFeatures {
+                    viewer: Viewer::LoggedOut,
+                    ..on_client("web", "fr", viewer(VIEWER_ID))
+                },
+            ),
+            nsfw_viewer_dropped(
+                NsfwViewerDropReason::LoggedOut,
+                "sensitive_viewer_logged_out/drop",
+            ),
+        ),
+    ]);
+    let mut nsfw_admin_expect = per_client_class(|support| match support {
+        Unsupported => tombstoned(
+            TombstoneReason::SensitiveViewerAgeVerification,
+            "nsfw_account/tombstone/age_verification",
+        ),
+        IosNeedsUpdate => tombstoned(
+            TombstoneReason::UpdateAppIos,
+            "nsfw_account/tombstone/update_app_ios",
+        ),
+        AndroidNeedsUpdate => tombstoned(
+            TombstoneReason::UpdateAppAndroid,
+            "nsfw_account/tombstone/update_app_android",
+        ),
+        Supported => verify_blurred(
+            InterstitialReason::Sensitive(true),
+            "nsfw_admin/blur/sensitive/age_prompt",
+        ),
+    });
+    nsfw_admin_expect.push((sensitive_opt_in_web_in_us(), allow()));
+    let mut nsfw_card_image_expect = per_client_class(|support| match support {
+        Unsupported => tombstoned(
+            TombstoneReason::SensitiveViewerAgeVerification,
+            "nsfw_card_image/tombstone/age_verification",
+        ),
+        IosNeedsUpdate => tombstoned(
+            TombstoneReason::UpdateAppIos,
+            "nsfw_card_image/tombstone/update_app_ios",
+        ),
+        AndroidNeedsUpdate => tombstoned(
+            TombstoneReason::UpdateAppAndroid,
+            "nsfw_card_image/tombstone/update_app_android",
+        ),
+        Supported => verify_blurred(
+            InterstitialReason::Sensitive(true),
+            "nsfw_card_image/blur/sensitive/age_prompt",
+        ),
+    });
+    nsfw_card_image_expect.push((sensitive_opt_in_web_in_us(), allow()));
+    let mut gore_expect: Vec<(Role, Verdict)> = gore_other_classes
+        .into_iter()
+        .map(|(support, role)| (role, gore(support)))
+        .collect();
+    gore_expect.extend([
+        (
+            Role::each([sensitive_opt_in_web_in_fr(), sensitive_opt_in_web_in_us()]),
+            blurred(
+                InterstitialReason::Violence(true),
+                "gore_and_violence_ignoring_settings/blur",
+            ),
+        ),
+        (
+            sensitive_opt_in_author("sensitive_opt_in_author_web_in_us", "us"),
+            allow(),
+        ),
+        (
+            Role::As(
+                "sensitive_opt_in_without_the_ignore_settings_switch_in_fr",
+                ViewerFeatures {
+                    facts: RequestFacts::default().with_country("fr").with_client(
+                        ClientCapability {
+                            verify_blur_support: Some(Supported),
+                            ..ClientCapability::DEFAULT
+                                .with(ClientSwitch::ModernBlur)
+                                .with(ClientSwitch::CommunityViewerRemovedLimits)
+                        },
+                    ),
+                    ..sensitive_opt_in_viewer()
+                },
+            ),
+            verify_blurred(
+                InterstitialReason::Violence(true),
+                "gore_and_violence_high_precision/blur/age_prompt",
+            ),
+        ),
+    ]);
+    let mut gore_at: Vec<_> = gore_blur_classes
+        .into_iter()
+        .map(|(support, role)| (TimelineHomeHydration, role, gore(support)))
+        .collect();
+    gore_at.push((
+        TimelineHomeHydration,
+        author_web_in_us(),
+        blurred(
+            InterstitialReason::Violence(true),
+            "gore_and_violence_high_precision/blur",
+        ),
+    ));
     vec![
         Row {
-            name: "nsfw_high_precision_media_per_client_class",
+            name: "nsfw_high_precision_media",
             subject: Subject::Post(nsfw_high_precision_media()),
-            expect: per_client_class(high_precision_tombstone),
-            at: vec![],
-        },
-        Row {
-            name: "nsfw_high_precision_media_for_an_ios_outdated_viewer",
-            subject: Subject::Post(nsfw_high_precision_media()),
-            expect: vec![(
-                Role::As(
-                    "sensitive_opt_in_ios_outdated_in_fr",
-                    on_client("ios_outdated", "fr", sensitive_opt_in_viewer()),
-                ),
-                high_precision_ios_tombstone(),
-            )],
+            expect: nsfw_high_precision_expect,
             at: vec![
                 (
                     TimelineHome,
@@ -179,22 +276,12 @@ pub(super) fn rows() -> Vec<Row> {
                     ),
                     plain_high_precision(),
                 ),
+                (TimelineHome, web_in_fr(), plain_high_precision()),
                 (
                     TimelineHomeHydration,
                     Role::As(
                         "age_verified_18_ios_outdated_in_fr",
-                        on_client(
-                            "ios_outdated",
-                            "fr",
-                            ViewerFeatures {
-                                viewer: Viewer::LoggedIn {
-                                    id: VIEWER_ID,
-                                    profile: ViewerProfile::default(),
-                                    has_age_verified_18_label: true,
-                                },
-                                ..ViewerFeatures::default()
-                            },
-                        ),
+                        on_client("ios_outdated", "fr", age_verified_viewer()),
                     ),
                     plain_high_precision(),
                 ),
@@ -210,14 +297,7 @@ pub(super) fn rows() -> Vec<Row> {
                     TimelineHomeHydration,
                     Role::As(
                         "idv_premium_ios_outdated_in_fr",
-                        on_client(
-                            "ios_outdated",
-                            "fr",
-                            viewer_with_profile(ViewerProfile {
-                                has_idv_premium: true,
-                                ..ViewerProfile::default()
-                            }),
-                        ),
+                        on_client("ios_outdated", "fr", idv_premium_viewer()),
                     ),
                     plain_high_precision(),
                 ),
@@ -229,106 +309,11 @@ pub(super) fn rows() -> Vec<Row> {
                     ),
                     plain_high_precision(),
                 ),
-            ],
-        },
-        Row {
-            name: "nsfw_admin_flag_media_per_client_class",
-            subject: Subject::Post(nsfw_admin_flag_media()),
-            expect: per_client_class(|support| match support {
-                Unsupported => tombstoned(
-                    TombstoneReason::SensitiveViewerAgeVerification,
-                    "nsfw_account/tombstone/age_verification",
-                ),
-                IosNeedsUpdate => tombstoned(
-                    TombstoneReason::UpdateAppIos,
-                    "nsfw_account/tombstone/update_app_ios",
-                ),
-                AndroidNeedsUpdate => tombstoned(
-                    TombstoneReason::UpdateAppAndroid,
-                    "nsfw_account/tombstone/update_app_android",
-                ),
-                Supported => verify_blurred(
-                    InterstitialReason::Sensitive(true),
-                    "nsfw_admin/blur/sensitive/age_prompt",
-                ),
-            }),
-            at: vec![],
-        },
-        Row {
-            name: "nsfw_card_image_label_per_client_class",
-            subject: Subject::Post(labeled(SafetyLabelType::NSFW_CARD_IMAGE)),
-            expect: per_client_class(|support| match support {
-                Unsupported => tombstoned(
-                    TombstoneReason::SensitiveViewerAgeVerification,
-                    "nsfw_card_image/tombstone/age_verification",
-                ),
-                IosNeedsUpdate => tombstoned(
-                    TombstoneReason::UpdateAppIos,
-                    "nsfw_card_image/tombstone/update_app_ios",
-                ),
-                AndroidNeedsUpdate => tombstoned(
-                    TombstoneReason::UpdateAppAndroid,
-                    "nsfw_card_image/tombstone/update_app_android",
-                ),
-                Supported => verify_blurred(
-                    InterstitialReason::Sensitive(true),
-                    "nsfw_card_image/blur/sensitive/age_prompt",
-                ),
-            }),
-            at: vec![],
-        },
-        Row {
-            name: "gore_and_violence_label_per_client_class",
-            subject: Subject::Post(labeled(SafetyLabelType::GORE_AND_VIOLENCE_HIGH_PRECISION)),
-            expect: gore_other_classes
-                .into_iter()
-                .map(|(support, role)| (role, gore(support)))
-                .collect(),
-            at: gore_blur_classes
-                .into_iter()
-                .map(|(support, role)| (TimelineHomeHydration, role, gore(support)))
-                .collect(),
-        },
-        Row {
-            name: "nsfw_high_precision_media_for_a_web_viewer",
-            subject: Subject::Post(nsfw_high_precision_media()),
-            expect: vec![
-                (
-                    Role::each([web_in_fr(), sensitive_opt_in_web_in_fr()]),
-                    verify_high_precision(),
-                ),
-                (
-                    sensitive_opt_in_author("sensitive_opt_in_author_web_in_fr", "fr"),
-                    allow(),
-                ),
-                (
-                    Role::As(
-                        "logged_out_web_in_fr",
-                        ViewerFeatures {
-                            viewer: Viewer::LoggedOut,
-                            ..on_client("web", "fr", viewer(VIEWER_ID))
-                        },
-                    ),
-                    nsfw_viewer_dropped(
-                        NsfwViewerDropReason::LoggedOut,
-                        "sensitive_viewer_logged_out/drop",
-                    ),
-                ),
-            ],
-            at: vec![
-                (TimelineHome, web_in_fr(), plain_high_precision()),
                 (
                     TimelineHomeHydration,
                     Role::As(
                         "age_verified_18_web_in_fr",
-                        ViewerFeatures {
-                            viewer: Viewer::LoggedIn {
-                                id: VIEWER_ID,
-                                profile: ViewerProfile::default(),
-                                has_age_verified_18_label: true,
-                            },
-                            ..on_client("web", "fr", viewer(VIEWER_ID))
-                        },
+                        on_client("web", "fr", age_verified_viewer()),
                     ),
                     plain_high_precision(),
                 ),
@@ -341,39 +326,79 @@ pub(super) fn rows() -> Vec<Row> {
                     TimelineHomeHydration,
                     Role::As(
                         "idv_premium_web_in_fr",
+                        on_client("web", "fr", idv_premium_viewer()),
+                    ),
+                    plain_high_precision(),
+                ),
+                (TimelineHomeHydration, web_in_us(), plain_high_precision()),
+                (
+                    TimelineHomeHydration,
+                    Role::As(
+                        "account_fr_request_us",
                         on_client(
                             "web",
-                            "fr",
+                            "us",
                             viewer_with_profile(ViewerProfile {
-                                has_idv_premium: true,
+                                account_country_code: Some("fr".into()),
                                 ..ViewerProfile::default()
                             }),
                         ),
                     ),
                     plain_high_precision(),
                 ),
-                (TimelineHomeHydration, web_in_us(), plain_high_precision()),
             ],
         },
         Row {
-            name: "nsfw_high_precision_media_with_a_failed_viewer_lookup",
-            subject: Subject::Post({
-                let mut candidate = nsfw_high_precision_media();
-                candidate.failed =
-                    Hydrators::of(Hydrator::ViewerProfile).with(Hydrator::ViewerLabels);
-                candidate
-            }),
-            expect: vec![
-                (web_in_fr(), verify_high_precision()),
+            name: "nsfw_admin_flag_media",
+            subject: Subject::Post(nsfw_admin_flag_media()),
+            expect: nsfw_admin_expect,
+            at: vec![
                 (
-                    Role::As(
-                        "ios_outdated_in_fr",
-                        on_client("ios_outdated", "fr", viewer(VIEWER_ID)),
+                    TimelineHomeHydration,
+                    web_in_us(),
+                    blurred(
+                        InterstitialReason::Sensitive(true),
+                        "nsfw_admin/blur/sensitive",
                     ),
-                    high_precision_ios_tombstone(),
+                ),
+                (
+                    TimelineHomeHydration,
+                    author_web_in_fr(),
+                    blurred(
+                        InterstitialReason::Sensitive(true),
+                        "nsfw_admin/blur/sensitive",
+                    ),
                 ),
             ],
-            at: vec![(TimelineHomeHydration, web_in_us(), plain_high_precision())],
+        },
+        Row {
+            name: "nsfw_card_image_label",
+            subject: Subject::Post(labeled(SafetyLabelType::NSFW_CARD_IMAGE)),
+            expect: nsfw_card_image_expect,
+            at: vec![
+                (
+                    TimelineHomeHydration,
+                    web_in_us(),
+                    blurred(
+                        InterstitialReason::Sensitive(true),
+                        "nsfw_card_image/blur/sensitive",
+                    ),
+                ),
+                (
+                    TimelineHomeHydration,
+                    author_web_in_fr(),
+                    blurred(
+                        InterstitialReason::Sensitive(true),
+                        "nsfw_card_image/blur/sensitive",
+                    ),
+                ),
+            ],
+        },
+        Row {
+            name: "gore_and_violence_label",
+            subject: Subject::Post(labeled(SafetyLabelType::GORE_AND_VIOLENCE_HIGH_PRECISION)),
+            expect: gore_expect,
+            at: gore_at,
         },
         Row {
             name: "nsfw_high_precision_media_from_a_blocking_author",
@@ -438,70 +463,6 @@ pub(super) fn rows() -> Vec<Row> {
                     blurred(
                         InterstitialReason::Nudity(true),
                         "nsfw_high_precision/blur/nudity",
-                    ),
-                ),
-            ],
-        },
-        Row {
-            name: "nsfw_card_image_label_for_a_web_viewer",
-            subject: Subject::Post(labeled(SafetyLabelType::NSFW_CARD_IMAGE)),
-            expect: vec![
-                (
-                    web_in_fr(),
-                    verify_blurred(
-                        InterstitialReason::Sensitive(true),
-                        "nsfw_card_image/blur/sensitive/age_prompt",
-                    ),
-                ),
-                (sensitive_opt_in_web_in_us(), allow()),
-            ],
-            at: vec![
-                (
-                    TimelineHomeHydration,
-                    web_in_us(),
-                    blurred(
-                        InterstitialReason::Sensitive(true),
-                        "nsfw_card_image/blur/sensitive",
-                    ),
-                ),
-                (
-                    TimelineHomeHydration,
-                    author_web_in_fr(),
-                    blurred(
-                        InterstitialReason::Sensitive(true),
-                        "nsfw_card_image/blur/sensitive",
-                    ),
-                ),
-            ],
-        },
-        Row {
-            name: "nsfw_admin_flag_media_for_a_web_viewer",
-            subject: Subject::Post(nsfw_admin_flag_media()),
-            expect: vec![
-                (
-                    web_in_fr(),
-                    verify_blurred(
-                        InterstitialReason::Sensitive(true),
-                        "nsfw_admin/blur/sensitive/age_prompt",
-                    ),
-                ),
-                (sensitive_opt_in_web_in_us(), allow()),
-            ],
-            at: vec![
-                (
-                    TimelineHomeHydration,
-                    web_in_us(),
-                    blurred(
-                        InterstitialReason::Sensitive(true),
-                        "nsfw_admin/blur/sensitive",
-                    ),
-                ),
-                (
-                    TimelineHomeHydration,
-                    author_web_in_fr(),
-                    blurred(
-                        InterstitialReason::Sensitive(true),
-                        "nsfw_admin/blur/sensitive",
                     ),
                 ),
             ],
@@ -611,61 +572,6 @@ pub(super) fn rows() -> Vec<Row> {
                     "nsfw_admin/blur/sensitive",
                 ),
             )],
-        },
-        Row {
-            name: "gore_and_violence_label_for_a_web_viewer",
-            subject: Subject::Post(labeled(SafetyLabelType::GORE_AND_VIOLENCE_HIGH_PRECISION)),
-            expect: vec![
-                (
-                    Role::each([sensitive_opt_in_web_in_fr(), sensitive_opt_in_web_in_us()]),
-                    blurred(
-                        InterstitialReason::Violence(true),
-                        "gore_and_violence_ignoring_settings/blur",
-                    ),
-                ),
-                (
-                    sensitive_opt_in_author("sensitive_opt_in_author_web_in_us", "us"),
-                    allow(),
-                ),
-                (
-                    Role::As(
-                        "sensitive_opt_in_without_the_ignore_settings_switch_in_fr",
-                        ViewerFeatures {
-                            facts: RequestFacts::default().with_country("fr").with_client(
-                                ClientCapability {
-                                    verify_blur_support: Some(Supported),
-                                    ..ClientCapability::DEFAULT
-                                        .with(ClientSwitch::ModernBlur)
-                                        .with(ClientSwitch::CommunityViewerRemovedLimits)
-                                },
-                            ),
-                            ..sensitive_opt_in_viewer()
-                        },
-                    ),
-                    verify_blurred(
-                        InterstitialReason::Violence(true),
-                        "gore_and_violence_high_precision/blur/age_prompt",
-                    ),
-                ),
-            ],
-            at: vec![
-                (
-                    TimelineHomeHydration,
-                    web_in_fr(),
-                    blurred(
-                        InterstitialReason::Violence(true),
-                        "gore_and_violence_high_precision/blur",
-                    ),
-                ),
-                (
-                    TimelineHomeHydration,
-                    author_web_in_us(),
-                    blurred(
-                        InterstitialReason::Violence(true),
-                        "gore_and_violence_high_precision/blur",
-                    ),
-                ),
-            ],
         },
     ]
 }

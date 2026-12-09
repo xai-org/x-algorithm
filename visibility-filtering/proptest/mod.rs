@@ -1,10 +1,14 @@
+use futures::FutureExt;
+use std::env;
 use std::fmt::Debug;
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::thread::Result as ThreadResult;
 
 pub(crate) mod batch_invariance;
 pub(crate) mod codecs;
 pub(crate) mod fault_injection;
-pub(crate) mod why_differential;
+pub(crate) mod policy_fold;
 pub(crate) mod world;
 
 pub(crate) struct Rng(u64);
@@ -64,20 +68,6 @@ impl Rng {
         }
     }
 
-    pub(crate) fn f64_edge(&mut self) -> f64 {
-        match self.next_usize(9) {
-            0 => 0.0,
-            1 => -0.0,
-            2 => 1.0,
-            3 => -1.0,
-            4 => f64::NAN,
-            5 => f64::INFINITY,
-            6 => f64::NEG_INFINITY,
-            7 => f64::MAX,
-            _ => (self.next_usize(500) as f64) / 100.0,
-        }
-    }
-
     pub(crate) fn string(&mut self, max_len: usize) -> String {
         const PARTS: &[&str] = &["a", "US", "DE", "_", "0", " ", "\u{00e9}", "\u{1f680}"];
         let len = self.next_usize(max_len + 1);
@@ -95,14 +85,14 @@ impl Rng {
 }
 
 pub(crate) fn prop_cases(default_cases: usize) -> usize {
-    std::env::var("VF_PROPTEST_CASES")
+    env::var("VF_PROPTEST_CASES")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default_cases)
 }
 
 pub(crate) fn prop_seed(name: &str) -> u64 {
-    if let Ok(seed) = std::env::var("VF_PROPTEST_SEED")
+    if let Ok(seed) = env::var("VF_PROPTEST_SEED")
         && let Ok(parsed) = seed.parse::<u64>()
     {
         return parsed;
@@ -170,8 +160,8 @@ pub(crate) fn shrink_vec<T: Clone>(items: &[T], min_len: usize) -> Vec<Vec<T>> {
     out
 }
 
-fn run_check<T>(check: &impl Fn(&T) -> Result<(), String>, input: &T) -> Result<(), String> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(input))) {
+fn unwind_result(result: ThreadResult<Result<(), String>>) -> Result<(), String> {
+    match result {
         Ok(res) => res,
         Err(payload) => {
             let msg = payload
@@ -182,6 +172,22 @@ fn run_check<T>(check: &impl Fn(&T) -> Result<(), String>, input: &T) -> Result<
             Err(format!("panicked: {msg}"))
         }
     }
+}
+
+fn run_check<T>(check: &impl Fn(&T) -> Result<(), String>, input: &T) -> Result<(), String> {
+    unwind_result(catch_unwind(AssertUnwindSafe(|| check(input))))
+}
+
+async fn run_async_check<T, F, Fut>(check: &F, input: T) -> Result<(), String>
+where
+    F: Fn(T) -> Fut,
+    Fut: Future<Output = Result<(), String>>,
+{
+    unwind_result(
+        AssertUnwindSafe(async move { check(input).await })
+            .catch_unwind()
+            .await,
+    )
 }
 
 pub(crate) fn check_prop<T: Shrink>(
@@ -239,13 +245,13 @@ pub(crate) async fn check_async_prop<T, F, Fut>(
         let seed = base_seed.wrapping_add(case as u64);
         let mut rng = Rng::new(seed);
         let input = generate(&mut rng);
-        if let Err(mut failure) = check(input.clone()).await {
+        if let Err(mut failure) = run_async_check(&check, input.clone()).await {
             let mut current = input;
             let mut steps = 0usize;
             for _ in 0..300 {
                 let mut shrunk = false;
                 for candidate in current.shrink() {
-                    if let Err(err) = check(candidate.clone()).await {
+                    if let Err(err) = run_async_check(&check, candidate.clone()).await {
                         current = candidate;
                         failure = err;
                         steps += 1;

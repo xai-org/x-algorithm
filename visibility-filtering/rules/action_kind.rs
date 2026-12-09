@@ -33,23 +33,12 @@ impl ActionKind {
         }
     }
 
-    pub(super) const fn kept_by(self, filled: Filled) -> Option<Effect> {
+    pub(super) const fn suppressed_by(self, filled: Filled) -> bool {
         match self {
-            Self::LabelInterstitial if filled.label_interstitial => {
-                Some(Effect::KeptEarlierLabelInterstitial)
-            }
-            Self::MediaRestriction if filled.media => Some(Effect::KeptEarlierMedia),
-            Self::SoftIntervention if filled.label_interstitial => {
-                Some(Effect::KeptEarlierLabelInterstitial)
-            }
-            Self::SoftIntervention if filled.media => Some(Effect::KeptEarlierMediaInsteadOfFosnr),
-            Self::Appealable
-            | Self::Drop
-            | Self::Tombstone
-            | Self::LabelInterstitial
-            | Self::MediaRestriction
-            | Self::SoftIntervention
-            | Self::LimitedEngagement => None,
+            Self::LabelInterstitial => filled.label_interstitial,
+            Self::MediaRestriction => filled.media,
+            Self::SoftIntervention => filled.label_interstitial || filled.media,
+            Self::Appealable | Self::Drop | Self::Tombstone | Self::LimitedEngagement => false,
         }
     }
 
@@ -60,7 +49,7 @@ impl ActionKind {
             Self::LimitedEngagement => filled.engagement,
             Self::Appealable | Self::Drop | Self::Tombstone | Self::SoftIntervention => false,
         };
-        !own_slot_filled && self.kept_by(filled).is_none()
+        !own_slot_filled && !self.suppressed_by(filled)
     }
 
     pub(super) const fn bucket(self) -> Bucket {
@@ -111,79 +100,40 @@ impl ActionKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Effect {
-    DidNotApply,
-    Decided,
-    AfterTerminal,
-    FilledMedia,
-    KeptEarlierMedia,
-    KeptEarlierMediaInsteadOfFosnr,
-    FilledLabelInterstitial,
-    KeptEarlierLabelInterstitial,
-    FilledEngagement,
-    AddedEngagementReason,
-    DuplicateEngagementReason,
-    SkippedByExperiment,
-}
-
-impl Effect {
-    pub(super) const fn changes_verdict(self) -> bool {
-        match self {
-            Self::Decided
-            | Self::FilledMedia
-            | Self::FilledLabelInterstitial
-            | Self::FilledEngagement
-            | Self::AddedEngagementReason => true,
-            Self::DidNotApply
-            | Self::AfterTerminal
-            | Self::KeptEarlierMedia
-            | Self::KeptEarlierMediaInsteadOfFosnr
-            | Self::KeptEarlierLabelInterstitial
-            | Self::DuplicateEngagementReason
-            | Self::SkippedByExperiment => false,
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(u8)]
 pub(super) enum Bucket {
-    Withholding = 0,
-    Media = 1,
-    Engagement = 2,
+    Withholding,
+    Media,
+    Engagement,
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct Defaults([Hydrators; 3]);
+pub(super) struct Defaults {
+    withholding: Hydrators,
+    media: Hydrators,
+    engagement: Hydrators,
+}
 
 impl Defaults {
-    #[expect(clippy::indexing_slicing, reason = "Bucket has 3 variants (0..=2)")]
-    pub(super) fn get(self, bucket: Bucket) -> Hydrators {
-        self.0[bucket as usize]
-    }
-
-    #[expect(clippy::indexing_slicing, reason = "Bucket has 3 variants (0..=2)")]
     pub(super) fn admit(&mut self, bucket: Bucket, reads: Hydrators) {
-        self.0[bucket as usize] = self.0[bucket as usize].union(reads);
+        let slot = match bucket {
+            Bucket::Withholding => &mut self.withholding,
+            Bucket::Media => &mut self.media,
+            Bucket::Engagement => &mut self.engagement,
+        };
+        *slot = slot.union(reads);
     }
 
-    pub(super) fn relied_on_by(self, verdict: &Verdict) -> Self {
+    pub(super) fn relied_on_by(self, verdict: &Verdict) -> Hydrators {
         let keep = match verdict {
             Verdict::Withheld(decided) => decided.value.kind().bucket(),
             Verdict::Fosnr(decided) => decided.value.kind().bucket(),
-            Verdict::Shown { .. } => return self,
+            Verdict::Shown { .. } => Bucket::Engagement,
         };
-        let mut retained = Self::default();
-        for bucket in [Bucket::Withholding, Bucket::Media, Bucket::Engagement] {
-            if bucket <= keep {
-                retained.admit(bucket, self.get(bucket));
-            }
+        match keep {
+            Bucket::Withholding => self.withholding,
+            Bucket::Media => self.withholding.union(self.media),
+            Bucket::Engagement => self.withholding.union(self.media).union(self.engagement),
         }
-        retained
-    }
-
-    pub(super) fn all(self) -> Hydrators {
-        self.0[0].union(self.0[1]).union(self.0[2])
     }
 }

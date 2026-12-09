@@ -16,6 +16,7 @@ from xrex.models.model_utils import get_parameter
 from xrex.models.page_critic import (
     PageCriticConfig,
     discounted_suffix_sum,
+    masked_mean,
     page_critic_loss,
     page_critic_value_matrix,
 )
@@ -102,6 +103,7 @@ class PageRewardConfig(Config):
     engagement_beta: float = 1.0
     completion_bonus: float = 1.0
     gamma: float = 0.8
+    negative_zero_value: bool = False
 
 
 @configclass
@@ -189,6 +191,7 @@ class PageRlFields(NamedTuple):
     return_g: jax.Array
     adv_label: jax.Array
     slot_order: jax.Array
+    negative: jax.Array
 
 
 def compute_page_rl_fields(
@@ -241,6 +244,9 @@ def compute_page_rl_fields(
         is_last_slate & completed[:, None], config.completion_bonus, 0.0
     )
     return_s = jnp.where(slate_s, discounted_suffix_sum(reward_s, config.gamma), 0.0)
+    negative_s = to_slot(negative_any & impressed_mask)
+    if config.negative_zero_value:
+        return_s = jnp.where(negative_s, 0.0, return_s)
 
     return PageRlFields(
         slate_mask=slate_s,
@@ -249,6 +255,7 @@ def compute_page_rl_fields(
         return_g=return_s,
         adv_label=adv_label_s,
         slot_order=slot_order,
+        negative=negative_s,
     )
 
 
@@ -302,6 +309,12 @@ def page_rl_loss_and_stats(
     explore_page = (logged_prob_sorted > 0.0).any(axis=1)
     reward_sorted = fields.reward[:, :s_max]
     return_sorted = fields.return_g[:, :s_max]
+    zero_value_sorted, zero_value_stats = None, {}
+    if config.reward.negative_zero_value:
+        zero_value_sorted = fields.negative[:, :s_max] & supervised_sorted
+        zero_value_stats = {
+            "page_rl/zero_value_row_rate": masked_mean(zero_value_sorted, supervised_sorted)
+        }
     sids_sorted = _sorted(post_sids)
     auth_sorted = _sorted(auth_hashes)
 
@@ -313,6 +326,24 @@ def page_rl_loss_and_stats(
         debias_loss, debias_stats = page_user_debias_loss(
             heads(user_emb, user_debias.stats), heads.global_values(), user_debias, dwell_s
         )
+
+    if config.critic_only is not None:
+        critic_only_out = page_critic_only_loss(
+            config=config.critic_only,
+            emb_sorted=emb_sorted,
+            user_emb=user_emb,
+            slate_sorted=slate_sorted,
+            supervised_sorted=supervised_sorted,
+            reward_sorted=reward_sorted,
+            return_sorted=return_sorted,
+            explore_page=explore_page,
+            auth_sorted=auth_sorted,
+            sids_sorted=sids_sorted,
+            gamma=config.reward.gamma,
+            zero_value_sorted=zero_value_sorted,
+        )
+        stats = {**critic_only_out.stats, **debias_stats, **zero_value_stats}
+        return critic_only_out.total + debias_loss, stats
 
     critic_out = page_critic_loss(
         config=config.critic,
@@ -326,6 +357,7 @@ def page_rl_loss_and_stats(
         explore_page=explore_page,
         gamma=config.reward.gamma,
         grid_steps=min(config.pg.q_steps, s_max),
+        zero_value_sorted=zero_value_sorted,
     )
 
     decoder_out = PageDecoder(config.decoder)(
@@ -345,23 +377,7 @@ def page_rl_loss_and_stats(
         auth_sorted=auth_sorted,
     )
     total = critic_out.total + config.bc_loss_weight * bc_loss + pg_out.total + debias_loss
-    stats = {**critic_out.stats, **bc_stats, **pg_out.stats, **debias_stats}
-    if config.critic_only is not None:
-        critic_only_out = page_critic_only_loss(
-            config=config.critic_only,
-            emb_sorted=emb_sorted,
-            user_emb=user_emb,
-            slate_sorted=slate_sorted,
-            supervised_sorted=supervised_sorted,
-            reward_sorted=reward_sorted,
-            return_sorted=return_sorted,
-            explore_page=explore_page,
-            auth_sorted=auth_sorted,
-            sids_sorted=sids_sorted,
-            gamma=config.reward.gamma,
-        )
-        total = total + critic_only_out.total
-        stats.update(critic_only_out.stats)
+    stats = {**critic_out.stats, **bc_stats, **pg_out.stats, **debias_stats, **zero_value_stats}
     return total, stats
 
 
@@ -383,6 +399,7 @@ class PageDecodeInputs(NamedTuple):
     user_debias_heads: jax.Array | None = None
     expected_watch_weight: jax.Array | None = None
     expected_watch_cap_secs: jax.Array | None = None
+    not_dwelled_linear_weight: jax.Array | None = None
 
     @classmethod
     def no_decode(cls, n_users: int, n_candidates: int) -> PageDecodeInputs:
@@ -407,6 +424,7 @@ class PageDecodeInputs(NamedTuple):
             user_debias_heads=jnp.full((n_users, USER_DEBIAS_OUTPUTS), jnp.nan, dtype=jnp.float32),
             expected_watch_weight=unset,
             expected_watch_cap_secs=unset,
+            not_dwelled_linear_weight=unset,
         )
 
 
@@ -454,6 +472,7 @@ def page_serve_weighted_score(
     multiplicative: jax.Array | None = None,
     expected_watch_weight: jax.Array | None = None,
     expected_watch_cap_secs: jax.Array | None = None,
+    not_dwelled_linear_weight: jax.Array | None = None,
 ) -> jax.Array:
     an = recsys_pb2.ActionName
 
@@ -519,6 +538,9 @@ def page_serve_weighted_score(
         1.0,
         jnp.power((not_dwelled_p + off).clip(min=1e-6), exp),
     )
+    if not_dwelled_linear_weight is not None:
+        lam = _row_or_default(not_dwelled_linear_weight, 0.0)
+        skip = jnp.where(use_mult & (lam > 0.0), 1.0 - lam * not_dwelled_p, skip)
     engage_b = engage + _row_or_default(engage_bias, 0.0)
     exp_w = _row_or_default(expected_watch_weight, 0.0)
     cap = _row_or_default(expected_watch_cap_secs, 60.0)
@@ -590,6 +612,7 @@ def run_page_decode(
         multiplicative=request.multiplicative,
         expected_watch_weight=request.expected_watch_weight,
         expected_watch_cap_secs=request.expected_watch_cap_secs,
+        not_dwelled_linear_weight=request.not_dwelled_linear_weight,
     )
     valid = jnp.arange(n_cand)[None, :] < request.n_candidates[:, None]
     pool_k = page_decode_pool_k(config, n_cand)
@@ -608,6 +631,11 @@ def run_page_decode(
         raise ValueError(
             f"serve_decode.max_pool={serve.max_pool} exceeds decoder.max_steps="
             f"{decoder.max_steps}: only serve_decode.mode='critic' decodes a wider pool"
+        )
+    if serve.mode == "actor" and config.critic_only is not None:
+        raise ValueError(
+            "serve_decode.mode='actor' needs the page decoder, which page_rl.critic_only does "
+            "not train: serve it with serve_decode.mode='critic'"
         )
     if serve.mode == "critic":
         if config.critic_only is None:

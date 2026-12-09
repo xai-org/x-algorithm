@@ -75,7 +75,7 @@ impl SourceFetch for source::SafetyLabels {
         })
     }
 
-    fn fall_back(_: &CallContext<'_>, reply: Self::Reply) -> Self::Reply {
+    fn fall_back(_: &CallContext<'_>, _: &Input<'_>, reply: Self::Reply) -> Self::Reply {
         if reply.stale.is_empty() {
             return reply;
         }

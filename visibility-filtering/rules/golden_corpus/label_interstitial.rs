@@ -3,8 +3,9 @@ use crate::models::{
     EmergencyCopy, LabelInterstitial, LimitedEngagementReason, PublicInterest, SafetyLabelType,
 };
 use crate::rules::fixtures::{
-    allow, blurred, candidate, dropped, label_interstitial, legacy_interstitial, on_client,
-    read_only_viewer, viewer, with_label_interstitial, VIEWER_ID,
+    allow, blurred, blurred_and_limited, candidate, dropped, label_interstitial,
+    legacy_interstitial, limited, on_client, read_only_viewer, viewer, with_label_interstitial,
+    VIEWER_ID,
 };
 use crate::rules::SafetyLevel::{TimelineHome, TimelineHomeHydration};
 use xai_visibility_filtering::models::FilteredReason;
@@ -221,6 +222,101 @@ pub(super) fn rows() -> Vec<Row> {
             ),
             expect: vec![],
             at: vec![(TimelineHomeHydration, Role::NonFollower, allow())],
+        },
+        Row {
+            name: "for_emergency_use_only_label_with_empty_link",
+            subject: Subject::Post(
+                candidate()
+                    .with_label_source(SafetyLabelType::FOR_EMERGENCY_USE_ONLY, "Stay safe.|")
+                    .build(),
+            ),
+            expect: vec![(
+                Role::NonFollower,
+                label_interstitial(
+                    LabelInterstitial::EmergencyDynamic(Box::new(EmergencyCopy {
+                        copy: "Stay safe.".to_owned(),
+                        link: None,
+                    })),
+                    "for_emergency_use_only/label_interstitial",
+                    None,
+                ),
+            )],
+            at: vec![(
+                TimelineHome,
+                Role::NonFollower,
+                dropped(
+                    FilteredReason::UnspecifiedReason,
+                    "for_emergency_use_only/drop/unspecified",
+                ),
+            )],
+        },
+        Row {
+            name: "for_emergency_use_only_label_with_exact_system_source",
+            subject: Subject::Post(
+                candidate()
+                    .with_label_source(SafetyLabelType::FOR_EMERGENCY_USE_ONLY, "OneOff")
+                    .build(),
+            ),
+            expect: vec![],
+            at: vec![(TimelineHomeHydration, Role::NonFollower, allow())],
+        },
+        Row {
+            name: "low_quality_label_with_media_and_engagement_limit",
+            subject: Subject::Post(
+                candidate()
+                    .tweet_id(POSTED_2020)
+                    .with_label_source(SafetyLabelType::LOW_QUALITY, "OneOff")
+                    .with_label(SafetyLabelType::NSFW_HIGH_PRECISION)
+                    .build(),
+            ),
+            expect: vec![],
+            at: vec![(
+                TimelineHomeHydration,
+                Role::As(
+                    "read_only_web_in_us",
+                    on_client("web", "us", read_only_viewer(VIEWER_ID)),
+                ),
+                with_label_interstitial(
+                    blurred_and_limited(
+                        blurred(
+                            InterstitialReason::Sensitive(true),
+                            "nsfw_high_precision/blur/sensitive",
+                        ),
+                        limited(
+                            LimitedEngagementReason::ReadonlyViewer,
+                            "read_only_viewer/limited_engagement",
+                        ),
+                    ),
+                    one_off_notice(),
+                    "public_interest/label_interstitial",
+                ),
+            )],
+        },
+        Row {
+            name: "public_interest_preempts_emergency_dynamic_and_lower_priority_misinfo",
+            subject: Subject::Post(
+                candidate()
+                    .tweet_id(POSTED_2020)
+                    .with_label_source(SafetyLabelType::MISINFO_CIVIC, "limited_replies")
+                    .with_label_source(SafetyLabelType::MISINFO_MEDICAL, "dynamic_product_ad")
+                    .with_label_source(
+                        SafetyLabelType::FOR_EMERGENCY_USE_ONLY,
+                        "Stay safe.|https://help.x.com/emergency",
+                    )
+                    .build(),
+            ),
+            expect: vec![(
+                Role::NonFollower,
+                label_interstitial(
+                    public_interest(
+                        SafetyResultReason::MISINFO_CIVIC,
+                        Some(LimitedEngagementReason::ConversationControl),
+                    ),
+                    "public_interest/label_interstitial",
+                    None,
+                ),
+            )],
+            at: vec![],
         },
     ]
 }

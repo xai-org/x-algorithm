@@ -1,8 +1,11 @@
 use std::fmt::Debug;
 
+use prost::Message;
 use thrift::OrderedFloat;
-use xai_safety_label_store::types::encode_lkey;
+use xai_safety_label_store::mval_safety_label_map::decode_mval;
+use xai_safety_label_store::types::{encode_lkey, safety_label_metas};
 use xai_visibility_filtering_proto as vf_pb;
+use xai_x_thrift::servo_repo::{CachedValue, CachedValueStatus};
 use xai_x_thrift::tweet_safety_label::{
     AgentTool, BotMakerAction, BouncerAction, BrandSafetyAttributes, GarmCategory, GarmScore,
     GraphId, GrokAnnotationAction, GrokAnnotationSource, IASPostScore, PerspectivalUser,
@@ -12,9 +15,13 @@ use xai_x_thrift::tweet_safety_label::{
 };
 
 use crate::decode::{
-    RawSafetyLabel, cached_value, decode_manhattan_mval, label_to_proto, raw_labels,
+    CachedLabels, RawSafetyLabel, cached_value, decode_manhattan_mval, label_map_to_proto,
+    label_to_proto, raw_label_pairs, raw_labels,
 };
-use crate::dragonfly::envelope::{Envelope, Fill, encode_entry};
+use crate::dragonfly::envelope::{
+    Envelope, Fill, Status, StoredEntry, StoredItem, TEST_VALUE_VERSION, encode_entry,
+    twemcache_types_only,
+};
 
 struct Rng(u64);
 
@@ -50,6 +57,13 @@ impl Rng {
         &items[self.next_usize(items.len())]
     }
 
+    fn shuffle<T>(&mut self, slice: &mut [T]) {
+        for i in (1..slice.len()).rev() {
+            let j = self.next_usize(i + 1);
+            slice.swap(i, j);
+        }
+    }
+
     fn i64_edge(&mut self) -> i64 {
         match self.next_usize(7) {
             0 => 0,
@@ -59,6 +73,18 @@ impl Rng {
             4 => i64::MAX,
             5 => 1i64 << 40,
             _ => self.next_u64().cast_signed(),
+        }
+    }
+
+    fn u64_edge(&mut self) -> u64 {
+        match self.next_usize(7) {
+            0 => 0,
+            1 => 1,
+            2 => u64::MAX,
+            3 => i64::MAX.cast_unsigned(),
+            4 => i64::MAX.cast_unsigned() + 1,
+            5 => 1_700_000_000_000,
+            _ => self.next_u64(),
         }
     }
 
@@ -105,14 +131,16 @@ impl Rng {
 }
 
 fn prop_cases(default_cases: usize) -> usize {
-    std::env::var("VF_PROPTEST_CASES")
+    std::env::var("SLS_PROPTEST_CASES")
+        .or_else(|_| std::env::var("VF_PROPTEST_CASES"))
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default_cases)
 }
 
 fn prop_seed(name: &str) -> u64 {
-    if let Ok(seed) = std::env::var("VF_PROPTEST_SEED")
+    if let Ok(seed) =
+        std::env::var("SLS_PROPTEST_SEED").or_else(|_| std::env::var("VF_PROPTEST_SEED"))
         && let Ok(parsed) = seed.parse::<u64>()
     {
         return parsed;
@@ -148,6 +176,30 @@ fn shrink_bytes(bytes: &[u8]) -> Vec<Vec<u8>> {
             zeroed[i] = 0;
             out.push(zeroed);
         }
+    }
+    out
+}
+
+fn shrink_vec<T: Clone>(items: &[T], min_len: usize) -> Vec<Vec<T>> {
+    let mut out = Vec::new();
+    if items.len() <= min_len {
+        return out;
+    }
+    if min_len == 0 {
+        out.push(Vec::new());
+    }
+    if items.len() > min_len + 1 {
+        let mid = (items.len() / 2).max(min_len);
+        out.push(items[..mid].to_vec());
+        if items.len() - mid >= min_len {
+            out.push(items[mid..].to_vec());
+        }
+    }
+    for i in 0..items.len() {
+        let mut without = Vec::with_capacity(items.len() - 1);
+        without.extend_from_slice(&items[..i]);
+        without.extend_from_slice(&items[i + 1..]);
+        out.push(without);
     }
     out
 }
@@ -225,10 +277,11 @@ fn option_proto_eq_bits(a: Option<&vf_pb::SafetyLabel>, b: Option<&vf_pb::Safety
     }
 }
 
-fn ref_decode_manhattan(bytes: &[u8], lt: SafetyLabelType) -> Option<vf_pb::SafetyLabel> {
-    xai_x_thrift::deserialize_mval::<SafetyLabel>(bytes)
-        .ok()
-        .map(|label| label_to_proto(label, lt))
+fn label_map_eq_bits(a: &vf_pb::SafetyLabelMap, b: &vf_pb::SafetyLabelMap) -> bool {
+    a.labels.len() == b.labels.len()
+        && a.labels
+            .iter()
+            .all(|(k, v)| b.labels.get(k).is_some_and(|bv| proto_eq_bits(v, bv)))
 }
 
 fn gen_safety_label(rng: &mut Rng) -> SafetyLabel {
@@ -310,6 +363,37 @@ fn gen_safety_label(rng: &mut Rng) -> SafetyLabel {
     }
 }
 
+fn ref_decode_manhattan(bytes: &[u8], lt: SafetyLabelType) -> Option<vf_pb::SafetyLabel> {
+    xai_x_thrift::deserialize_mval::<SafetyLabel>(bytes)
+        .ok()
+        .map(|label| label_to_proto(label, lt))
+}
+
+fn ref_cached_value(bytes: &[u8]) -> Option<CachedLabels> {
+    let cv: CachedValue = xai_x_thrift::deserialize_binary(bytes).ok()?;
+    match cv.status {
+        Some(s) if s == CachedValueStatus::NOT_FOUND || s == CachedValueStatus::DELETED => {
+            Some(CachedLabels::NotFound)
+        }
+        Some(s) if s == CachedValueStatus::FOUND => cv
+            .value
+            .as_deref()
+            .and_then(decode_mval)
+            .map(|labels| CachedLabels::Found(label_map_to_proto(labels))),
+        _ => Some(CachedLabels::Miss),
+    }
+}
+
+fn cached_labels_eq_bits(a: Option<&CachedLabels>, b: Option<&CachedLabels>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(CachedLabels::NotFound), Some(CachedLabels::NotFound))
+        | (Some(CachedLabels::Miss), Some(CachedLabels::Miss)) => true,
+        (Some(CachedLabels::Found(x)), Some(CachedLabels::Found(y))) => label_map_eq_bits(x, y),
+        _ => false,
+    }
+}
+
 #[derive(Clone, Debug)]
 enum WireVal {
     Bool(u8),
@@ -324,6 +408,7 @@ enum WireVal {
     List(u8, Vec<WireVal>),
     Set(u8, Vec<WireVal>),
     Map(u8, u8, Vec<(WireVal, WireVal)>),
+    RawContainer(u8, Vec<u8>),
 }
 
 impl WireVal {
@@ -341,6 +426,7 @@ impl WireVal {
             Self::Set(..) => 0x0e,
             Self::List(..) => 0x0f,
             Self::Uuid(_) => 0x10,
+            Self::RawContainer(t, _) => *t,
         }
     }
 
@@ -381,12 +467,13 @@ impl WireVal {
                     v.write(out);
                 }
             }
+            Self::RawContainer(_, raw) => out.extend_from_slice(raw),
         }
     }
 }
 
 fn gen_wire_val(rng: &mut Rng, depth: usize) -> WireVal {
-    let max_kind = if depth == 0 { 8 } else { 12 };
+    let max_kind = if depth == 0 { 8 } else { 13 };
     match rng.next_usize(max_kind) {
         0 => WireVal::Bool(*rng.choose(&[0, 1, 2, 0xff])),
         1 => WireVal::I08(rng.next_u64() as i8),
@@ -422,6 +509,19 @@ fn gen_wire_val(rng: &mut Rng, depth: usize) -> WireVal {
             let items: Vec<_> = (0..n).map(|_| WireVal::I64(rng.i64_edge())).collect();
             WireVal::Set(0x0a, items)
         }
+        11 => {
+            let container = *rng.choose(&[0x0d, 0x0e, 0x0f]);
+            let mut raw = Vec::new();
+            let et = *rng.choose(&[0x00, 0x01, 0x05, 0x0c, 0x0f, 0xff]);
+            raw.push(et);
+            if container == 0x0d {
+                let vt = *rng.choose(&[0x00, 0x01, 0x05, 0x0a, 0xff]);
+                raw.push(vt);
+            }
+            let count: i32 = *rng.choose(&[0, -1, i32::MIN, 26_214_400, 26_214_401, i32::MAX]);
+            raw.extend_from_slice(&count.to_be_bytes());
+            WireVal::RawContainer(container, raw)
+        }
         _ => {
             let n = rng.next_usize(3);
             let entries: Vec<_> = (0..n)
@@ -445,6 +545,12 @@ fn gen_label_field(rng: &mut Rng) -> (i16, WireVal) {
                 .map(|_| {
                     if rng.weighted(1, 5) {
                         WireVal::Struct(vec![])
+                    } else if rng.weighted(1, 5) {
+                        WireVal::Struct(vec![
+                            (1, WireVal::I64(rng.i64_edge())),
+                            (99, gen_wire_val(rng, 1)),
+                            (1, WireVal::I64(rng.i64_edge())),
+                        ])
                     } else {
                         WireVal::Struct(vec![(1, WireVal::I64(rng.i64_edge()))])
                     }
@@ -472,14 +578,20 @@ fn gen_label_field(rng: &mut Rng) -> (i16, WireVal) {
                     ]),
                     2 => WireVal::Struct(vec![(1, WireVal::I64(rng.i64_edge()))]),
                     3 | 6 | 7 => WireVal::Struct(vec![(1, WireVal::I32(rng.i32_edge()))]),
-                    4 => WireVal::Struct(vec![(
-                        1,
-                        WireVal::Struct(vec![
-                            (1, WireVal::I64(rng.i64_edge())),
-                            (2, WireVal::I64(rng.i64_edge())),
-                            (3, WireVal::I64(rng.i64_edge())),
-                        ]),
-                    )]),
+                    4 => {
+                        let mut ann_fields = Vec::new();
+                        if rng.bool() {
+                            ann_fields.push((1, WireVal::I64(rng.i64_edge())));
+                        }
+                        if rng.weighted(4, 5) {
+                            ann_fields.push((2, WireVal::I64(rng.i64_edge())));
+                        }
+                        if rng.weighted(4, 5) {
+                            ann_fields.push((3, WireVal::I64(rng.i64_edge())));
+                        }
+                        rng.shuffle(&mut ann_fields);
+                        WireVal::Struct(vec![(1, WireVal::Struct(ann_fields))])
+                    }
                     5 => WireVal::Struct(vec![
                         (1, WireVal::I32(rng.i32_edge())),
                         (2, WireVal::I64(rng.i64_edge())),
@@ -505,13 +617,16 @@ fn gen_label_field(rng: &mut Rng) -> (i16, WireVal) {
                     }
                 })
                 .collect();
-            WireVal::Struct(vec![(
-                4,
-                WireVal::Struct(vec![(
-                    1,
-                    WireVal::Struct(vec![(2, WireVal::List(0x0c, scores))]),
-                )]),
-            )])
+            let mut ias_fields = vec![(2, WireVal::List(0x0c, scores))];
+            if rng.weighted(1, 4) {
+                ias_fields.push((2, WireVal::List(0x0c, vec![])));
+            }
+            let mut meta_fields =
+                vec![(4, WireVal::Struct(vec![(1, WireVal::Struct(ias_fields))]))];
+            if rng.weighted(1, 5) {
+                meta_fields.push((4, WireVal::Struct(vec![])));
+            }
+            WireVal::Struct(meta_fields)
         }
         10 => {
             let n = rng.next_usize(3);
@@ -527,15 +642,17 @@ fn gen_label_field(rng: &mut Rng) -> (i16, WireVal) {
 
 #[test]
 fn manhattan_mval_direct_decoder_matches_generated_thrift_on_arbitrary_structs() {
+    let metas = safety_label_metas();
     check_prop(
         "manhattan_mval_direct_decoder_matches_generated_thrift_on_arbitrary_structs",
         400,
         |rng| {
             let label = gen_safety_label(rng);
-            let lt = if rng.bool() {
-                SafetyLabelType::IAS_REVIEWED
-            } else {
-                SafetyLabelType::SPAM
+            let lt = match rng.next_usize(4) {
+                0 => SafetyLabelType::IAS_REVIEWED,
+                1 => SafetyLabelType::DEPRECATED_LABEL_144,
+                2 => SafetyLabelType(rng.i32_edge()),
+                _ => rng.choose(metas).label_type,
             };
             let prefix_fields = rng.next_usize(4);
             let mut prefix = Vec::with_capacity(prefix_fields);
@@ -566,6 +683,14 @@ fn manhattan_mval_direct_decoder_matches_generated_thrift_on_arbitrary_structs()
                     bytes
                 ));
             }
+            for end in [0, 1, bytes.len() / 2, bytes.len().saturating_sub(1)] {
+                let cut = &bytes[..end.min(bytes.len())];
+                let a = decode_manhattan_mval(cut, *lt);
+                let e = ref_decode_manhattan(cut, *lt);
+                if !option_proto_eq_bits(a.as_ref(), e.as_ref()) {
+                    return Err(format!("truncated prefix {end} mismatch for {lt:?}"));
+                }
+            }
             Ok(())
         },
     );
@@ -588,21 +713,28 @@ fn manhattan_mval_direct_decoder_matches_generated_thrift_on_arbitrary_wire_asts
                 let id = *rng.choose(&[1i16, 2, 3, 5, 6]);
                 mval_fields.push((id, gen_wire_val(rng, 1)));
             }
-            let field_n = rng.next_usize(6);
+            let field_n = rng.next_usize(8);
             let label_fields: Vec<_> = (0..field_n).map(|_| gen_label_field(rng)).collect();
             mval_fields.push((4, WireVal::Struct(label_fields)));
             let mut blob = Vec::new();
             WireVal::Struct(mval_fields).write(&mut blob);
-            if rng.weighted(1, 12) {
-                let depth = 61 + rng.next_usize(6);
-                let mut nested = vec![0x0c, 0x00, 0x04, 0x0c, 0x00, 0x63];
+            if rng.weighted(1, 10) {
+                let depth = 58 + rng.next_usize(9);
+                let mut nested = match rng.next_usize(3) {
+                    0 => vec![0x0c, 0x00, 0x04, 0x0c, 0x00, 0x63],
+                    1 => vec![
+                        0x0c, 0x00, 0x04, 0x0c, 0x00, 0x09, 0x0c, 0x00, 0x04, 0x0c, 0x00, 0x01,
+                        0x0c, 0x00, 0x63,
+                    ],
+                    _ => vec![0x0c, 0x00, 0x04, 0x0c, 0x00, 0x06, 0x0c, 0x00, 0x63],
+                };
                 if rng.bool() {
                     nested.extend([0x0c, 0x00, 0x01].repeat(depth));
-                    nested.extend(vec![0x00; depth + 3]);
+                    nested.extend(vec![0x00; depth + 8]);
                 } else {
                     nested.extend([0x0f, 0x00, 0x00, 0x00, 0x01].repeat(depth));
                     nested.extend([0x0a, 0x00, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 7]);
-                    nested.extend([0x00, 0x00]);
+                    nested.extend([0x00; 8]);
                 }
                 blob = nested;
             }
@@ -631,6 +763,148 @@ fn manhattan_mval_direct_decoder_matches_generated_thrift_on_arbitrary_wire_asts
 }
 
 #[test]
+fn manhattan_mval_direct_decoder_matches_thrift_on_all_256_wire_types() {
+    for byte in 0u8..=u8::MAX {
+        let probes: [Vec<u8>; 6] = [
+            vec![byte, 0x00, 0x01, 0x0c, 0x00, 0x04, 0x00, 0x00],
+            vec![0x0c, 0x00, 0x04, byte, 0x00, 0x63, 0x00, 0x00],
+            vec![
+                0x0c, 0x00, 0x04, 0x0f, 0x00, 0x63, byte, 0, 0, 0, 0, 0x00, 0x00,
+            ],
+            vec![
+                0x0c, 0x00, 0x04, 0x0f, 0x00, 0x63, byte, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+                0x00,
+            ],
+            vec![
+                0x0c, 0x00, 0x04, 0x0d, 0x00, 0x63, byte, 0x08, 0, 0, 0, 0, 0x00, 0x00,
+            ],
+            vec![
+                0x0c, 0x00, 0x04, 0x0f, 0x00, 0x02, byte, 0, 0, 0, 0, 0x00, 0x00,
+            ],
+        ];
+        for (idx, blob) in probes.iter().enumerate() {
+            for lt in [SafetyLabelType::SPAM, SafetyLabelType::IAS_REVIEWED] {
+                let actual = decode_manhattan_mval(blob, lt);
+                let expected = ref_decode_manhattan(blob, lt);
+                assert!(
+                    option_proto_eq_bits(actual.as_ref(), expected.as_ref()),
+                    "wire-type {byte:#04x} probe {idx} ({lt:?}) mismatch:\n  actual:   {actual:?}\n  expected: {expected:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn twemcache_cached_value_matches_reference_on_structured_and_hostile_bytes() {
+    let valid_mvals: &[&[u8]] = &[
+        &[
+            0x0c, 0x00, 0x03, 0x0c, 0x5f, 0xff, 0x01, 0x23, 0x58, 0x00, 0x00, 0x00,
+        ],
+        &[
+            0x0c, 0x00, 0x03, 0x0c, 0x5f, 0xff, 0x0d, 0x69, 0x14, 0x0c, 0x0c, 0x00, 0x00, 0x00,
+            0x01, 0x01, 0xe7, 0x7c, 0x00, 0x00,
+        ],
+    ];
+    check_prop(
+        "twemcache_cached_value_matches_reference_on_structured_and_hostile_bytes",
+        500,
+        |rng| {
+            if rng.weighted(1, 4) {
+                return rng.bytes(192);
+            }
+            let status = match rng.next_usize(8) {
+                0 => None,
+                1 => Some(CachedValueStatus::FOUND),
+                2 => Some(CachedValueStatus::NOT_FOUND),
+                3 => Some(CachedValueStatus::DELETED),
+                4 => Some(CachedValueStatus::DO_NOT_CACHE),
+                5 => Some(CachedValueStatus::EVICTED),
+                6 => Some(CachedValueStatus::SERIALIZATION_FAILED),
+                _ => Some(CachedValueStatus(rng.i32_edge())),
+            };
+            let value = match rng.next_usize(5) {
+                0 => None,
+                1 => Some(Vec::new()),
+                2 => Some((*rng.choose(valid_mvals)).to_vec()),
+                3 => {
+                    let mut v = (*rng.choose(valid_mvals)).to_vec();
+                    if !v.is_empty() {
+                        let at = rng.next_usize(v.len());
+                        v[at] = rng.next_u64() as u8;
+                    }
+                    Some(v)
+                }
+                _ => Some(rng.bytes(96)),
+            };
+            let cv = CachedValue::new(
+                value,
+                status,
+                rng.bool().then(|| rng.i64_edge()),
+                rng.bool().then(|| rng.i64_edge()),
+                rng.bool().then(|| rng.i64_edge()),
+                rng.bool().then(|| rng.i64_edge()),
+                rng.bool().then(|| rng.next_u64() as i16),
+            );
+            let mut blob = xai_x_thrift::serialize_binary(&cv).unwrap();
+            if rng.weighted(1, 5) && !blob.is_empty() {
+                let cut = rng.next_usize(blob.len());
+                blob.truncate(cut);
+            } else if rng.weighted(1, 5) && !blob.is_empty() {
+                let at = rng.next_usize(blob.len());
+                blob[at] = rng.next_u64() as u8;
+            }
+            blob
+        },
+        |bytes| shrink_bytes(bytes),
+        |bytes| {
+            let actual = cached_value(bytes);
+            let expected = ref_cached_value(bytes);
+            if !cached_labels_eq_bits(actual.as_ref(), expected.as_ref()) {
+                return Err(format!(
+                    "cached_value mismatch on {:02x?}:\n  actual:   {actual:?}\n  expected: {expected:?}",
+                    bytes
+                ));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[derive(Clone, Debug)]
+struct EnvelopeRoundTripCase {
+    filled_at_ms: u64,
+    step: u8,
+    items: Vec<RawSafetyLabel>,
+}
+
+fn shrink_envelope_case(case: &EnvelopeRoundTripCase) -> Vec<EnvelopeRoundTripCase> {
+    let mut out = Vec::new();
+    for items in shrink_vec(&case.items, 0) {
+        out.push(EnvelopeRoundTripCase {
+            filled_at_ms: case.filled_at_ms,
+            step: case.step,
+            items,
+        });
+    }
+    if case.step > 0 {
+        out.push(EnvelopeRoundTripCase {
+            filled_at_ms: case.filled_at_ms,
+            step: 0,
+            items: case.items.clone(),
+        });
+    }
+    if case.filled_at_ms > 0 {
+        out.push(EnvelopeRoundTripCase {
+            filled_at_ms: 0,
+            step: case.step,
+            items: case.items.clone(),
+        });
+    }
+    out
+}
+
+#[test]
 fn decoders_never_panic_on_arbitrary_bytes_and_envelope_round_trips() {
     check_prop(
         "decoders_never_panic_on_arbitrary_bytes",
@@ -650,26 +924,27 @@ fn decoders_never_panic_on_arbitrary_bytes_and_envelope_round_trips() {
             }
             let _ = cached_value(bytes);
             let _ = Envelope::decode(bytes);
+            crate::strato_warm::fuzz_decode(bytes);
             Ok(())
         },
     );
 
+    let metas = safety_label_metas();
     check_prop(
         "cached_value_and_envelope_round_trip",
-        200,
+        300,
         |rng| {
-            let count = rng.next_usize(5);
+            let count = rng.next_usize(6);
             let items: Vec<RawSafetyLabel> = (0..count)
                 .map(|_| {
-                    let lt = *rng.choose(&[
-                        SafetyLabelType::SPAM,
-                        SafetyLabelType::BOUNCE,
-                        SafetyLabelType::NSFW_HIGH_PRECISION,
-                        SafetyLabelType::IAS_REVIEWED,
-                        SafetyLabelType::FOSNR_VIOLENT_SPEECH,
-                    ]);
-                    let mval = if rng.weighted(1, 6) {
-                        rng.bytes(16)
+                    let lt = match rng.next_usize(6) {
+                        0 => SafetyLabelType::IAS_REVIEWED,
+                        1 => SafetyLabelType::DEPRECATED_LABEL_144,
+                        2 => SafetyLabelType(rng.i32_edge()),
+                        _ => rng.choose(metas).label_type,
+                    };
+                    let mval = if rng.weighted(1, 5) {
+                        rng.bytes(24)
                     } else {
                         crate::testing::mval(&gen_safety_label(rng)).unwrap()
                     };
@@ -679,35 +954,185 @@ fn decoders_never_panic_on_arbitrary_bytes_and_envelope_round_trips() {
                     }
                 })
                 .collect();
-            let filled_at_ms = rng.next_u64() & ((1u64 << 50) - 1);
-            (filled_at_ms, items)
+            let filled_at_ms = rng.u64_edge();
+            let rand_step = rng.next_u64() as u8;
+            let step = *rng.choose(&[0, 1, 2, 127, 255, rand_step]);
+            EnvelopeRoundTripCase {
+                filled_at_ms,
+                step,
+                items,
+            }
         },
-        |_| Vec::new(),
-        |(filled_at_ms, items)| {
-            let fill = Fill::new(*filled_at_ms);
-            let expected =
-                raw_labels(items).ok_or_else(|| "raw_labels panicked unexpectedly".to_owned())?;
-            let encoded = encode_entry(fill, items.clone());
+        shrink_envelope_case,
+        |case| {
+            let fill = Fill {
+                filled_at_ms: case.filled_at_ms,
+                step: case.step,
+            };
+            let raw_map =
+                raw_labels(&case.items).ok_or_else(|| "raw_labels returned None".to_owned())?;
+            let pair_map = raw_label_pairs(
+                case.items
+                    .iter()
+                    .map(|item| (item.lkey, item.mval.as_slice())),
+            )
+            .ok_or_else(|| "raw_label_pairs returned None".to_owned())?;
+            if !label_map_eq_bits(&raw_map, &pair_map) {
+                return Err("raw_labels and raw_label_pairs disagreed".to_owned());
+            }
+
+            let encoded = encode_entry(fill, &case.items);
             let decoded = Envelope::decode(&encoded)
                 .ok_or_else(|| "Envelope::decode returned None on valid entry".to_owned())?;
-            let decoded_map = decoded.into_labels();
-            if decoded_map.labels.len() != expected.labels.len() {
+            if decoded.fill != fill {
+                return Err(format!("fill mismatch: {:?} vs {fill:?}", decoded.fill));
+            }
+            if case.items.is_empty() {
+                if decoded.status != Status::NotFound {
+                    return Err(format!("empty items decoded as {:?}", decoded.status));
+                }
+            } else {
+                let expected = twemcache_types_only(raw_map);
+                match decoded.status {
+                    Status::Found(got) => {
+                        if !label_map_eq_bits(&got, &expected) {
+                            return Err(format!(
+                                "envelope labels mismatch:\n  got: {got:?}\n  exp: {expected:?}"
+                            ));
+                        }
+                    }
+                    Status::NotFound => {
+                        return Err("non-empty items decoded as NotFound".to_owned());
+                    }
+                }
+            }
+            for end in 0..encoded.len() {
+                let _ = Envelope::decode(&encoded[..end]);
+            }
+            Ok(())
+        },
+    );
+
+    check_prop(
+        "envelope_rejects_malformed_headers_and_never_panics_on_hostile_protobufs",
+        400,
+        |rng| {
+            let mode = rng.next_usize(5);
+            match mode {
+                0 => {
+                    let mut version = rng.next_u64() as u8;
+                    if version == TEST_VALUE_VERSION {
+                        version = version.wrapping_add(1);
+                    }
+                    let mut bytes = vec![version];
+                    bytes.extend_from_slice(&rng.bytes(64));
+                    (false, bytes)
+                }
+                1 => {
+                    let step = 256 + (rng.next_u64() as u32 % (u32::MAX - 256));
+                    let entry = StoredEntry {
+                        filled_at_ms: rng.u64_edge(),
+                        step,
+                        items: Vec::new(),
+                    };
+                    let mut bytes = vec![TEST_VALUE_VERSION];
+                    bytes.extend_from_slice(&entry.encode_to_vec());
+                    (false, bytes)
+                }
+                2 => {
+                    let bad_len = *rng.choose(&[0, 1, 2, 3, 5, 8, 32]);
+                    let entry = StoredEntry {
+                        filled_at_ms: rng.u64_edge(),
+                        step: u32::from(rng.next_u64() as u8),
+                        items: vec![StoredItem {
+                            lkey: vec![0x80; bad_len],
+                            mval: rng.bytes(16),
+                        }],
+                    };
+                    let mut bytes = vec![TEST_VALUE_VERSION];
+                    bytes.extend_from_slice(&entry.encode_to_vec());
+                    (false, bytes)
+                }
+                3 => {
+                    let mut bytes = vec![TEST_VALUE_VERSION];
+                    bytes.extend_from_slice(&rng.bytes(128));
+                    (true, bytes)
+                }
+                _ => {
+                    let item = RawSafetyLabel {
+                        lkey: encode_lkey(SafetyLabelType::SPAM),
+                        mval: crate::testing::mval(&gen_safety_label(rng)).unwrap(),
+                    };
+                    let mut bytes = encode_entry(Fill::new(rng.u64_edge()), &[item]);
+                    if !bytes.is_empty() {
+                        if rng.bool() {
+                            let cut = rng.next_usize(bytes.len());
+                            bytes.truncate(cut);
+                        } else {
+                            let at = rng.next_usize(bytes.len());
+                            bytes[at] = rng.next_u64() as u8;
+                        }
+                    }
+                    (true, bytes)
+                }
+            }
+        },
+        |(may_succeed, bytes)| {
+            if *may_succeed {
+                shrink_bytes(bytes).into_iter().map(|b| (true, b)).collect()
+            } else {
+                Vec::new()
+            }
+        },
+        |(may_succeed, bytes)| {
+            let decoded = Envelope::decode(bytes);
+            if !may_succeed && decoded.is_some() {
                 return Err(format!(
-                    "envelope label count mismatch: {} vs {}",
-                    decoded_map.labels.len(),
-                    expected.labels.len()
+                    "expected None on invalid envelope header {:02x?}, got {decoded:?}",
+                    bytes
                 ));
             }
-            for (k, exp) in &expected.labels {
-                let got = decoded_map
-                    .labels
-                    .get(k)
-                    .ok_or_else(|| format!("missing label key {k}"))?;
-                if !proto_eq_bits(got, exp) {
-                    return Err(format!(
-                        "label {k} mismatch:\n  got: {got:?}\n  exp: {exp:?}"
-                    ));
-                }
+            let ref_decoded = bytes
+                .split_first()
+                .filter(|&(&v, _)| v == TEST_VALUE_VERSION)
+                .and_then(|(_, body)| StoredEntry::decode(body).ok())
+                .and_then(|entry| {
+                    let fill = Fill {
+                        filled_at_ms: entry.filled_at_ms,
+                        step: u8::try_from(entry.step).ok()?,
+                    };
+                    if entry.items.is_empty() {
+                        return Some(Envelope {
+                            fill,
+                            status: Status::NotFound,
+                        });
+                    }
+                    if entry.items.iter().any(|item| item.lkey.len() != 4) {
+                        return None;
+                    }
+                    let labels = raw_label_pairs(entry.items.iter().map(|item| {
+                        let lkey: [u8; 4] = item.lkey.as_slice().try_into().unwrap();
+                        (lkey, item.mval.as_slice())
+                    }))?;
+                    Some(Envelope {
+                        fill,
+                        status: Status::Found(twemcache_types_only(labels)),
+                    })
+                });
+            let eq = match (&decoded, &ref_decoded) {
+                (None, None) => true,
+                (Some(a), Some(b)) if a.fill == b.fill => match (&a.status, &b.status) {
+                    (Status::NotFound, Status::NotFound) => true,
+                    (Status::Found(am), Status::Found(bm)) => label_map_eq_bits(am, bm),
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !eq {
+                return Err(format!(
+                    "zero-copy Envelope::decode disagreed with prost reference on {:02x?}:\n  got: {decoded:?}\n  ref: {ref_decoded:?}",
+                    bytes
+                ));
             }
             Ok(())
         },

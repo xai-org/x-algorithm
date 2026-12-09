@@ -44,11 +44,6 @@ impl StratoRead for UserTfeTopCountry {
 }
 
 #[cfg(test)]
-pub(crate) fn fuzz_decode(bytes: &[u8]) {
-    drop(strato_decode::<UserTfeTopCountry>(bytes));
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::clients::strato::answer::Thrift::{Bool, Str, Struct, I64};

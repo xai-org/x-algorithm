@@ -1,10 +1,9 @@
 use crate::ingress::{self, Entry};
 use crate::metrics::{self as ft_metrics, Endpoint, RequestLevel, RequestMetrics};
-use crate::models::{Evaluation, RequestViewer};
+use crate::models::RequestViewer;
 use crate::params::ClientSwitches;
-use crate::post_evaluator::{PostEvaluation, PostEvaluator};
-use crate::quote::{Passes, QuoteRendering, Rerendered};
-use crate::rules::{NoTrace, SafetyLevel, WireLevel};
+use crate::post_evaluator::{NoTrace, PostEvaluation, PostEvaluator};
+use crate::rules::{SafetyLevel, WireLevel};
 use crate::treatment;
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
@@ -18,7 +17,6 @@ pub(crate) trait EntryComparator: Send + Sync {
         viewer: &RequestViewer,
         safety_level: SafetyLevel,
         outcomes: &[PostEvaluation],
-        quote_passes: &Passes,
     );
 }
 
@@ -96,11 +94,10 @@ impl EvaluateTweetsEndpoint {
             safety_level,
             candidates,
         );
-        let (_, outcomes, quote_passes) = self
+        let (_, outcomes) = self
             .post_evaluator
             .run(request, metrics, &mut NoTrace)
             .await;
-        let mut rerendered = quote_passes.ran().iter().peekable();
         let mut evaluated = outcomes.iter().peekable();
         let answers: Vec<Answer> = entries
             .iter()
@@ -108,15 +105,7 @@ impl EvaluateTweetsEndpoint {
                 Entry::NotJudged => Answer::NotJudged,
                 Entry::Judged(candidate) => {
                     match evaluated.next_if(|outcome| outcome.key() == candidate.key()) {
-                        Some(outcome) => {
-                            let rerendered = rerendered
-                                .next_if(|pass| pass.key == outcome.key())
-                                .and_then(|pass| match pass.outcome.rendering() {
-                                    QuoteRendering::Rerendered(rerendered) => Some(rerendered),
-                                    QuoteRendering::Served | QuoteRendering::Omitted => None,
-                                });
-                            Answer::Evaluated(&outcome.evaluation, rerendered)
-                        }
+                        Some(outcome) => Answer::Evaluated(outcome),
                         None => Answer::Unpaired,
                     }
                 }
@@ -124,7 +113,7 @@ impl EvaluateTweetsEndpoint {
             .collect();
         let evaluations = || {
             answers.iter().filter_map(|answer| match answer {
-                Answer::Evaluated(evaluation, _) => Some(*evaluation),
+                Answer::Evaluated(outcome) => Some(&outcome.evaluation),
                 Answer::NotJudged | Answer::Unpaired => None,
             })
         };
@@ -146,14 +135,14 @@ impl EvaluateTweetsEndpoint {
             .map(|answer| {
                 let outcome = match answer {
                     Answer::NotJudged => Outcome::NotEvaluated(vf_pb::NotEvaluated {}),
-                    Answer::Evaluated(evaluation, None) => treatment::evaluate_tweets_outcome(
-                        Some(evaluation),
-                        safety_level,
-                        &policies,
-                    ),
-                    Answer::Evaluated(_, Some(rerendered)) => {
-                        treatment::rerendered_outcome(rerendered)
-                    }
+                    Answer::Evaluated(outcome) => match outcome.rerendered() {
+                        Some(rerendered) => treatment::rerendered_outcome(rerendered),
+                        None => treatment::evaluate_tweets_outcome(
+                            Some(&outcome.evaluation),
+                            safety_level,
+                            &policies,
+                        ),
+                    },
                     Answer::Unpaired => {
                         treatment::evaluate_tweets_outcome(None, safety_level, &policies)
                     }
@@ -164,7 +153,7 @@ impl EvaluateTweetsEndpoint {
             })
             .collect();
         if let Some(comparator) = &self.comparator {
-            comparator.compare(&viewer, safety_level, &outcomes, &quote_passes);
+            comparator.compare(&viewer, safety_level, &outcomes);
         }
         Ok(vf_pb::EvaluateTweetsResponse { results })
     }
@@ -173,7 +162,7 @@ impl EvaluateTweetsEndpoint {
 enum Answer<'a> {
     NotJudged,
     Unpaired,
-    Evaluated(&'a Evaluation, Option<&'a Rerendered>),
+    Evaluated(&'a PostEvaluation),
 }
 
 #[cfg(test)]

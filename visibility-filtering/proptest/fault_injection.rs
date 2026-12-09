@@ -1,122 +1,26 @@
 use super::world::{
-    FaultKind, FaultSpec, SwappableSources, WorldSpec, absent_fetchers, best_effort_fetchers,
+    FaultKind, FaultSpec, WorldHarness, WorldSpec, absent_fetchers, best_effort_fetchers,
     both_rpc_levels, post_levels, proto_level_for, thrift_level_for,
 };
 use super::{Rng, Shrink, check_async_prop, shrink_vec};
 use crate::clients::socialgraph_client::Graph;
-use crate::evaluate_tweets::EvaluateTweetsEndpoint;
-use crate::filter_tweets::FilterTweetsEndpoint;
-use crate::metrics::{Endpoint, Metrics, RequestLevel};
+use crate::hydration::{Stake, nodes_matching_stake};
+use crate::metrics::Metrics;
+use crate::models::viewer::Client;
 use crate::models::{
-    Evaluation, PlacedCandidate, Placement, RawCandidate, RequestViewer, RetweetMerge, TweetId,
-    Verdict,
+    Evaluation, EvaluationKey, Placement, RequestViewer, RetweetMerge, TweetId, Verdict,
+    Withholding,
 };
-use crate::params::ClientSwitches;
-use crate::post_evaluator::{PostEvaluator, PostObserver};
-use crate::rules::{NoTrace, RuleEngine, SafetyLevel};
-use crate::scenario::tweet_data;
+use crate::post_evaluator::NoTrace;
+use crate::result_label::{filter_label, state_label};
+use crate::rules::{ACCEPTED_BEST_EFFORT_READS, QuoteEntries, SafetyLevel};
 use crate::treatment;
 use std::sync::Arc;
-use tonic::Request;
 use vf_pb::tweet_evaluation::Outcome;
 use xai_visibility_filtering_proto as vf_pb;
+use xai_x_thrift::action::Action as ThriftAction;
+use xai_x_thrift::safety_result::FilteredReason as ThriftFilteredReason;
 use xai_x_thrift::tweet_service::TweetFieldsResultState;
-
-use crate::rules::ACCEPTED_BEST_EFFORT_READS;
-
-struct FaultHarness {
-    sources: Arc<SwappableSources>,
-    switches: ClientSwitches,
-    evaluator: Arc<PostEvaluator>,
-    evaluate_tweets: EvaluateTweetsEndpoint,
-    filter_tweets: FilterTweetsEndpoint,
-}
-
-impl FaultHarness {
-    fn new() -> Self {
-        let sources = Arc::new(SwappableSources::new());
-        let switches = ClientSwitches::for_tests();
-        let evaluator = Arc::new(PostEvaluator::new(
-            Arc::clone(&sources) as _,
-            RuleEngine::for_tests(),
-            Arc::default(),
-            Metrics::none(),
-        ));
-        let evaluate_tweets =
-            EvaluateTweetsEndpoint::new(Arc::clone(&evaluator), switches.clone(), None);
-        let filter_tweets = FilterTweetsEndpoint::new(Arc::clone(&evaluator), switches.clone());
-        Self {
-            sources,
-            switches,
-            evaluator,
-            evaluate_tweets,
-            filter_tweets,
-        }
-    }
-
-    async fn evaluate_world<O: PostObserver>(
-        &self,
-        world: &WorldSpec,
-        level: SafetyLevel,
-        tweets: &[(u64, Option<u64>)],
-        retweet_merge: RetweetMerge,
-        observer: &mut O,
-    ) -> Vec<crate::post_evaluator::PostEvaluation> {
-        self.sources.set(world.build_sources());
-        let viewer = match retweet_merge {
-            RetweetMerge::Merged => RequestViewer::with_context(
-                world.viewer.id,
-                Some(
-                    world
-                        .viewer
-                        .client
-                        .context(world.viewer.id, world.viewer.country.as_deref()),
-                ),
-            ),
-            RetweetMerge::Unmerged => {
-                RequestViewer::new(world.viewer.id, world.viewer.country.clone())
-            }
-        };
-        let candidates: Vec<PlacedCandidate> = tweets
-            .iter()
-            .map(|&(tid, outer)| PlacedCandidate {
-                candidate: RawCandidate {
-                    tweet_id: TweetId(tid),
-                    request_author_id: None,
-                },
-                placement: match outer {
-                    Some(outer) => Placement::InnerQuoted {
-                        outer: TweetId(outer),
-                    },
-                    None => Placement::Standalone,
-                },
-            })
-            .collect();
-        let batch = match retweet_merge {
-            RetweetMerge::Merged => crate::ingress::evaluate_tweets_batch(
-                self.evaluator.rule_engine(),
-                &self.switches,
-                viewer,
-                level,
-                candidates,
-            ),
-            RetweetMerge::Unmerged => crate::ingress::filter_tweets_batch(
-                self.evaluator.rule_engine(),
-                &self.switches,
-                viewer,
-                level,
-                candidates,
-            ),
-        };
-        let endpoint = match retweet_merge {
-            RetweetMerge::Merged => Endpoint::EvaluateTweets,
-            RetweetMerge::Unmerged => Endpoint::FilterTweets,
-        };
-        let metrics = Metrics::none().request(endpoint, RequestLevel::Named(level));
-        let (_, outcomes, _) = self.evaluator.run(batch, &metrics, observer).await;
-        outcomes
-    }
-}
 
 #[derive(Clone, Debug)]
 struct FaultCase {
@@ -131,7 +35,7 @@ impl FaultCase {
         let level = *rng.choose(levels);
         let mut pool = world.tweet_ids();
         pool.push(99);
-        let len = rng.range_usize(0, 6);
+        let len = rng.range_usize(1, 6);
         let tweets = (0..len)
             .map(|_| {
                 let tid = *rng.choose(&pool);
@@ -160,6 +64,16 @@ impl Shrink for FaultCase {
                 ..self.clone()
             });
         }
+        for i in 0..self.tweets.len() {
+            if self.tweets[i].1.is_some() {
+                let mut tweets = self.tweets.clone();
+                tweets[i].1 = None;
+                out.push(Self {
+                    tweets,
+                    ..self.clone()
+                });
+            }
+        }
         for world in self.world.shrink() {
             out.push(Self {
                 world,
@@ -171,11 +85,44 @@ impl Shrink for FaultCase {
 }
 
 #[derive(Clone, Debug)]
+struct CrossRpcCase(FaultCase);
+
+impl CrossRpcCase {
+    fn generate(rng: &mut Rng) -> Self {
+        let mut case = FaultCase::generate(rng, &both_rpc_levels(), false);
+        for tweet in &mut case.world.tweets {
+            tweet.source_tweet_id = None;
+            tweet.source_user_id = None;
+        }
+        case.world.viewer.client = Client::MacApp;
+        Self(case)
+    }
+}
+
+impl Shrink for CrossRpcCase {
+    fn shrink(&self) -> Vec<Self> {
+        self.0
+            .shrink()
+            .into_iter()
+            .filter(|candidate| {
+                candidate.world.viewer.client == Client::MacApp
+                    && candidate
+                        .world
+                        .tweets
+                        .iter()
+                        .all(|t| t.source_tweet_id.is_none())
+            })
+            .map(Self)
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug)]
 struct BestEffortCase {
     healthy: WorldSpec,
     faults: FaultSpec,
     level: SafetyLevel,
-    tweet_ids: Vec<u64>,
+    tweets: Vec<(u64, Option<u64>)>,
 }
 
 impl BestEffortCase {
@@ -197,38 +144,54 @@ impl BestEffortCase {
             ]);
             faults.fetcher_faults.push((f, kind));
         }
-        if rng.weighted(1, 3) && !healthy.authors.is_empty() {
+        if rng.weighted(1, 2) && !healthy.authors.is_empty() {
             faults.missing_graphs.push(Graph::Follows);
         }
-        let has_best_effort_standalone_edges = match level {
-            SafetyLevel::TimelineHomeHydration => true,
+        let best_effort_viewer_edges = match level {
+            SafetyLevel::TimelineHomeHydration | SafetyLevel::TimelineHomePromotedHydration => true,
             SafetyLevel::FilterAll
             | SafetyLevel::TimelineHome
             | SafetyLevel::TimelineHomeRecommendations
-            | SafetyLevel::TimelineHomePromotedHydration
             | SafetyLevel::ImmersiveExpandedRecommendations
             | SafetyLevel::QuotedTweetRules
             | SafetyLevel::NotificationsFollow
             | SafetyLevel::NotificationsWriterV2 => false,
         };
-        if has_best_effort_standalone_edges && rng.weighted(1, 3) {
+        if best_effort_viewer_edges && rng.weighted(1, 2) {
             let graph = if rng.bool() {
                 Graph::Follows
             } else {
                 Graph::Blocks
             };
-            if !faults.failed_graphs.contains(&graph) {
+            if rng.bool() {
                 faults.failed_graphs.push(graph);
+            } else {
+                faults.hung_graphs.push(graph);
             }
         }
         let pool = healthy.tweet_ids();
         let len = rng.range_usize(1, 4);
-        let tweet_ids = (0..len).map(|_| *rng.choose(&pool)).collect();
+        let allow_quotes = thrift_level_for(level).is_some();
+        let mut tweets = Vec::with_capacity(len + 1);
+        for _ in 0..len {
+            let tid = *rng.choose(&pool);
+            let outer = if allow_quotes && rng.weighted(1, 3) {
+                Some(*rng.choose(&pool))
+            } else {
+                None
+            };
+            if let Some(outer_id) = outer
+                && !tweets.contains(&(outer_id, None))
+            {
+                tweets.push((outer_id, None));
+            }
+            tweets.push((tid, outer));
+        }
         Self {
             healthy,
             faults,
             level,
-            tweet_ids,
+            tweets,
         }
     }
 }
@@ -236,11 +199,21 @@ impl BestEffortCase {
 impl Shrink for BestEffortCase {
     fn shrink(&self) -> Vec<Self> {
         let mut out = Vec::new();
-        for tweet_ids in shrink_vec(&self.tweet_ids, 1) {
+        for tweets in shrink_vec(&self.tweets, 1) {
             out.push(Self {
-                tweet_ids,
+                tweets,
                 ..self.clone()
             });
+        }
+        for i in 0..self.tweets.len() {
+            if self.tweets[i].1.is_some() {
+                let mut tweets = self.tweets.clone();
+                tweets[i].1 = None;
+                out.push(Self {
+                    tweets,
+                    ..self.clone()
+                });
+            }
         }
         for faults in self.faults.shrink() {
             if !faults.is_empty() {
@@ -325,7 +298,22 @@ impl Shrink for AbsentCase {
 
 #[tokio::test(start_paused = true)]
 async fn arbitrary_fault_subsets_never_panic_and_preserve_request_order() {
-    let harness = Arc::new(FaultHarness::new());
+    let harness = Arc::new(WorldHarness::new());
+
+    let empty_world = WorldSpec::generate(&mut Rng::new(0), true);
+    assert!(
+        harness
+            .evaluate_tweets(&empty_world, SafetyLevel::TimelineHomeHydration, &[])
+            .await
+            .is_empty()
+    );
+    assert!(
+        harness
+            .filter_tweets(&empty_world, SafetyLevel::TimelineHome, &[])
+            .await
+            .is_empty()
+    );
+
     check_async_prop(
         "arbitrary_fault_subsets_never_panic_and_preserve_request_order",
         120,
@@ -336,7 +324,7 @@ async fn arbitrary_fault_subsets_never_panic_and_preserve_request_order() {
                 let expected_keys: Vec<_> = case
                     .tweets
                     .iter()
-                    .map(|&(tid, outer)| crate::models::EvaluationKey {
+                    .map(|&(tid, outer)| EvaluationKey {
                         tweet_id: TweetId(tid),
                         placement: match outer {
                             Some(o) => Placement::InnerQuoted { outer: TweetId(o) },
@@ -361,58 +349,48 @@ async fn arbitrary_fault_subsets_never_panic_and_preserve_request_order() {
                             "PostEvaluator(Merged) order/count mismatch:\n  got: {got_keys:?}\n  exp: {expected_keys:?}"
                         ));
                     }
-                    harness.sources.set(case.world.build_sources());
-                    let mut req = Request::new(vf_pb::EvaluateTweetsRequest {
-                        safety_level: thrift_level_for(case.level).unwrap(),
-                        viewer_id: case.world.viewer.id,
-                        tweets: case
-                            .tweets
-                            .iter()
-                            .map(|&(tid, outer)| tweet_data(tid, outer))
-                            .collect(),
-                    });
+                    let resp_outcomes = harness
+                        .evaluate_tweets(&case.world, case.level, &case.tweets)
+                        .await;
+                    if resp_outcomes.len() != case.tweets.len() {
+                        return Err(format!(
+                            "EvaluateTweets result count mismatch: {} vs {}",
+                            resp_outcomes.len(),
+                            case.tweets.len()
+                        ));
+                    }
                     let ctx = case
                         .world
                         .viewer
                         .client
                         .context(case.world.viewer.id, case.world.viewer.country.as_deref());
-                    req.metadata_mut().insert(
-                        "twittercontext",
-                        xai_twittercontext::hydrate_twitter_context(&ctx).unwrap(),
-                    );
-                    let resp = harness.evaluate_tweets.handle(req).await.unwrap().into_inner();
-                    if resp.results.len() != case.tweets.len() {
-                        return Err(format!(
-                            "EvaluateTweets result count mismatch: {} vs {}",
-                            resp.results.len(),
-                            case.tweets.len()
-                        ));
-                    }
                     let viewer = RequestViewer::with_context(case.world.viewer.id, Some(ctx));
                     let metrics = Metrics::none();
-                    for (pos, ((&(_, outer), expected), got)) in case
+                    for (pos, ((&(_, outer), expected), got_outcome)) in case
                         .tweets
                         .iter()
                         .zip(&outcomes)
-                        .zip(&resp.results)
+                        .zip(&resp_outcomes)
                         .enumerate()
                     {
-                        let got_outcome = got.outcome.as_ref().ok_or_else(|| {
-                            format!("EvaluateTweets omitted outcome at pos={pos}")
-                        })?;
-                        match (outer, case.level.spec().quote_entries()) {
-                            (Some(_), crate::rules::QuoteEntries::NotJudged) => {
-                                if !matches!(got_outcome, Outcome::NotEvaluated(_)) {
-                                    return Err(format!(
-                                        "EvaluateTweets order/quote mismatch at pos={pos}: expected NotEvaluated, got {got_outcome:?}"
-                                    ));
-                                }
-                                continue;
+                        if outer.is_some()
+                            && matches!(case.level.spec().quote_entries(), QuoteEntries::NotJudged)
+                        {
+                            if !matches!(got_outcome, Outcome::NotEvaluated(_)) {
+                                return Err(format!(
+                                    "EvaluateTweets order/quote mismatch at pos={pos}: expected NotEvaluated, got {got_outcome:?}"
+                                ));
                             }
-                            (Some(_), crate::rules::QuoteEntries::JudgedWithQuotePass { .. }) => {
-                                continue;
+                            continue;
+                        }
+                        if let Some(rerendered) = expected.rerendered() {
+                            let expected_outcome = treatment::rerendered_outcome(rerendered);
+                            if got_outcome != &expected_outcome {
+                                return Err(format!(
+                                    "EvaluateTweets rerendered quote mismatch at pos={pos}: expected {expected_outcome:?}, got {got_outcome:?}"
+                                ));
                             }
-                            (Some(_), crate::rules::QuoteEntries::Judged) | (None, _) => {}
+                            continue;
                         }
                         let policies = harness.switches.limited_actions_policies(
                             &viewer,
@@ -447,32 +425,49 @@ async fn arbitrary_fault_subsets_never_panic_and_preserve_request_order() {
                 }
 
                 if proto_level_for(case.level).is_some() {
-                    harness.sources.set(case.world.build_sources());
-                    let req = vf_pb::VisibilityFilterRequest {
-                        safety_level: proto_level_for(case.level).unwrap().into(),
-                        viewer_id: case.world.viewer.id,
-                        country_code: case.world.viewer.country.clone(),
-                        tweets: case
-                            .tweets
-                            .iter()
-                            .map(|&(tid, _)| vf_pb::TweetInput {
-                                tweet_id: tid,
-                                author_id: None,
-                            })
-                            .collect(),
-                    };
+                    let standalone: Vec<(u64, Option<u64>)> =
+                        case.tweets.iter().map(|&(tid, _)| (tid, None)).collect();
+                    let ft_outcomes = harness
+                        .evaluate_world(
+                            &case.world,
+                            case.level,
+                            &standalone,
+                            RetweetMerge::Unmerged,
+                            &mut NoTrace,
+                        )
+                        .await;
                     let resp = harness
-                        .filter_tweets
-                        .handle(Request::new(req))
-                        .await
-                        .unwrap()
-                        .into_inner();
-                    let got_ids: Vec<u64> = resp.results.iter().map(|r| r.tweet_id).collect();
-                    let exp_ids: Vec<u64> = case.tweets.iter().map(|&(tid, _)| tid).collect();
-                    if got_ids != exp_ids {
+                        .filter_tweets(&case.world, case.level, &case.tweets)
+                        .await;
+                    if resp.len() != ft_outcomes.len() {
                         return Err(format!(
-                            "FilterTweets order/count mismatch:\n  got: {got_ids:?}\n  exp: {exp_ids:?}"
+                            "FilterTweets count mismatch: {} vs {}",
+                            resp.len(),
+                            ft_outcomes.len()
                         ));
+                    }
+                    for (pos, (expected, got)) in ft_outcomes.iter().zip(&resp).enumerate() {
+                        if got.tweet_id != expected.tweet_id.0 {
+                            return Err(format!(
+                                "FilterTweets order mismatch at pos={pos}: got {} vs exp {}",
+                                got.tweet_id, expected.tweet_id.0
+                            ));
+                        }
+                        let (exp_action, exp_reason) =
+                            treatment::proto_action(expected.evaluation.verdict());
+                        if got.action.is_none() || got.action != Some(exp_action) {
+                            return Err(format!(
+                                "FilterTweets action mismatch at pos={pos}: got {:?} vs exp {:?}",
+                                got.action,
+                                Some(exp_action)
+                            ));
+                        }
+                        if got.filtered_reason != exp_reason {
+                            return Err(format!(
+                                "FilterTweets filtered_reason mismatch at pos={pos}: got {:?} vs exp {exp_reason:?}",
+                                got.filtered_reason
+                            ));
+                        }
                     }
                 }
                 Ok(())
@@ -484,7 +479,7 @@ async fn arbitrary_fault_subsets_never_panic_and_preserve_request_order() {
 
 #[tokio::test(start_paused = true)]
 async fn best_effort_faults_never_partial_or_unresolve_and_respect_fail_open_direction() {
-    let harness = Arc::new(FaultHarness::new());
+    let harness = Arc::new(WorldHarness::new());
     check_async_prop(
         "best_effort_faults_never_partial_or_unresolve_and_respect_fail_open_direction",
         100,
@@ -492,28 +487,28 @@ async fn best_effort_faults_never_partial_or_unresolve_and_respect_fail_open_dir
         |case| {
             let harness = Arc::clone(&harness);
             async move {
-                let tweets: Vec<(u64, Option<u64>)> =
-                    case.tweet_ids.iter().map(|&id| (id, None)).collect();
                 let merge = if thrift_level_for(case.level).is_some() {
                     RetweetMerge::Merged
                 } else {
                     RetweetMerge::Unmerged
                 };
                 let healthy_evals = harness
-                    .evaluate_world(&case.healthy, case.level, &tweets, merge, &mut NoTrace)
+                    .evaluate_world(&case.healthy, case.level, &case.tweets, merge, &mut NoTrace)
                     .await;
                 let mut faulted_world = case.healthy.clone();
                 faulted_world.faults = case.faults.clone();
                 let faulted_evals = harness
-                    .evaluate_world(&faulted_world, case.level, &tweets, merge, &mut NoTrace)
+                    .evaluate_world(&faulted_world, case.level, &case.tweets, merge, &mut NoTrace)
                     .await;
 
-                if healthy_evals.len() != tweets.len() || faulted_evals.len() != tweets.len() {
+                if healthy_evals.len() != case.tweets.len()
+                    || faulted_evals.len() != case.tweets.len()
+                {
                     return Err(format!(
                         "best-effort eval count mismatch: healthy={}, faulted={}, expected={}",
                         healthy_evals.len(),
                         faulted_evals.len(),
-                        tweets.len()
+                        case.tweets.len()
                     ));
                 }
 
@@ -552,6 +547,41 @@ async fn best_effort_faults_never_partial_or_unresolve_and_respect_fail_open_dir
                                         decided.by
                                     ));
                                 }
+                                if let (
+                                    Verdict::Shown {
+                                        label_interstitial: healthy_interstitial,
+                                        media: healthy_media,
+                                        ..
+                                    },
+                                    Verdict::Shown {
+                                        label_interstitial: faulted_interstitial,
+                                        media: faulted_media,
+                                        ..
+                                    },
+                                ) = (healthy_verdict, faulted_verdict)
+                                {
+                                    for (was_empty, added) in [
+                                        (
+                                            healthy_interstitial.is_none(),
+                                            faulted_interstitial.as_ref().map(|d| d.by),
+                                        ),
+                                        (
+                                            healthy_media.is_none(),
+                                            faulted_media.as_ref().map(|d| d.by),
+                                        ),
+                                    ] {
+                                        if was_empty
+                                            && let Some(by) = added
+                                            && !ACCEPTED_BEST_EFFORT_READS
+                                                .iter()
+                                                .any(|&(accepted, _, _)| accepted == by)
+                                        {
+                                            return Err(format!(
+                                                "best-effort fault added blur/interstitial on a shown post at pos={pos} with undocumented rule `{by}`\n  healthy: {healthy_verdict:?}\n  faulted: {faulted_verdict:?}"
+                                            ));
+                                        }
+                                    }
+                                }
                             }
                             other @ (Evaluation::Partial { .. }
                             | Evaluation::NotFound(_)
@@ -574,9 +604,8 @@ async fn best_effort_faults_never_partial_or_unresolve_and_respect_fail_open_dir
 
 #[tokio::test(start_paused = true)]
 async fn absent_stake_faults_never_enter_fail_open_defaults_or_turn_complete_partial() {
-    let harness = Arc::new(FaultHarness::new());
-    let absent_nodes =
-        crate::hydration::nodes_matching_stake(|s| matches!(s, crate::hydration::Stake::Absent(_)));
+    let harness = Arc::new(WorldHarness::new());
+    let absent_nodes = nodes_matching_stake(|s| matches!(s, Stake::Absent(_)));
 
     check_async_prop(
         "absent_stake_faults_never_enter_fail_open_defaults_or_turn_complete_partial",
@@ -647,20 +676,12 @@ async fn absent_stake_faults_never_enter_fail_open_defaults_or_turn_complete_par
 
 #[tokio::test(start_paused = true)]
 async fn filter_tweets_and_evaluate_tweets_stay_consistent_modulo_wire_projection() {
-    let harness = Arc::new(FaultHarness::new());
+    let harness = Arc::new(WorldHarness::new());
     check_async_prop(
         "filter_tweets_and_evaluate_tweets_stay_consistent_modulo_wire_projection",
         100,
-        |rng| {
-            let mut case = FaultCase::generate(rng, &both_rpc_levels(), false);
-            for tweet in &mut case.world.tweets {
-                tweet.source_tweet_id = None;
-                tweet.source_user_id = None;
-            }
-            case.world.viewer.client = crate::models::viewer::Client::MacApp;
-            case
-        },
-        |case| {
+        CrossRpcCase::generate,
+        |CrossRpcCase(case)| {
             let harness = Arc::clone(&harness);
             async move {
                 let eval_outcomes = harness
@@ -672,64 +693,31 @@ async fn filter_tweets_and_evaluate_tweets_stay_consistent_modulo_wire_projectio
                         &mut NoTrace,
                     )
                     .await;
-
-                harness.sources.set(case.world.build_sources());
                 let ft_resp = harness
-                    .filter_tweets
-                    .handle(Request::new(vf_pb::VisibilityFilterRequest {
-                        safety_level: proto_level_for(case.level).unwrap().into(),
-                        viewer_id: case.world.viewer.id,
-                        country_code: case.world.viewer.country.clone(),
-                        tweets: case
-                            .tweets
-                            .iter()
-                            .map(|&(tid, _)| vf_pb::TweetInput {
-                                tweet_id: tid,
-                                author_id: None,
-                            })
-                            .collect(),
-                    }))
-                    .await
-                    .unwrap()
-                    .into_inner()
-                    .results;
-
-                harness.sources.set(case.world.build_sources());
-                let mut et_req = Request::new(vf_pb::EvaluateTweetsRequest {
-                    safety_level: thrift_level_for(case.level).unwrap(),
-                    viewer_id: case.world.viewer.id,
-                    tweets: case
-                        .tweets
-                        .iter()
-                        .map(|&(tid, _)| tweet_data(tid, None))
-                        .collect(),
-                });
-                let ctx = case
-                    .world
-                    .viewer
-                    .client
-                    .context(case.world.viewer.id, case.world.viewer.country.as_deref());
-                et_req.metadata_mut().insert(
-                    "twittercontext",
-                    xai_twittercontext::hydrate_twitter_context(&ctx).unwrap(),
-                );
+                    .filter_tweets(&case.world, case.level, &case.tweets)
+                    .await;
                 let et_resp = harness
-                    .evaluate_tweets
-                    .handle(et_req)
-                    .await
-                    .unwrap()
-                    .into_inner()
-                    .results;
+                    .evaluate_tweets(&case.world, case.level, &case.tweets)
+                    .await;
 
                 for i in 0..case.tweets.len() {
                     let eval = &eval_outcomes[i].evaluation;
-                    let ft_kind = ft_resp[i].action.and_then(|a| a.kind);
-                    let et_out = et_resp[i].outcome.as_ref().unwrap();
-                    let (expected_ft_action, _) = treatment::proto_action(eval.verdict());
-                    if ft_kind != expected_ft_action.kind {
+                    let ft_row = &ft_resp[i];
+                    let ft_kind = ft_row.action.and_then(|a| a.kind);
+                    let et_out = &et_resp[i];
+                    let (expected_ft_action, expected_ft_reason) =
+                        treatment::proto_action(eval.verdict());
+                    if ft_row.action != Some(expected_ft_action) {
                         return Err(format!(
-                            "FilterTweets wire action disagreed with Evaluation at {i}: {ft_kind:?} vs {:?}",
-                            expected_ft_action.kind
+                            "FilterTweets wire action disagreed with Evaluation at {i}: {:?} vs {:?}",
+                            ft_row.action,
+                            Some(expected_ft_action)
+                        ));
+                    }
+                    if ft_row.filtered_reason != expected_ft_reason {
+                        return Err(format!(
+                            "FilterTweets filtered_reason disagreed with Evaluation at {i}: {:?} vs {expected_ft_reason:?}",
+                            ft_row.filtered_reason
                         ));
                     }
                     match eval {
@@ -758,6 +746,12 @@ async fn filter_tweets_and_evaluate_tweets_stay_consistent_modulo_wire_projectio
                                     "FilterTweets must Drop for {eval:?}, got {ft_kind:?}"
                                 ));
                             }
+                            if filter_label(ft_row).1 != "unspecified_reason" {
+                                return Err(format!(
+                                    "FilterTweets must send unspecified_reason for {eval:?}, got {:?}",
+                                    ft_row.filtered_reason
+                                ));
+                            }
                         }
                         Evaluation::Complete { verdict, .. } => {
                             let Outcome::ResultStateThriftCompact(bytes) = et_out else {
@@ -769,20 +763,84 @@ async fn filter_tweets_and_evaluate_tweets_stay_consistent_modulo_wire_projectio
                                 xai_x_thrift::deserialize_compact(bytes).unwrap();
                             match (verdict, &state, ft_kind) {
                                 (
-                                    Verdict::Withheld(_),
-                                    TweetFieldsResultState::Filtered(_),
+                                    Verdict::Withheld(decided),
+                                    TweetFieldsResultState::Filtered(filtered),
                                     Some(vf_pb::action::Kind::Drop(_)),
-                                ) => {}
+                                ) => {
+                                    let ft_reason = filter_label(ft_row).1;
+                                    match &decided.value {
+                                        Withholding::Tombstone(_) => {
+                                            if ft_reason != "unspecified_reason" {
+                                                return Err(format!(
+                                                    "Tombstone must project to unspecified_reason on FilterTweets, got {ft_reason}"
+                                                ));
+                                            }
+                                            if !matches!(
+                                                &filtered.reason,
+                                                ThriftFilteredReason::SafetyResult(sr)
+                                                    if matches!(sr.action, ThriftAction::Tombstone(_))
+                                            ) {
+                                                return Err(format!(
+                                                    "Tombstone must project to Thrift Tombstone on EvaluateTweets, got {:?}",
+                                                    filtered.reason
+                                                ));
+                                            }
+                                        }
+                                        Withholding::Drop(_) => {
+                                            #[expect(
+                                                clippy::wildcard_enum_match_arm,
+                                                reason = "FilteredReason is a generated Thrift union; every non-SafetyResult arm is a legacy drop"
+                                            )]
+                                            match &filtered.reason {
+                                                ThriftFilteredReason::SafetyResult(sr) => {
+                                                    if !matches!(sr.action, ThriftAction::Drop(_)) {
+                                                        return Err(format!(
+                                                            "Drop must project to Thrift Drop on EvaluateTweets, got {:?}",
+                                                            sr.action
+                                                        ));
+                                                    }
+                                                }
+                                                _ => {
+                                                    let et_reason = state_label(&state).1;
+                                                    if et_reason != ft_reason {
+                                                        return Err(format!(
+                                                            "FilterTweets vs EvaluateTweets drop reason mismatch at {i}: ft={ft_reason} vs et={et_reason}"
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 (
                                     Verdict::Shown { media: Some(_), .. },
-                                    TweetFieldsResultState::Found(_),
+                                    TweetFieldsResultState::Found(found),
                                     Some(vf_pb::action::Kind::Interstitial(_)),
-                                ) => {}
+                                ) => {
+                                    if found.suppress_reason.is_none() {
+                                        return Err(format!(
+                                            "EvaluateTweets omitted suppress_reason for media restriction at {i}"
+                                        ));
+                                    }
+                                    if filter_label(ft_row).1 != "contain_nsfw_media" {
+                                        return Err(format!(
+                                            "FilterTweets Interstitial must send contain_nsfw_media at {i}, got {:?}",
+                                            ft_row.filtered_reason
+                                        ));
+                                    }
+                                }
                                 (
                                     Verdict::Shown { media: None, .. } | Verdict::Fosnr(_),
                                     TweetFieldsResultState::Found(_),
                                     Some(vf_pb::action::Kind::Allow(_)),
-                                ) => {}
+                                ) => {
+                                    if ft_row.filtered_reason.is_some() {
+                                        return Err(format!(
+                                            "FilterTweets Allow must not carry filtered_reason at {i}, got {:?}",
+                                            ft_row.filtered_reason
+                                        ));
+                                    }
+                                }
                                 _ => {
                                     return Err(format!(
                                         "FilterTweets vs EvaluateTweets projection mismatch at {i}:\n  verdict: {verdict:?}\n  et: {state:?}\n  ft: {ft_kind:?}"

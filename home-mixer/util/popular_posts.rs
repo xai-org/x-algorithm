@@ -122,7 +122,9 @@ pub fn decode_stored(bytes: &[u8]) -> Result<StoredPopularPosts, String> {
         ));
     }
     let posts = body
-        .chunks_exact(POST_BYTES)
+        .as_chunks::<POST_BYTES>()
+        .0
+        .iter()
         .map(|c| SelectedPost {
             post_id: u64::from_be_bytes(c[..8].try_into().unwrap()),
             author_id: u64::from_be_bytes(c[8..16].try_into().unwrap()),

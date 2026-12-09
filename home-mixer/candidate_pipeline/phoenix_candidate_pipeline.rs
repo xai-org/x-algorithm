@@ -128,6 +128,7 @@ use crate::query_hydrators::user_inferred_gender_query_hydrator::UserInferredGen
 use crate::query_hydrators::user_installed_apps_query_hydrator::UserInstalledAppsQueryHydrator;
 use crate::query_hydrators::user_nsfw_consumption_query_hydrator::UserNsfwConsumptionQueryHydrator;
 use crate::query_hydrators::video_carousel_backoff_query_hydrator::VideoCarouselBackoffQueryHydrator;
+use crate::query_hydrators::video_carousel_backoff_schedule_query_hydrator::VideoCarouselBackoffScheduleQueryHydrator;
 use crate::query_hydrators::video_carousel_ctr_model_query_hydrator::VideoCarouselCtrModelQueryHydrator;
 use crate::query_hydrators::video_carousel_see_less_often_query_hydrator::VideoCarouselSeeLessOftenQueryHydrator;
 use crate::query_hydrators::video_carousel_seen_query_hydrator::VideoCarouselSeenQueryHydrator;
@@ -370,6 +371,9 @@ impl PhoenixCandidatePipeline {
                 redis_client: video_carousel_seen_redis_client.clone(),
             }),
             Box::new(VideoCarouselBackoffQueryHydrator {
+                redis_client: video_carousel_seen_redis_client.clone(),
+            }),
+            Box::new(VideoCarouselBackoffScheduleQueryHydrator {
                 redis_client: video_carousel_seen_redis_client.clone(),
             }),
             Box::new(VideoCarouselSeenQueryHydrator {

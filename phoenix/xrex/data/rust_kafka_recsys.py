@@ -18,6 +18,7 @@ from xrex import settings
 from xrex.data import rust_ext
 from xrex.data.parquet_recsys import DataPosition, load_global_ids_from_parquet_file
 from xrex.data.recsys import iceberg_layout
+from xrex.data.recsys import teacher_ad_table as teacher_ad
 from xrex.data.recsys.recsys_batch import RecsysFeaturesBatch
 from xrex.data.streaming.kafkaconsumer import ConsumerMode, _check_reset_sentinel
 from xrex.data.streaming.kafkaloader import (
@@ -335,6 +336,11 @@ class RustKafkaDataset(PhoenixKafkaDataset):
                 keep_per_factor=self.keep_per_factor,
                 required_columns=None,
                 optional_columns=None,
+                **(
+                    {"kafka_timestamp_column": teacher_ad.RECORD_TIME_COLUMN}
+                    if self.teacher_ad_emb_dim
+                    else {}
+                ),
                 negative_downsample_rate=self.negative_downsample_rate,
                 negative_downsample_positive_action_indices=(
                     self.negative_downsample_positive_action_indices

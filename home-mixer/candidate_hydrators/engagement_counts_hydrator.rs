@@ -47,7 +47,7 @@ impl CachedCounts {
                     linger_5min_plus_count: c.linger_5min_plus_count,
                     video_quality_view_count: c.video_quality_view_count,
                     share_count: c.share_count,
-                    report_count: c.report_count,
+                    report_count: c.server_report_count,
                     click_count: c.click_count,
                     view_count_on_home: c.view_count_on_home,
                 })
@@ -304,7 +304,7 @@ mod tests {
                 linger_5min_plus_count: 107,
                 video_quality_view_count: 108,
                 share_count: 109,
-                report_count: 110,
+                server_report_count: 110,
                 click_count: 111,
                 view_count_on_home: 112,
                 ..Default::default()

@@ -100,10 +100,10 @@ async fn home_hydration_limits_posts_whose_author_or_reply_root_blocks_the_viewe
         let sources = logged_in.sources();
         assert_eq!(
             sources.selects(),
-            [vec![
-                EdgeQuery::forward(Graph::Follows, vec![10, 20, 21, 22, 23, 30, 41]),
-                EdgeQuery::reverse(Graph::Blocks, vec![10, 20, 21, 22, 23, 30, 41, 60]),
-            ]],
+            [vec![EdgeQuery::reverse(
+                Graph::Blocks,
+                vec![10, 20, 21, 22, 23, 30, 41, 60]
+            )]],
             "{delayed:?}"
         );
         let requested = [vec![1, 2, 3, 4, 7, 8, 100, 201]];
@@ -186,10 +186,7 @@ async fn home_hydration_limits_a_nested_reply_whose_root_author_blocks_the_viewe
             None => world,
         }
     };
-    let author_select = vec![
-        EdgeQuery::forward(Graph::Follows, vec![20]),
-        EdgeQuery::reverse(Graph::Blocks, vec![20]),
-    ];
+    let author_select = vec![EdgeQuery::reverse(Graph::Blocks, vec![20])];
     let root_select = |followed_by: Vec<u64>| {
         vec![
             EdgeQuery::reverse(Graph::Follows, followed_by),
@@ -786,7 +783,7 @@ async fn a_node_failed_for_one_request_author_of_a_repeated_tweet_fails_every_oc
 #[tokio::test]
 async fn run_preserves_order_duplicates_unresolved_tweets_and_labels() {
     let labels = vf_pb::SafetyLabelMap {
-        labels: HashMap::from([(999_999, vf_pb::SafetyLabel::default())]),
+        labels: std::collections::HashMap::from([(999_999, vf_pb::SafetyLabel::default())]),
     };
     let sources = InMemorySources::default()
         .tweet(2, 20)

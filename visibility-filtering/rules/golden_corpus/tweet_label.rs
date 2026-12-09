@@ -1,12 +1,14 @@
 use super::{Role, Row, Subject};
 use crate::models::{
-    LimitedEngagementReason, RuleSwitch, SafetyLabelType, TombstoneReason, ViewerFeatures,
+    ArticleLifecycle, LimitedEngagementReason, RuleSwitch, SafetyLabelType, TombstoneReason,
+    TweetFeatures, ViewerFeatures,
 };
 use crate::rules::fixtures::{
     allow, appealed, author_viewer, candidate, dropped, labeled, limited, local_laws_withheld,
     logged_out_viewer, tombstoned, viewer, VIEWER_ID,
 };
 use crate::rules::SafetyLevel::{TimelineHome, TimelineHomeHydration};
+use std::num::NonZeroU64;
 use xai_visibility_filtering::models::{
     Action, DropReason, FilteredReason, SafetyResult, SafetyResultReason,
 };
@@ -24,7 +26,33 @@ fn gambling_switch(viewer: ViewerFeatures) -> ViewerFeatures {
 }
 
 pub(super) fn rows() -> Vec<Row> {
-    vec![
+    let fosnr_level_3 = [
+        (
+            "fosnr_hateful_conduct_label",
+            SafetyLabelType::FOSNR_HATEFUL_CONDUCT,
+            AppealablePolicy::HATEFUL_CONDUCT,
+            "fosnr_hateful_conduct/drop/undesirable",
+        ),
+        (
+            "fosnr_violent_speech_label",
+            SafetyLabelType::FOSNR_VIOLENT_SPEECH,
+            AppealablePolicy::VIOLENT_SPEECH,
+            "fosnr_violent_speech/drop/undesirable",
+        ),
+        (
+            "fosnr_abuse_label",
+            SafetyLabelType::FOSNR_ABUSE,
+            AppealablePolicy::ABUSE,
+            "fosnr_abuse/drop/undesirable",
+        ),
+        (
+            "fosnr_civic_integrity_label",
+            SafetyLabelType::FOSNR_CIVIC_INTEGRITY,
+            AppealablePolicy::CIVIC_INTEGRITY,
+            "fosnr_civic_integrity/drop/undesirable",
+        ),
+    ];
+    let mut rows = vec![
         Row {
             name: "dynamic_product_ad_label",
             subject: Subject::Post(labeled(SafetyLabelType::DYNAMIC_PRODUCT_AD)),
@@ -115,102 +143,6 @@ pub(super) fn rows() -> Vec<Row> {
                     dropped(FilteredReason::PossiblyUndesirable, "spam/drop/undesirable"),
                 ),
             ],
-        },
-        Row {
-            name: "fosnr_hateful_conduct_label",
-            subject: Subject::Post(labeled(SafetyLabelType::FOSNR_HATEFUL_CONDUCT)),
-            expect: vec![
-                (
-                    Role::each([Role::NonFollower, Role::Follower]),
-                    dropped(
-                        FilteredReason::PossiblyUndesirable,
-                        "fosnr_hateful_conduct/drop/undesirable",
-                    ),
-                ),
-                (
-                    Role::Author,
-                    appealed(
-                        AppealablePolicy::HATEFUL_CONDUCT,
-                        3,
-                        true,
-                        false,
-                        "fosnr_author/appealable",
-                    ),
-                ),
-            ],
-            at: vec![(TimelineHome, Role::Author, allow())],
-        },
-        Row {
-            name: "fosnr_violent_speech_label",
-            subject: Subject::Post(labeled(SafetyLabelType::FOSNR_VIOLENT_SPEECH)),
-            expect: vec![
-                (
-                    Role::each([Role::NonFollower, Role::Follower]),
-                    dropped(
-                        FilteredReason::PossiblyUndesirable,
-                        "fosnr_violent_speech/drop/undesirable",
-                    ),
-                ),
-                (
-                    Role::Author,
-                    appealed(
-                        AppealablePolicy::VIOLENT_SPEECH,
-                        3,
-                        true,
-                        false,
-                        "fosnr_author/appealable",
-                    ),
-                ),
-            ],
-            at: vec![(TimelineHome, Role::Author, allow())],
-        },
-        Row {
-            name: "fosnr_abuse_label",
-            subject: Subject::Post(labeled(SafetyLabelType::FOSNR_ABUSE)),
-            expect: vec![
-                (
-                    Role::each([Role::NonFollower, Role::Follower]),
-                    dropped(
-                        FilteredReason::PossiblyUndesirable,
-                        "fosnr_abuse/drop/undesirable",
-                    ),
-                ),
-                (
-                    Role::Author,
-                    appealed(
-                        AppealablePolicy::ABUSE,
-                        3,
-                        true,
-                        false,
-                        "fosnr_author/appealable",
-                    ),
-                ),
-            ],
-            at: vec![(TimelineHome, Role::Author, allow())],
-        },
-        Row {
-            name: "fosnr_civic_integrity_label",
-            subject: Subject::Post(labeled(SafetyLabelType::FOSNR_CIVIC_INTEGRITY)),
-            expect: vec![
-                (
-                    Role::each([Role::NonFollower, Role::Follower]),
-                    dropped(
-                        FilteredReason::PossiblyUndesirable,
-                        "fosnr_civic_integrity/drop/undesirable",
-                    ),
-                ),
-                (
-                    Role::Author,
-                    appealed(
-                        AppealablePolicy::CIVIC_INTEGRITY,
-                        3,
-                        true,
-                        false,
-                        "fosnr_author/appealable",
-                    ),
-                ),
-            ],
-            at: vec![(TimelineHome, Role::Author, allow())],
         },
         Row {
             name: "fosnr_level_3_and_level_1_labels",
@@ -311,7 +243,61 @@ pub(super) fn rows() -> Vec<Row> {
             ],
             at: vec![],
         },
-    ]
+        Row {
+            name: "fosnr_appealable_outranks_everyone_drop_for_author",
+            subject: Subject::Post({
+                let mut post = candidate()
+                    .with_label(SafetyLabelType::FOSNR_HATEFUL_CONDUCT)
+                    .with_tweet_features(TweetFeatures {
+                        article_id: NonZeroU64::new(1),
+                        ..TweetFeatures::default()
+                    })
+                    .build();
+                post.post.article_lifecycle = Some(ArticleLifecycle::Draft);
+                post
+            }),
+            expect: vec![
+                (
+                    Role::Author,
+                    appealed(
+                        AppealablePolicy::HATEFUL_CONDUCT,
+                        3,
+                        true,
+                        false,
+                        "fosnr_author/appealable",
+                    ),
+                ),
+                (
+                    Role::NonFollower,
+                    dropped(
+                        FilteredReason::PossiblyUndesirable,
+                        "fosnr_hateful_conduct/drop/undesirable",
+                    ),
+                ),
+            ],
+            at: vec![],
+        },
+    ];
+    rows.extend(
+        fosnr_level_3
+            .into_iter()
+            .map(|(name, label, policy, by)| Row {
+                name,
+                subject: Subject::Post(labeled(label)),
+                expect: vec![
+                    (
+                        Role::each([Role::NonFollower, Role::Follower]),
+                        dropped(FilteredReason::PossiblyUndesirable, by),
+                    ),
+                    (
+                        Role::Author,
+                        appealed(policy, 3, true, false, "fosnr_author/appealable"),
+                    ),
+                ],
+                at: vec![(TimelineHome, Role::Author, allow())],
+            }),
+    );
+    rows
 }
 
 fn nsfw_high_precision_reason() -> FilteredReason {

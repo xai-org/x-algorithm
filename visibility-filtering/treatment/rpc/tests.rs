@@ -148,6 +148,7 @@ fn every_evaluation_arm_obeys_each_rpcs_failure_and_projection_contract() {
             source_tweet_id: None,
             evaluation: evaluation.clone(),
             safety_labels: None,
+            quote_pass: None,
         });
         assert!(
             filter_row.action.is_some(),
@@ -256,5 +257,56 @@ fn notification_drop_reasons_cover_every_proto_reason_and_wired_rule() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn static_evaluate_tweets_outcomes_match_compact_serialization_byte_for_byte() {
+    use crate::rules::fixtures::legacy_interstitial;
+
+    let policies = LimitedActionsPolicies::default();
+    let level = SafetyLevel::TimelineHomeHydration;
+    let evaluations = [
+        Evaluation::complete(allow()),
+        Evaluation::complete(legacy_interstitial("nsfw_account/legacy_interstitial")),
+        Evaluation::complete(dropped(FilteredReason::TweetIsBounced, "bounce/drop")),
+        Evaluation::complete(dropped(FilteredReason::AuthorBlockViewer, "block/drop")),
+        Evaluation::complete(dropped(FilteredReason::AuthorIsProtected, "protected/drop")),
+        Evaluation::complete(dropped(FilteredReason::AuthorIsSuspended, "suspended/drop")),
+        Evaluation::complete(dropped(FilteredReason::ExclusiveTweet, "exclusive/drop")),
+        Evaluation::NotFound(Lookup::Tweet),
+        Evaluation::Deleted(Deletion::Deleted),
+        Evaluation::Deleted(Deletion::BounceDeleted),
+    ];
+    for evaluation in &evaluations {
+        let state = evaluate_tweets_state(evaluation, level, &policies).unwrap();
+        let expected = TweetEvaluationOutcome::ResultStateThriftCompact(
+            xai_x_thrift::serialize_compact(&state).unwrap().into(),
+        );
+        assert_eq!(
+            evaluate_tweets_outcome(Some(evaluation), level, &policies),
+            expected,
+            "{evaluation:?}"
+        );
+    }
+
+    for reason in [
+        RerenderReason::AuthorDeactivated,
+        RerenderReason::AuthorInactive,
+        RerenderReason::AuthorSuspended,
+        RerenderReason::AuthorBlocksViewer,
+        RerenderReason::AuthorProtected,
+        RerenderReason::Unspecified,
+    ] {
+        let expected = TweetEvaluationOutcome::ResultStateThriftCompact(
+            xai_x_thrift::serialize_compact(&crate::treatment::rerendered_state(reason))
+                .unwrap()
+                .into(),
+        );
+        let rerendered = Rerendered {
+            by: RuleId::SuspendedAuthor,
+            reason,
+        };
+        assert_eq!(rerendered_outcome(&rerendered), expected, "{reason:?}");
     }
 }

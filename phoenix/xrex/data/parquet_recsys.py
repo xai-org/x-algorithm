@@ -50,6 +50,7 @@ from xrex.data.recsys import ad_fields_sidecar, iceberg_layout, reply_features, 
 from xrex.data.recsys import ad_side_ids as ad_side
 from xrex.data.recsys import id_list_features as id_lists
 from xrex.data.recsys import long_term_author_profile as author_profile
+from xrex.data.recsys import teacher_ad_table as teacher_ad
 from xrex.data.recsys.array_allocator import ArrayAllocator
 from xrex.data.recsys.constants import CONVERSION_DELAY_NONE, SEARCH_TEACHER_LOGIT_COLUMNS
 from xrex.data.recsys.recsys_batch import (
@@ -1853,6 +1854,10 @@ def pad_batch(batch_unpadded: RecsysFeaturesBatch, batch_size: int) -> RecsysFea
             padded["sample_weight"] = pad_array(sample_weight)
         if (ad_side := post_seq.get("ad_side_ids")) is not None:
             padded["ad_side_ids"] = pad_array(ad_side)
+        if (teacher_ad_emb := post_seq.get("teacher_ad_emb")) is not None:
+            padded["teacher_ad_emb"] = pad_array(teacher_ad_emb)
+        if (teacher_ad_src := post_seq.get("teacher_ad_src")) is not None:
+            padded["teacher_ad_src"] = pad_array(teacher_ad_src)
         if (delays := post_seq.get("conversion_delay_ms")) is not None:
             padded["conversion_delay_ms"] = np.pad(
                 delays,
@@ -2039,6 +2044,15 @@ class PhoenixDataset(Dataset):
     id_list_sidecar_strict: bool = False
 
     long_term_author_profile_size: int = 0
+
+    teacher_ad_emb_dim: int = 0
+    teacher_ad_emb_hist: bool = False
+    teacher_ad_emb_hist_exact: bool = False
+    teacher_ad_emb_cand: bool = False
+    teacher_ad_table: str | None = None
+    teacher_ad_table_column: str = teacher_ad.DEFAULT_COLUMN
+    teacher_ad_table_lag_ms: int = teacher_ad.DEFAULT_LAG_MS
+    teacher_ad_table_refresh_s: float = 0.0
 
     @property
     def id_list_specs(self) -> tuple[id_lists.IdListFeatureSpec, ...]:
@@ -2466,6 +2480,84 @@ class PhoenixDataset(Dataset):
                 f"dump's batch file paths, which the Iceberg table {self.path} does not have"
             )
 
+    def _load_teacher_ad_table(
+        self,
+    ) -> teacher_ad.TeacherAdTable | teacher_ad.TeacherAdChain | None:
+        if (
+            self.teacher_ad_emb_dim < 0
+            or self.teacher_ad_table_lag_ms < 0
+            or self.teacher_ad_table_refresh_s < 0
+        ):
+            raise ValueError(
+                "teacher_ad_emb_dim, teacher_ad_table_lag_ms and teacher_ad_table_refresh_s must "
+                "be >= 0"
+            )
+        sides = {
+            "history ad rows": self.teacher_ad_emb_hist,
+            "candidates": self.teacher_ad_emb_cand,
+        }
+        exact = self.teacher_ad_emb_hist_exact
+        if not self.teacher_ad_emb_dim:
+            if any(sides.values()) or exact or self.teacher_ad_table is not None:
+                raise ValueError(
+                    "teacher_ad_emb_hist / teacher_ad_emb_hist_exact / teacher_ad_emb_cand / "
+                    "teacher_ad_table need teacher_ad_emb_dim > 0"
+                )
+            return None
+        if exact and self.teacher_ad_emb_dim not in teacher_ad.EXACT_DIMS:
+            raise ValueError(
+                "teacher_ad_emb_hist_exact needs teacher_ad_emb_dim 32 or 64, "
+                f"not {self.teacher_ad_emb_dim}"
+            )
+        if exact and not any(sides.values()):
+            if self.teacher_ad_table is not None:
+                raise ValueError(
+                    "teacher_ad_emb_hist_exact alone reads no teacher_ad_table; the table is for "
+                    "teacher_ad_emb_hist / teacher_ad_emb_cand"
+                )
+            self._log_teacher_ad_exact()
+            return None
+        if not any(sides.values()) or self.teacher_ad_table is None:
+            raise ValueError(
+                "teacher_ad_emb_dim > 0 needs teacher_ad_table and teacher_ad_emb_hist or "
+                "teacher_ad_emb_cand, or teacher_ad_emb_hist_exact"
+            )
+        refresh_s = self.teacher_ad_table_refresh_s
+        table = (
+            teacher_ad.load_chain(self.teacher_ad_table, self.teacher_ad_table_column, refresh_s)
+            if refresh_s > 0
+            else teacher_ad.load_cached(self.teacher_ad_table, self.teacher_ad_table_column)
+        )
+        version = teacher_ad.current(table)
+        padded = (
+            f", the table's D={version.dim} vectors zero-padded"
+            if exact and version is not None and version.dim < self.teacher_ad_emb_dim
+            else ""
+        )
+        rank_logger.info(
+            f"teacher ad embeddings (D={self.teacher_ad_emb_dim}{padded}) on "
+            f"{' and '.join(name for name, on in sides.items() if on)}, from the snapshots in "
+            f"force {self.teacher_ad_table_lag_ms / 60_000:g} min before each record; the table "
+            + (f"refreshes every {refresh_s:g} s" if refresh_s > 0 else "is loaded once")
+        )
+        if exact:
+            self._log_teacher_ad_exact()
+        return table
+
+    def _log_teacher_ad_exact(self) -> None:
+        narrow, wide = teacher_ad.EXACT_DIMS
+        rank_logger.info(
+            f"exact teacher embeddings (D={self.teacher_ad_emb_dim}) on history rows with an "
+            f"impression id, from {teacher_ad.HIST_EXACT_COLUMN}; "
+            + (
+                f"{narrow}-byte entries fill the first {narrow} dims"
+                if self.teacher_ad_emb_dim == wide
+                else f"{wide}-byte entries read as their first {narrow} bytes"
+            )
+            + "; rows without one read "
+            + ("their per-ad vector" if self.teacher_ad_emb_hist else "nothing")
+        )
+
     def get_data_position(self) -> DataPosition | None:
         if self._rb_provider is not None:
             return stamp_data_file(self._rb_provider.get_position(), self.path)
@@ -2543,6 +2635,7 @@ class PhoenixDataset(Dataset):
                         f"ad-side ids {self.ad_side_field_names}: ad-field sidecar root "
                         f"{self.ad_fields_sidecar_root!r}"
                     )
+                teacher_ad_table = self._load_teacher_ad_table()
                 id_list_fill_logged = False
                 no_recent_global_posts_logged = False
 
@@ -2652,6 +2745,12 @@ class PhoenixDataset(Dataset):
                         drop_counts=self.unimpressed_drop_counts,
                         search_distill=self.search_distill,
                         candidate_set_attention=self.candidate_set_attention,
+                        teacher_ad_emb_dim=self.teacher_ad_emb_dim,
+                        teacher_ad_emb_hist=self.teacher_ad_emb_hist,
+                        teacher_ad_emb_hist_exact=self.teacher_ad_emb_hist_exact,
+                        teacher_ad_emb_cand=self.teacher_ad_emb_cand,
+                        teacher_ad_table=teacher_ad_table,
+                        teacher_ad_table_lag_ms=self.teacher_ad_table_lag_ms,
                     )
 
                     if self.use_conversion_labels and self.emit_conversion_label_keys:
@@ -2986,6 +3085,20 @@ class PhoenixDataset(Dataset):
             batch["candidate_seq"]["ad_side_ids"] = np.zeros(
                 (batch_size, candidate_seq_len, len(self.ad_side_field_names)), dtype=np.int32
             )
+        if self.teacher_ad_emb_dim > 0:
+            for seq, seq_len, on in (
+                (
+                    batch["history_seq"],
+                    history_seq_len,
+                    self.teacher_ad_emb_hist or self.teacher_ad_emb_hist_exact,
+                ),
+                (batch["candidate_seq"], candidate_seq_len, self.teacher_ad_emb_cand),
+            ):
+                if on:
+                    seq["teacher_ad_emb"] = np.zeros(
+                        (batch_size, seq_len, self.teacher_ad_emb_dim), dtype=np.int8
+                    )
+                    seq["teacher_ad_src"] = np.zeros((batch_size, seq_len), dtype=np.int8)
         if specs := self.id_list_specs:
             ids, batch["user_id_list_mask"] = id_lists.empty_arrays(batch_size, specs)
             batch["user_id_list_hashes"] = id_lists.hash_id_lists(

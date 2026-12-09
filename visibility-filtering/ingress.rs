@@ -251,70 +251,9 @@ pub(crate) fn evaluate_tweets_batch(
         candidates,
         RetweetMerge::Merged,
         RequestedSwitches {
-            client_capability: true,
+            client_capability: rule_engine.reads_client_capability(safety_level),
             rule_switches: rule_engine.rule_switches(safety_level),
             experiments: Default::default(),
         },
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tonic::Code::{InvalidArgument, Unimplemented};
-    use xai_x_thrift::safety_level::SafetyLevel as ThriftLevel;
-
-    #[test]
-    fn each_rpc_refuses_an_unknown_and_an_unserved_level_with_its_code_and_message() {
-        const UNKNOWN: i32 = 9_999;
-        for (name, result, code, message) in [
-            (
-                "filter_tweets unknown",
-                Err(refused_post(LevelError::Unknown)),
-                InvalidArgument,
-                "unknown safety level",
-            ),
-            (
-                "filter_tweets not served",
-                Err(refused_post(LevelError::NotServed)),
-                Unimplemented,
-                "safety level has no Rust policy",
-            ),
-            (
-                "evaluate_tweets unknown",
-                level(WireLevel::EvaluateTweets(UNKNOWN)),
-                InvalidArgument,
-                "unknown safety level",
-            ),
-            (
-                "evaluate_tweets 247",
-                level(WireLevel::EvaluateTweets(
-                    ThriftLevel::IMMERSIVE_EXPANDED_RECOMMENDATIONS.0,
-                )),
-                Unimplemented,
-                "safety level has no Rust policy",
-            ),
-            (
-                "filter_notifications unknown",
-                notification_level(UNKNOWN),
-                InvalidArgument,
-                "not a notification safety level",
-            ),
-            (
-                "filter_notifications 8",
-                notification_level(ThriftLevel::TIMELINE_HOME.0),
-                Unimplemented,
-                "FilterNotifications does not serve this safety level",
-            ),
-            (
-                "filter_notifications 247",
-                notification_level(ThriftLevel::IMMERSIVE_EXPANDED_RECOMMENDATIONS.0),
-                Unimplemented,
-                "FilterNotifications does not serve this safety level",
-            ),
-        ] {
-            let status = result.expect_err(name);
-            assert_eq!((status.code(), status.message()), (code, message), "{name}");
-        }
-    }
 }

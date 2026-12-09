@@ -7,6 +7,7 @@ use strum::VariantArray;
 use xai_core_entities::gizmoduck_client::QueryFields;
 
 const ACTORS: &str = "actor_profile";
+const VIEWER_EDGES: &str = "viewer_author_edges";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray)]
 #[strum(serialize_all = "snake_case")]
@@ -16,13 +17,15 @@ pub enum Hydrator {
     Tweet,
     ConversationControl,
     TweetSafetyLabels,
-    ViewerProfile,
+    ViewerAccount,
+    ViewerExtendedProfile,
+    ViewerSafety,
     ViewerLabels,
     AuthorSafety,
     AuthorLabels,
-    Follows,
     Blocks,
     Mutes,
+    Follows,
     MuteRetweets,
     BlockedByAuthor,
     BlockedByReplyRoot,
@@ -48,6 +51,7 @@ pub enum Hydrator {
     ReactedToPostSafetyLabels,
     ReactedToAuthorSafety,
     ViewerNotificationFilters,
+    ViewerMutedKeywords,
     AuthorProfile,
     AuthorFollowsViewer,
     AuthorConfirmedEmail,
@@ -341,9 +345,12 @@ impl Hydrator {
         const fn edge(e: Edge, call: &'static str, stake: Stake, key: &'static str) -> NodeSpec {
             NodeSpec::new(Part::Edge(e), call, stake, key)
         }
-        const VIEWER_EDGES: &str = "viewer_author_edges";
+        const fn viewer_field(f: &'static [QueryFields]) -> NodeSpec {
+            fields(S::GizmoduckViewer, f, "viewer_profile", MustHave, "viewer")
+                .names(Names::Viewer)
+                .viewer()
+        }
         const ROOT_EDGES: &str = "conversation_root_author_edges";
-        const VIEWER_PROFILE_FIELDS: &[QueryFields] = &[Q::ACCOUNT, Q::EXTENDED_PROFILE, Q::SAFETY];
 
         match self {
             H::PureCore => col(
@@ -366,28 +373,15 @@ impl Hydrator {
                 BestEffort,
                 "tweets",
             )
-            .names(Names::Post),
+            .names(Names::Post)
+            .viewer(),
             H::TweetSafetyLabels => {
                 col(S::SafetyLabels, "tweet_safety_labels", MustHave, "tweets").names(Names::Post)
             }
-            H::ViewerProfile => fields(
-                S::GizmoduckViewer,
-                VIEWER_PROFILE_FIELDS,
-                "viewer_profile",
-                MustHave,
-                "viewer",
-            )
-            .names(Names::Viewer)
-            .viewer(),
-            H::ViewerLabels => fields(
-                S::GizmoduckViewer,
-                &[Q::LABELS],
-                "viewer_profile",
-                MustHave,
-                "viewer",
-            )
-            .names(Names::Viewer)
-            .viewer(),
+            H::ViewerAccount => viewer_field(&[Q::ACCOUNT]),
+            H::ViewerExtendedProfile => viewer_field(&[Q::EXTENDED_PROFILE]),
+            H::ViewerSafety => viewer_field(&[Q::SAFETY]),
+            H::ViewerLabels => viewer_field(&[Q::LABELS]),
             H::AuthorSafety => fields(
                 S::GizmoduckAuthor,
                 &[Q::SAFETY],
@@ -510,7 +504,12 @@ impl Hydrator {
                 Absent(Tier::MustHave),
                 "article:no_media",
             )
-            .after(H::Tweet),
+            .after(H::Tweet)
+            .also(
+                Hydrators::of(H::PureCore)
+                    .with(H::TweetSafetyLabels)
+                    .with(H::AuthorSafety),
+            ),
             H::TrustedFriends => edge(
                 E::TrustedFriends,
                 "trusted_friends_membership",
@@ -565,20 +564,18 @@ impl Hydrator {
                 "related_author",
             )
             .relation(Relation::ReactedTo),
-            H::ViewerNotificationFilters => fields(
-                S::GizmoduckViewer,
-                &[Q::MUTE_SETTINGS],
-                "viewer_profile",
-                MustHave,
-                "viewer",
-            )
-            .names(Names::Viewer)
-            .viewer(),
+            H::ViewerNotificationFilters => viewer_field(&[Q::MUTE_SETTINGS]),
+            H::ViewerMutedKeywords => viewer_field(&[Q::MUTE_SETTINGS, Q::EXTENDED_ACCOUNT]),
             H::AuthorProfile => fields(S::GizmoduckActor, &[Q::PROFILE], ACTORS, MustHave, "users")
                 .names(Names::Author),
-            H::AuthorFollowsViewer => {
-                edge(E::FollowedBy, VIEWER_EDGES, MustHave, "author").author_keyed()
-            }
+            H::AuthorFollowsViewer => edge(
+                E::FollowedBy,
+                "author_follows_viewer",
+                MustHave,
+                "users:viewer_filters_not_followed_by",
+            )
+            .after(H::ViewerNotificationFilters)
+            .names(Names::Author),
             H::AuthorConfirmedEmail => col(
                 S::ActorEmails,
                 "actor_emails",
@@ -617,7 +614,6 @@ impl Hydrator {
                     | Hydrator::Blocks
                     | Hydrator::Mutes
                     | Hydrator::BlockedByAuthor
-                    | Hydrator::AuthorFollowsViewer
             )
         {
             spec.key_label = "users";
@@ -628,6 +624,11 @@ impl Hydrator {
                 spec.key_label = "author";
                 spec.input = Some(Hydrator::PureCore);
                 spec.also_reads = Hydrators::of(Hydrator::QuotedTweet);
+            } else if matches!(self, Hydrator::AuthorFollowsViewer) {
+                spec.call = VIEWER_EDGES;
+                spec.key_label = "author:viewer_filters_not_followed_by";
+                spec.input = Some(Hydrator::PureCore);
+                spec.also_reads = Hydrators::of(Hydrator::ViewerNotificationFilters);
             } else if matches!(self, Hydrator::AuthorConfirmedEmail) {
                 spec.key_label = "author:viewer_filters_no_confirmed_email";
                 spec.input = Some(Hydrator::PureCore);
@@ -671,6 +672,23 @@ impl Hydrator {
             spec.call = QUOTE_VIEWER_AND_BLOCK_EDGES;
         }
         spec
+    }
+
+    pub(crate) const fn base_key_deps(
+        self,
+        rows: RequestRows,
+    ) -> (Option<Hydrator>, Hydrators, &'static str) {
+        let spec = self.spec_at(rows);
+        (spec.input, spec.key_reads(), spec.key_label)
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn gates_on_viewer_filters_not_followed_by(self, rows: RequestRows) -> bool {
+        matches!(self, Hydrator::AuthorFollowsViewer)
+            && self
+                .spec_at(rows)
+                .key_reads()
+                .contains(Hydrator::ViewerNotificationFilters)
     }
 
     pub(crate) const fn is_best_effort(self) -> bool {
@@ -766,6 +784,17 @@ const NEEDS_VIEWER: Hydrators = {
 };
 
 impl Hydrators {
+    pub(crate) const VIEWER_GIZMODUCK: Self = Self::of(Hydrator::ViewerAccount)
+        .with(Hydrator::ViewerExtendedProfile)
+        .with(Hydrator::ViewerSafety)
+        .with(Hydrator::ViewerLabels)
+        .with(Hydrator::ViewerNotificationFilters)
+        .with(Hydrator::ViewerMutedKeywords);
+
+    pub(crate) const VIEWER_AGE_VERIFICATION: Self = Self::of(Hydrator::ViewerLabels)
+        .with(Hydrator::ViewerSafety)
+        .with(Hydrator::ViewerExtendedProfile);
+
     pub(crate) const BLOCKED_BY_CONVERSATION_ROOT_AUTHOR: Self =
         Self::of(Hydrator::BlockedByReplyRoot)
             .with(Hydrator::BlockedByConversationRoot)
@@ -863,6 +892,21 @@ const _: () = assert!(best_effort_inputs_key_only_best_effort_nodes());
 const _: () = assert!(quote_only_overrides_preserve_reads());
 const _: () = assert!(Hydrator::VARIANTS.len() <= u64::BITS as usize);
 
+const fn variants_match_discriminants() -> bool {
+    let mut index = 0usize;
+    let mut rest = Hydrator::VARIANTS;
+    while let [node, tail @ ..] = rest {
+        if *node as usize != index {
+            return false;
+        }
+        index += 1;
+        rest = tail;
+    }
+    true
+}
+
+const _: () = assert!(variants_match_discriminants());
+
 impl Hydrators {
     pub(crate) const fn closed(self, rows: RequestRows) -> Self {
         let mut closed = match rows {
@@ -879,10 +923,16 @@ impl Hydrators {
         closed
     }
 
+    #[inline]
     pub(crate) fn iter(self) -> impl Iterator<Item = Hydrator> {
-        Hydrator::VARIANTS
-            .iter()
-            .copied()
-            .filter(move |&node| self.contains(node))
+        let mut bits = self.0;
+        std::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
+            }
+            let index = usize::try_from(bits.trailing_zeros()).ok()?;
+            bits &= bits - 1;
+            Hydrator::VARIANTS.get(index).copied()
+        })
     }
 }

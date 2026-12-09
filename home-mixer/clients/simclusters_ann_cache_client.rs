@@ -195,7 +195,9 @@ fn decode(bytes: &[u8]) -> Option<Vec<SimClustersANNTweetCandidate>> {
     }
     Some(
         bytes
-            .chunks_exact(CANDIDATE_BYTES)
+            .as_chunks::<CANDIDATE_BYTES>()
+            .0
+            .iter()
             .map(|chunk| {
                 let mut tweet_id = [0u8; 8];
                 let mut score = [0u8; 8];

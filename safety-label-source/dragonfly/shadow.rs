@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,19 +7,17 @@ use arc_swap::ArcSwapOption;
 use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
 use tokio::sync::Semaphore;
 use tracing::warn;
-use xai_feature_switches::{FeatureSwitches, RecipientBuilder};
+use xai_feature_switches::FeatureSwitches;
 use xai_visibility_filtering_proto as vf_pb;
 
-use crate::metrics::{
-    self, CacheTier, LabelMetrics, MhCheckClass, MhCheckSample, MhCheckView, ShadowResult,
-};
+use crate::metrics::{CacheTier, MhCheckClass, MhCheckSample};
 use crate::remote::LookupResults;
 use crate::source::tweet_timestamp_ms;
 
 use super::cache::{DragonflySource, EntryRead, FillJob, FillLabels};
-use super::envelope::{Envelope, Fill, ReadContext, Status, filtered_labels};
+use super::envelope::{Envelope, Fill, ReadContext, labels_equal};
 
-const RAMP_BUCKETS: u64 = 10_000;
+pub(crate) const RAMP_BUCKETS: u64 = 10_000;
 const SHADOW_TASKS: usize = 64;
 const SHADOW_DEADLINE: Duration = Duration::from_millis(100);
 const MISMATCH_LOGS_PER_SEC: u32 = 20;
@@ -37,12 +35,7 @@ pub struct RampSwitches {
 
 impl RampSwitches {
         pub fn from_feature_switches(feature_switches: &FeatureSwitches) -> Self {
-        let results = feature_switches.match_recipient(&RecipientBuilder::new().build());
-        let value = |key| {
-            results
-                .get_i64_no_impression(key)
-                .and_then(|value| u64::try_from(value).ok())
-        };
+        let value = super::read_u64_switches(feature_switches);
         let per_sec = |key, default| {
             value(key).map_or(default, |keys| u32::try_from(keys).unwrap_or(u32::MAX))
         };
@@ -143,7 +136,7 @@ impl ShadowComparator {
             return;
         }
         let Ok(permit) = Arc::clone(&self.shadow_tasks).try_acquire_owned() else {
-            return record_shed(dragonfly.metrics(), shadowed.len());
+            return dragonfly.metrics().shadow_shed(shadowed.len());
         };
         let answers: Vec<(u64, vf_pb::SafetyLabelMap)> = shadowed
             .into_iter()
@@ -162,7 +155,7 @@ impl ShadowComparator {
                         .check_manhattan(&dragonfly, hits, context.now_ms, deadline)
                         .await;
                 }
-                Err(_) => record_shed(dragonfly.metrics(), count),
+                Err(_) => dragonfly.metrics().shadow_shed(count),
             }
         });
     }
@@ -187,18 +180,16 @@ impl ShadowComparator {
         for ((tweet_id, read), (_, answer)) in reads.into_iter().zip(answers) {
             let job = match read {
                 EntryRead::Hit { envelope, refresh } => {
-                    let filtered_entry = envelope.filtered(context.now_ms);
-                    let sample =
-                        if filtered_entry.answers(&filtered_labels(&answer, context.now_ms)) {
-                            matched += 1;
-                            MhCheckSample::Match
-                        } else {
-                            mismatched += 1;
-                            if self.mismatch_logs.check().is_ok() {
-                                log_mismatch(tweet_id, &envelope, &answer, context.now_ms);
-                            }
-                            MhCheckSample::Mismatch
-                        };
+                    let sample = if envelope.answers_at(&answer, Some(context.now_ms)) {
+                        matched += 1;
+                        MhCheckSample::Match
+                    } else {
+                        mismatched += 1;
+                        if self.mismatch_logs.check().is_ok() {
+                            log_mismatch(tweet_id, &envelope, &answer, context.now_ms);
+                        }
+                        MhCheckSample::Mismatch
+                    };
                     if refresh.is_some() {
                         would_read += 1;
                     }
@@ -230,11 +221,9 @@ impl ShadowComparator {
             };
             fills.extend(job);
         }
-        let m = dragonfly.metrics();
-        metrics::record_shadow_keys(m, ShadowResult::Match, matched);
-        metrics::record_shadow_keys(m, ShadowResult::Mismatch, mismatched);
-        metrics::record_shadow_keys(m, ShadowResult::Failed, failed);
-        metrics::record_shadow_manhattan_keys(m, would_read + failed);
+        dragonfly
+            .metrics()
+            .shadow_compared(matched, mismatched, failed, would_read);
         dragonfly.fill(fills);
         match budget {
             Some(budget) => sample_mh_checks(hits, || budget.limiter.check().is_ok()),
@@ -249,30 +238,27 @@ impl ShadowComparator {
         now_ms: u64,
         deadline: tokio::time::Instant,
     ) {
+        if hits.is_empty() {
+            return;
+        }
         let ids: Vec<u64> = hits.iter().map(|hit| hit.tweet_id).collect();
         let read_at = tokio::time::Instant::now();
-        let mut manhattan = tokio::time::timeout_at(deadline, dragonfly.manhattan().scan(&ids))
-            .await
-            .unwrap_or_default();
-        let mut counts: BTreeMap<(MhCheckClass, MhCheckSample, MhCheckView), usize> =
-            BTreeMap::new();
+        let mut manhattan = if read_at >= deadline {
+            Default::default()
+        } else {
+            tokio::time::timeout_at(deadline, dragonfly.manhattan().scan(&ids))
+                .await
+                .unwrap_or_default()
+        };
+        let mut counts: BTreeMap<(MhCheckClass, MhCheckSample, bool), usize> = BTreeMap::new();
         let mut repairs = Vec::new();
         for hit in hits {
             let scan = manhattan.remove(&hit.tweet_id).and_then(Result::ok);
             let labels = scan.as_ref().map(|scan| &scan.labels);
-            let raw_class = mh_check_class(&hit.entry, &hit.answer, labels);
-            *counts
-                .entry((raw_class, hit.sample, MhCheckView::Raw))
-                .or_default() += 1;
-            let filtered = labels.map(|labels| filtered_labels(labels, now_ms));
-            let class = mh_check_class(
-                &hit.entry.filtered(now_ms),
-                &filtered_labels(&hit.answer, now_ms),
-                filtered.as_ref(),
-            );
-            *counts
-                .entry((class, hit.sample, MhCheckView::Filtered))
-                .or_default() += 1;
+            let raw_class = mh_check_class_at(&hit.entry, &hit.answer, labels, None);
+            *counts.entry((raw_class, hit.sample, false)).or_default() += 1;
+            let class = mh_check_class_at(&hit.entry, &hit.answer, labels, Some(now_ms));
+            *counts.entry((class, hit.sample, true)).or_default() += 1;
             if let Some(scan) = scan
                 && matches!(
                     class,
@@ -294,19 +280,13 @@ impl ShadowComparator {
                 });
             }
         }
-        for ((class, sample, view), count) in counts {
-            metrics::record_shadow_mh_check_keys(dragonfly.metrics(), class, sample, view, count);
+        for ((class, sample, filtered), count) in counts {
+            dragonfly
+                .metrics()
+                .shadow_mh_check_keys(class, sample, filtered, count);
         }
         dragonfly.fill(repairs);
     }
-}
-
-#[derive(Clone, Copy, strum::IntoStaticStr)]
-#[strum(serialize_all = "snake_case")]
-enum ReplayOutcome {
-    Found,
-    NotFound,
-    Failed,
 }
 
 pub(crate) fn maybe_log_replay(
@@ -323,11 +303,11 @@ pub(crate) fn maybe_log_replay(
         .filter(|&&id| switches.replays(id))
         .map(|&id| {
             let outcome = match results.get(&id) {
-                Some(Ok(labels)) if labels.labels.is_empty() => ReplayOutcome::NotFound,
-                Some(Ok(_)) => ReplayOutcome::Found,
-                Some(Err(_)) | None => ReplayOutcome::Failed,
+                Some(Ok(labels)) if labels.labels.is_empty() => "not_found",
+                Some(Ok(_)) => "found",
+                Some(Err(_)) | None => "failed",
             };
-            (id, outcome.into())
+            (id, outcome)
         })
         .collect();
     if !reads.is_empty() {
@@ -337,17 +317,27 @@ pub(crate) fn maybe_log_replay(
 
 fn key_budget(slot: &ArcSwapOption<KeyBudget>, keys_per_sec: u32) -> Option<Arc<KeyBudget>> {
     let keys_per_sec = NonZeroU32::new(keys_per_sec)?;
-    if let Some(budget) = slot.load_full()
-        && budget.keys_per_sec == keys_per_sec
-    {
-        return Some(budget);
+    let mut current = slot.load_full();
+    let mut candidate = None;
+    loop {
+        if current
+            .as_ref()
+            .is_some_and(|budget| budget.keys_per_sec == keys_per_sec)
+        {
+            return current;
+        }
+        let next = candidate.get_or_insert_with(|| {
+            Arc::new(KeyBudget {
+                keys_per_sec,
+                limiter: RateLimiter::direct(Quota::per_second(keys_per_sec)),
+            })
+        });
+        let prev = slot.compare_and_swap(&current, Some(Arc::clone(next)));
+        if prev.as_deref().map(std::ptr::from_ref) == current.as_deref().map(std::ptr::from_ref) {
+            return candidate;
+        }
+        current = prev.as_ref().map(Arc::clone);
     }
-    let budget = Arc::new(KeyBudget {
-        keys_per_sec,
-        limiter: RateLimiter::direct(Quota::per_second(keys_per_sec)),
-    });
-    slot.store(Some(Arc::clone(&budget)));
-    Some(budget)
 }
 
 fn sample_mh_checks(hits: Vec<ShadowHit>, mut admit: impl FnMut() -> bool) -> Vec<ShadowHit> {
@@ -370,18 +360,19 @@ fn in_match_check_slice(tweet_id: u64) -> bool {
         .is_multiple_of(MATCH_CHECK_ONE_IN)
 }
 
-fn mh_check_class(
+fn mh_check_class_at(
     entry: &Envelope,
     answer: &vf_pb::SafetyLabelMap,
     manhattan: Option<&vf_pb::SafetyLabelMap>,
+    live_at_ms: Option<u64>,
 ) -> MhCheckClass {
     let Some(manhattan) = manhattan else {
         return MhCheckClass::ManhattanFailed;
     };
     match (
-        entry.answers(answer),
-        entry.answers(manhattan),
-        answer == manhattan,
+        entry.answers_at(answer, live_at_ms),
+        entry.answers_at(manhattan, live_at_ms),
+        labels_equal(&answer.labels, &manhattan.labels, live_at_ms),
     ) {
         (true, true, _) => MhCheckClass::AllEqual,
         (false, true, _) => MhCheckClass::TwemcacheDiffers,
@@ -389,6 +380,15 @@ fn mh_check_class(
         (false, false, true) => MhCheckClass::DragonflyDiffers,
         (false, false, false) => MhCheckClass::AllDiffer,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn mh_check_class(
+    entry: &Envelope,
+    answer: &vf_pb::SafetyLabelMap,
+    manhattan: Option<&vf_pb::SafetyLabelMap>,
+) -> MhCheckClass {
+    mh_check_class_at(entry, answer, manhattan, None)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
@@ -420,10 +420,7 @@ struct LabelDiff {
 
 impl LabelDiff {
     fn new(entry: &Envelope, answer: &vf_pb::SafetyLabelMap) -> Self {
-        let entry_labels = match &entry.status {
-            Status::Found(labels) => &labels.labels,
-            Status::NotFound => &HashMap::new(),
-        };
+        let entry_labels = entry.labels();
         let label_types: BTreeSet<i32> = entry_labels
             .keys()
             .chain(answer.labels.keys())
@@ -548,11 +545,6 @@ fn log_mh_mismatch(
     );
 }
 
-fn record_shed(metrics: &LabelMetrics, count: usize) {
-    metrics::record_shadow_keys(metrics, ShadowResult::Shed, count);
-    metrics::record_shadow_manhattan_keys(metrics, count);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -560,7 +552,7 @@ mod tests {
     use xai_x_thrift::tweet_safety_label::SafetyLabelType;
 
     use crate::dragonfly::ServingMode;
-    use crate::dragonfly::envelope::LabelCachePolicy;
+    use crate::dragonfly::envelope::{LabelCachePolicy, Status};
     use crate::dragonfly::test_support::{
         BASE_MS, Built, World, build, empty, fill, found, label_created_at, label_map, labels,
         nsfa, spam, spam_expiring_at,
@@ -1408,5 +1400,82 @@ rust_vf:
                 }
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn check_manhattan_skips_manhattan_when_deadline_has_already_passed() {
+        let Built {
+            world: w,
+            label_cache,
+            shadow,
+            ..
+        } = build(
+            LabelCachePolicy::default(),
+            ServingMode::Ramp(RampSwitches::default()),
+            None,
+            None,
+        );
+        let shadow = shadow.unwrap();
+        let hits = vec![shadow_hit(1, MhCheckSample::Mismatch)];
+
+        shadow
+            .check_manhattan(&label_cache, hits, BASE_MS, tokio::time::Instant::now())
+            .await;
+
+        assert!(
+            w.manhattan.calls().is_empty(),
+            "expired shadow deadline must not send a Manhattan scan"
+        );
+        assert_eq!(
+            w.stats.count(
+                "vf_label_source_shadow_manhattan_check_keys",
+                &[
+                    ("class", "manhattan_failed"),
+                    ("sample", "mismatch"),
+                    ("view", "filtered"),
+                ],
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn key_budget_shares_one_limiter_across_concurrent_initializations() {
+        let threads = 16;
+        let limit = 5u32;
+        let slot = Arc::new(ArcSwapOption::<KeyBudget>::empty());
+        let barrier = Arc::new(std::sync::Barrier::new(threads));
+
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let slot = Arc::clone(&slot);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let budget = key_budget(&slot, limit).unwrap();
+                    let ptr = Arc::as_ptr(&budget) as usize;
+                    let mut admitted = 0usize;
+                    while budget.limiter.check().is_ok() {
+                        admitted += 1;
+                    }
+                    (ptr, admitted)
+                })
+            })
+            .collect();
+
+        let results: Vec<(usize, usize)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let distinct_ptrs: BTreeSet<usize> = results.iter().map(|&(ptr, _)| ptr).collect();
+        let total_admitted: usize = results.iter().map(|&(_, n)| n).sum();
+
+        assert_eq!(
+            distinct_ptrs.len(),
+            1,
+            "concurrent callers created {} distinct rate limiters",
+            distinct_ptrs.len()
+        );
+        assert_eq!(
+            total_admitted, limit as usize,
+            "concurrent burst admitted {total_admitted} keys for a {limit} keys/s budget"
+        );
     }
 }

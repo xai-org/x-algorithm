@@ -1,17 +1,27 @@
 use super::{Rng, Shrink, shrink_vec};
 use crate::clients::socialgraph_client::Graph;
+use crate::filter_tweets::FilterTweetsEndpoint;
 use crate::hydration::sources::{Fault, InMemorySources, Source};
 use crate::hydration::tweet_source::TweetState;
 use crate::hydration::{BEST_EFFORT_HYDRATION_TIMEOUT, FetcherId, HYDRATION_TIMEOUT};
+use crate::ingress::{evaluate_tweets_batch, filter_tweets_batch};
+use crate::metrics::{Endpoint, Metrics, RequestLevel};
 use crate::models::viewer::Client;
 use crate::models::{
-    ArticleLifecycle, CommunityModeration, MediaFeature, NsfwFeature, PostText, ReactionContext,
-    SafetyLabelType, TweetFeatures,
+    ArticleLifecycle, CommunityModeration, MediaFeature, NsfwFeature, PlacedCandidate, Placement,
+    PostText, RawCandidate, ReactionContext, RequestViewer, RetweetMerge, SafetyLabelType,
+    TweetFeatures, TweetId,
 };
+use crate::params::ClientSwitches;
+use crate::post_evaluator::{PostEvaluation, PostEvaluator, PostObserver};
 use crate::rules::{Rpc, SafetyLevel};
+use crate::scenario::{Wire, tweet_data};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 use strum::VariantArray;
+use tonic::Request;
+use vf_pb::tweet_evaluation::Outcome;
 use xai_core_entities::entities::{
     AccessPolicy, ConversationControl, ConversationControlArm, ExtendedProfile, GizmoduckAccount,
     GizmoduckUser, GizmoduckUserResult, Label, Labels, Safety, SubscriptionLevel, TakedownReason,
@@ -153,13 +163,25 @@ impl FaultSpec {
             if spec.fetcher_faults.iter().any(|(f, _)| *f == fetcher) {
                 continue;
             }
-            let kind = *rng.choose(&[
-                FaultKind::Fails,
-                FaultKind::Hangs,
-                FaultKind::SlowBestEffort,
-                FaultKind::SlowFull,
-                FaultKind::AnswersPartial,
-            ]);
+            let kind = if matches!(
+                fetcher.source,
+                Source::GizmoduckAuthor | Source::GizmoduckActor
+            ) {
+                *rng.choose(&[
+                    FaultKind::Fails,
+                    FaultKind::Hangs,
+                    FaultKind::SlowBestEffort,
+                    FaultKind::SlowFull,
+                    FaultKind::AnswersPartial,
+                ])
+            } else {
+                *rng.choose(&[
+                    FaultKind::Fails,
+                    FaultKind::Hangs,
+                    FaultKind::SlowBestEffort,
+                    FaultKind::SlowFull,
+                ])
+            };
             spec.fetcher_faults.push((fetcher, kind));
         }
         let n_keys = rng.next_usize(4);
@@ -448,6 +470,18 @@ impl Shrink for ViewerSpec {
         if self.country.is_some() {
             out.push(Self {
                 country: None,
+                ..self.clone()
+            });
+        }
+        if self.viewer_geo_country.is_some() {
+            out.push(Self {
+                viewer_geo_country: None,
+                ..self.clone()
+            });
+        }
+        if self.uqf {
+            out.push(Self {
+                uqf: false,
                 ..self.clone()
             });
         }
@@ -1074,18 +1108,49 @@ impl Shrink for TweetSpec {
     fn shrink(&self) -> Vec<Self> {
         let mut out = Vec::new();
         let clean = Self::clean(self.tweet_id, self.author_id);
-        if self.has_pure_core
-            && self.has_tweet_row
-            && (self.source_tweet_id.is_some()
-                || self.reply.is_some()
-                || !self.labels.is_empty()
-                || self.control.is_some()
-                || self.reaction_context.is_some()
-                || self.quoted_tweet_id.is_some()
-                || self.article_id.is_some()
-                || self.community_id.is_some())
-        {
+        let is_dirty = !self.has_pure_core
+            || !self.has_tweet_row
+            || self.tweet_state.is_some()
+            || self.source_tweet_id.is_some()
+            || self.reply.is_some()
+            || !self.labels.is_empty()
+            || self.control.is_some()
+            || self.reaction_context.is_some()
+            || self.quoted_tweet_id.is_some()
+            || self.article_id.is_some()
+            || self.community_id.is_some()
+            || self.exclusive_author_id.is_some()
+            || self.trusted_friends_list_id.is_some()
+            || self.narrowcast_place_id.is_some()
+            || self.latest_edit_tweet_id.is_some()
+            || self.takedown.is_some()
+            || self.nsfw_user
+            || self.nsfw_admin
+            || self.is_nullcast
+            || self.has_media
+            || self.has_uploaded_media
+            || self.has_dmca_media
+            || !self.geo_deny.is_empty();
+        if is_dirty {
             out.push(clean);
+        }
+        if !self.has_pure_core {
+            out.push(Self {
+                has_pure_core: true,
+                ..self.clone()
+            });
+        }
+        if !self.has_tweet_row {
+            out.push(Self {
+                has_tweet_row: true,
+                tweet_state: None,
+                ..self.clone()
+            });
+        } else if self.tweet_state.is_some() {
+            out.push(Self {
+                tweet_state: None,
+                ..self.clone()
+            });
         }
         if !self.labels.is_empty() {
             for labels in shrink_vec(&self.labels, 0) {
@@ -1176,7 +1241,9 @@ impl Shrink for TweetSpec {
             || self.nsfw_admin
             || self.is_nullcast
             || self.has_media
+            || self.has_uploaded_media
             || self.has_dmca_media
+            || !self.geo_deny.is_empty()
         {
             out.push(Self {
                 nsfw_user: false,
@@ -1539,5 +1606,153 @@ impl<F: crate::hydration::sources::Held> crate::hydration::sources::Fetches<F>
         Box::pin(async move {
             <InMemorySources as crate::hydration::sources::Fetches<F>>::fetch(&current, input).await
         })
+    }
+}
+
+pub(crate) async fn run_post_evaluator<O: PostObserver>(
+    sources_slot: &Arc<SwappableSources>,
+    evaluator: &PostEvaluator,
+    switches: &ClientSwitches,
+    world: &WorldSpec,
+    level: SafetyLevel,
+    tweets: &[(u64, Option<u64>)],
+    retweet_merge: RetweetMerge,
+    observer: &mut O,
+) -> Vec<PostEvaluation> {
+    sources_slot.set(world.build_sources());
+    let viewer = match retweet_merge {
+        RetweetMerge::Merged => RequestViewer::with_context(
+            world.viewer.id,
+            Some(
+                world
+                    .viewer
+                    .client
+                    .context(world.viewer.id, world.viewer.country.as_deref()),
+            ),
+        ),
+        RetweetMerge::Unmerged => RequestViewer::new(world.viewer.id, world.viewer.country.clone()),
+    };
+    let candidates: Vec<PlacedCandidate> = tweets
+        .iter()
+        .map(|&(tid, outer)| PlacedCandidate {
+            candidate: RawCandidate {
+                tweet_id: TweetId(tid),
+                request_author_id: None,
+            },
+            placement: match outer {
+                Some(outer) => Placement::InnerQuoted {
+                    outer: TweetId(outer),
+                },
+                None => Placement::Standalone,
+            },
+        })
+        .collect();
+    let batch = match retweet_merge {
+        RetweetMerge::Merged => {
+            evaluate_tweets_batch(evaluator.rule_engine(), switches, viewer, level, candidates)
+        }
+        RetweetMerge::Unmerged => {
+            filter_tweets_batch(evaluator.rule_engine(), switches, viewer, level, candidates)
+        }
+    };
+    let endpoint = match retweet_merge {
+        RetweetMerge::Merged => Endpoint::EvaluateTweets,
+        RetweetMerge::Unmerged => Endpoint::FilterTweets,
+    };
+    let metrics = Metrics::none().request(endpoint, RequestLevel::Named(level));
+    let (_, outcomes) = evaluator.run(batch, &metrics, observer).await;
+    outcomes
+}
+
+pub(crate) struct WorldHarness {
+    pub(crate) sources: Arc<SwappableSources>,
+    pub(crate) switches: ClientSwitches,
+    wire: Wire,
+    filter_tweets: FilterTweetsEndpoint,
+}
+
+impl WorldHarness {
+    pub(crate) fn new() -> Self {
+        let sources = Arc::new(SwappableSources::new());
+        let switches = ClientSwitches::for_tests();
+        let wire = Wire::new(Arc::clone(&sources) as _);
+        let filter_tweets =
+            FilterTweetsEndpoint::new(Arc::clone(wire.post_evaluator()), switches.clone());
+        Self {
+            sources,
+            switches,
+            wire,
+            filter_tweets,
+        }
+    }
+
+    pub(crate) async fn evaluate_world<O: PostObserver>(
+        &self,
+        world: &WorldSpec,
+        level: SafetyLevel,
+        tweets: &[(u64, Option<u64>)],
+        retweet_merge: RetweetMerge,
+        observer: &mut O,
+    ) -> Vec<PostEvaluation> {
+        run_post_evaluator(
+            &self.sources,
+            self.wire.post_evaluator(),
+            &self.switches,
+            world,
+            level,
+            tweets,
+            retweet_merge,
+            observer,
+        )
+        .await
+    }
+
+    pub(crate) async fn evaluate_tweets(
+        &self,
+        world: &WorldSpec,
+        level: SafetyLevel,
+        tweets: &[(u64, Option<u64>)],
+    ) -> Vec<Outcome> {
+        self.sources.set(world.build_sources());
+        let ctx = world
+            .viewer
+            .client
+            .context(world.viewer.id, world.viewer.country.as_deref());
+        let req = vf_pb::EvaluateTweetsRequest {
+            safety_level: thrift_level_for(level).unwrap(),
+            viewer_id: world.viewer.id,
+            tweets: tweets
+                .iter()
+                .map(|&(tid, outer)| tweet_data(tid, outer))
+                .collect(),
+        };
+        self.wire.send_with_context(&ctx, req).await.unwrap()
+    }
+
+    pub(crate) async fn filter_tweets(
+        &self,
+        world: &WorldSpec,
+        level: SafetyLevel,
+        tweets: &[(u64, Option<u64>)],
+    ) -> Vec<vf_pb::TweetVisibilityResult> {
+        self.sources.set(world.build_sources());
+        let req = vf_pb::VisibilityFilterRequest {
+            safety_level: proto_level_for(level).unwrap().into(),
+            viewer_id: world.viewer.id,
+            country_code: world.viewer.country.clone(),
+            tweets: tweets
+                .iter()
+                .map(|&(tid, _)| vf_pb::TweetInput {
+                    tweet_id: tid,
+                    author_id: None,
+                })
+                .collect(),
+        };
+        self.filter_tweets
+            .handle(Request::new(req))
+            .await
+            .unwrap()
+            .into_inner()
+            .results
     }
 }

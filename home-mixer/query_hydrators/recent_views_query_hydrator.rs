@@ -74,7 +74,7 @@ fn newest_views(columnar: &bytes::Bytes, max_rows: usize) -> Option<Vec<RecentVi
             });
         }
     }
-    views.sort_by(|a, b| b.impressed_time_ms.cmp(&a.impressed_time_ms));
+    views.sort_by_key(|a| std::cmp::Reverse(a.impressed_time_ms));
     views.truncate(max_rows);
     Some(views)
 }

@@ -5,11 +5,11 @@ use crate::metrics::{self as ft_metrics, Metrics, RequestMetrics, RetweetSources
 use crate::models::{
     Evaluation, EvaluationKey, PlacedCandidate, Placement, RequestFacts, RetweetMerge, TweetId,
 };
-use crate::quote::{self, Passes};
+use crate::quote::{self, QuotePass, QuoteRendering, Rerendered};
 use crate::rules::engine::{Admitted, AdmittedPost, AdmittedUser};
-use crate::rules::{LevelSpec, NoTrace, QuoteEntries, RuleEngine, SafetyLevel};
+use crate::rules::{LevelSpec, QuoteEntries, RuleEngine, SafetyLevel};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 use std::time::Instant;
@@ -43,9 +43,8 @@ impl PostBatch {
         metrics: &'a RequestMetrics,
     ) -> HydrationRequest<'a> {
         let needs_quotes = match self.safety_level.spec() {
-            LevelSpec::QuotePass { .. } => true,
             LevelSpec::Posts(_) => runs_quote_pass(self.safety_level),
-            LevelSpec::Notifications { .. } => false,
+            LevelSpec::QuotePass { .. } | LevelSpec::Notifications { .. } => false,
         };
         let quotes = if needs_quotes {
             self.candidates
@@ -82,6 +81,7 @@ pub struct PostEvaluation {
     pub source_tweet_id: Option<TweetId>,
     pub evaluation: Evaluation,
     pub safety_labels: Option<Arc<vf_pb::SafetyLabelMap>>,
+    pub(crate) quote_pass: Option<QuotePass>,
 }
 
 impl PostEvaluation {
@@ -89,6 +89,13 @@ impl PostEvaluation {
         EvaluationKey {
             tweet_id: self.tweet_id,
             placement: self.placement,
+        }
+    }
+
+    pub(crate) fn rerendered(&self) -> Option<&Rerendered> {
+        match self.quote_pass.as_ref()?.outcome.rendering() {
+            QuoteRendering::Rerendered(rerendered) => Some(rerendered),
+            QuoteRendering::Served | QuoteRendering::Omitted => None,
         }
     }
 }
@@ -128,41 +135,46 @@ impl PostEvaluator {
         request: PostBatch,
         metrics: &RequestMetrics,
         observer: &mut O,
-    ) -> (HydratedRequest, Vec<PostEvaluation>, Passes) {
+    ) -> (HydratedRequest, Vec<PostEvaluation>) {
         let hydrated = self.hydrate(request, metrics).await;
-        let evaluations = match hydrated.retweet_merge {
-            RetweetMerge::Unmerged => self.evaluate(&hydrated, [], false, observer).0,
-            RetweetMerge::Merged => retweet::merge_sources(self, &hydrated, observer),
+        let (source_ids, repeats) = match hydrated.retweet_merge {
+            RetweetMerge::Unmerged => (FxHashSet::default(), false),
+            RetweetMerge::Merged => retweet::collect_sources(&hydrated),
         };
-        let quote_passes = self.run_quote_pass(&hydrated, &evaluations, metrics, observer);
-        (hydrated, evaluations, quote_passes)
+        let (evaluations, sources) = self.evaluate(&hydrated, source_ids, repeats, observer);
+        let mut evaluations = match hydrated.retweet_merge {
+            RetweetMerge::Unmerged => evaluations,
+            RetweetMerge::Merged => retweet::merge(evaluations, &sources, observer),
+        };
+        self.attach_quote_pass(&hydrated, &mut evaluations, metrics, observer);
+        (hydrated, evaluations)
     }
 
-    fn run_quote_pass<O: PostObserver>(
+    fn attach_quote_pass<O: PostObserver>(
         &self,
         hydrated: &HydratedRequest,
-        evaluations: &[PostEvaluation],
+        evaluations: &mut [PostEvaluation],
         metrics: &RequestMetrics,
         observer: &mut O,
-    ) -> Passes {
+    ) {
         if !runs_quote_pass(hydrated.safety_level)
             || !hydrated
                 .candidates
                 .iter()
                 .any(|placed| matches!(placed.placement, Placement::InnerQuoted { .. }))
         {
-            return Passes::Skipped;
+            return;
         }
         let admitted = self
             .rule_engine
             .admit(SafetyLevel::QuotedTweetRules, hydrated.hydration());
-        Passes::Ran(quote::run_pass(
+        quote::apply_pass(
             hydrated.safety_level,
             hydrated.hydration(),
             evaluations,
             |key, entry| author::judge_quoted_author(admitted.as_ref(), key, entry, observer),
             &metrics.at_level(SafetyLevel::QuotedTweetRules),
-        ))
+        );
     }
 
     async fn hydrate(&self, request: PostBatch, metrics: &RequestMetrics) -> HydratedRequest {
@@ -171,7 +183,9 @@ impl PostEvaluator {
         let hydration = plan
             .hydrate(
                 &*self.sources,
-                request.hydration_request(&self.fallback_caches, metrics),
+                request
+                    .hydration_request(&self.fallback_caches, metrics)
+                    .with_country_lists(self.rule_engine.country_lists()),
             )
             .await;
         let hydrated_at = Instant::now();
@@ -204,18 +218,18 @@ impl PostEvaluator {
         }
     }
 
-    pub(crate) fn evaluate<O: PostObserver>(
+    fn evaluate<O: PostObserver>(
         &self,
         hydrated: &HydratedRequest,
-        sources: impl IntoIterator<Item = TweetId>,
+        sources: FxHashSet<TweetId>,
         repeats: bool,
         observer: &mut O,
-    ) -> (Vec<PostEvaluation>, HashMap<TweetId, Evaluation>) {
+    ) -> (Vec<PostEvaluation>, FxHashMap<TweetId, Evaluation>) {
         let evaluating = Instant::now();
         let admitted = self
             .rule_engine
             .admit(hydrated.safety_level, &hydrated.hydration);
-        let mut firsts = repeats.then(HashMap::new);
+        let mut firsts = repeats.then(FxHashMap::default);
         let mut evaluations = Vec::with_capacity(hydrated.candidates.len());
         for candidate in &hydrated.candidates {
             let key = candidate.key();
@@ -254,6 +268,7 @@ impl PostEvaluator {
             source_tweet_id: tweet.and_then(HydratedTweet::source_tweet_id),
             evaluation: Self::evaluation(admitted, key, tweet, observer),
             safety_labels: tweet.and_then(HydratedTweet::safety_labels).cloned(),
+            quote_pass: None,
         }
     }
 
@@ -282,7 +297,7 @@ impl PostEvaluator {
 
 fn push_once<K: Hash + Eq, V: Clone>(
     answers: &mut Vec<V>,
-    firsts: Option<&mut HashMap<K, usize>>,
+    firsts: Option<&mut FxHashMap<K, usize>>,
     key: K,
     answer: impl FnOnce() -> V,
 ) {
@@ -311,6 +326,8 @@ pub(crate) trait PostObserver {
     fn select(&mut self, _: EvaluationKey, _: MergeSelection) {}
 }
 
+pub(crate) struct NoTrace;
+
 impl PostObserver for NoTrace {}
 
 pub(crate) struct HydratedRequest {
@@ -325,11 +342,6 @@ pub(crate) struct HydratedRequest {
 impl HydratedRequest {
     pub(crate) fn hydration(&self) -> &Hydration {
         &self.hydration
-    }
-
-    #[cfg(test)]
-    pub(crate) fn retweet_sources(&self) -> RetweetSources {
-        self.retweet_sources
     }
 
     pub(crate) fn requested_ids(&self) -> impl ExactSizeIterator<Item = TweetId> + '_ {

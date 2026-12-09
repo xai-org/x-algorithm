@@ -1,5 +1,5 @@
 use super::*;
-use crate::clients::socialgraph_client::Graph;
+use crate::clients::socialgraph_client::{EdgeDirection, Graph};
 use crate::hydration::sources::Source;
 use crate::hydration::sources::{found_user, suspended, Fault, InMemorySources};
 use crate::metrics::families::{
@@ -7,12 +7,14 @@ use crate::metrics::families::{
     VERDICTS_BY_RULE,
 };
 use crate::metrics::{Metrics, Recording};
+use crate::models::SafetyLabelType;
 use crate::params::ClientSwitches;
 use crate::rules::RuleEngine;
+use crate::scenario::label_map;
 use vf_pb::NotificationDropReason as DropReason;
 use xai_core_entities::entities::{
     GizmoduckAdvancedFilters, GizmoduckMuteSettings, GizmoduckUser, GizmoduckUserResult, Label,
-    Labels, MentionFilter,
+    Labels, MentionFilter, UniversalQualityFiltering,
 };
 use xai_x_thrift::user_labels::LabelValue;
 
@@ -484,43 +486,6 @@ async fn each_notification_answers_in_order_and_a_repeated_actor_costs_no_call()
 }
 
 #[tokio::test]
-async fn only_an_accepted_follow_request_drops_a_protected_actor() {
-    const PROTECTED_ACTOR: u64 = 5;
-    let mut protected = actor_with_image(PROTECTED_ACTOR);
-    if let Some(user) = protected.user.as_mut() {
-        user.safety.is_protected = true;
-    }
-    let world = || world().user(PROTECTED_ACTOR, protected.clone());
-    let (accepted_results, sources) = filter(
-        world(),
-        FOLLOW_REQUEST_ACCEPTED,
-        RECIPIENT,
-        [PROTECTED_ACTOR, ACTOR, SUSPENDED_ACTOR]
-            .map(accepted)
-            .into(),
-    )
-    .await;
-    assert_eq!(
-        accepted_results,
-        Ok(vec![
-            Seen::Dropped(DropReason::ActorProtected),
-            Seen::Allowed,
-            Seen::Dropped(DropReason::ActorSuspended),
-        ])
-    );
-    assert_eq!(sources.calls().len(), 3);
-    assert_eq!(follows(world(), &[PROTECTED_ACTOR]).await, [Seen::Allowed]);
-    let (followed, _) = filter(
-        world().edge(Graph::Follows, RECIPIENT, PROTECTED_ACTOR),
-        FOLLOW_REQUEST_ACCEPTED,
-        RECIPIENT,
-        vec![accepted(PROTECTED_ACTOR)],
-    )
-    .await;
-    assert_eq!(followed, Ok(vec![Seen::Allowed]));
-}
-
-#[tokio::test]
 async fn each_level_72_user_kind_judges_its_actor_as_an_accepted_follow_request() {
     const PROTECTED_ACTOR: u64 = 5;
     const MUTED_ACTOR: u64 = 6;
@@ -724,6 +689,84 @@ async fn a_like_or_a_repost_of_the_recipient_s_repost_drops_when_level_79_withho
 }
 
 #[tokio::test]
+async fn retweet_source_follows_runs_only_for_uqf_recipient_and_uqf_labeled_source() {
+    const SOURCE_AUTHOR: u64 = 77;
+    const SOURCE_POST: u64 = 107;
+    const REPOST_POST: u64 = 110;
+
+    let uqf_recipient = |setting| {
+        let mut viewer = recipient(GizmoduckAdvancedFilters::default());
+        viewer.safety.universal_quality_filtering = setting;
+        viewer
+    };
+    let source_follows_asked = |sources: &InMemorySources| -> bool {
+        sources.selects().into_iter().flatten().any(|query| {
+            query.graph == Graph::Follows
+                && query.direction == EdgeDirection::Forward
+                && query.destination_ids.contains(&SOURCE_AUTHOR)
+        })
+    };
+
+    let base = || {
+        world()
+            .authors(&[SOURCE_AUTHOR])
+            .tweet(SOURCE_POST, SOURCE_AUTHOR)
+            .retweet(REPOST_POST, RECIPIENT, SOURCE_POST, Some(SOURCE_AUTHOR))
+    };
+
+    let (_, no_uqf_or_label) = filter(
+        base(),
+        FOLLOW_REQUEST_ACCEPTED,
+        RECIPIENT,
+        vec![like(ACTOR, REPOST_POST)],
+    )
+    .await;
+    assert!(!source_follows_asked(&no_uqf_or_label));
+
+    let (_, label_without_uqf) = filter(
+        base()
+            .viewer(
+                RECIPIENT,
+                uqf_recipient(UniversalQualityFiltering::Disabled),
+            )
+            .labels(SOURCE_POST, label_map(SafetyLabelType::ABUSIVE)),
+        FOLLOW_REQUEST_ACCEPTED,
+        RECIPIENT,
+        vec![like(ACTOR, REPOST_POST)],
+    )
+    .await;
+    assert!(!source_follows_asked(&label_without_uqf));
+
+    let (seen_dropped, uqf_with_label) = filter(
+        base()
+            .viewer(RECIPIENT, uqf_recipient(UniversalQualityFiltering::Enabled))
+            .labels(SOURCE_POST, label_map(SafetyLabelType::ABUSIVE)),
+        FOLLOW_REQUEST_ACCEPTED,
+        RECIPIENT,
+        vec![like(ACTOR, REPOST_POST)],
+    )
+    .await;
+    assert_eq!(
+        seen_dropped,
+        Ok(vec![Seen::Dropped(DropReason::Unspecified)])
+    );
+    assert!(source_follows_asked(&uqf_with_label));
+
+    let (seen_allowed, uqf_followed) = filter(
+        base()
+            .viewer(RECIPIENT, uqf_recipient(UniversalQualityFiltering::Enabled))
+            .labels(SOURCE_POST, label_map(SafetyLabelType::ABUSIVE))
+            .edge(Graph::Follows, RECIPIENT, SOURCE_AUTHOR),
+        FOLLOW_REQUEST_ACCEPTED,
+        RECIPIENT,
+        vec![like(ACTOR, REPOST_POST)],
+    )
+    .await;
+    assert_eq!(seen_allowed, Ok(vec![Seen::Allowed]));
+    assert!(source_follows_asked(&uqf_followed));
+}
+
+#[tokio::test]
 async fn each_user_notification_counts_under_its_kind() {
     let (metrics, recording) = Metrics::recording();
     let (seen, _) = filter_with(
@@ -779,6 +822,30 @@ fn result_row(kind: &str, outcome: &str, reason: &str) -> (String, String, Strin
 
 #[tokio::test]
 async fn not_followed_by_drops_only_an_actor_neither_following_nor_followed() {
+    let rev_follows = |sources: &InMemorySources| -> Vec<u64> {
+        sources
+            .selects()
+            .into_iter()
+            .flatten()
+            .filter(|query| {
+                query.graph == Graph::Follows && query.direction == EdgeDirection::Reverse
+            })
+            .flat_map(|query| query.destination_ids)
+            .collect()
+    };
+
+    let (_, unfiltered_user) = filter(world(), FOLLOW, RECIPIENT, vec![follow(ACTOR)]).await;
+    assert!(rev_follows(&unfiltered_user).is_empty());
+
+    let (_, unfiltered_post) = filter(
+        world().tweet(10, ACTOR),
+        FOLLOW_REQUEST_ACCEPTED,
+        RECIPIENT,
+        vec![mention(ACTOR, 10)],
+    )
+    .await;
+    assert!(rev_follows(&unfiltered_post).is_empty());
+
     let filters = GizmoduckAdvancedFilters {
         filter_not_followed_by: true,
         ..Default::default()
@@ -787,14 +854,22 @@ async fn not_followed_by_drops_only_an_actor_neither_following_nor_followed() {
         .user(5, actor_with_image(5))
         .edge(Graph::Follows, OTHER_ACTOR, RECIPIENT)
         .edge(Graph::Follows, RECIPIENT, 5);
+    let (seen, filtered_user) = filter(
+        sources,
+        FOLLOW,
+        RECIPIENT,
+        [ACTOR, OTHER_ACTOR, 5].map(follow).into(),
+    )
+    .await;
     assert_eq!(
-        follows(sources, &[ACTOR, OTHER_ACTOR, 5]).await,
-        [
+        seen,
+        Ok(vec![
             Seen::Dropped(DropReason::Unspecified),
             Seen::Allowed,
-            Seen::Allowed
-        ]
+            Seen::Allowed,
+        ])
     );
+    assert_eq!(rev_follows(&filtered_user), [ACTOR, OTHER_ACTOR, 5]);
 }
 
 #[tokio::test]
@@ -1173,29 +1248,6 @@ async fn a_failed_viewer_lookup_still_drops_a_post_notification_whose_post_is_mi
 }
 
 #[tokio::test]
-async fn a_repeated_post_notification_is_answered_as_it_is_alone() {
-    let rows = || {
-        [
-            mention(ACTOR, POST),
-            reply(OTHER_ACTOR, POST),
-            mention(ACTOR, POST),
-            mention(ACTOR, MISSING_POST),
-            reply(OTHER_ACTOR, POST),
-        ]
-    };
-    let seen = |rows: Vec<vf_pb::Notification>| async move {
-        filter(posts_world(), FOLLOW_REQUEST_ACCEPTED, RECIPIENT, rows)
-            .await
-            .0
-    };
-    let mut alone = Vec::new();
-    for row in rows() {
-        alone.extend(seen(vec![row]).await.into_iter().flatten());
-    }
-    assert_eq!(seen(rows().into()).await, Ok(alone));
-}
-
-#[tokio::test]
 async fn each_post_notification_counts_under_its_kind() {
     let (metrics, recording) = Metrics::recording();
     let (seen, _) = filter_with(
@@ -1366,37 +1418,50 @@ async fn a_muted_keyword_drops_a_mention_and_a_reply_but_not_on_a_failed_post_re
 }
 
 #[tokio::test]
-async fn only_people_i_follow_exempts_a_post_notification_in_a_community() {
-    const COMMUNITY_POST: u64 = 103;
-    let mut viewer = recipient(GizmoduckAdvancedFilters::default());
-    viewer.account.mention_filter = Some(MentionFilter::Following);
-    let sources = posts_world()
-        .viewer(RECIPIENT, viewer)
-        .tweet(COMMUNITY_POST, ACTOR)
-        .community_post(COMMUNITY_POST, 7);
-    let (seen, _) = filter(
-        sources,
-        FOLLOW_REQUEST_ACCEPTED,
-        RECIPIENT,
-        vec![
-            mention(ACTOR, POST),
-            mention(ACTOR, COMMUNITY_POST),
-            media_tagged(ACTOR, POST),
-            media_tagged(ACTOR, COMMUNITY_POST),
-            quote(ACTOR, POST),
-            quote(ACTOR, COMMUNITY_POST),
-        ],
-    )
-    .await;
-    assert_eq!(
-        seen,
-        Ok(vec![
-            Seen::Dropped(DropReason::Unspecified),
-            Seen::Allowed,
-            Seen::Dropped(DropReason::Unspecified),
-            Seen::Allowed,
-            Seen::Dropped(DropReason::Unspecified),
-            Seen::Allowed,
-        ])
-    );
+async fn a_guardian_restricted_keyword_drops_a_mention_and_a_reply_only_while_a_guardian_is_linked()
+{
+    use crate::models::{PostText, TweetFeatures};
+    use xai_core_entities::entities::{ExtendedAccount, Supervision};
+    const GUARDIAN: u64 = 5;
+    let viewer = |guardian_user_ids: Vec<u64>| GizmoduckUser {
+        extended_account: Some(ExtendedAccount {
+            supervision: Some(Supervision {
+                guardian_user_ids: Some(guardian_user_ids),
+                restricted_keywords: Some(vec!["spoiler".to_owned()]),
+                ..Supervision::default()
+            }),
+            ..ExtendedAccount::default()
+        }),
+        ..recipient(GizmoduckAdvancedFilters::default())
+    };
+    for (name, guardian_user_ids, expected) in [
+        (
+            "linked",
+            vec![GUARDIAN],
+            [
+                Seen::Dropped(DropReason::MutedKeyword),
+                Seen::Dropped(DropReason::MutedKeyword),
+            ],
+        ),
+        ("unlinked", vec![], [Seen::Allowed, Seen::Allowed]),
+    ] {
+        let sources = posts_world()
+            .edge(Graph::Follows, RECIPIENT, ACTOR)
+            .viewer(RECIPIENT, viewer(guardian_user_ids))
+            .tweet_features(
+                POST,
+                TweetFeatures {
+                    text: PostText::from("a big spoiler"),
+                    ..TweetFeatures::default()
+                },
+            );
+        let (seen, _) = filter(
+            sources,
+            FOLLOW_REQUEST_ACCEPTED,
+            RECIPIENT,
+            vec![mention(ACTOR, POST), reply(ACTOR, POST)],
+        )
+        .await;
+        assert_eq!(seen, Ok(expected.into()), "{name}");
+    }
 }

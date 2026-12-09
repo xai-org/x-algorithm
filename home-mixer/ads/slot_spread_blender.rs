@@ -5,7 +5,9 @@ use super::neighbours::{
     NeighbourChecker, PostClass,
 };
 use super::user_load::UserAdLoad;
-use super::util::{compute_spacing, posts_to_feed_items, Block, BlockReason, MIN_POSTS_FOR_ADS};
+use super::util::{
+    compute_spacing, posts_to_feed_items, Block, BlockReason, MIN_POSTS_FOR_ADS, MIN_REQUESTED_GAP,
+};
 use super::AdsBlender;
 use crate::params::RESULT_SIZE;
 use xai_ads_injection_proto::ads_injected_timeline::{AdDropReason, DroppedAd};
@@ -101,10 +103,10 @@ fn blend(
     let slots = if load.even_spread {
         match load.kept_count(slot_count) {
             0 => Vec::new(),
-            kept => spread_slots(kept, spacing, shown),
+            kept => spread_slots(kept, spacing, shown, load.first_slot),
         }
     } else {
-        load.thin(spread_slots(slot_count, spacing, shown))
+        load.thin(spread_slots(slot_count, spacing, shown, load.first_slot))
     };
     let overflow = if slot_count >= capacity || slots.len() < slot_count {
         AdDropReason::SpacingCap
@@ -127,11 +129,23 @@ fn blend(
     )
 }
 
-fn spread_slots(slots: usize, spacing: usize, shown: usize) -> Vec<usize> {
-    let surplus = shown.saturating_sub((slots - 1) * spacing + 2);
+fn spread_slots(slots: usize, spacing: usize, shown: usize, start: usize) -> Vec<usize> {
+    if shown < start + 2 {
+        return Vec::new();
+    }
+    let room = shown - start - 2;
+    let slots = slots.min(room / MIN_REQUESTED_GAP + 1);
+    let spacing = match slots {
+        0 | 1 => spacing,
+        _ => spacing.min(room / (slots - 1)).max(MIN_REQUESTED_GAP),
+    };
+    if slots == 0 {
+        return Vec::new();
+    }
+    let surplus = room.saturating_sub((slots - 1) * spacing);
     let (per_gap, remainder) = (surplus / slots, surplus % slots);
     let mut above = Vec::with_capacity(slots);
-    let mut index = 0;
+    let mut index = start;
     for k in 0..slots {
         above.push(index);
         index += spacing + per_gap + usize::from(k >= slots - remainder);

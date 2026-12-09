@@ -1,12 +1,52 @@
 pub use xai_x_thrift::tweet_safety_label::SafetyLabelType;
 
-use rustc_hash::FxHashSet;
 use xai_visibility_filtering_proto as vf_pb;
 
 #[derive(Clone, Debug, Default)]
+struct LabelSet {
+    words: [u64; 4],
+    overflow: Vec<SafetyLabelType>,
+}
+
+impl LabelSet {
+    #[inline]
+    fn slot(label: SafetyLabelType) -> Option<(usize, u64)> {
+        let raw = u32::try_from(label.0).ok()?;
+        let word = usize::try_from(raw / 64).ok()?;
+        (word < 4).then(|| (word, 1u64 << (raw % 64)))
+    }
+
+    #[inline]
+    fn insert(&mut self, label: SafetyLabelType) {
+        if let Some((word, bit)) = Self::slot(label) {
+            if let Some(slot) = self.words.get_mut(word) {
+                *slot |= bit;
+            }
+        } else if !self.overflow.contains(&label) {
+            self.overflow.push(label);
+        }
+    }
+
+    #[inline]
+    fn contains(&self, label: SafetyLabelType) -> bool {
+        if let Some((word, bit)) = Self::slot(label) {
+            self.words.get(word).is_some_and(|w| w & bit != 0)
+        } else {
+            self.overflow.contains(&label)
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        (self.words[0] | self.words[1] | self.words[2] | self.words[3]) == 0
+            && self.overflow.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct SafetyLabelMap {
-    types: FxHashSet<SafetyLabelType>,
-    by_agent: FxHashSet<SafetyLabelType>,
+    types: LabelSet,
+    by_agent: LabelSet,
     sources: Vec<(SafetyLabelType, String)>,
 }
 
@@ -23,9 +63,13 @@ impl SafetyLabelMap {
 
     #[cfg(test)]
     pub fn new(label_types: impl IntoIterator<Item = SafetyLabelType>) -> Self {
+        let mut types = LabelSet::default();
+        for label in label_types {
+            types.insert(label);
+        }
         Self {
-            types: label_types.into_iter().collect(),
-            by_agent: FxHashSet::default(),
+            types,
+            by_agent: LabelSet::default(),
             sources: Vec::new(),
         }
     }
@@ -64,13 +108,18 @@ impl SafetyLabelMap {
     }
 
     #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.types.is_empty()
+    }
+
+    #[inline]
     pub fn has_label(&self, label_type: SafetyLabelType) -> bool {
-        self.types.contains(&label_type)
+        self.types.contains(label_type)
     }
 
         #[inline]
     pub fn is_by_agent(&self, label_type: SafetyLabelType) -> bool {
-        self.by_agent.contains(&label_type)
+        self.by_agent.contains(label_type)
     }
 
         pub fn source(&self, label_type: SafetyLabelType) -> Option<&str> {

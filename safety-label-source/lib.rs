@@ -55,17 +55,18 @@ mod connect;
 mod decode;
 mod dragonfly;
 mod metrics;
-mod mh_client;
 mod remote;
+mod response;
 mod source;
+mod strato_warm;
 pub mod testing;
-mod warmer;
 
 pub use connect::{ConnectError, LabelClients, LabelSourceConfig, S2sPaths};
 pub use dragonfly::{LabelCacheInvalidator, LabelCachePolicy, RampSwitches, ServingMode};
-pub use remote::{FailureKind, LookupError};
+pub use remote::{DEFAULT_OUTAGE_MANHATTAN_KEYS_PER_SEC, FailureKind, LookupError, WarmFetcher};
+pub use response::{AccountedMismatch, GetSafetyLabelsBatch, dedup_tweet_ids};
 pub use source::{LabelResults, SafetyLabelSource};
-pub use warmer::WarmFetcher;
+pub use strato_warm::StratoWarmFetcher;
 
 #[cfg(test)]
 mod proptest;

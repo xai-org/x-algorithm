@@ -23,6 +23,8 @@ _AVAILABLE_AT_BYTES = 8
 URL_EMBEDDING_VALUE_BYTES = _AVAILABLE_AT_BYTES + 2 * URL_EMBEDDING_DIM
 _ERROR_BACKOFF_S = 10.0
 _LOG_INTERVAL_S = 300.0
+_XDS_DISCOVERY_TIMEOUT_S = 60.0
+_XDS_DISCOVERY_POLL_INTERVAL_S = 0.5
 _XDS_BOOTSTRAP_ENVS = ("GRPC_XDS_BOOTSTRAP", "GRPC_XDS_BOOTSTRAP_CONFIG")
 
 
@@ -117,23 +119,54 @@ class HistoryUrlEmbeddingLookup:
         negative_ttl_s: float,
         key_fn: Callable[[int], str] = url_embedding_key,
         name: str = "History URL embeddings",
+        discovery_timeout_s: float | None = None,
+        discovery_poll_interval_s: float | None = None,
+        required: bool = True,
     ) -> HistoryUrlEmbeddingLookup:
-        source = next((name for name in _XDS_BOOTSTRAP_ENVS if os.environ.get(name)), "no")
-        client = rust_ext.load("xai_recsys_kafka_reader").XdsRedisMget(cache, dc, timeout_s)
-        endpoints = client.endpoint_count()
-        if endpoints == 0:
-            raise RuntimeError(
-                f"xDS discovery found no endpoints for Dragonfly {cache!r} in {dc!r} with the "
-                f"{source} bootstrap; check its discovery server"
-            )
-        rank_logger.info(
-            "%s cache %s (%s, bootstrap %s): %d endpoints",
-            name,
-            cache,
-            dc,
-            source,
-            endpoints,
+        discovery_timeout = (
+            _XDS_DISCOVERY_TIMEOUT_S if discovery_timeout_s is None else discovery_timeout_s
         )
+        discovery_poll_interval = (
+            _XDS_DISCOVERY_POLL_INTERVAL_S
+            if discovery_poll_interval_s is None
+            else discovery_poll_interval_s
+        )
+        source = next((name for name in _XDS_BOOTSTRAP_ENVS if os.environ.get(name)), "no")
+        start = time.monotonic()
+        client = rust_ext.load("xai_recsys_kafka_reader").XdsRedisMget(cache, dc, timeout_s)
+        deadline = start + max(discovery_timeout, 0.0)
+        endpoints = client.endpoint_count()
+        while endpoints == 0 and time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            time.sleep(min(discovery_poll_interval, remaining))
+            endpoints = client.endpoint_count()
+        if endpoints == 0:
+            waited_s = time.monotonic() - start
+            if required:
+                raise RuntimeError(
+                    f"xDS discovery found no endpoints for Dragonfly {cache!r} in {dc!r} with the "
+                    f"{source} bootstrap after {waited_s:.1f}s; check its discovery server"
+                )
+            rank_logger.warning(
+                "%s cache %s (%s, bootstrap %s): no endpoints after %.1fs, starting without "
+                "them; lookups read zeros until discovery delivers endpoints",
+                name,
+                cache,
+                dc,
+                source,
+                waited_s,
+            )
+        else:
+            rank_logger.info(
+                "%s cache %s (%s, bootstrap %s): %d endpoints",
+                name,
+                cache,
+                dc,
+                source,
+                endpoints,
+            )
         return cls(
             client,
             cache_entries,

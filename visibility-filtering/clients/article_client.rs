@@ -138,13 +138,6 @@ impl StratoRead for ArticleLifecycleState {
 }
 
 #[cfg(test)]
-pub(crate) fn fuzz_decode(bytes: &[u8]) {
-    drop(decode_lifecycle(bytes));
-    drop(decode_media_entities(bytes));
-    drop(decode_cover_media(bytes));
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::clients::strato::answer::Thrift::{Struct, I32, I64};

@@ -481,9 +481,6 @@ fn drop_reason(reason: &DropReason, level: SafetyLevel) -> Option<action::DropRe
         DropReason::LocalLawsWithheld => return Some(action::DropReason::LocalLawsWithheld(true)),
     };
     Some(match legacy {
-        FilteredReason::AuthorIsProtected => action::DropReason::ProtectedAuthor(true),
-        FilteredReason::AuthorIsSuspended => action::DropReason::SuspendedAuthor(true),
-        FilteredReason::AuthorBlockViewer => action::DropReason::AuthorBlocksViewer(true),
         FilteredReason::ViewerBlocksAuthor => action::DropReason::ViewerBlocksAuthor(true),
         FilteredReason::ViewerMutesAuthor => action::DropReason::ViewerMutesAuthor(true),
         FilteredReason::ExclusiveTweet => action::DropReason::ExclusiveTweet(true),
@@ -498,6 +495,9 @@ fn drop_reason(reason: &DropReason, level: SafetyLevel) -> Option<action::DropRe
         | FilteredReason::ReportedTweet
         | FilteredReason::TweetMatchesViewerMutedKeyword(_)
         | FilteredReason::TweetIsBounced
+        | FilteredReason::AuthorBlockViewer
+        | FilteredReason::AuthorIsProtected
+        | FilteredReason::AuthorIsSuspended
         | FilteredReason::SafetyResult(_)
         | FilteredReason::AuthorIsDeactivated
         | FilteredReason::TweetIsNullcast => return None,

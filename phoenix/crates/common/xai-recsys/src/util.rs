@@ -925,6 +925,7 @@ pub fn stamp_time_gap_timestamps(
     history_int64_features: &mut [i64],
     candidate_int64_features: &mut [i64],
     n_post_int64: usize,
+    fallback_request_sec: i32,
 ) {
     if n_post_int64 <= LATEST_HISTORY_IMPRESSION_TIME_SEC_SEQ || is_reply_width(n_post_int64) {
         return;
@@ -933,7 +934,7 @@ pub fn stamp_time_gap_timestamps(
         .iter()
         .filter(|&&ts| ts > 0)
         .min()
-        .map_or(0, |&ts| ts as i64);
+        .map_or(fallback_request_sec as i64, |&ts| ts as i64);
     let latest_history_sec = history_impr_ts
         .iter()
         .map(|&ts| ts as i64)
@@ -1243,7 +1244,9 @@ impl InputBuffer {
         let c = model_config.candidate_seq_len;
         let mut out = vec![0u8; c * NUM_FEATURES];
         for (row, candidate) in out
-            .chunks_exact_mut(NUM_FEATURES)
+            .as_chunks_mut::<NUM_FEATURES>()
+            .0
+            .iter_mut()
             .zip(candidate_set.candidates.iter())
         {
             let ad = candidate.ad_info.as_ref();
@@ -1271,7 +1274,9 @@ impl InputBuffer {
         let c = model_config.candidate_seq_len;
         let mut out = vec![0u8; c * CTR_NUM_FEATURES];
         for (row, candidate) in out
-            .chunks_exact_mut(CTR_NUM_FEATURES)
+            .as_chunks_mut::<CTR_NUM_FEATURES>()
+            .0
+            .iter_mut()
             .zip(candidate_set.candidates.iter())
         {
             let ad = candidate.ad_info.as_ref();
@@ -2103,6 +2108,7 @@ impl InputBuffer {
             &mut history_int64_features,
             &mut candidate_int64_features,
             n_post_int64,
+            candidate_impression_sec(candidate_set),
         );
 
         if sid_num_levels > 0 {
@@ -2660,6 +2666,7 @@ impl InputBuffer {
             &mut history_int64_features,
             &mut candidate_int64_features,
             n_post_int64,
+            candidate_impression_sec(candidate_set),
         );
 
         if sid_num_levels > 0 {
@@ -4603,16 +4610,16 @@ mod tests {
     #[cfg(recsys_time_gap)]
     #[test]
     fn time_gap_timestamps() {
-        let stamp = |n: usize| {
+        let real_cand_ts = [1_600_000_001, 1_600_000_001, 0];
+        let stamp = |n: usize, cand_ts: &[i32]| {
             let (mut hist, mut cand) = (vec![0i64; 3 * n], vec![0i64; 3 * n]);
             let hist_ts = [1_600_000_000, 0, 1_600_000_002];
-            let cand_ts = [1_600_000_001, 1_600_000_001, 0];
-            stamp_time_gap_timestamps(&hist_ts, &cand_ts, &mut hist, &mut cand, n);
+            stamp_time_gap_timestamps(&hist_ts, cand_ts, &mut hist, &mut cand, n, 1_600_000_009);
             (hist, cand)
         };
         let n = LATEST_HISTORY_IMPRESSION_TIME_SEC_SEQ + 1;
         let col = |v: &[i64], slot: usize| v.chunks(n).map(|row| row[slot]).collect::<Vec<_>>();
-        let (hist, cand) = stamp(n);
+        let (hist, cand) = stamp(n, &real_cand_ts);
         assert_eq!(col(&hist, REQUEST_TIME_SEC_SEQ), [1_600_000_001; 3]);
         assert_eq!(col(&hist, LATEST_HISTORY_IMPRESSION_TIME_SEC_SEQ), [0; 3]);
         assert_eq!(
@@ -4622,10 +4629,14 @@ mod tests {
         let latest = col(&cand, LATEST_HISTORY_IMPRESSION_TIME_SEC_SEQ);
         assert_eq!(latest, [1_600_000_000, 1_600_000_000, 0]);
 
+        let (hist, cand) = stamp(n, &[0; 3]);
+        assert_eq!(col(&hist, REQUEST_TIME_SEC_SEQ), [1_600_000_009; 3]);
+        assert!(cand.iter().all(|&v| v == 0));
+
         assert!(!is_reply_width(n));
         let reply_width = (n..).find(|&w| is_reply_width(w)).unwrap();
         for width in [n - 1, reply_width] {
-            let (hist, cand) = stamp(width);
+            let (hist, cand) = stamp(width, &real_cand_ts);
             assert!(hist.iter().chain(&cand).all(|&v| v == 0), "width {width}");
         }
     }
@@ -4697,52 +4708,57 @@ mod tests {
         writer.write(&history).unwrap();
         writer.finish().unwrap();
 
-        let proto = with_fixed_now_sec(now_sec, || {
-            InputBuffer::compute_for_item(
-                &model_config,
-                &sequence,
-                &candidate_set,
-                None,
-                None,
-                None,
-                None,
-            )
-        });
-        let columnar = with_fixed_now_sec(now_sec, || {
-            InputBuffer::compute_from_columnar_bytes(
-                &model_config,
-                &bytes,
-                &candidate_set,
-                None,
-                None,
-                None,
-                None,
-            )
-            .unwrap()
-        });
-        for buf in [&proto, &columnar] {
-            assert_eq!(buf.num_history, 3);
-            for i in 0..3 {
-                assert_eq!(
-                    buf.history_int64_features[i * n + REQUEST_TIME_SEC_SEQ],
-                    now_sec as i64
+        for candidate_set in [candidate_set, pb::CandidateSet::default()] {
+            let num_candidates = candidate_set.candidates.len();
+            let proto = with_fixed_now_sec(now_sec, || {
+                InputBuffer::compute_for_item(
+                    &model_config,
+                    &sequence,
+                    &candidate_set,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            });
+            let columnar = with_fixed_now_sec(now_sec, || {
+                InputBuffer::compute_from_columnar_bytes(
+                    &model_config,
+                    &bytes,
+                    &candidate_set,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            });
+            for buf in [&proto, &columnar] {
+                assert_eq!(buf.num_history, 3);
+                for i in 0..3 {
+                    assert_eq!(
+                        buf.history_int64_features[i * n + REQUEST_TIME_SEC_SEQ],
+                        now_sec as i64
+                    );
+                }
+                assert!(buf.history_int64_features[3 * n..].iter().all(|&v| v == 0));
+                for j in 0..num_candidates {
+                    assert_eq!(
+                        buf.candidate_int64_features[j * n + REQUEST_TIME_SEC_SEQ],
+                        now_sec as i64
+                    );
+                    assert_eq!(
+                        buf.candidate_int64_features
+                            [j * n + LATEST_HISTORY_IMPRESSION_TIME_SEC_SEQ],
+                        1_600_000_005
+                    );
+                }
+                assert!(
+                    buf.candidate_int64_features[num_candidates * n..]
+                        .iter()
+                        .all(|&v| v == 0)
                 );
             }
-            for j in 0..2 {
-                assert_eq!(
-                    buf.candidate_int64_features[j * n + REQUEST_TIME_SEC_SEQ],
-                    now_sec as i64
-                );
-                assert_eq!(
-                    buf.candidate_int64_features[j * n + LATEST_HISTORY_IMPRESSION_TIME_SEC_SEQ],
-                    1_600_000_005
-                );
-            }
-            assert!(
-                buf.candidate_int64_features[2 * n..]
-                    .iter()
-                    .all(|&v| v == 0)
-            );
         }
     }
 

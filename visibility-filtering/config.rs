@@ -201,8 +201,16 @@ mod tests {
             "visibility-filtering-service.prod"
         );
         assert_eq!(
+            resolve_gizmoduck_client_id(Some("custom-gizmoduck-id"), Some("prod")),
+            "custom-gizmoduck-id"
+        );
+        assert_eq!(
             resolve_twemcache_client_name(None),
             "visibility-filtering-service"
+        );
+        assert_eq!(
+            resolve_twemcache_client_name(Some("custom-twemcache-name")),
+            "custom-twemcache-name"
         );
     }
 

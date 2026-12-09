@@ -90,8 +90,30 @@ impl CountryList {
     }
 }
 
+const COUNTRY_LIST_COUNT: usize = CountryList::VARIANTS.len();
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CountryListSet(u8);
+
+const _: () = assert!(COUNTRY_LIST_COUNT <= u8::BITS as usize);
+
+impl CountryListSet {
+    pub(crate) const EMPTY: Self = Self(0);
+
+    #[inline]
+    pub(crate) const fn contains(self, list: CountryList) -> bool {
+        self.0 & (1 << list as u8) != 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ViewerCountryMatch {
+    pub(crate) request: CountryListSet,
+    pub(crate) account_or_request: CountryListSet,
+}
+
 pub(crate) struct CountryLists {
-    lists: ArcSwap<Vec<CountryCodes>>,
+    lists: ArcSwap<[CountryCodes; COUNTRY_LIST_COUNT]>,
 }
 
 #[derive(Default)]
@@ -110,15 +132,24 @@ impl CountryCodes {
         Some(parsed)
     }
 
-    fn contains(&self, code: &str) -> bool {
-        let [first, second] = *code.as_bytes() else {
-            return false;
-        };
-        Self::bit(first, second)
-            .and_then(|(word, bit)| self.0.get(word).map(|held| held & bit != 0))
-            .unwrap_or(false)
+    #[inline]
+    fn contains_bit(&self, word: usize, bit: u64) -> bool {
+        self.0.get(word).is_some_and(|held| held & bit != 0)
     }
 
+    fn contains(&self, code: &str) -> bool {
+        Self::code_bit(code).is_some_and(|(word, bit)| self.contains_bit(word, bit))
+    }
+
+    #[inline]
+    fn code_bit(code: &str) -> Option<(usize, u64)> {
+        let [first, second] = *code.as_bytes() else {
+            return None;
+        };
+        Self::bit(first, second)
+    }
+
+    #[inline]
     fn bit(first: u8, second: u8) -> Option<(usize, u64)> {
         let letter = |byte: u8| byte.is_ascii_lowercase().then(|| usize::from(byte - b'a'));
         let index = letter(first)? * 26 + letter(second)?;
@@ -132,10 +163,10 @@ impl CountryCodes {
 
 impl CountryLists {
     pub fn starting_at_default() -> Self {
-        let lists = CountryList::VARIANTS
-            .iter()
-            .map(|&list| CountryCodes::default_for(list))
-            .collect();
+        let mut lists = std::array::from_fn(|_| CountryCodes::default());
+        for (slot, &list) in lists.iter_mut().zip(CountryList::VARIANTS) {
+            *slot = CountryCodes::default_for(list);
+        }
         Self {
             lists: ArcSwap::from_pointee(lists),
         }
@@ -149,12 +180,45 @@ impl CountryLists {
         self.lists.load()[list as usize].contains(country_code)
     }
 
+    #[inline]
+    pub(crate) fn match_viewer(
+        &self,
+        request_country: Option<&str>,
+        account_country: Option<&str>,
+    ) -> ViewerCountryMatch {
+        if request_country.is_none() && account_country.is_none() {
+            return ViewerCountryMatch::default();
+        }
+        let lists = self.lists.load();
+        let match_code = |code: Option<&str>| -> CountryListSet {
+            let Some((word, bit)) = code.and_then(CountryCodes::code_bit) else {
+                return CountryListSet::EMPTY;
+            };
+            let mut mask = 0u8;
+            for (index, codes) in lists.iter().enumerate() {
+                if codes.contains_bit(word, bit) {
+                    mask |= 1u8 << index;
+                }
+            }
+            CountryListSet(mask)
+        };
+        let request = match_code(request_country);
+        let account_or_request = match account_country {
+            Some(code) => match_code(Some(code)),
+            None => request,
+        };
+        ViewerCountryMatch {
+            request,
+            account_or_request,
+        }
+    }
+
     pub fn refresh(&self, feature_switches: &FeatureSwitches) {
         let results = feature_switches.match_recipient(&RecipientBuilder::new().build());
-        let lists = CountryList::VARIANTS
-            .iter()
-            .map(|&list| load(list, results.get_array_no_impression(list.key())))
-            .collect();
+        let mut lists = std::array::from_fn(|_| CountryCodes::default());
+        for (slot, &list) in lists.iter_mut().zip(CountryList::VARIANTS) {
+            *slot = load(list, results.get_array_no_impression(list.key()));
+        }
         self.lists.store(Arc::new(lists));
     }
 }

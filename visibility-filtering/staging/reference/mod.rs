@@ -3,7 +3,6 @@ use crate::evaluate_tweets::EntryComparator;
 use crate::metrics::Metrics;
 use crate::models::RequestViewer;
 use crate::post_evaluator::PostEvaluation;
-use crate::quote::Passes;
 use crate::rules::SafetyLevel;
 use std::env;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -110,9 +109,8 @@ impl EntryComparator for Arc<TweetypieReference> {
         viewer: &RequestViewer,
         safety_level: SafetyLevel,
         outcomes: &[PostEvaluation],
-        quote_passes: &Passes,
     ) {
-        self.spawn_entry_comparison(viewer, safety_level, outcomes, quote_passes.ran());
+        self.spawn_entry_comparison(viewer, safety_level, outcomes);
     }
 }
 
@@ -171,6 +169,7 @@ mod tests {
                 source_tweet_id: None,
                 evaluation: Evaluation::complete(allow()),
                 safety_labels: None,
+                quote_pass: None,
             }]
         };
         let selected = |share| {

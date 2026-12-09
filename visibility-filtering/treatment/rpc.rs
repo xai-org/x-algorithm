@@ -1,11 +1,15 @@
 use super::thrift::{rerendered_state, thrift_result_state};
-use crate::hydration::Lookup;
-use crate::models::{Decided, Deletion, Evaluation, Verdict, VerdictAction, Withholding};
+use crate::hydration::{Hydrators, Lookup};
+use crate::models::{
+    Decided, Deletion, DropReason, Evaluation, MediaRestriction, Verdict, VerdictAction,
+    Withholding,
+};
 use crate::params::LimitedActionsPolicies;
 use crate::post_evaluator::PostEvaluation;
 use crate::quote::Rerendered;
-use crate::rules::{RuleId, SafetyLevel};
-use std::sync::Arc;
+use crate::rules::{RerenderReason, RuleId, SafetyLevel};
+use prost::bytes::Bytes;
+use std::sync::LazyLock;
 use vf_pb::tweet_evaluation::Outcome as TweetEvaluationOutcome;
 use vf_pb::NotificationDropReason;
 use xai_visibility_filtering::models::FilteredReason;
@@ -81,14 +85,103 @@ pub(crate) fn decided_by(verdict: &Verdict) -> Option<&'static str> {
     decided_rows(verdict).next().map(|(rule, _)| rule)
 }
 
-pub(crate) fn filter_tweets_result(evaluated: PostEvaluation) -> vf_pb::TweetVisibilityResult {
+pub(crate) fn direct_filter_tweets_result(
+    evaluated: PostEvaluation,
+) -> crate::filter_tweets::DirectTweetVisibilityResult {
     let (action, filtered_reason) = proto_action(evaluated.evaluation.verdict());
-    vf_pb::TweetVisibilityResult {
+    crate::filter_tweets::DirectTweetVisibilityResult {
         tweet_id: evaluated.tweet_id.0,
-        action: Some(action),
+        action,
         filtered_reason,
-        safety_labels: evaluated.safety_labels.map(Arc::unwrap_or_clone),
+        safety_labels: evaluated.safety_labels,
     }
+}
+
+pub(crate) fn filter_tweets_result(evaluated: PostEvaluation) -> vf_pb::TweetVisibilityResult {
+    direct_filter_tweets_result(evaluated).into_proto()
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "constant Thrift structs always serialize into an in-memory buffer"
+)]
+fn static_compact(state: &TweetFieldsResultState) -> Box<[u8]> {
+    xai_x_thrift::serialize_compact(state)
+        .expect("static TweetFieldsResultState compact encoding succeeds")
+        .into_boxed_slice()
+}
+
+struct StaticOutcomes {
+    allow: Box<[u8]>,
+    not_found: Box<[u8]>,
+    deleted: Box<[u8]>,
+    bounce_deleted: Box<[u8]>,
+    nsfw_interstitial: Box<[u8]>,
+    drop_bounced: Box<[u8]>,
+    drop_author_blocks_viewer: Box<[u8]>,
+    drop_author_protected: Box<[u8]>,
+    drop_author_suspended: Box<[u8]>,
+    rerender_deactivated: Box<[u8]>,
+    rerender_inactive: Box<[u8]>,
+    rerender_unspecified: Box<[u8]>,
+}
+
+static STATIC_OUTCOMES: LazyLock<StaticOutcomes> = LazyLock::new(|| {
+    let policies = LimitedActionsPolicies::default();
+    let level = SafetyLevel::TimelineHomeHydration;
+    #[expect(
+        clippy::expect_used,
+        reason = "Complete, NotFound and Deleted evaluations always produce a TweetFieldsResultState"
+    )]
+    let from_eval = |evaluation: &Evaluation| {
+        let state = evaluate_tweets_state(evaluation, level, &policies)
+            .expect("static Evaluation produces a TweetFieldsResultState");
+        static_compact(&state)
+    };
+    let complete = |verdict: Verdict| {
+        from_eval(&Evaluation::Complete {
+            verdict,
+            fail_open_defaults: Hydrators::empty(),
+        })
+    };
+    let drop_legacy = |reason: FilteredReason| {
+        complete(Verdict::Withheld(Decided {
+            value: Withholding::Drop(DropReason::Legacy(reason)),
+            id: RuleId::FilterAll,
+            by: "",
+        }))
+    };
+    let rerender = |reason: RerenderReason| static_compact(&rerendered_state(reason));
+    StaticOutcomes {
+        allow: complete(Verdict::Shown {
+            label_interstitial: None,
+            media: None,
+            engagement: None,
+        }),
+        not_found: from_eval(&Evaluation::NotFound(Lookup::Tweet)),
+        deleted: from_eval(&Evaluation::Deleted(Deletion::Deleted)),
+        bounce_deleted: from_eval(&Evaluation::Deleted(Deletion::BounceDeleted)),
+        nsfw_interstitial: complete(Verdict::Shown {
+            label_interstitial: None,
+            media: Some(Decided {
+                value: MediaRestriction::NsfwInterstitial,
+                id: RuleId::FilterAll,
+                by: "",
+            }),
+            engagement: None,
+        }),
+        drop_bounced: drop_legacy(FilteredReason::TweetIsBounced),
+        drop_author_blocks_viewer: drop_legacy(FilteredReason::AuthorBlockViewer),
+        drop_author_protected: drop_legacy(FilteredReason::AuthorIsProtected),
+        drop_author_suspended: drop_legacy(FilteredReason::AuthorIsSuspended),
+        rerender_deactivated: rerender(RerenderReason::AuthorDeactivated),
+        rerender_inactive: rerender(RerenderReason::AuthorInactive),
+        rerender_unspecified: rerender(RerenderReason::Unspecified),
+    }
+});
+
+fn static_outcome(bytes: &'static [u8]) -> TweetEvaluationOutcome {
+    TweetEvaluationOutcome::ResultStateThriftCompact(Bytes::from_static(bytes))
 }
 
 pub(crate) fn evaluate_tweets_outcome(
@@ -96,13 +189,90 @@ pub(crate) fn evaluate_tweets_outcome(
     level: SafetyLevel,
     policies: &LimitedActionsPolicies,
 ) -> TweetEvaluationOutcome {
-    encoded_outcome(
-        evaluation.and_then(|evaluation| evaluate_tweets_state(evaluation, level, policies)),
-    )
+    let Some(evaluation) = evaluation else {
+        return TweetEvaluationOutcome::Failed(vf_pb::Failed {});
+    };
+    match evaluation {
+        Evaluation::Complete {
+            verdict:
+                Verdict::Shown {
+                    label_interstitial: None,
+                    media: None,
+                    engagement: None,
+                },
+            ..
+        } => static_outcome(&STATIC_OUTCOMES.allow),
+        Evaluation::Complete {
+            verdict:
+                Verdict::Shown {
+                    label_interstitial: None,
+                    media:
+                        Some(Decided {
+                            value: MediaRestriction::NsfwInterstitial,
+                            ..
+                        }),
+                    engagement: None,
+                },
+            ..
+        } => static_outcome(&STATIC_OUTCOMES.nsfw_interstitial),
+        Evaluation::Complete {
+            verdict:
+                Verdict::Withheld(Decided {
+                    value: Withholding::Drop(DropReason::Legacy(legacy)),
+                    ..
+                }),
+            ..
+        } => match legacy {
+            FilteredReason::TweetIsBounced => static_outcome(&STATIC_OUTCOMES.drop_bounced),
+            FilteredReason::AuthorBlockViewer => {
+                static_outcome(&STATIC_OUTCOMES.drop_author_blocks_viewer)
+            }
+            FilteredReason::AuthorIsProtected => {
+                static_outcome(&STATIC_OUTCOMES.drop_author_protected)
+            }
+            FilteredReason::AuthorIsSuspended => {
+                static_outcome(&STATIC_OUTCOMES.drop_author_suspended)
+            }
+            FilteredReason::ContainNsfwMedia
+            | FilteredReason::PossiblyUndesirable
+            | FilteredReason::UnspecifiedReason
+            | FilteredReason::AuthorAccountIsInactive
+            | FilteredReason::AuthorIsUnsafe
+            | FilteredReason::ReportedTweet
+            | FilteredReason::TweetMatchesViewerMutedKeyword(_)
+            | FilteredReason::SafetyResult(_)
+            | FilteredReason::AuthorIsDeactivated
+            | FilteredReason::ViewerMutesAuthor
+            | FilteredReason::TweetIsNullcast
+            | FilteredReason::ExclusiveTweet
+            | FilteredReason::ViewerBlocksAuthor => {
+                encoded_outcome(evaluate_tweets_state(evaluation, level, policies))
+            }
+        },
+        Evaluation::NotFound(_) => static_outcome(&STATIC_OUTCOMES.not_found),
+        Evaluation::Deleted(Deletion::Deleted) => static_outcome(&STATIC_OUTCOMES.deleted),
+        Evaluation::Deleted(Deletion::BounceDeleted) => {
+            static_outcome(&STATIC_OUTCOMES.bounce_deleted)
+        }
+        Evaluation::Partial { .. } | Evaluation::Failed(_) => {
+            TweetEvaluationOutcome::Failed(vf_pb::Failed {})
+        }
+        Evaluation::Complete { .. } => {
+            encoded_outcome(evaluate_tweets_state(evaluation, level, policies))
+        }
+    }
 }
 
 pub(crate) fn rerendered_outcome(rerendered: &Rerendered) -> TweetEvaluationOutcome {
-    encoded_outcome(Some(rerendered_state(rerendered.reason)))
+    let bytes: &'static [u8] = match rerendered.reason {
+        RerenderReason::AuthorDeactivated => &STATIC_OUTCOMES.rerender_deactivated,
+        RerenderReason::AuthorInactive => &STATIC_OUTCOMES.rerender_inactive,
+        RerenderReason::AuthorSuspended => &STATIC_OUTCOMES.drop_author_suspended,
+        RerenderReason::AuthorBlocksViewer => &STATIC_OUTCOMES.drop_author_blocks_viewer,
+        RerenderReason::AuthorProtected => &STATIC_OUTCOMES.drop_author_protected,
+        RerenderReason::Unspecified => &STATIC_OUTCOMES.rerender_unspecified,
+    };
+    static_outcome(bytes)
 }
 
 fn encoded_outcome(state: Option<TweetFieldsResultState>) -> TweetEvaluationOutcome {

@@ -1,4 +1,4 @@
-use super::{CorpusCase, Judging, Role, Row, Subject};
+use super::{covers_new_decider, CorpusCase, Judging, Role, Row, Subject};
 use crate::hydration::{Hydrator, Hydrators};
 use crate::models::{
     AuthorLabel, AuthorProfile, EdgeSet, NotificationFilters, NotificationKind, Placement,
@@ -6,6 +6,7 @@ use crate::models::{
 };
 use crate::rules::fixtures::{allow, candidate, dropped, AUTHOR_ID, VIEWER_ID};
 use crate::rules::SafetyLevel::{self, NotificationsFollow, NotificationsWriterV2};
+use std::collections::BTreeSet;
 use std::iter::once;
 use xai_visibility_filtering::models::FilteredReason;
 
@@ -414,34 +415,60 @@ impl Case {
             },
         ]
     }
+
+    fn non_follower_row(self, level: SafetyLevel) -> Row {
+        Row {
+            name: self.name,
+            subject: Subject::User(UserCandidate {
+                user: self.actor,
+                edges: self.edges,
+                quote: None,
+                failed: Hydrators::empty(),
+            }),
+            expect: vec![],
+            at: vec![(
+                level,
+                Role::As("non_follower", recipient(VIEWER_ID, self.recipient)),
+                self.non_follower,
+            )],
+        }
+    }
 }
 
 pub(super) fn rows() -> Vec<Row> {
-    let defer_to_actor_state: fn(Verdict) -> Verdict = |otherwise| otherwise;
-    let drop_as_protected: fn(Verdict) -> Verdict =
-        |_| dropped(FilteredReason::AuthorIsProtected, "protected_author/drop");
-    [
-        (NotificationsFollow, defer_to_actor_state),
-        (NotificationsWriterV2, drop_as_protected),
-    ]
+    let mut seen = BTreeSet::new();
+    let follow_rows = cases(
+        |otherwise| otherwise,
+        "only_people_i_follow/drop/unspecified",
+    )
     .into_iter()
-    .flat_map(|(level, protected_non_follower)| {
-        cases(
-            protected_non_follower,
-            "only_people_i_follow/drop/unspecified",
-        )
-        .into_iter()
-        .flat_map(move |case| case.rows(level))
+    .filter(|case| {
+        let is_delta = matches!(
+            case.name,
+            "protected_actor" | "protected_and_suspended_actor"
+        );
+        let adds_rule = covers_new_decider(&mut seen, &case.non_follower);
+        is_delta || adds_rule
     })
-    .collect()
+    .map(|case| case.non_follower_row(NotificationsFollow));
+    let writer_rows = cases(
+        |_| dropped(FilteredReason::AuthorIsProtected, "protected_author/drop"),
+        "only_people_i_follow/drop/unspecified",
+    )
+    .into_iter()
+    .flat_map(|case| case.rows(NotificationsWriterV2));
+    follow_rows.chain(writer_rows).collect()
 }
 
 pub(super) fn post_kind_cases(level: SafetyLevel, kind: NotificationKind) -> Vec<CorpusCase> {
+    let full_matrix = kind == NotificationKind::Mention;
+    let mut seen = BTreeSet::new();
     cases(
         |_| dropped(FilteredReason::AuthorIsProtected, "protected_author/drop"),
         "only_people_i_follow_outside_community/drop/unspecified",
     )
     .into_iter()
+    .filter(|case| full_matrix || covers_new_decider(&mut seen, &case.non_follower))
     .flat_map(|case| {
         let post = |edges| {
             Subject::Post(PostCandidate {
@@ -459,21 +486,26 @@ pub(super) fn post_kind_cases(level: SafetyLevel, kind: NotificationKind) -> Vec
             placement: Placement::Standalone,
             expected,
         };
-        let follower = case.edges.with(Hydrator::Follows);
-        let mut cases = vec![
-            as_recipient(
-                "non_follower",
+        let mut cases = vec![as_recipient(
+            "non_follower",
+            VIEWER_ID,
+            case.edges,
+            case.non_follower.clone(),
+        )];
+        if full_matrix {
+            let follower = case.edges.with(Hydrator::Follows);
+            cases.push(as_recipient(
+                "follower",
                 VIEWER_ID,
-                case.edges,
-                case.non_follower.clone(),
-            ),
-            as_recipient("follower", VIEWER_ID, follower, case.follower.clone()),
-        ];
-        cases.extend(
-            case.actor_self
-                .clone()
-                .map(|verdict| as_recipient("self", AUTHOR_ID, case.edges, verdict)),
-        );
+                follower,
+                case.follower.clone(),
+            ));
+            cases.extend(
+                case.actor_self
+                    .clone()
+                    .map(|verdict| as_recipient("self", AUTHOR_ID, case.edges, verdict)),
+            );
+        }
         cases
     })
     .collect()

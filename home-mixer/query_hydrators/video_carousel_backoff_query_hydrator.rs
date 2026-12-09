@@ -1,7 +1,5 @@
 use crate::models::query::ScoredPostsQuery;
-use crate::params::{
-    VideoCarouselBackoffIgnoredCount, VideoCarouselBackoffMinutes, VideoCarouselBackoffViewsSinceMs,
-};
+use crate::params::{VideoCarouselBackoffIgnoredCount, VideoCarouselBackoffMinutes};
 use crate::util::video_carousel;
 use std::sync::Arc;
 use tonic::async_trait;
@@ -34,7 +32,6 @@ impl QueryHydrator<ScoredPostsQuery> for VideoCarouselBackoffQueryHydrator {
             .map_err(|err| err.to_string())?
             .and_then(|value| std::str::from_utf8(&value).ok()?.parse::<i64>().ok());
         let since_ms = (query.request_time_ms - SEEN_WINDOW_MS)
-            .max(query.params.get(VideoCarouselBackoffViewsSinceMs))
             .max(tapped_ms.map_or(i64::MIN, |tapped_ms| tapped_ms + CAROUSEL_GAP_MS));
         let seen_ms: Vec<i64> = self
             .redis_client

@@ -107,6 +107,7 @@ class MediaHydrationConfig(BaseModel):
     max_post_count: int = 9
     video_max_frames: int = 20
     video_sharp_frames: bool = False
+    video_even_sampling: bool = False
     video_max_frames_light: int = 2
     video_tile_size: int = 448
     image_tile_size: int = 448
@@ -114,6 +115,7 @@ class MediaHydrationConfig(BaseModel):
     enable_clahe_enhancement: bool = False
     enable_local_broadcast_frame_extraction: bool = False
     enable_video_preview_image: bool = False
+    enable_video_subtitles: bool = True
     enable_screenshot: bool = True
     enable_combined_view: bool = False
     enable_url_videos: bool = True

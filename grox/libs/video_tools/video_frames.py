@@ -52,6 +52,7 @@ class VideoFramesExtractor:
         enable_motion_reveal: bool = False,
         max_duration: float | None = None,
         sharp_frames: bool = False,
+        even_sampling: bool = False,
     ) -> VideoData:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
@@ -65,6 +66,7 @@ class VideoFramesExtractor:
             enable_motion_reveal,
             max_duration,
             sharp_frames,
+            even_sampling,
         )
 
     @classmethod
@@ -78,6 +80,7 @@ class VideoFramesExtractor:
         enable_motion_reveal: bool = False,
         max_duration: float | None = None,
         sharp_frames: bool = False,
+        even_sampling: bool = False,
     ) -> VideoData:
         logger.info(f"Extracting maximum {max_frames} frames from video")
 
@@ -93,7 +96,9 @@ class VideoFramesExtractor:
             total_duration = float(c_duration / av.time_base)
             if max_duration is not None:
                 total_duration = min(total_duration, max_duration)
-            sample_times = cls._sample_frames(total_duration, max_frames)
+            sample_times = cls._sample_frames(
+                total_duration, max_frames, even_sampling=even_sampling
+            )
             frames = cls._extract_frames_at_times(container, sample_times)
             sharp: list[VideoFrame] = []
             if sharp_frames:
@@ -154,11 +159,21 @@ class VideoFramesExtractor:
         )
 
     @classmethod
-    def _sample_frames(cls, total_duration: float, max_frames: int) -> list[float]:
+    def _sample_frames(
+        cls, total_duration: float, max_frames: int, *, even_sampling: bool = False
+    ) -> list[float]:
         if max_frames <= 0 or total_duration <= 0:
             return []
         if max_frames == 1:
             return [0.0]
+        if even_sampling:
+            num_samples = max(
+                min(max_frames, math.ceil(total_duration) + 1), min(max_frames, 3)
+            )
+            end = max(
+                total_duration - min(0.1, total_duration / (2 * num_samples)), 0.0
+            )
+            return [round(i * end / (num_samples - 1), 3) for i in range(num_samples)]
         if max_frames == 2:
             return [0.0, total_duration / 2]
         if max_frames == 3:

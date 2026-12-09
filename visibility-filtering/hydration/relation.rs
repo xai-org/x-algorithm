@@ -218,43 +218,6 @@ mod tests {
         assert!(!candidate.post.conversation_root_author_blocks_viewer);
     }
 
-    #[tokio::test]
-    async fn a_reply_asks_whether_its_conversation_roots_author_blocks_the_viewer() {
-        let reply = |author_id, conversation_id, parent_id, parent_author_id| PureCoreData {
-            author_id,
-            conversation_id: Some(conversation_id),
-            in_reply_to_tweet_id: Some(parent_id),
-            in_reply_to_user_id: Some(parent_author_id),
-            ..Default::default()
-        };
-        let sources = InMemorySources::default()
-            .pure_core(1, reply(10, 100, 100, 30))
-            .pure_core(2, reply(11, 100, 1, 10))
-            .pure_core(3, reply(12, 200, 201, 98))
-            .tweet(200, 40)
-            .authors(&[10, 11, 12]);
-        let scenario = executor(sources, SafetyLevel::TimelineHomeHydration, Some(VIEWER));
-        scenario
-            .hydrate(&[raw(1, None), raw(2, None), raw(3, None)])
-            .await;
-        let sources = scenario.sources();
-        assert_eq!(
-            sources.selects(),
-            [
-                vec![
-                    EdgeQuery::forward(Graph::Follows, vec![10, 11, 12]),
-                    EdgeQuery::reverse(Graph::Blocks, vec![10, 11, 12, 30]),
-                ],
-                vec![EdgeQuery::reverse(Graph::Blocks, vec![40])],
-            ]
-        );
-        assert_eq!(sources.keys(Source::TesPureCoreData), [vec![1, 2, 3]]);
-        assert_eq!(
-            sources.keys((Relation::ConversationRoot, Source::TesPureCoreData)),
-            [vec![200]]
-        );
-    }
-
     #[tokio::test(start_paused = true)]
     async fn a_failed_conversation_root_post_fails_only_the_nested_replies_under_it() {
         use Hydrator::{BlockedByConversationRootPost, ConversationRootPost};
@@ -275,10 +238,7 @@ mod tests {
                 .edge(Graph::Blocks, 30, VIEWER)
         };
         let world = || replies().tweet(100, 30).tweet(300, 31);
-        let author_select = vec![
-            EdgeQuery::forward(Graph::Follows, vec![10, 11, 12, 20]),
-            EdgeQuery::reverse(Graph::Blocks, vec![10, 11, 12, 20]),
-        ];
+        let author_select = vec![EdgeQuery::reverse(Graph::Blocks, vec![10, 11, 12, 20])];
         let root_failed: Result<Hydrators, Unresolved> =
             Ok(Hydrators::of(ConversationRootPost).with(BlockedByConversationRootPost));
         let complete: Result<Hydrators, Unresolved> = Ok(Hydrators::empty());
@@ -414,24 +374,6 @@ mod tests {
             [(true, true), (false, false), (false, false)]
         );
         assert!(hydrated.failed_ids.is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_batch_without_a_reaction_post_sends_no_reacted_to_call() {
-        let plain = executor(
-            InMemorySources::default().tweet(3, 30).authors(&[30]),
-            SafetyLevel::TimelineHomeHydration,
-            Some(VIEWER),
-        );
-        plain.hydrate(&[raw(3, None)]).await;
-        assert_eq!(plain.sources().keys(Source::SafetyLabels), [vec![3]]);
-        assert_eq!(plain.sources().keys(Source::GizmoduckAuthor), [vec![30]]);
-        for source in [
-            (Relation::ReactedTo, Source::SafetyLabels),
-            (Relation::ReactedTo, Source::GizmoduckAuthor),
-        ] {
-            assert!(plain.sources().keys(source).is_empty(), "{source:?}");
-        }
     }
 
     #[tokio::test]

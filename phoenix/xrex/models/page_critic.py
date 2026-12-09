@@ -126,6 +126,7 @@ def page_critic_td_target(
     reward: jax.Array,
     step_mask: jax.Array,
     impressed: jax.Array,
+    zero_value: jax.Array | None = None,
 ) -> jax.Array:
     impressed = impressed & step_mask
     q_a = jax.lax.stop_gradient(q_served.astype(jnp.float32))
@@ -136,6 +137,8 @@ def page_critic_td_target(
         alive_next, gamma * (1.0 - td_lambda) * jnp.pad(q_a[:, 1:], ((0, 0), (0, 1))), 0.0
     )
     g = a + discounted_suffix_sum(jnp.where(alive_after, a, 0.0), gamma * td_lambda, strict=True)
+    if zero_value is not None:
+        g = jnp.where(zero_value, 0.0, g)
     return jax.lax.stop_gradient(jnp.where(step_mask, g, 0.0))
 
 
@@ -152,6 +155,7 @@ def page_critic_loss(
     explore_page: jax.Array,
     gamma: float,
     grid_steps: int,
+    zero_value_sorted: jax.Array | None = None,
 ) -> PageCriticOutputs:
     S = emb_sorted.shape[1]
     slot_feature = jnp.where(
@@ -185,6 +189,7 @@ def page_critic_loss(
             reward=reward_sorted,
             step_mask=slate_sorted,
             impressed=supervised_sorted,
+            zero_value=zero_value_sorted,
         )
         / config.return_scale
     )

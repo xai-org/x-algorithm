@@ -20,6 +20,7 @@ from numpy import typing as npt
 from xai_configlib import Config as Config
 from xai_configlib import configclass as configclass
 from xai_proto import recsys_pb2
+from xrex.data.recsys import teacher_ad_table as teacher_ad
 from xrex.data.recsys.ad_side_ids import (
     AD_SIDE_DEFAULT_FIELDS,
     AD_SIDE_FIELD_VOCAB,
@@ -74,6 +75,7 @@ from xrex.data.recsys.recsys_batch import (
     VALUE_LINE_ITEM_KEY,
     VALUE_LINE_ITEM_OPERAND,
     EmbeddingType,
+    PostSeq,
     RecsysFeaturesBatch,
     aux_value_label_keys,
 )
@@ -1586,16 +1588,26 @@ class RecsysAggregatedModelConfig(Config):
             or self.ads_ctr_emb_dim
             or self.wallclock_recency
             or self.ad_side_ids_emb_dim
+            or (
+                self.teacher_ad_emb_dim > 0
+                and (
+                    self.teacher_ad_emb_hist
+                    or self.teacher_ad_emb_hist_exact
+                    or self.teacher_ad_emb_cand
+                )
+            )
         )
 
     def validate_side_inputs(self) -> None:
         if self.has_side_inputs and self.feature_prep_enabled:
             raise ValueError(
                 "ads_counts_emb_dim / ads_ctr_emb_dim / wallclock_recency / "
-                "ad_side_ids_emb_dim need feature_prep off"
+                "ad_side_ids_emb_dim / teacher_ad_emb_dim need feature_prep off"
             )
         if self.ad_side_ids_emb_dim:
             parse_ad_side_fields(self.ad_side_fields)
+        if self.teacher_ad_emb_dim < 0:
+            raise ValueError(f"teacher_ad_emb_dim={self.teacher_ad_emb_dim} must be >= 0")
 
     @property
     def recent_positive_enabled(self) -> bool:
@@ -1650,6 +1662,10 @@ class RecsysAggregatedModelConfig(Config):
     ad_side_ids_emb_dim: int = 0
     ad_side_fields: str = ",".join(AD_SIDE_DEFAULT_FIELDS)
     wallclock_recency: bool = False
+    teacher_ad_emb_dim: int = 0
+    teacher_ad_emb_hist: bool = False
+    teacher_ad_emb_hist_exact: bool = False
+    teacher_ad_emb_cand: bool = False
 
     recent_positive_value_scale: float = 1.0
     dwell_cread_decode_from_request: bool = False
@@ -1848,13 +1864,6 @@ class RecsysAggregatedModelConfig(Config):
                     "page_rl reads each user's first prefix token; set "
                     "candidate_only_layers_update_user_token=True to update it in candidate-only "
                     "layers."
-                )
-            if (
-                self.model_config.candidate_only_layers_update_user_token
-                and self.model_config.num_candidate_only_layers > 1
-            ):
-                raise ValueError(
-                    "candidate_only_layers_update_user_token supports one candidate-only layer."
                 )
 
         debias = self.page_rl.user_debias
@@ -4500,6 +4509,36 @@ class RecsysAggregatedModel(hk.Module):
             )
             return emb + jnp.dot(feat.astype(w.dtype), w).astype(emb.dtype)
 
+        def add_teacher_ad_emb(emb: jax.Array, seq: PostSeq, side: str) -> jax.Array:
+            raw_q, raw_src = seq.get("teacher_ad_emb"), seq.get("teacher_ad_src")
+            assert raw_q is not None and raw_src is not None, (
+                f"teacher ad embeddings on {side} tokens need the dataset's teacher_ad_* fields "
+                "set like the model's"
+            )
+            q = cast_jax(raw_q)
+            src = cast_jax(raw_src).astype(jnp.int32)
+            assert q.shape[-1] == cfg.teacher_ad_emb_dim, (q.shape, cfg.teacher_ad_emb_dim)
+            pad = emb.shape[1] - q.shape[1]
+            if pad > 0:
+                q = jnp.pad(q, ((0, 0), (0, pad), (0, 0)))
+                src = jnp.pad(src, ((0, 0), (0, pad)))
+            has_emb = (src == teacher_ad.SRC_EXACT) | (src == teacher_ad.SRC_PER_AD)
+            x = q.astype(f32) * (has_emb[..., None] / teacher_ad.QUANT_SCALE)
+            emb = add(emb, x, f"teacher_ad_{side}_proj")
+            table = get_parameter(
+                f"teacher_ad_src_{side}_table",
+                [teacher_ad.NUM_SOURCES, D],
+                dtype=f32,
+                init=hk.initializers.Constant(0.0),
+                pspec=P(None, None),
+            )
+            one_hot = jax.nn.one_hot(
+                jnp.clip(src, 0, teacher_ad.NUM_SOURCES - 1), teacher_ad.NUM_SOURCES, dtype=f32
+            )
+            return emb + jnp.dot(one_hot, table, precision=jax.lax.Precision.HIGHEST).astype(
+                emb.dtype
+            )
+
         if cfg.ads_counts_emb_dim > 0:
             counts = batch["candidate_seq"].get("ads_count_buckets")
             assert counts is not None, (
@@ -4630,6 +4669,17 @@ class RecsysAggregatedModel(hk.Module):
                 sess[:, :, None, :], (rows, num_users, per_user, sess.shape[-1])
             ).reshape(rows, num_users * per_user, sess.shape[-1])
             candidate_embeddings = add(candidate_embeddings, sess, "recency_cand_proj")
+
+        if cfg.teacher_ad_emb_dim > 0 and (
+            cfg.teacher_ad_emb_hist or cfg.teacher_ad_emb_hist_exact
+        ):
+            history_embeddings = add_teacher_ad_emb(
+                history_embeddings, batch["history_seq"], "hist"
+            )
+        if cfg.teacher_ad_emb_dim > 0 and cfg.teacher_ad_emb_cand:
+            candidate_embeddings = add_teacher_ad_emb(
+                candidate_embeddings, batch["candidate_seq"], "cand"
+            )
 
         return history_embeddings, candidate_embeddings
 

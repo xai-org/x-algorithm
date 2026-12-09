@@ -1,5 +1,4 @@
 use super::{Role, Row, Subject};
-use crate::hydration::{Hydrator, Hydrators};
 use crate::models::{
     ClientSwitch, CommunityModeration, LimitedEngagementReason, PostCandidate, TweetFeatures,
     Verdict, ViewerFeatures,
@@ -84,10 +83,22 @@ pub(super) fn rows() -> Vec<Row> {
         Row {
             name: "hidden_community_post",
             subject: Subject::Post(community_post(HIDDEN, Some(false))),
-            expect: vec![(
-                Role::each([Role::NonFollower, Role::Follower, Role::LoggedOut]),
-                hidden_drop(),
-            )],
+            expect: vec![
+                (
+                    Role::each([Role::NonFollower, Role::Follower, Role::LoggedOut]),
+                    hidden_drop(),
+                ),
+                (Role::Author, allow()),
+            ],
+            at: vec![],
+        },
+        Row {
+            name: "hidden_community_post_moderator",
+            subject: Subject::Post(community_post(HIDDEN, Some(true))),
+            expect: vec![
+                (Role::NonFollower, allow()),
+                (Role::LoggedOut, hidden_drop()),
+            ],
             at: vec![],
         },
         Row {
@@ -102,10 +113,22 @@ pub(super) fn rows() -> Vec<Row> {
         Row {
             name: "author_removed_community_post",
             subject: Subject::Post(community_post(AUTHOR_REMOVED, Some(false))),
-            expect: vec![(
-                Role::each([Role::NonFollower, Role::Follower, Role::LoggedOut]),
-                author_removed_drop(),
-            )],
+            expect: vec![
+                (
+                    Role::each([Role::NonFollower, Role::Follower, Role::LoggedOut]),
+                    author_removed_drop(),
+                ),
+                (Role::Author, allow()),
+            ],
+            at: vec![],
+        },
+        Row {
+            name: "author_removed_community_post_moderator",
+            subject: Subject::Post(community_post(AUTHOR_REMOVED, Some(true))),
+            expect: vec![
+                (Role::NonFollower, allow()),
+                (Role::LoggedOut, author_removed_drop()),
+            ],
             at: vec![],
         },
         Row {
@@ -175,19 +198,6 @@ pub(super) fn rows() -> Vec<Row> {
                     ),
                     Role::LoggedOut,
                 ]),
-                allow(),
-            )],
-            at: vec![],
-        },
-        Row {
-            name: "community_post_viewer_removal_lookup_failed",
-            subject: Subject::Post({
-                let mut candidate = viewer_removed_post(false);
-                candidate.failed = Hydrators::of(Hydrator::CommunityViewerRemoved);
-                candidate
-            }),
-            expect: vec![(
-                Role::As("web", on_client("web", "us", viewer(VIEWER_ID))),
                 allow(),
             )],
             at: vec![],

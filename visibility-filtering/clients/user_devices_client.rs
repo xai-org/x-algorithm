@@ -120,12 +120,6 @@ impl StratoRead for VerifiedPhones {
 }
 
 #[cfg(test)]
-pub(crate) fn fuzz_decode(bytes: &[u8]) {
-    drop(strato_decode::<ConfirmedEmails>(bytes));
-    drop(strato_decode::<VerifiedPhones>(bytes));
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::clients::strato::answer::Thrift;

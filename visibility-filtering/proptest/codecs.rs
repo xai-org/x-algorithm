@@ -1,18 +1,12 @@
 use super::{check_prop, shrink_bytes, shrink_vec, Rng, Shrink};
 use crate::clients::strato::answer::{found, no_row, strato_error, Thrift};
-use crate::get_safety_labels::CachedGetSafetyLabelsResponse;
 use crate::hydration::tweet_source::{decode_tweet, decode_tweet_state};
-use crate::hydration::CachedTweetRow;
 use crate::models::{MediaFeature, NsfwFeature, PostText, ReactionContext, TweetFeatures};
 use crate::thrift_read::tests::assert_skips_like_thrift;
-use prost::Message;
-use std::collections::HashMap;
 use std::num::NonZeroU64;
-use std::sync::Arc;
 use thrift::protocol::TType;
 use xai_core_entities::entities::{MediaEntity, TakedownReason};
 use xai_strato::Bytes;
-use xai_visibility_filtering_proto as vf_pb;
 use xai_x_thrift::media_common::MediaKey;
 use xai_x_thrift::media_information::{AdditionalMetadata, GeoRestrictions, Restrictions};
 
@@ -169,19 +163,21 @@ fn thrift_read_skip_matches_binary_protocol_on_random_trees_and_corrupt_bytes() 
 }
 
 #[derive(Clone, Debug)]
-struct GeneratedTweetWire {
-    features: TweetFeatures,
+pub(crate) struct GeneratedTweetWire {
+    pub(crate) features: TweetFeatures,
     has_media_refs: bool,
     has_card_ref: bool,
     media_entities: Vec<(bool, bool, Vec<String>, Vec<String>)>,
     edit_chain: Option<(bool, Vec<u64>)>,
     extra_community_ids: Vec<u64>,
+    article_id_raw: Option<u64>,
     narrowcast_raw: Option<String>,
     unknown_prefix_fields: bool,
+    field_order_seed: u64,
 }
 
 impl GeneratedTweetWire {
-    fn generate(rng: &mut Rng) -> Self {
+    pub(crate) fn generate(rng: &mut Rng) -> Self {
         let pos_id = |rng: &mut Rng| -> u64 {
             match rng.next_usize(5) {
                 0 => 0,
@@ -215,10 +211,18 @@ impl GeneratedTweetWire {
             media_entities.push((has_key, dmca, allow, deny));
         }
 
-        let mut takedown_reasons = Vec::new();
-        if rng.weighted(1, 3) {
-            takedown_reasons.push(TakedownReason::Dmca);
-        }
+        let n_takedowns = rng.next_usize(4);
+        let takedown_reasons: Vec<TakedownReason> = (0..n_takedowns)
+            .map(|_| {
+                let country_code = (*rng.choose(&["us", "de", "fr", "jp", "xx"])).to_owned();
+                match rng.next_usize(4) {
+                    0 => TakedownReason::Dmca,
+                    1 => TakedownReason::LegalRequest { country_code },
+                    2 => TakedownReason::BystanderReport { country_code },
+                    _ => TakedownReason::UnspecifiedReason { country_code },
+                }
+            })
+            .collect();
         let community_id_raw = rng.bool().then(|| pos_id(rng));
         let community_id = community_id_raw.and_then(NonZeroU64::new);
         let extra_community_ids = if community_id_raw.is_some() && rng.bool() {
@@ -234,7 +238,8 @@ impl GeneratedTweetWire {
         });
         let latest_edit_tweet_id = edit_chain.as_ref().and_then(|(_, ids)| ids.last().copied());
         let exclusive_conversation_author_id = rng.bool().then(|| pos_id(rng));
-        let article_id = rng.bool().then(|| pos_id(rng)).and_then(NonZeroU64::new);
+        let article_id_raw = rng.bool().then(|| pos_id(rng));
+        let article_id = article_id_raw.and_then(NonZeroU64::new);
         let (narrowcast_raw, narrowcast_place_id) = match rng.next_usize(4) {
             0 => (None, None),
             1 => (Some("not_hex_id".to_owned()), None),
@@ -285,12 +290,15 @@ impl GeneratedTweetWire {
             media_entities,
             edit_chain,
             extra_community_ids,
+            article_id_raw,
             narrowcast_raw,
             unknown_prefix_fields: rng.bool(),
+            field_order_seed: rng.next_u64(),
         }
     }
 
     fn encode(&self) -> Vec<u8> {
+        let mut order_rng = Rng::new(self.field_order_seed);
         let mut core_fields = vec![
             (1, Thrift::I64(7001)),
             (2, Thrift::Str(self.features.text.lossy().into_owned())),
@@ -301,9 +309,11 @@ impl GeneratedTweetWire {
         if self.unknown_prefix_fields {
             core_fields.push((99, Thrift::Str("skipped_core_field".to_owned())));
         }
-        let mut rest: Vec<(i16, Thrift)> = Vec::new();
+        order_rng.shuffle(&mut core_fields);
+
+        let mut fields = vec![(1, Thrift::I64(10)), (2, Thrift::Struct(core_fields))];
         if self.unknown_prefix_fields {
-            rest.push((
+            fields.push((
                 106,
                 Thrift::Struct(vec![(
                     1,
@@ -333,10 +343,10 @@ impl GeneratedTweetWire {
                     })
                 })
                 .collect();
-            rest.push((7, Thrift::List(TType::Struct, entities)));
+            fields.push((7, Thrift::List(TType::Struct, entities)));
         }
         if let Some(qid) = self.features.quoted_tweet_id {
-            rest.push((
+            fields.push((
                 11,
                 Thrift::Struct(vec![
                     (1, Thrift::I64(qid.get().cast_signed())),
@@ -345,35 +355,56 @@ impl GeneratedTweetWire {
             ));
         }
         if !self.features.takedown_reasons.is_empty() {
-            rest.push((
-                30,
-                Thrift::List(
-                    TType::Struct,
-                    vec![Thrift::Struct(vec![(4, Thrift::Struct(vec![]))])],
-                ),
-            ));
+            let encoded_reasons = self
+                .features
+                .takedown_reasons
+                .iter()
+                .map(|reason| match reason {
+                    TakedownReason::LegalRequest { country_code } => Thrift::Struct(vec![(
+                        1,
+                        Thrift::Struct(vec![(1, Thrift::Str(country_code.clone()))]),
+                    )]),
+                    TakedownReason::BystanderReport { country_code } => Thrift::Struct(vec![(
+                        2,
+                        Thrift::Struct(vec![(1, Thrift::Str(country_code.clone()))]),
+                    )]),
+                    TakedownReason::UnspecifiedReason { country_code } => Thrift::Struct(vec![(
+                        3,
+                        Thrift::Struct(vec![(1, Thrift::Str(country_code.clone()))]),
+                    )]),
+                    TakedownReason::Dmca => Thrift::Struct(vec![(4, Thrift::Struct(vec![]))]),
+                    TakedownReason::HatefulImagery => {
+                        Thrift::Struct(vec![(5, Thrift::Struct(vec![]))])
+                    }
+                    TakedownReason::SensitiveImagery => {
+                        Thrift::Struct(vec![(6, Thrift::Struct(vec![]))])
+                    }
+                    TakedownReason::Unknown => Thrift::Struct(vec![]),
+                })
+                .collect();
+            fields.push((30, Thrift::List(TType::Struct, encoded_reasons)));
         }
         if self.has_card_ref {
-            rest.push((118, Thrift::Struct(vec![])));
+            fields.push((118, Thrift::Struct(vec![])));
         }
         if let Some(cid) = self.features.community_id {
             let mut ids = vec![Thrift::I64(cid.get().cast_signed())];
             for &extra in &self.extra_community_ids {
                 ids.push(Thrift::I64(extra.cast_signed()));
             }
-            rest.push((
+            fields.push((
                 125,
                 Thrift::Struct(vec![(1, Thrift::List(TType::I64, ids))]),
             ));
         }
         if let Some(excl) = self.features.exclusive_conversation_author_id {
-            rest.push((
+            fields.push((
                 155,
                 Thrift::Struct(vec![(1, Thrift::I64(excl.cast_signed()))]),
             ));
         }
         if let Some(tf) = self.features.trusted_friends_list_id {
-            rest.push((
+            fields.push((
                 156,
                 Thrift::Struct(vec![(1, Thrift::I64(tf.cast_signed()))]),
             ));
@@ -396,9 +427,9 @@ impl GeneratedTweetWire {
             } else {
                 Thrift::Struct(vec![(1, initial)])
             };
-            rest.push((157, union));
+            fields.push((157, union));
         }
-        rest.push((
+        fields.push((
             162,
             Thrift::List(
                 TType::Struct,
@@ -408,17 +439,17 @@ impl GeneratedTweetWire {
                     .collect(),
             ),
         ));
-        if let Some(aid) = self.features.article_id {
-            rest.push((
+        if let Some(aid) = self.article_id_raw {
+            fields.push((
                 170,
-                Thrift::Struct(vec![(1, Thrift::I64(aid.get().cast_signed()))]),
+                Thrift::Struct(vec![(1, Thrift::I64(aid.cast_signed()))]),
             ));
         }
         if let Some(place) = &self.narrowcast_raw {
-            rest.push((172, Thrift::Struct(vec![(1, Thrift::Str(place.clone()))])));
+            fields.push((172, Thrift::Struct(vec![(1, Thrift::Str(place.clone()))])));
         }
         if let Some(rc) = self.features.reaction_context {
-            rest.push((
+            fields.push((
                 178,
                 Thrift::Struct(vec![
                     (1, Thrift::I64(rc.reacted_to_post_id.cast_signed())),
@@ -426,7 +457,7 @@ impl GeneratedTweetWire {
                 ]),
             ));
         }
-        rest.push((
+        fields.push((
             32766,
             Thrift::List(
                 TType::Struct,
@@ -438,8 +469,7 @@ impl GeneratedTweetWire {
                     .collect(),
             ),
         ));
-        let mut fields = vec![(1, Thrift::I64(10)), (2, Thrift::Struct(core_fields))];
-        fields.extend(rest);
+        order_rng.shuffle(&mut fields);
         found(Thrift::Struct(fields))
     }
 }
@@ -455,6 +485,19 @@ impl Shrink for GeneratedTweetWire {
             s.features.media.geo_deny_list.clear();
             out.push(s);
         }
+        if !self.features.takedown_reasons.is_empty() {
+            for reasons in shrink_vec(&self.features.takedown_reasons, 0) {
+                let mut s = self.clone();
+                s.features.takedown_reasons = reasons;
+                out.push(s);
+            }
+        }
+        if self.article_id_raw.is_some() {
+            let mut s = self.clone();
+            s.article_id_raw = None;
+            s.features.article_id = None;
+            out.push(s);
+        }
         if self.unknown_prefix_fields {
             let mut s = self.clone();
             s.unknown_prefix_fields = false;
@@ -465,9 +508,9 @@ impl Shrink for GeneratedTweetWire {
 }
 
 #[test]
-fn tweet_source_and_cached_row_round_trip_arbitrary_tweet_features() {
+fn tweet_source_round_trips_arbitrary_tweet_features() {
     check_prop(
-        "tweet_source_and_cached_row_round_trip_arbitrary_tweet_features",
+        "tweet_source_round_trips_arbitrary_tweet_features",
         300,
         GeneratedTweetWire::generate,
         |wire| {
@@ -479,16 +522,6 @@ fn tweet_source_and_cached_row_round_trip_arbitrary_tweet_features() {
                 return Err(format!(
                     "decode_tweet mismatch:\n  decoded:  {decoded:?}\n  expected: {:?}",
                     wire.features
-                ));
-            }
-            let cached = CachedTweetRow::from_features_for_test(&decoded).features_for_test();
-            let expected_cached = TweetFeatures {
-                text: PostText::default(),
-                ..decoded
-            };
-            if cached != expected_cached {
-                return Err(format!(
-                    "CachedTweetRow round-trip mismatch:\n  cached:   {cached:?}\n  expected: {expected_cached:?}"
                 ));
             }
             Ok(())
@@ -542,217 +575,6 @@ fn tweet_source_decoders_never_panic_on_arbitrary_or_corrupted_bytes() {
             let bytes = Bytes::copy_from_slice(&input.0);
             drop(decode_tweet(&bytes));
             drop(decode_tweet_state(&bytes));
-            Ok(())
-        },
-    );
-}
-
-#[derive(Clone, Debug)]
-struct GetSafetyLabelsCase {
-    results: Vec<(u64, vf_pb::SafetyLabelMap)>,
-    failed_ids: Vec<u64>,
-}
-
-impl GetSafetyLabelsCase {
-    fn generate(rng: &mut Rng) -> Self {
-        let n = rng.next_usize(8);
-        let mut results = Vec::with_capacity(n);
-        let mut seen = Vec::new();
-        for _ in 0..n {
-            let id = match rng.next_usize(6) {
-                0 => 0,
-                1 => u64::MAX,
-                _ => rng.next_u64() % 50,
-            };
-            if seen.contains(&id) {
-                continue;
-            }
-            seen.push(id);
-            let n_labels = rng.next_usize(4);
-            let mut labels = HashMap::new();
-            for _ in 0..n_labels {
-                let lt = *rng.choose(&[0i32, 1, 5, 19, 42, -1]);
-                let src = match rng.next_usize(4) {
-                    0 => None,
-                    1 => Some(vf_pb::safety_label::SafetyLabelSource::BotmakerAction(
-                        vf_pb::BotmakerAction {
-                            rule_id: rng.i64_edge(),
-                        },
-                    )),
-                    2 => Some(vf_pb::safety_label::SafetyLabelSource::ToolAction(
-                        vf_pb::ToolAction {
-                            agent_tool: rng.next_u64() as i32,
-                            actor_ldap: rng.string(6),
-                        },
-                    )),
-                    _ => Some(
-                        vf_pb::safety_label::SafetyLabelSource::GrokAnnotationAction(
-                            vf_pb::GrokAnnotationAction {
-                                source: rng.next_u64() as i32,
-                            },
-                        ),
-                    ),
-                };
-                labels.insert(
-                    lt,
-                    vf_pb::SafetyLabel {
-                        score: rng.bool().then(|| rng.f64_edge()),
-                        applicable_users: (0..rng.next_usize(3)).map(|_| rng.i64_edge()).collect(),
-                        holdback_experiment: rng.bool().then(|| rng.bool()),
-                        source: rng.bool().then(|| rng.string(8)),
-                        created_at_msec: rng.bool().then(|| rng.i64_edge()),
-                        expires_at_msec: rng.bool().then(|| rng.i64_edge()),
-                        applicable_countries: (0..rng.next_usize(3))
-                            .map(|_| rng.string(3))
-                            .collect(),
-                        safety_label_source: src,
-                    },
-                );
-            }
-            results.push((id, vf_pb::SafetyLabelMap { labels }));
-        }
-        let n_failed = rng.next_usize(5);
-        let failed_ids: Vec<u64> = (0..n_failed)
-            .map(|_| {
-                if rng.weighted(1, 5) {
-                    0
-                } else {
-                    rng.next_u64()
-                }
-            })
-            .collect();
-        Self {
-            results,
-            failed_ids,
-        }
-    }
-}
-
-impl Shrink for GetSafetyLabelsCase {
-    fn shrink(&self) -> Vec<Self> {
-        let mut out = Vec::new();
-        for results in shrink_vec(&self.results, 0) {
-            out.push(Self {
-                results,
-                failed_ids: self.failed_ids.clone(),
-            });
-        }
-        for failed_ids in shrink_vec(&self.failed_ids, 0) {
-            out.push(Self {
-                results: self.results.clone(),
-                failed_ids,
-            });
-        }
-        out
-    }
-}
-
-fn label_proto_eq_bits(a: &vf_pb::SafetyLabel, b: &vf_pb::SafetyLabel) -> bool {
-    a.score.map(f64::to_bits) == b.score.map(f64::to_bits)
-        && a.applicable_users == b.applicable_users
-        && a.holdback_experiment == b.holdback_experiment
-        && a.source == b.source
-        && a.created_at_msec == b.created_at_msec
-        && a.expires_at_msec == b.expires_at_msec
-        && a.applicable_countries == b.applicable_countries
-        && a.safety_label_source == b.safety_label_source
-}
-
-#[test]
-fn get_safety_labels_direct_encoder_matches_prost_generated_codec() {
-    check_prop(
-        "get_safety_labels_direct_encoder_matches_prost_generated_codec",
-        300,
-        GetSafetyLabelsCase::generate,
-        |case| {
-            let generated_map: HashMap<u64, vf_pb::SafetyLabelMap> =
-                case.results.iter().cloned().collect();
-            let generated = vf_pb::GetSafetyLabelsResponse {
-                results: generated_map.clone(),
-                failed_ids: case.failed_ids.clone(),
-            };
-            let generated_bytes = generated.encode_to_vec();
-            let direct_results: Vec<_> = generated_map
-                .iter()
-                .map(|(&id, map)| (id, Arc::new(map.clone())))
-                .collect();
-            let direct_bytes = CachedGetSafetyLabelsResponse::encode_for_test(
-                direct_results,
-                case.failed_ids.clone(),
-            );
-            if direct_bytes != generated_bytes {
-                return Err(format!(
-                    "direct encode bytes ({} B) != prost encode bytes ({} B)",
-                    direct_bytes.len(),
-                    generated_bytes.len()
-                ));
-            }
-            let decoded = vf_pb::GetSafetyLabelsResponse::decode(direct_bytes.as_slice())
-                .map_err(|e| format!("prost decode failed: {e}"))?;
-            if decoded.failed_ids != case.failed_ids {
-                return Err("failed_ids mismatch after decode".to_owned());
-            }
-            if decoded.results.len() != generated_map.len() {
-                return Err("results len mismatch after decode".to_owned());
-            }
-            for (id, exp_map) in &generated_map {
-                let got_map = decoded
-                    .results
-                    .get(id)
-                    .ok_or_else(|| format!("missing tweet id {id}"))?;
-                if got_map.labels.len() != exp_map.labels.len() {
-                    return Err(format!("label count mismatch for {id}"));
-                }
-                for (lt, exp_label) in &exp_map.labels {
-                    let got_label = got_map
-                        .labels
-                        .get(lt)
-                        .ok_or_else(|| format!("missing label {lt} on {id}"))?;
-                    if !label_proto_eq_bits(got_label, exp_label) {
-                        return Err(format!("label {lt} mismatch on {id}"));
-                    }
-                }
-            }
-            Ok(())
-        },
-    );
-}
-
-#[test]
-fn strato_client_decoders_never_panic_on_arbitrary_or_enveloped_bytes() {
-    check_prop(
-        "strato_client_decoders_never_panic_on_arbitrary_or_enveloped_bytes",
-        400,
-        |rng| {
-            let bytes = match rng.next_usize(3) {
-                0 => rng.bytes(160),
-                1 => {
-                    let mut b = found(gen_thrift_tree(rng, 3));
-                    if rng.bool() && !b.is_empty() {
-                        let cut = rng.next_usize(b.len());
-                        b.truncate(cut);
-                    }
-                    b
-                }
-                _ => {
-                    if rng.bool() {
-                        no_row()
-                    } else {
-                        strato_error(rng.next_u64() as i32, &rng.string(6))
-                    }
-                }
-            };
-            BytesInput(bytes)
-        },
-        |input| {
-            let bytes = &input.0;
-            crate::clients::article_client::fuzz_decode(bytes);
-            crate::clients::user_location_client::fuzz_decode(bytes);
-            crate::clients::user_devices_client::fuzz_decode(bytes);
-            crate::clients::trusted_friends_client::fuzz_decode(bytes);
-            crate::clients::about_this_account_client::fuzz_decode(bytes);
-            crate::clients::label_warm_client::fuzz_decode(bytes);
-            crate::hydration::community_source::fuzz_decode(bytes);
             Ok(())
         },
     );

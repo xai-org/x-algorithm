@@ -283,6 +283,7 @@ def page_critic_only_loss(
     auth_sorted: jax.Array,
     sids_sorted: jax.Array,
     gamma: float,
+    zero_value_sorted: jax.Array | None = None,
 ) -> PageCriticOnlyOutputs:
     scale = config.return_scale
     q = PageCriticTransformer(config)(emb_sorted, slate_sorted, user_emb, auth_sorted, sids_sorted)
@@ -294,6 +295,7 @@ def page_critic_only_loss(
             reward=reward_sorted,
             step_mask=slate_sorted,
             impressed=supervised_sorted,
+            zero_value=zero_value_sorted,
         )
         / scale
     )

@@ -40,7 +40,7 @@ use rayon::prelude::*;
 use std::collections::BTreeSet;
 use std::iter::once;
 use strum::VariantArray;
-use SafetyLevel::{FilterAll, TimelineHomeHydration, TimelineHomeRecommendations};
+use SafetyLevel::{FilterAll, TimelineHomeRecommendations};
 
 #[derive(Clone)]
 enum Role {
@@ -74,8 +74,8 @@ struct Row {
 
 pub(super) struct CorpusCase {
     name: String,
-    level: SafetyLevel,
-    judging: Judging,
+    pub(in crate::rules) level: SafetyLevel,
+    pub(in crate::rules) judging: Judging,
     pub(super) viewer: ViewerFeatures,
     pub(super) subject: Subject,
     pub(super) placement: Placement,
@@ -419,6 +419,10 @@ fn deciders(verdict: &Verdict) -> Vec<&'static str> {
     verdict.decided().map(|(_, by)| by).collect()
 }
 
+fn covers_new_decider(seen: &mut BTreeSet<&'static str>, verdict: &Verdict) -> bool {
+    deciders(verdict).into_iter().any(|rule| seen.insert(rule))
+}
+
 #[test]
 fn golden_corpus_pins_policy_verdicts() {
     let rule_engine = RuleEngine::for_tests();
@@ -484,38 +488,6 @@ fn golden_corpus_pins_policy_verdicts() {
         failures.len(),
         failures.join("\n")
     );
-}
-
-#[test]
-#[ignore]
-fn bench_corpus_evaluation() {
-    use std::hint::black_box;
-    use std::time::Instant;
-
-    const ROUNDS: u32 = 2_000;
-    let rule_engine = RuleEngine::for_tests();
-    let cases = corpus();
-    let home_hydration: Vec<&CorpusCase> = cases
-        .iter()
-        .filter(|case| case.level == TimelineHomeHydration)
-        .collect();
-    for (label, cases) in [
-        ("all", cases.iter().collect::<Vec<_>>()),
-        ("home_hydration", home_hydration),
-    ] {
-        let start = Instant::now();
-        for _ in 0..ROUNDS {
-            for case in &cases {
-                black_box(black_box(case).evaluate(&rule_engine));
-            }
-        }
-        let evaluations = u128::from(ROUNDS) * cases.len() as u128;
-        println!(
-            "BENCH {label}: {} cases, {} ns/evaluation",
-            cases.len(),
-            start.elapsed().as_nanos() / evaluations.max(1)
-        );
-    }
 }
 
 #[test]
@@ -637,13 +609,13 @@ fn the_user_gate_keeps_the_outcome_of_one_severity_sorted_fold() {
     );
 }
 
-struct Preempted {
-    level: SafetyLevel,
-    rule: &'static str,
-    preempted_by: &'static [&'static str],
+pub(in crate::rules) struct Preempted {
+    pub(in crate::rules) level: SafetyLevel,
+    pub(in crate::rules) rule: &'static str,
+    pub(in crate::rules) preempted_by: &'static [&'static str],
 }
 
-const PREEMPTED: [Preempted; 6] = [
+pub(in crate::rules) const PREEMPTED: [Preempted; 6] = [
     Preempted {
         level: TimelineHomeRecommendations,
         rule: "nsfw_high_precision/blur/nudity",
@@ -747,16 +719,6 @@ pub(super) fn corpus() -> Vec<CorpusCase> {
         .into_iter()
         .map(|row_case| row_case.case)
         .chain(post_notifications::cases())
-        .collect()
-}
-
-pub(super) fn post_cases() -> Vec<(SafetyLevel, ViewerFeatures, PostCandidate)> {
-    corpus()
-        .into_iter()
-        .filter_map(|case| match case.subject {
-            Subject::Post(candidate) => Some((case.level, case.viewer, candidate)),
-            Subject::User(_) => None,
-        })
         .collect()
 }
 

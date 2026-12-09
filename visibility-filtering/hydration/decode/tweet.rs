@@ -30,14 +30,17 @@ impl Column for PureCoreColumn {
     fn store(value: &PureCore) -> PureCore {
         *value
     }
-    fn read(stored: &PureCore) -> PureCore {
-        *stored
+    fn read(entry: &CachedTweet) -> Option<PureCore> {
+        entry.pure_core
     }
-    fn slot(entry: &CachedTweet) -> Option<&PureCore> {
-        entry.pure_core.as_ref()
+    fn write(entry: &mut CachedTweet, stored: PureCore) -> Option<PureCore> {
+        entry.pure_core.replace(stored)
     }
-    fn slot_mut(entry: &mut CachedTweet) -> &mut Option<PureCore> {
-        &mut entry.pure_core
+    fn clear(entry: &mut CachedTweet) -> Option<PureCore> {
+        entry.pure_core.take()
+    }
+    fn holds(entry: &CachedTweet) -> bool {
+        entry.pure_core.is_some()
     }
     fn others_hold(entry: &CachedTweet) -> bool {
         entry.row.is_some()
@@ -56,14 +59,17 @@ impl Column for TweetRowColumn {
     fn store(value: &TweetFeatures) -> CachedTweetRow {
         CachedTweetRow::new(value)
     }
-    fn read(stored: &CachedTweetRow) -> TweetFeatures {
-        stored.features()
+    fn read(entry: &CachedTweet) -> Option<TweetFeatures> {
+        entry.row.as_ref().map(CachedTweetRow::features)
     }
-    fn slot(entry: &CachedTweet) -> Option<&CachedTweetRow> {
-        entry.row.as_ref()
+    fn write(entry: &mut CachedTweet, stored: CachedTweetRow) -> Option<CachedTweetRow> {
+        entry.row.replace(stored)
     }
-    fn slot_mut(entry: &mut CachedTweet) -> &mut Option<CachedTweetRow> {
-        &mut entry.row
+    fn clear(entry: &mut CachedTweet) -> Option<CachedTweetRow> {
+        entry.row.take()
+    }
+    fn holds(entry: &CachedTweet) -> bool {
+        entry.row.is_some()
     }
     fn others_hold(entry: &CachedTweet) -> bool {
         entry.pure_core.is_some()
@@ -88,6 +94,8 @@ pub(crate) struct CachedTweetRow {
     sparse: Option<Arc<Sparse>>,
 }
 
+const _: () = assert!(size_of::<CachedTweetRow>() == 64);
+
 #[derive(Clone, Default)]
 struct Sparse {
     geo_allow_list: Vec<String>,
@@ -98,16 +106,6 @@ struct Sparse {
 }
 
 impl CachedTweetRow {
-    #[cfg(test)]
-    pub(crate) fn from_features_for_test(tweet: &TweetFeatures) -> Self {
-        Self::new(tweet)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn features_for_test(&self) -> TweetFeatures {
-        self.features()
-    }
-
     fn new(tweet: &TweetFeatures) -> Self {
         let TweetFeatures {
             text: _,
@@ -238,10 +236,11 @@ fn reply_to(core: &PureCoreData) -> Option<ReplyTo> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::Placement;
-    use crate::rules::fixtures::{candidate, dropped, logged_out_viewer};
-    use crate::rules::{RuleEngine, SafetyLevel};
-    use xai_visibility_filtering::models::FilteredReason;
+    use crate::hydration::batch::{Hydrated, HydrationBatch};
+    use crate::metrics::Metrics;
+    use crate::proptest::check_prop;
+    use crate::proptest::codecs::GeneratedTweetWire;
+    use rustc_hash::FxHashMap;
 
     #[test]
     fn a_share_without_its_user_id_leaves_the_source_author_unknown() {
@@ -287,88 +286,40 @@ mod tests {
     }
 
     #[test]
-    fn a_cached_row_fits_in_64_bytes_and_keeps_a_circle_list_id_of_zero() {
-        let circle = TweetFeatures {
-            trusted_friends_list_id: Some(0),
-            ..Default::default()
-        };
-        assert_eq!(CachedTweetRow::new(&circle).features(), circle);
-        assert_eq!(size_of::<CachedTweetRow>(), 64);
-    }
-
-    #[test]
-    fn a_cached_row_keeps_a_place_or_a_reaction_context_set_alone() {
-        let local = TweetFeatures {
-            narrowcast_place_id: Some(0xa000_0000_0000_0001),
-            ..Default::default()
-        };
-        let reaction = crate::scenario::reaction_to(9, 10);
-        assert_eq!(CachedTweetRow::new(&local).features(), local);
-        assert_eq!(CachedTweetRow::new(&reaction).features(), reaction);
-    }
-
-    #[test]
-    fn a_cached_row_drops_a_zero_id_tweet_as_its_fresh_read_does() {
-        let exclusive = TweetFeatures {
-            exclusive_conversation_author_id: Some(0),
-            ..Default::default()
-        };
-        let cached = CachedTweetRow::new(&exclusive).features();
-        assert_eq!(cached, exclusive);
-        let post = candidate().with_tweet_features(cached).build();
-        assert_eq!(
-            RuleEngine::for_tests()
-                .evaluate(
-                    SafetyLevel::TimelineHome,
-                    &logged_out_viewer(),
-                    &post,
-                    Placement::Standalone,
-                )
-                .into_verdict(),
-            dropped(FilteredReason::ExclusiveTweet, "exclusive_tweet/drop")
-        );
-    }
-
-    #[test]
-    fn a_cached_row_reads_as_its_tweet_without_its_text() {
-        let tweet = TweetFeatures {
-            text: PostText::from("post text"),
-            media: MediaFeature {
-                has_media: true,
-                has_uploaded_media: true,
-                has_dmca_media: true,
-                geo_allow_list: vec!["us".to_string()],
-                geo_deny_list: vec!["de".to_string()],
+    fn cached_row_round_trips_arbitrary_tweet_features() {
+        check_prop(
+            "cached_row_round_trips_arbitrary_tweet_features",
+            300,
+            GeneratedTweetWire::generate,
+            |wire| {
+                let expected = TweetFeatures {
+                    text: PostText::default(),
+                    ..wire.features.clone()
+                };
+                let direct = CachedTweetRow::new(&wire.features).features();
+                if direct != expected {
+                    return Err(format!(
+                        "CachedTweetRow::new mismatch:\n  got:      {direct:?}\n  expected: {expected:?}"
+                    ));
+                }
+                let cache = tweet_fallback_cache(1);
+                cache.resolve_hydration_batch::<TweetRowColumn>(
+                    &Metrics::none(),
+                    HydrationBatch::from_hydrated(FxHashMap::from_iter([(
+                        1,
+                        Hydrated::Found(wire.features.clone()),
+                    )])),
+                );
+                let cached = cache
+                    .get::<TweetRowColumn>(1)
+                    .ok_or_else(|| "TweetRowColumn did not cache features".to_owned())?;
+                if cached != expected {
+                    return Err(format!(
+                        "TweetRowColumn cache mismatch:\n  cached:   {cached:?}\n  expected: {expected:?}"
+                    ));
+                }
+                Ok(())
             },
-            takedown_reasons: vec![TakedownReason::Dmca],
-            nsfw: NsfwFeature {
-                user: true,
-                admin: true,
-            },
-            is_nullcast: true,
-            community_id: NonZeroU64::new(500),
-            trusted_friends_list_id: Some(8),
-            latest_edit_tweet_id: Some(30),
-            exclusive_conversation_author_id: Some(7),
-            article_id: NonZeroU64::new(8),
-            narrowcast_place_id: Some(0xa000_0000_0000_0001),
-            reaction_context: Some(ReactionContext {
-                reacted_to_post_id: 9,
-                reacted_to_user_id: 10,
-            }),
-            quoted_tweet_id: NonZeroU64::new(42),
-        };
-
-        assert_eq!(
-            CachedTweetRow::new(&tweet).features(),
-            TweetFeatures {
-                text: PostText::default(),
-                ..tweet.clone()
-            }
-        );
-        assert_eq!(
-            CachedTweetRow::new(&TweetFeatures::default()).features(),
-            TweetFeatures::default()
         );
     }
 }

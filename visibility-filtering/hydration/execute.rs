@@ -6,19 +6,18 @@ use crate::hydration::metrics::{
     record_keyed_hydrator_request, record_pure_core_cache, record_request_country,
     record_viewer_country,
 };
-use crate::hydration::plan::Group;
 use crate::hydration::sources::{
     Batches, CallContext, Expired, Fetches, Reply, SourceFetch, Sources,
 };
-use crate::hydration::store::{CallRequest, Landing, Store};
-use crate::hydration::{Hydration, HydrationPlan, HydrationRequest, Hydrator};
+use crate::hydration::store::{CallRequest, Store};
+use crate::hydration::{Hydration, HydrationPlan, HydrationRequest, Hydrator, Hydrators};
 use crate::metrics::families::{
     AGE_UNVERIFIED_REQUESTS, HYDRATOR_EXPANDED_BATCHES, HYDRATOR_EXPANDED_KEYS,
     HYDRATOR_LATENCY_MS, REQUESTS_BY_VIEWER_STATE,
 };
 use crate::metrics::{Metrics, RequestLevel, RequestMetrics};
 use crate::models::{Viewer, ViewerAge};
-use crate::params::CountryList;
+use crate::params::{CountryList, CountryLists};
 use futures::stream::{FuturesUnordered, StreamExt};
 use rustc_hash::FxHashMap;
 use std::future::Future;
@@ -51,6 +50,15 @@ enum UnverifiedAge {
     NotStated,
 }
 
+const AGE_VERIFICATION_LISTS: [CountryList; 2] =
+    [CountryList::AgeVerification, CountryList::Tombstone];
+
+fn default_age_verification_country(code: &str) -> Option<&'static str> {
+    AGE_VERIFICATION_LISTS
+        .into_iter()
+        .find_map(|list| list.names_by_default(code))
+}
+
 fn age_verification_prompted(
     viewer: &Viewer,
     request_country: Option<&str>,
@@ -72,10 +80,7 @@ fn age_verification_prompted(
         ViewerAge::NotStated => UnverifiedAge::NotStated,
         ViewerAge::Unknown => return None,
     };
-    let code = request_country?;
-    let country = [CountryList::AgeVerification, CountryList::Tombstone]
-        .into_iter()
-        .find_map(|list| list.names_by_default(code))?;
+    let country = default_age_verification_country(request_country?)?;
     Some((country, age))
 }
 
@@ -84,9 +89,11 @@ fn record_age_verification_prompted(
     plan: &HydrationPlan,
     hydration: &Hydration,
 ) {
-    let answered = !hydration.viewer_failed.contains(Hydrator::ViewerLabels)
-        && !hydration.viewer_failed.contains(Hydrator::ViewerProfile);
-    if plan.reads_viewer_labels()
+    let answered = hydration
+        .viewer_failed
+        .intersection(Hydrators::VIEWER_AGE_VERIFICATION)
+        .is_empty();
+    if plan.reads_age_verification()
         && answered
         && let Some((country, age)) = age_verification_prompted(
             &hydration.viewer.viewer,
@@ -102,9 +109,13 @@ fn record_viewer(metrics: &RequestMetrics, plan: &HydrationPlan, hydration: &Hyd
     if !plan.reads_viewer_profile() {
         return;
     }
+    record_request_country(metrics.plain(), hydration.viewer.facts.request_country());
+    if !plan.reads_viewer_safety() {
+        return;
+    }
     let state = match &hydration.viewer.viewer {
         Viewer::LoggedOut => NoViewerState::LoggedOut.into(),
-        Viewer::LoggedIn { .. } if hydration.viewer_failed.contains(Hydrator::ViewerProfile) => {
+        Viewer::LoggedIn { .. } if hydration.viewer_failed.contains(Hydrator::ViewerSafety) => {
             NoViewerState::Failed.into()
         }
         Viewer::LoggedIn { .. } => hydration
@@ -112,7 +123,6 @@ fn record_viewer(metrics: &RequestMetrics, plan: &HydrationPlan, hydration: &Hyd
             .map_or(NoViewerState::NotFound.into(), <&str>::from),
     };
     metrics.count(&REQUESTS_BY_VIEWER_STATE, [state], 1);
-    record_request_country(metrics.plain(), hydration.viewer.facts.request_country());
 }
 
 pub(super) type InFlight<'p> = Pin<Box<dyn Future<Output = (CallRequest<'p>, Reply)> + Send + 'p>>;
@@ -169,9 +179,24 @@ pub(super) fn send<'p, F: SourceFetch, S: Fetches<F> + ?Sized>(
         let input = call.input();
         let fetched = async { Ok(F::count_missing(&context, sources.fetch(&input).await?)) };
         let fetched = timed.run(fetched, call.queries().len()).await;
-        let fetched = F::count(&context, &input, F::fall_back(&context, fetched));
+        let fetched = F::count(&context, &input, F::fall_back(&context, &input, fetched));
         (call, reply(fetched))
     })
+}
+
+fn needs_age_verification_country(
+    request_country: Option<&str>,
+    country_lists: Option<&CountryLists>,
+) -> bool {
+    let Some(code) = request_country else {
+        return false;
+    };
+    default_age_verification_country(code).is_some()
+        || country_lists.is_some_and(|lists| {
+            AGE_VERIFICATION_LISTS
+                .into_iter()
+                .any(|list| lists.contains(list, code))
+        })
 }
 
 impl HydrationPlan {
@@ -186,51 +211,39 @@ impl HydrationPlan {
             self.level()
         );
         let started = Instant::now();
+        let skip_viewer_labels = self.viewer_labels_only_age_gate()
+            && !needs_age_verification_country(
+                request.facts.request_country(),
+                request.country_lists,
+            );
         let mut store = Store::new(
             self,
             request.facts,
             &request.raw_candidates,
             request.retweet_merge,
         )
+        .with_skip_viewer_labels(skip_viewer_labels)
         .with_quotes(request.quotes)
         .with_users(&request.users);
         let mut running: FuturesUnordered<InFlight<'_>> = FuturesUnordered::new();
-        let inputless = || self.groups().filter(|g| g.input.is_none());
-        let mut ready: Vec<&Group> = inputless().collect();
         let (mut core_landed, mut tweets_landed) = (None, None);
         let pure_core_cache = request
             .fallback_caches
             .tweets
             .as_ref()
             .filter(|_| request.fallback_caches.pure_core_read_through && self.reads_tweet());
-        let initial_seed = if let Some(tweet_cache) = pure_core_cache
-            && let Some(pure_core_group) =
-                self.groups().find(|g| g.nodes.contains(Hydrator::PureCore))
-        {
-            let seeded = store.seed_pure_core_from_cache(tweet_cache);
-            let all_hit = seeded.hits > 0 && seeded.misses == 0 && !store.has_unclaimed_pure_core();
+        let initial_seed = pure_core_cache.and_then(|tweet_cache| {
+            let (seeded, all_hit) = store.seed_initial_pure_core_from_cache(tweet_cache)?;
             if all_hit {
                 core_landed = Some(Duration::ZERO);
-                ready.extend(self.readers(pure_core_group));
             }
             Some((seeded, all_hit))
-        } else {
-            None
-        };
+        });
         let mut extra_hits = 0usize;
         let mut extra_misses = 0usize;
         loop {
-            while let Some(group) = ready.pop() {
-                if let Some(call) = store.offer(group) {
-                    let call_deadline = self.call_deadline(group, call.claimed_edges());
-                    running.push(self.send(
-                        call,
-                        call_deadline,
-                        sources,
-                        request.fallback_caches,
-                        request.metrics,
-                    ));
-                }
+            while let Some(call) = store.next_call() {
+                running.push(self.send(call, sources, request.fallback_caches, request.metrics));
             }
             let Some((call, reply)) = running.next().await else {
                 break;
@@ -242,17 +255,14 @@ impl HydrationPlan {
             if call.is_first && group.nodes.contains(Hydrator::Tweet) {
                 tweets_landed = Some(started.elapsed());
             }
-            if store.land(&call, reply) == Landing::KeysJoined {
-                if let Some(tweet_cache) = pure_core_cache
-                    && group.nodes.contains(Hydrator::PureCore)
-                {
-                    let extra = store.seed_pure_core_from_cache(tweet_cache);
-                    extra_hits += extra.hits;
-                    extra_misses += extra.misses;
-                }
-                ready.extend(inputless());
+            if store.land(&call, reply)
+                && let Some(tweet_cache) = pure_core_cache
+                && group.nodes.contains(Hydrator::PureCore)
+            {
+                let extra = store.seed_pure_core_from_cache(tweet_cache);
+                extra_hits += extra.hits;
+                extra_misses += extra.misses;
             }
-            ready.extend(self.readers(group));
         }
         let metrics = request.metrics;
         if let Some((seeded, all_hit)) = initial_seed {
@@ -283,11 +293,11 @@ impl HydrationPlan {
     fn send<'p>(
         &self,
         mut call: CallRequest<'p>,
-        call_deadline: Duration,
         sources: &'p dyn Sources,
         fallback_caches: &'p FallbackCaches,
         metrics: &'p RequestMetrics,
     ) -> InFlight<'p> {
+        let call_deadline = self.call_deadline(call.group, call.claimed_edges());
         let plain = metrics.plain();
         let group = call.group;
         let (backend, call_name) = group.label();
@@ -335,20 +345,27 @@ pub(super) mod tests {
     use super::*;
     use crate::clients::socialgraph_client::{EdgeDirection, EdgeFrom, EdgeQuery, Graph};
     use crate::hydration::fetcher::FetcherId;
-    use crate::hydration::sources::{Fault, InMemorySources, Source, control, suspended};
+    use crate::hydration::plan::Group;
+    use crate::hydration::sources::{Fault, InMemorySources, Source, control, found_user};
     use crate::hydration::{
-        BEST_EFFORT_HYDRATION_TIMEOUT, Cause, HYDRATION_TIMEOUT, Hydrator, Hydrators, Lookup,
-        QuoteEntry, Relation, Unresolved,
+        BEST_EFFORT_HYDRATION_TIMEOUT, Cause, Hydrator, Hydrators, Lookup, QuoteEntry, Relation,
+        Unresolved,
     };
+    use crate::metrics::Endpoint;
     use crate::models::{
         ArticleLifecycle, ClientCapability, ClientSwitch, CommunityModeration, Evaluation,
-        Placement, RetweetMerge, SafetyLabelType, TweetFeatures, TweetId, Viewer, ViewerProfile,
+        Placement, RawCandidate, RequestFacts, RetweetMerge, SafetyLabelType, TweetFeatures,
+        TweetId, Viewer, ViewerProfile,
     };
     use crate::rules::{RuleEngine, SafetyLevel};
     use crate::scenario::{InRequestOrder, Scenario, label_map, protected_user, raw, reaction_to};
-    use std::collections::{BTreeSet, HashMap, HashSet};
+    use std::collections::{BTreeSet, HashSet};
     use std::num::NonZeroU64;
-    use xai_core_entities::entities::{ConversationControlArm, PureCoreData};
+    use xai_core_entities::entities::{
+        ConversationControlArm, GizmoduckAdvancedFilters, GizmoduckMuteSettings, GizmoduckUser,
+        GizmoduckUserResult, Label, Labels, PureCoreData, Safety, UniversalQualityFiltering,
+    };
+    use xai_x_thrift::user_labels::LabelValue;
 
     pub(in crate::hydration) const VIEWER: u64 = 50;
 
@@ -405,34 +422,12 @@ pub(super) mod tests {
             .scope(scenario.hydrate(&[raw(1, None)]))
             .await;
             assert_eq!(started.elapsed(), ends_at, "{remaining:?}");
-            assert!(hydrated.candidates[0].failed.contains(Hydrator::Follows));
+            assert!(
+                hydrated.candidates[0]
+                    .failed
+                    .contains(Hydrator::BlockedByAuthor)
+            );
         }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn author_calls_do_not_wait_for_tweets() {
-        let sources = InMemorySources::default()
-            .tweet(1, 10)
-            .user(10, suspended())
-            .edge(Graph::Follows, VIEWER, 10)
-            .fault(Source::TesTweetForVisibility, Fault::Hangs);
-        let raw = [raw(1, None)];
-        let started = tokio::time::Instant::now();
-        let scenario = executor(sources, SafetyLevel::TimelineHome, Some(VIEWER));
-        let sources = scenario.sources();
-        let hydration = scenario.hydrate(&raw);
-        tokio::pin!(hydration);
-        let early = tokio::time::timeout(HYDRATION_TIMEOUT / 2, &mut hydration).await;
-        assert!(early.is_err());
-        assert_eq!(sources.keys(Source::GizmoduckAuthor), [vec![10]]);
-        assert_eq!(sources.selects().len(), 1);
-
-        let hydrated = hydration.await;
-        assert_eq!(started.elapsed(), HYDRATION_TIMEOUT);
-        assert_eq!(
-            hydrated.unresolved,
-            HashMap::from([(TweetId(1), tweet_failed())])
-        );
     }
 
     pub(in crate::hydration) fn sorted(mut calls: Vec<Source>) -> Vec<String> {
@@ -453,7 +448,6 @@ pub(super) mod tests {
             [
                 "GizmoduckAuthor",
                 "SafetyLabels",
-                "TesConversationControl",
                 "TesPureCoreData",
                 "TesTweetForVisibility"
             ]
@@ -466,22 +460,20 @@ pub(super) mod tests {
         assert!(!logged_in.calls().contains(&Source::ViewerCountry));
         assert!(!logged_in.calls().contains(&Source::UserLocation));
         assert!(!logged_in.calls().contains(&Source::CommunityViewerRemoved));
+        for source in [
+            (Relation::ReactedTo, Source::SafetyLabels),
+            (Relation::ReactedTo, Source::GizmoduckAuthor),
+        ] {
+            assert!(logged_in.keys(source).is_empty(), "{source:?}");
+        }
         assert_eq!(
             logged_in.selects(),
-            [vec![
-                EdgeQuery {
-                    graph: Graph::Follows,
-                    direction: EdgeDirection::Forward,
-                    from: EdgeFrom::Viewer,
-                    destination_ids: vec![10],
-                },
-                EdgeQuery {
-                    graph: Graph::Blocks,
-                    direction: EdgeDirection::Reverse,
-                    from: EdgeFrom::Viewer,
-                    destination_ids: vec![10],
-                },
-            ]]
+            [vec![EdgeQuery {
+                graph: Graph::Blocks,
+                direction: EdgeDirection::Reverse,
+                from: EdgeFrom::Viewer,
+                destination_ids: vec![10],
+            }]]
         );
     }
 
@@ -547,41 +539,6 @@ pub(super) mod tests {
         assert!(hydrated.failed_ids.is_empty());
     }
 
-    #[tokio::test]
-    async fn a_super_follows_key_two_groups_read_is_asked_once() {
-        let sources = InMemorySources::default()
-            .tweet(1, 10)
-            .tweet(2, 20)
-            .authors(&[10, 20])
-            .tweet_features(1, exclusive_tweet())
-            .control(2, control(ConversationControlArm::Subscribers, 30, &[]))
-            .edge(Graph::SuperFollows, VIEWER, 30);
-        let raw = [raw(1, None), raw(2, None)];
-        let scenario = executor(sources, SafetyLevel::TimelineHomeHydration, Some(VIEWER));
-        let sources = scenario.sources();
-        let hydrated = scenario.hydrate(&raw).await;
-        let super_follows: Vec<Vec<u64>> = sources
-            .selects()
-            .into_iter()
-            .flatten()
-            .filter(|query| query.graph == Graph::SuperFollows)
-            .map(|query| query.destination_ids)
-            .collect();
-        assert_eq!(super_follows, [vec![30]]);
-        assert_eq!(
-            hydrated
-                .candidates
-                .iter()
-                .map(|c| (
-                    c.edges.contains(Hydrator::SuperFollowsExclusive),
-                    c.edges.contains(Hydrator::SuperFollowsRoot)
-                ))
-                .collect::<Vec<_>>(),
-            [(true, false), (false, true)]
-        );
-        assert!(hydrated.failed_ids.is_empty());
-    }
-
     #[tokio::test(start_paused = true)]
     async fn a_root_select_claiming_the_exclusive_selects_key_runs_to_the_exclusive_selects_ceiling()
      {
@@ -602,14 +559,16 @@ pub(super) mod tests {
             let started = tokio::time::Instant::now();
             let hydrated = scenario.hydrate(&[raw(1, None), raw(2, None)]).await;
             assert_eq!(started.elapsed(), ends_at, "{latency:?}");
-            let super_follows: Vec<Vec<Graph>> = sources
+            let super_follows_selects: Vec<Vec<EdgeQuery>> = sources
                 .selects()
                 .into_iter()
                 .filter(|queries| queries.iter().any(|q| q.graph == Graph::SuperFollows))
-                .map(|queries| queries.iter().map(|query| query.graph).collect())
                 .collect();
             assert_eq!(
-                super_follows,
+                super_follows_selects
+                    .iter()
+                    .map(|queries| queries.iter().map(|query| query.graph).collect::<Vec<_>>())
+                    .collect::<Vec<_>>(),
                 [vec![
                     Graph::Follows,
                     Graph::SuperFollows,
@@ -618,17 +577,29 @@ pub(super) mod tests {
                 ]],
                 "only the root select asks: {latency:?}"
             );
+            assert_eq!(
+                super_follows_selects
+                    .iter()
+                    .flatten()
+                    .filter(|query| query.graph == Graph::SuperFollows)
+                    .map(|query| query.destination_ids.as_slice())
+                    .collect::<Vec<_>>(),
+                [&[30][..]],
+                "{latency:?}"
+            );
             let [exclusive, root] = &hydrated.candidates[..] else {
                 panic!("two candidates");
             };
             assert_eq!(
                 (
                     exclusive.edges.contains(Hydrator::SuperFollowsExclusive),
+                    exclusive.edges.contains(Hydrator::SuperFollowsRoot),
                     exclusive.failed.contains(Hydrator::SuperFollowsExclusive),
                     root.edges.contains(Hydrator::SuperFollowsRoot),
+                    root.edges.contains(Hydrator::SuperFollowsExclusive),
                     root.failed.contains(Hydrator::SuperFollowsRoot),
                 ),
-                (answered, !answered, answered, !answered),
+                (answered, false, !answered, answered, false, !answered),
                 "{latency:?}"
             );
         }
@@ -679,10 +650,10 @@ pub(super) mod tests {
                 .control(2, control(MyNetwork, 30, &[]))
                 .control(3, control(Subscribers, 40, &[]))
                 .control(4, control(ByInvitation, 40, &[]))
-                .control(5, control(Followers, 50, &[]))
+                .control(5, control(Followers, 60, &[]))
                 .edge(Graph::Follows, 30, VIEWER)
                 .edge(Graph::SuperFollows, VIEWER, 40)
-                .edge(Graph::Follows, VIEWER, 50)
+                .edge(Graph::Follows, VIEWER, 60)
         };
         let raw = [
             raw(1, None),
@@ -728,13 +699,13 @@ pub(super) mod tests {
                     graph: Graph::Follows,
                     direction: EdgeDirection::Forward,
                     from: EdgeFrom::Viewer,
-                    destination_ids: vec![50],
+                    destination_ids: vec![60],
                 },
                 EdgeQuery {
                     graph: Graph::Blocks,
                     direction: EdgeDirection::Reverse,
                     from: EdgeFrom::Viewer,
-                    destination_ids: vec![30, 40, 50],
+                    destination_ids: vec![30, 40, 60],
                 },
             ]]
         );
@@ -867,12 +838,22 @@ pub(super) mod tests {
             .into_iter()
             .filter(|fetcher| fetcher.source != Source::Flock)
             .map(|fetcher| format!("{fetcher:?}"))
-            .chain(
-                sources
-                    .selects()
-                    .into_iter()
-                    .map(|queries| flock_label(queries.iter().map(|q| q.graph))),
-            )
+            .chain(sources.selects().into_iter().map(|queries| {
+                if queries.len() == 1
+                    && queries[0].graph == Graph::Blocks
+                    && queries[0].direction == EdgeDirection::Reverse
+                    && queries[0].destination_ids == [41]
+                {
+                    return "Flock blocks(root)".to_owned();
+                }
+                if queries.len() == 1
+                    && queries[0].graph == Graph::Follows
+                    && matches!(queries[0].from, EdgeFrom::User(_))
+                {
+                    return "Flock pair:follows".to_owned();
+                }
+                flock_label(queries.iter().map(|q| q.graph))
+            }))
             .collect();
         labels.sort();
         labels
@@ -900,6 +881,10 @@ pub(super) mod tests {
                 3,
                 TweetFeatures {
                     article_id: article_tweet(70).article_id,
+                    nsfw: crate::models::NsfwFeature {
+                        user: true,
+                        admin: false,
+                    },
                     trusted_friends_list_id: Some(7),
                     narrowcast_place_id: Some(0xa000_0000_0000_0001),
                     ..Default::default()
@@ -932,7 +917,11 @@ pub(super) mod tests {
 
     fn call_label(group: &Group) -> String {
         if group.fetcher.source == Source::Flock {
-            flock_label(group.edges().iter().map(|&(_, graph, ..)| graph))
+            match group.label().1 {
+                "conversation_root_author_blocked_by" => "Flock blocks(root)".to_owned(),
+                "quote_follow_edges" => "Flock pair:follows".to_owned(),
+                _ => flock_label(group.edges().iter().map(|&(_, graph, ..)| graph)),
+            }
         } else {
             format!("{:?}", group.fetcher)
         }
@@ -1062,8 +1051,548 @@ pub(super) mod tests {
         }
     }
 
+    fn labeled_user(id: u64, label: LabelValue) -> GizmoduckUserResult {
+        let mut result = found_user(id);
+        result.user.as_mut().unwrap().labels = Labels {
+            labels: vec![Label {
+                label_value: label.0,
+                created_at_msec: 0,
+            }],
+        };
+        result
+    }
+
+    fn raw_ids(ids: &[u64]) -> Vec<RawCandidate> {
+        ids.iter().map(|&id| raw(id, None)).collect()
+    }
+
+    const fn quote_entry(inner: u64, outer: u64) -> QuoteEntry {
+        QuoteEntry {
+            inner: TweetId(inner),
+            outer: TweetId(outer),
+        }
+    }
+
+    async fn hydrate_quotes(
+        engine: &RuleEngine,
+        sources: &InMemorySources,
+        level: SafetyLevel,
+        client: ClientCapability,
+        rows: Vec<RawCandidate>,
+        quotes: Vec<QuoteEntry>,
+    ) -> Hydration {
+        let caches = FallbackCaches::default();
+        let metrics = Metrics::none().request(Endpoint::EvaluateTweets, RequestLevel::Named(level));
+        let request = HydrationRequest::new(
+            RequestFacts::logged_in(VIEWER).with_client(client),
+            rows,
+            RetweetMerge::Unmerged,
+            &caches,
+            &metrics,
+        )
+        .with_quotes(quotes);
+        engine.plan(level).hydrate(sources, request).await
+    }
+
+    #[tokio::test]
+    async fn demand_driven_follows_skips_unneeded_lookups_across_post_levels_and_fetches_when_triggered()
+     {
+        use SafetyLevel::{
+            ImmersiveExpandedRecommendations, QuotedTweetRules, TimelineHome,
+            TimelineHomeHydration, TimelineHomePromotedHydration, TimelineHomeRecommendations,
+        };
+
+        let fosnr = ClientCapability::DEFAULT.with(ClientSwitch::FosnrRules);
+        let follows_fwd_dests = |sources: &InMemorySources| -> Vec<u64> {
+            let mut dests: Vec<u64> = sources
+                .selects()
+                .into_iter()
+                .flatten()
+                .filter(|q| {
+                    q.graph == Graph::Follows
+                        && q.direction == EdgeDirection::Forward
+                        && q.from == EdgeFrom::Viewer
+                })
+                .flat_map(|q| q.destination_ids)
+                .collect();
+            dests.sort_unstable();
+            dests
+        };
+
+        let rec_sources = || {
+            InMemorySources::default()
+                .tweet(1, 10)
+                .tweet(2, 20)
+                .tweet(3, 30)
+                .tweet(4, 40)
+                .tweet(5, 51)
+                .authors(&[10, 40, 51])
+                .user(20, protected_user(20))
+                .user(30, labeled_user(30, LabelValue::ABUSIVE_HIGH_RECALL))
+                .labels(4, label_map(SafetyLabelType::DO_NOT_AMPLIFY))
+                .labels(5, label_map(SafetyLabelType::MALICIOUS_URL))
+        };
+        struct Case<'a> {
+            level: SafetyLevel,
+            sources: InMemorySources,
+            client: ClientCapability,
+            quotes: Vec<QuoteEntry>,
+            ids: &'a [u64],
+            expected: &'a [u64],
+        }
+        let cases = [
+            Case {
+                level: TimelineHome,
+                sources: InMemorySources::default()
+                    .tweet(1, 10)
+                    .tweet(2, 20)
+                    .tweet(3, VIEWER)
+                    .authors(&[10])
+                    .user(20, protected_user(20))
+                    .user(VIEWER, protected_user(VIEWER)),
+                client: ClientCapability::DEFAULT,
+                quotes: vec![],
+                ids: &[1, 2, 3],
+                expected: &[20],
+            },
+            Case {
+                level: TimelineHomeRecommendations,
+                sources: rec_sources(),
+                client: ClientCapability::DEFAULT,
+                quotes: vec![],
+                ids: &[1, 2, 3, 4, 5],
+                expected: &[20, 30, 40, 51],
+            },
+            Case {
+                level: ImmersiveExpandedRecommendations,
+                sources: rec_sources(),
+                client: ClientCapability::DEFAULT,
+                quotes: vec![],
+                ids: &[1, 2, 3, 4, 5],
+                expected: &[20, 30, 40, 51],
+            },
+            Case {
+                level: TimelineHomeHydration,
+                sources: InMemorySources::default()
+                    .tweet(1, 10)
+                    .tweet(2, 20)
+                    .tweet(3, 30)
+                    .tweet(4, 40)
+                    .tweet(5, 51)
+                    .authors(&[10, 30, 40, 51])
+                    .user(20, protected_user(20))
+                    .labels(3, label_map(SafetyLabelType::FOSNR_ABUSE_INSULTS))
+                    .edge(Graph::Mutes, VIEWER, 51),
+                client: fosnr,
+                quotes: vec![quote_entry(5, 4)],
+                ids: &[1, 2, 3, 4, 5],
+                expected: &[20, 30, 51],
+            },
+            Case {
+                level: TimelineHomePromotedHydration,
+                sources: InMemorySources::default()
+                    .tweet(1, 10)
+                    .tweet(2, 20)
+                    .user(10, protected_user(10))
+                    .authors(&[20])
+                    .labels(2, label_map(SafetyLabelType::FOSNR_ABUSE_INSULTS)),
+                client: fosnr,
+                quotes: vec![],
+                ids: &[1, 2],
+                expected: &[20],
+            },
+            Case {
+                level: QuotedTweetRules,
+                sources: InMemorySources::default()
+                    .tweet(1, 10)
+                    .tweet(2, 20)
+                    .tweet(3, 30)
+                    .authors(&[10, 20, 30])
+                    .edge(Graph::Mutes, VIEWER, 20),
+                client: ClientCapability::DEFAULT,
+                quotes: vec![quote_entry(2, 1), quote_entry(3, 1)],
+                ids: &[2, 3],
+                expected: &[20],
+            },
+        ];
+        for case in cases {
+            let scenario = executor(case.sources, case.level, Some(VIEWER))
+                .client(case.client)
+                .quotes(case.quotes);
+            let sources = scenario.sources();
+            let hydrated = scenario.hydrate(&raw_ids(case.ids)).await;
+            assert_eq!(
+                follows_fwd_dests(sources),
+                case.expected,
+                "{:?}",
+                case.level
+            );
+            assert!(
+                hydrated.candidates.iter().all(|c| c.failed.is_empty()),
+                "{:?}",
+                case.level
+            );
+        }
+
+        let l124_label_fail = executor(
+            InMemorySources::default()
+                .tweet(1, 10)
+                .authors(&[10])
+                .fault(Source::SafetyLabels, Fault::Fails),
+            TimelineHomePromotedHydration,
+            Some(VIEWER),
+        )
+        .client(fosnr);
+        let hydrated = l124_label_fail.hydrate(&raw_ids(&[1])).await;
+        assert_eq!(
+            hydrated.candidates[0].failed,
+            Hydrators::of(Hydrator::TweetSafetyLabels)
+        );
+
+        let engine = RuleEngine::for_tests();
+        let quote = quote_entry(2, 1);
+        let sources = InMemorySources::default()
+            .tweet(1, 10)
+            .tweet(2, 20)
+            .authors(&[10, 20])
+            .fail_graph(Graph::Mutes);
+        let hydrated = hydrate_quotes(
+            &engine,
+            &sources,
+            TimelineHomeHydration,
+            ClientCapability::DEFAULT,
+            raw_ids(&[1, 2]),
+            vec![quote],
+        )
+        .await;
+        assert_eq!(
+            hydrated
+                .quoted_author(quote, Hydrators::all())
+                .unwrap()
+                .unwrap()
+                .failed,
+            Hydrators::of(Hydrator::Blocks)
+                .with(Hydrator::Mutes)
+                .with(Hydrator::AuthorBlocksOuterAuthor)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn demand_driven_edges_hydrate_identically_whichever_input_lands_last() {
+        use SafetyLevel::{
+            NotificationsWriterV2, QuotedTweetRules, TimelineHomeHydration,
+            TimelineHomeRecommendations,
+        };
+
+        let delay = BEST_EFFORT_HYDRATION_TIMEOUT / 10;
+        let with_delay = |sources: InMemorySources, delayed: Option<Source>| match delayed {
+            Some(source) => sources.fault(source, Fault::Delays(delay)),
+            None => sources,
+        };
+        let engine = RuleEngine::for_tests();
+
+        let l82_quotes = [quote_entry(5, 4), quote_entry(6, 7), quote_entry(8, 9)];
+        for delayed in [
+            None,
+            Some(Source::TesPureCoreData),
+            Some(Source::GizmoduckAuthor),
+            Some(Source::SafetyLabels),
+            Some(Source::Flock),
+            Some(Source::TesQuotedTweet),
+        ] {
+            let sources = with_delay(
+                InMemorySources::default()
+                    .tweet(1, 10)
+                    .tweet(2, 20)
+                    .tweet(3, 30)
+                    .tweet(4, 40)
+                    .tweet(5, 51)
+                    .tweet(7, 70)
+                    .tweet(9, 90)
+                    .quote(7, 6, 60)
+                    .quote(9, 8, 80)
+                    .authors(&[10, 30, 40, 51, 70, 80, 90])
+                    .user(20, protected_user(20))
+                    .user(60, protected_user(60))
+                    .labels(3, label_map(SafetyLabelType::FOSNR_ABUSE_INSULTS))
+                    .edge(Graph::Mutes, VIEWER, 51)
+                    .edge(Graph::Mutes, VIEWER, 80)
+                    .edge(Graph::Follows, VIEWER, 20)
+                    .edge(Graph::Follows, VIEWER, 30)
+                    .edge(Graph::Follows, VIEWER, 51)
+                    .edge(Graph::Follows, VIEWER, 60)
+                    .edge(Graph::Follows, VIEWER, 80),
+                delayed,
+            );
+            let hydrated = hydrate_quotes(
+                &engine,
+                &sources,
+                TimelineHomeHydration,
+                ClientCapability::DEFAULT.with(ClientSwitch::FosnrRules),
+                raw_ids(&[1, 2, 3, 4, 5, 6, 7, 8, 9]),
+                l82_quotes.to_vec(),
+            )
+            .await;
+            let follows = [1, 2, 3, 4, 5, 7, 9].map(|id| {
+                let c = hydrated.tweets[&TweetId(id)].candidate().unwrap();
+                assert!(c.failed.is_empty(), "{delayed:?} tweet {id}");
+                c.edges.contains(Hydrator::Follows)
+            });
+            assert_eq!(
+                follows,
+                [false, true, true, false, true, false, false],
+                "level 82 delaying {delayed:?}"
+            );
+            for quote in l82_quotes {
+                let q = hydrated
+                    .quoted_author(quote, Hydrators::all())
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    q.edges.contains(Hydrator::Follows) && q.failed.is_empty(),
+                    "level 82 {quote:?} {delayed:?}"
+                );
+            }
+        }
+
+        let l65_quotes = [
+            (quote_entry(2, 1), true),
+            (quote_entry(3, 1), false),
+            (quote_entry(5, 4), true),
+        ];
+        for delayed in [
+            None,
+            Some(Source::TesPureCoreData),
+            Some(Source::Flock),
+            Some(Source::TesQuotedTweet),
+        ] {
+            let sources = with_delay(
+                InMemorySources::default()
+                    .tweet(1, 10)
+                    .tweet(2, 20)
+                    .tweet(3, 30)
+                    .tweet(4, 40)
+                    .quote(4, 5, 51)
+                    .authors(&[10, 20, 30, 40, 51])
+                    .edge(Graph::Mutes, VIEWER, 20)
+                    .edge(Graph::Mutes, VIEWER, 51)
+                    .edge(Graph::Follows, VIEWER, 20)
+                    .edge(Graph::Follows, VIEWER, 51),
+                delayed,
+            );
+            let hydrated = hydrate_quotes(
+                &engine,
+                &sources,
+                QuotedTweetRules,
+                ClientCapability::DEFAULT,
+                raw_ids(&[2, 3, 5]),
+                l65_quotes.iter().map(|&(q, _)| q).collect(),
+            )
+            .await;
+            for (quote, expected) in l65_quotes {
+                let q = hydrated
+                    .quoted_author(quote, Hydrators::all())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    q.edges.contains(Hydrator::Follows),
+                    expected,
+                    "level 65 {quote:?} {delayed:?}"
+                );
+                assert!(q.failed.is_empty(), "level 65 {quote:?} {delayed:?}");
+            }
+        }
+
+        for delayed in [
+            None,
+            Some(Source::TesPureCoreData),
+            Some(Source::GizmoduckAuthor),
+            Some(Source::SafetyLabels),
+        ] {
+            let sources = with_delay(
+                InMemorySources::default()
+                    .tweet(1, 10)
+                    .tweet(2, 20)
+                    .tweet(3, 30)
+                    .tweet(4, 40)
+                    .authors(&[10, 40])
+                    .user(20, protected_user(20))
+                    .user(30, labeled_user(30, LabelValue::ABUSIVE_HIGH_RECALL))
+                    .labels(4, label_map(SafetyLabelType::DO_NOT_AMPLIFY))
+                    .edge(Graph::Follows, VIEWER, 20)
+                    .edge(Graph::Follows, VIEWER, 30)
+                    .edge(Graph::Follows, VIEWER, 40),
+                delayed,
+            );
+            let hydrated = executor(sources, TimelineHomeRecommendations, Some(VIEWER))
+                .hydrate(&raw_ids(&[1, 2, 3, 4]))
+                .await;
+            assert_eq!(
+                hydrated
+                    .candidates
+                    .iter()
+                    .map(|c| c.edges.contains(Hydrator::Follows))
+                    .collect::<Vec<_>>(),
+                [false, true, true, true],
+                "recommendations delaying {delayed:?}"
+            );
+            assert!(
+                hydrated.candidates.iter().all(|c| c.failed.is_empty()),
+                "{delayed:?}"
+            );
+        }
+
+        let uqf_and_filter_viewer = GizmoduckUser {
+            safety: Safety {
+                universal_quality_filtering: UniversalQualityFiltering::Enabled,
+                ..Default::default()
+            },
+            mute_settings: Some(GizmoduckMuteSettings {
+                muted_keywords: vec![],
+                advanced_notification_filters: GizmoduckAdvancedFilters {
+                    filter_not_followed_by: true,
+                    ..Default::default()
+                },
+            }),
+            ..Default::default()
+        };
+        let rt_plan = &engine
+            .recipient_posts(NotificationsWriterV2)
+            .unwrap()
+            .retweet_sources_plan;
+        let actor_posts_plan = engine.post_kinds_plan(NotificationsWriterV2).unwrap();
+        let notif_cases: [(&HydrationPlan, Hydrator, &[Option<Source>], bool); 2] = [
+            (
+                rt_plan,
+                Hydrator::Follows,
+                &[
+                    None,
+                    Some(Source::TesPureCoreData),
+                    Some(Source::GizmoduckViewer),
+                    Some(Source::SafetyLabels),
+                ],
+                true,
+            ),
+            (
+                actor_posts_plan,
+                Hydrator::AuthorFollowsViewer,
+                &[
+                    None,
+                    Some(Source::TesPureCoreData),
+                    Some(Source::GizmoduckViewer),
+                ],
+                false,
+            ),
+        ];
+        for (plan, edge, delays, forward_with_label) in notif_cases {
+            for &delayed in delays {
+                let mut sources = InMemorySources::default()
+                    .tweet(1, 10)
+                    .authors(&[10])
+                    .viewer(VIEWER, uqf_and_filter_viewer.clone());
+                sources = if forward_with_label {
+                    sources.labels(1, label_map(SafetyLabelType::ABUSIVE)).edge(
+                        Graph::Follows,
+                        VIEWER,
+                        10,
+                    )
+                } else {
+                    sources.edge(Graph::Follows, 10, VIEWER)
+                };
+                let hydrated = executor(
+                    with_delay(sources, delayed),
+                    NotificationsWriterV2,
+                    Some(VIEWER),
+                )
+                .hydrate_with_plan(plan, &raw_ids(&[1]))
+                .await;
+                assert!(
+                    hydrated.candidates[0].edges.contains(edge),
+                    "{edge:?} {delayed:?}"
+                );
+                assert!(
+                    hydrated.candidates[0].failed.is_empty(),
+                    "{edge:?} {delayed:?}"
+                );
+            }
+        }
+    }
+
     pub(in crate::hydration) const HIDDEN: CommunityModeration = CommunityModeration {
         is_hidden: true,
         is_author_removed: false,
     };
+
+    #[tokio::test(start_paused = true)]
+    async fn self_author_invited_retweet_and_non_reply_controls_skip_no_op_lookups() {
+        use ConversationControlArm::{Co, Community, Followers, MyNetwork, Subscribers};
+        use xai_core_entities::entities::ConversationControl;
+
+        let invited = |arm, root| ConversationControl {
+            arm,
+            conversation_tweet_author_id: root,
+            invited_user_ids: vec![VIEWER],
+            invite_via_mention: None,
+            allowed_country_codes: if arm == Co {
+                vec!["us".to_owned()]
+            } else {
+                Vec::new()
+            },
+        };
+        let sources = InMemorySources::default()
+            .tweet(1, VIEWER)
+            .tweet_features(
+                1,
+                TweetFeatures {
+                    exclusive_conversation_author_id: Some(VIEWER),
+                    trusted_friends_list_id: Some(77),
+                    narrowcast_place_id: Some(0x1234),
+                    ..Default::default()
+                },
+            )
+            .control(1, control(MyNetwork, VIEWER, &[]))
+            .tweet(2, 10)
+            .tweet_features(
+                2,
+                TweetFeatures {
+                    narrowcast_place_id: Some(0x5678),
+                    ..Default::default()
+                },
+            )
+            .control(2, invited(Co, 30))
+            .tweet(3, 10)
+            .control(3, invited(Community, 31))
+            .tweet(4, 10)
+            .control(4, invited(Followers, 32))
+            .tweet(5, 10)
+            .control(5, invited(Subscribers, 33))
+            .retweet(6, 10, 7, Some(20))
+            .control(6, control(Community, 34, &[]))
+            .tweet(7, 20)
+            .authors(&[VIEWER, 10, 20])
+            .fault(
+                Source::TesConversationControl,
+                Fault::Delays(Duration::from_millis(1)),
+            )
+            .fault(
+                Source::TesTweetForVisibility,
+                Fault::Delays(Duration::from_millis(2)),
+            );
+
+        let scenario = executor(sources, SafetyLevel::TimelineHomeHydration, Some(VIEWER));
+        let sources = scenario.sources();
+        let hydrated = scenario
+            .hydrate(&[1, 2, 3, 4, 5, 6].map(|id| raw(id, None)))
+            .await;
+
+        assert!(hydrated.failed_ids.is_empty());
+        assert!(sources.keys(Source::TrustedFriends).is_empty());
+        assert!(sources.keys(Source::ViewerCountry).is_empty());
+        assert!(sources.keys(Source::Wingman).is_empty());
+        assert!(sources.keys(Source::UserLocation).is_empty());
+        assert_eq!(
+            sources.selects(),
+            [vec![EdgeQuery::reverse(Graph::Blocks, vec![10])]]
+        );
+    }
 }

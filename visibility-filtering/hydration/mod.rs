@@ -1,6 +1,7 @@
 pub mod batch;
 pub(crate) mod community_source;
 mod decode;
+pub(crate) mod demand;
 pub(crate) mod execute;
 pub(crate) mod fallback_cache;
 mod fetcher;
@@ -20,8 +21,6 @@ use crate::models::{
 };
 pub(crate) use decode::author::AuthorNotFound;
 pub(crate) use decode::author::fallback_cache as author_fallback_cache;
-#[cfg(test)]
-pub(crate) use decode::tweet::CachedTweetRow;
 pub(crate) use decode::tweet::tweet_fallback_cache;
 use decode::viewer::ViewerState;
 use fallback_cache::FallbackCaches;
@@ -93,6 +92,7 @@ pub(crate) struct HydrationRequest<'a> {
     quotes: Vec<QuoteEntry>,
     retweet_merge: RetweetMerge,
     fallback_caches: &'a FallbackCaches,
+    country_lists: Option<&'a crate::params::CountryLists>,
     metrics: &'a RequestMetrics,
 }
 
@@ -117,6 +117,7 @@ impl<'a> HydrationRequest<'a> {
             quotes: Vec::new(),
             retweet_merge,
             fallback_caches,
+            country_lists: None,
             metrics,
         }
     }
@@ -143,10 +144,19 @@ impl<'a> HydrationRequest<'a> {
         self.quotes = quotes;
         self
     }
+
+    pub(crate) fn with_country_lists(
+        mut self,
+        country_lists: &'a crate::params::CountryLists,
+    ) -> Self {
+        self.country_lists = Some(country_lists);
+        self
+    }
 }
 
 pub(crate) struct Hydration {
     viewer: ViewerFeatures,
+    viewer_found: bool,
     viewer_state: Option<ViewerState>,
     planned: Hydrators,
     viewer_failed: Hydrators,
@@ -176,7 +186,7 @@ impl Hydration {
     }
 
             pub(crate) fn viewer_found(&self) -> bool {
-        self.viewer_state.is_some()
+        self.viewer_found
     }
 
     pub(crate) fn planned(&self) -> Hydrators {

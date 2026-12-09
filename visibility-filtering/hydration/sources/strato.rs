@@ -394,9 +394,7 @@ mod tests {
                     c.post
                         .conversation_control
                         .as_ref()
-                        .unwrap()
-                        .viewer_country
-                        .as_deref()
+                        .and_then(|features| features.viewer_country.as_deref())
                         .map(str::to_owned)
                 })
                 .collect::<Vec<_>>()
@@ -423,7 +421,15 @@ mod tests {
 
     #[tokio::test]
     async fn each_article_column_asks_each_distinct_article_once() {
+        use crate::models::NsfwFeature;
         use ArticleLifecycle::{Draft, Published};
+        let nsfw_article = |id| TweetFeatures {
+            nsfw: NsfwFeature {
+                user: true,
+                admin: false,
+            },
+            ..article_tweet(id)
+        };
         let raw = [raw(1, None), raw(2, None), raw(3, None), raw(4, None)];
         for viewer_id in [Some(VIEWER), None] {
             let sources = InMemorySources::default()
@@ -432,9 +438,9 @@ mod tests {
                 .tweet(3, 10)
                 .tweet(4, 10)
                 .authors(&[10])
-                .tweet_features(1, article_tweet(70))
-                .tweet_features(2, article_tweet(70))
-                .tweet_features(3, article_tweet(80))
+                .tweet_features(1, nsfw_article(70))
+                .tweet_features(2, nsfw_article(70))
+                .tweet_features(3, nsfw_article(80))
                 .lifecycle(70, Draft)
                 .lifecycle(80, Published);
             let scenario = executor(sources, SafetyLevel::TimelineHomeHydration, viewer_id);
@@ -458,6 +464,73 @@ mod tests {
                 "{viewer_id:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn sfw_article_post_skips_article_media_while_keeping_lifecycle() {
+        let sources = InMemorySources::default()
+            .tweet(1, 10)
+            .authors(&[10])
+            .tweet_features(1, article_tweet(70))
+            .lifecycle(70, ArticleLifecycle::Published)
+            .article_media(70, true);
+        let scenario = executor(sources, SafetyLevel::TimelineHomeHydration, Some(VIEWER));
+        let sources = scenario.sources();
+        let hydrated = scenario.hydrate(&[raw(1, None)]).await;
+        assert_eq!(sources.keys(Source::ArticleLifecycle), [vec![70]]);
+        assert!(sources.keys(Source::ArticleMedia).is_empty());
+        assert!(hydrated.failed_ids.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn joined_retweet_source_fetches_article_media_when_pure_core_lands_last_and_author_is_already_hydrated(
+    ) {
+        use crate::hydration::BEST_EFFORT_HYDRATION_TIMEOUT;
+        use crate::models::RetweetMerge;
+
+        let mut author = found_user(10);
+        author.user.as_mut().unwrap().safety.nsfw_user = true;
+        let underage_viewer = GizmoduckUser {
+            user_id: VIEWER,
+            extended_profile: Some(ExtendedProfile {
+                age_in_years: Some(17),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let sources = InMemorySources::default()
+            .tweet(1, 10)
+            .retweet(2, 20, 3, None)
+            .tweet(3, 10)
+            .user(10, author)
+            .authors(&[20])
+            .viewer(VIEWER, underage_viewer)
+            .tweet_features(3, article_tweet(70))
+            .lifecycle(70, ArticleLifecycle::Published)
+            .article_media(70, true)
+            .key_latency(
+                Source::TesPureCoreData,
+                3,
+                BEST_EFFORT_HYDRATION_TIMEOUT / 10,
+            );
+        let scenario = executor(sources, SafetyLevel::TimelineHomeHydration, Some(VIEWER))
+            .retweet_merge(RetweetMerge::Merged);
+        let sources = scenario.sources();
+        let evaluations = scenario
+            .evaluate(&[raw(1, None), raw(2, None)])
+            .await
+            .evaluations();
+        assert_eq!(sources.keys(Source::ArticleMedia), [vec![70]]);
+        assert_eq!(
+            evaluations,
+            [
+                Evaluation::complete(allow()),
+                Evaluation::complete(nsfw_viewer_dropped(
+                    NsfwViewerDropReason::IsUnderage,
+                    "sensitive_viewer_underage/drop",
+                )),
+            ]
+        );
     }
 
     #[tokio::test]

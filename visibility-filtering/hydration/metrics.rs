@@ -338,74 +338,145 @@ mod tests {
     }
 
     #[test]
-    fn partial_keys_make_a_partial_call_and_a_failed_one_key_call_is_an_error() {
-        use crate::hydration::decode::author::decoded_author;
-        use xai_core_entities::entities::{GizmoduckUserResult, UserResponseState};
-        let user = |state| {
-            Ok::<_, ()>(Some(GizmoduckUserResult {
-                user: Some(Default::default()),
-                response_state: Some(state),
-            }))
+    fn keyed_hydrator_requests_emit_outcome_key_candidate_and_latency_metrics() {
+        use crate::metrics::families::Family;
+        use crate::metrics::{Endpoint, RequestLevel};
+
+        let batch = |entries: &[(u64, Hydrated<u8>)]| -> HydrationBatch<u64, u8> {
+            HydrationBatch::from_hydrated(entries.iter().cloned().collect())
         };
-        let authors = |states: &[(u64, UserResponseState)]| {
-            let results = states
-                .iter()
-                .map(|&(author, state)| (author, user(state)))
-                .collect::<HashMap<_, _>>();
-            let expected: Vec<u64> = results.keys().copied().collect();
-            HydrationBatch::from_results_with(expected, results, |user| decoded_author(user.into()))
-        };
-        let counts = FxHashMap::from_iter([(10, 1), (20, 2)]);
+        struct Case<'a> {
+            name: &'a str,
+            claimed: Vec<(u64, usize)>,
+            answer: Result<HydrationBatch<u64, u8>, Expired>,
+            outcome: &'a str,
+            keys: &'a [(&'a str, f64)],
+            candidates: &'a [(&'a str, f64)],
+        }
+        let cases = [
+            Case {
+                name: "found and not found are success",
+                claimed: vec![(1, 1), (2, 2)],
+                answer: Ok(batch(&[(1, Hydrated::Found(7)), (2, Hydrated::NotFound)])),
+                outcome: "success",
+                keys: &[("success", 2.0)],
+                candidates: &[("success", 3.0)],
+            },
+            Case {
+                name: "found and partial are partial",
+                claimed: vec![(10, 1), (20, 2)],
+                answer: Ok(batch(&[
+                    (10, Hydrated::Found(1)),
+                    (20, Hydrated::Partial(2)),
+                ])),
+                outcome: "partial",
+                keys: &[("partial", 1.0), ("success", 1.0)],
+                candidates: &[("partial", 2.0), ("success", 1.0)],
+            },
+            Case {
+                name: "failed and partial are partial",
+                claimed: vec![(10, 1), (20, 2)],
+                answer: Ok(batch(&[(10, Hydrated::Failed), (20, Hydrated::Partial(2))])),
+                outcome: "partial",
+                keys: &[("error", 1.0), ("partial", 1.0)],
+                candidates: &[("error", 1.0), ("partial", 2.0)],
+            },
+            Case {
+                name: "not found counts as success and missing or unanswered as error",
+                claimed: vec![(1, 1), (2, 2), (3, 3), (4, 4)],
+                answer: Ok(HydrationBatch::from_results(
+                    [1, 2, 3, 4],
+                    HashMap::from([(1, Ok(Some(7))), (2, Ok(None)), (3, Err("boom"))]),
+                )),
+                outcome: "partial",
+                keys: &[("error", 2.0), ("success", 2.0)],
+                candidates: &[("error", 7.0), ("success", 3.0)],
+            },
+            Case {
+                name: "failed one-key call is error",
+                claimed: vec![(50, 1)],
+                answer: Ok(HydrationBatch::from_results(
+                    [50],
+                    HashMap::from([(50, Err::<Option<u8>, _>("gizmoduck unavailable"))]),
+                )),
+                outcome: "error",
+                keys: &[("error", 1.0)],
+                candidates: &[("error", 1.0)],
+            },
+            Case {
+                name: "timeout with zero-candidate claimed key",
+                claimed: vec![(40, 0), (41, 3)],
+                answer: Err(Expired),
+                outcome: "timeout",
+                keys: &[("timeout", 2.0)],
+                candidates: &[("timeout", 3.0)],
+            },
+        ];
 
-        let one_partial = KeyedResultCounts::from_batch(
-            &counts,
-            &authors(&[
-                (10, UserResponseState::Found),
-                (20, UserResponseState::Partial),
-            ]),
-        );
-        assert_eq!(
-            (
-                one_partial.success.keys,
-                one_partial.partial.keys,
-                one_partial.partial.candidates
-            ),
-            (1, 1, 2)
-        );
-        assert_eq!(one_partial.outcome(), HydratorOutcome::Partial);
-        let all_partial = KeyedResultCounts::from_batch(
-            &counts,
-            &authors(&[
-                (10, UserResponseState::Failed),
-                (20, UserResponseState::Partial),
-            ]),
-        );
-        assert_eq!(all_partial.outcome(), HydratorOutcome::Partial);
+        for Case {
+            name,
+            claimed,
+            answer,
+            outcome,
+            keys,
+            candidates,
+        } in cases
+        {
+            let (metrics, recording) = Metrics::recording();
+            let request = metrics.request(
+                Endpoint::FilterTweets,
+                RequestLevel::Named(SafetyLevel::TimelineHome),
+            );
+            let claimed = FxHashMap::from_iter(claimed);
+            record_keyed_hydrator_request(
+                &request,
+                "gizmoduck",
+                "authors",
+                &claimed,
+                answer.as_ref(),
+                12.5,
+            );
 
-        let viewer: HydrationBatch<u64, u8> = HydrationBatch::from_results(
-            [50],
-            HashMap::from([(50, Err::<Option<u8>, _>("gizmoduck unavailable"))]),
-        );
-        let viewer = KeyedResultCounts::from_batch(&FxHashMap::from_iter([(50, 1)]), &viewer);
-        assert_eq!((viewer.error.keys, viewer.error.candidates), (1, 1));
-        assert_eq!(viewer.outcome(), HydratorOutcome::Error);
-    }
+            let taken = |family: &Family, label: &str| {
+                let mut rows: Vec<(String, f64)> = recording
+                    .take(family)
+                    .into_iter()
+                    .map(|sample| {
+                        (
+                            sample.label(label).unwrap_or_default().to_owned(),
+                            sample.value,
+                        )
+                    })
+                    .collect();
+                rows.sort_by(|a, b| a.0.cmp(&b.0));
+                rows
+            };
+            let pairs = |rows: &[(&str, f64)]| -> Vec<(String, f64)> {
+                rows.iter().map(|&(k, v)| (k.to_owned(), v)).collect()
+            };
 
-    #[test]
-    fn from_batch_counts_not_found_as_success_and_missing_as_error() {
-        let expected = FxHashMap::from_iter([(1, 1), (2, 2), (3, 3), (4, 4)]);
-        let batch: HydrationBatch<u64, u8> = HydrationBatch::from_results(
-            [1, 2, 3, 4],
-            HashMap::from([(1, Ok(Some(7))), (2, Ok(None)), (3, Err("boom"))]),
-        );
-
-        let counts = KeyedResultCounts::from_batch(&expected, &batch);
-
-        assert_eq!(counts.success.keys, 2);
-        assert_eq!(counts.success.candidates, 3);
-        assert_eq!(counts.error.keys, 2);
-        assert_eq!(counts.error.candidates, 7);
-        assert_eq!(counts.outcome(), HydratorOutcome::Partial);
+            assert_eq!(
+                taken(&HYDRATOR_REQUESTS.family, "outcome"),
+                pairs(&[(outcome, 1.0)]),
+                "{name}"
+            );
+            assert_eq!(
+                taken(&HYDRATOR_KEYS.family, "result"),
+                pairs(keys),
+                "{name}"
+            );
+            assert_eq!(
+                taken(&HYDRATOR_CANDIDATES.family, "result"),
+                pairs(candidates),
+                "{name}"
+            );
+            let latencies: Vec<f64> = recording
+                .take(&HYDRATOR_LATENCY_MS.family)
+                .into_iter()
+                .map(|sample| sample.value)
+                .collect();
+            assert_eq!(latencies, [12.5], "{name}");
+        }
     }
 
     #[test]
@@ -442,13 +513,5 @@ mod tests {
         let counts = KeyedResultCounts::from_batch(&call.candidate_count_by_claimed_key, &failed);
         assert_eq!((counts.error.keys, counts.error.candidates), (1, 1));
         assert_eq!(counts.outcome(), HydratorOutcome::Error);
-    }
-
-    #[test]
-    fn a_claimed_key_no_candidate_counted_still_counts_its_timeout() {
-        let counts = KeyedResultCounts::timed_out(&FxHashMap::from_iter([(40, 0), (41, 3)]));
-
-        assert_eq!((counts.timeout.keys, counts.timeout.candidates), (2, 3));
-        assert_eq!(counts.outcome(), HydratorOutcome::Timeout);
     }
 }

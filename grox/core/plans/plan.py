@@ -36,6 +36,7 @@ class Plan(ABC):
         dependencies = {task: loop.create_future() for task in self.deps}
         start = time.perf_counter()
         ctx = TaskContext(task)
+        succeeded = False
         try:
             await asyncio.gather(
                 *[self._execute_task(t, ctx, dependencies) for t in self.TASKS.keys()]
@@ -43,6 +44,7 @@ class Plan(ABC):
             Metrics.counter("plan.execute.success.count").add(
                 1, attributes={"plan_name": self.get_name()}
             )
+            succeeded = True
         except Exception as e:
             logger.error(f"Error executing plan: {traceback.format_exc()}")
             ctx.errors.append(e)
@@ -50,6 +52,10 @@ class Plan(ABC):
                 1, attributes={"plan_name": self.get_name()}
             )
         finally:
+            try:
+                self._on_finish(ctx, succeeded=succeeded)
+            except Exception:
+                logger.error(f"Error in plan _on_finish: {traceback.format_exc()}")
             duration = time.perf_counter() - start
             Metrics.histogram("plan.execute.duration").record(
                 duration, attributes={"plan_name": self.get_name()}
@@ -73,6 +79,9 @@ class Plan(ABC):
 
     def _eligible(self, ctx: TaskPayload) -> bool:
         return self.KEY in ctx.plans
+
+    def _on_finish(self, ctx: TaskContext, *, succeeded: bool) -> None:
+        pass
 
     async def _execute_task(
         self, task_name: str, ctx: TaskContext, dependencies: dict[str, asyncio.Future]

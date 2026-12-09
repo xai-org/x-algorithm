@@ -3,8 +3,8 @@ use super::keys::PairKey;
 use super::{RequestRow, Store};
 use crate::hydration::fetcher::Fetcher;
 use crate::hydration::hydrator::{EdgeKey, UserPair};
-use crate::hydration::inventory::{Answer, classify};
-use crate::hydration::relation::{Related, Relation, quoting_author};
+use crate::hydration::inventory::{classify, Answer};
+use crate::hydration::relation::{quoting_author, Related, Relation};
 use crate::hydration::sources::source;
 use crate::hydration::{Cause, Hydrator, Hydrators, Lookup, QuoteEntry, QuotedAuthor, Unresolved};
 use crate::models::{
@@ -36,7 +36,7 @@ impl Quotes {
             .map(|quote| quote.outer)
     }
 
-            pub(super) fn quoted_author(
+    pub(super) fn quoted_author(
         &self,
         quoted_tweets: &Fetcher<QuotedTweet>,
         carrier: impl Fn(TweetId) -> TweetId,
@@ -60,7 +60,7 @@ impl Quotes {
     }
 }
 
-impl Store {
+impl Store<'_> {
     pub(super) fn quote_outers(&self) -> Vec<(usize, Related)> {
         self.quotes
             .entries
@@ -91,7 +91,7 @@ impl Store {
             .and_then(quoting_author)
     }
 
-                pub(super) fn quote_carrier_for_lookup(&self, outer: TweetId) -> Option<TweetId> {
+    pub(super) fn quote_carrier_for_lookup(&self, outer: TweetId) -> Option<TweetId> {
         let pure_cores = self.request_fetcher::<source::TesPureCoreData>();
         match pure_cores.get(outer.0) {
             Some(core) => Some(core.source_tweet_id.unwrap_or(outer)),
@@ -130,14 +130,17 @@ impl Store {
         self.quote_pair_key(node, parent, outer)
     }
 
+    pub(super) fn for_each_asked_pair(&self, node: Hydrator, mut each: impl FnMut(UserPair)) {
+        for (parent, outer) in self.paired_rows() {
+            if let PairKey::Asked(asked) = self.pair_key(node, parent, outer) {
+                each(asked);
+            }
+        }
+    }
+
     fn asked_pairs(&self, node: Hydrator) -> Vec<UserPair> {
-        let mut pairs: Vec<UserPair> = self
-            .paired_rows()
-            .filter_map(|(parent, outer)| match self.pair_key(node, parent, outer) {
-                PairKey::Asked(asked) => Some(asked),
-                PairKey::Unasked | PairKey::InputFailed => None,
-            })
-            .collect();
+        let mut pairs = Vec::new();
+        self.for_each_asked_pair(node, |pair| pairs.push(pair));
         pairs.sort_unstable_by_key(|pair| (pair.source, pair.destination));
         pairs.dedup();
         pairs
@@ -172,13 +175,11 @@ impl Store {
         counts: &mut FxHashMap<u64, usize>,
     ) {
         for node in nodes.iter().filter(|node| node.is_quote_pair_edge()) {
-            for (parent, outer) in self.paired_rows() {
-                if let PairKey::Asked(asked) = self.pair_key(node, parent, outer)
-                    && let Some(count) = counts.get_mut(&asked.destination)
-                {
+            self.for_each_asked_pair(node, |asked| {
+                if let Some(count) = counts.get_mut(&asked.destination) {
                     *count += 1;
                 }
-            }
+            });
         }
     }
 
@@ -247,14 +248,17 @@ impl Store {
             }
         };
         let mut edges = EdgeSet::default();
-        for node in [Hydrator::Follows, Hydrator::Blocks, Hydrator::Mutes] {
+        for node in [Hydrator::Blocks, Hydrator::Mutes, Hydrator::Follows] {
             if !self.callable.contains(node) {
                 continue;
             }
-            if self.edge_holds(node, author_id.get()) == Some(true) {
+            let Some(key) = self.row_key(node, parent) else {
+                continue;
+            };
+            if self.edge_holds(node, key) == Some(true) {
                 edges = edges.with(node);
             }
-            if self.node_failed(node, author_id.get()) {
+            if self.node_failed(node, key) {
                 failed = failed.with(node);
             }
         }

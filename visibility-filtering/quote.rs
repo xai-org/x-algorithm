@@ -4,10 +4,11 @@ use crate::metrics::{self as ft_metrics, RequestMetrics};
 use crate::models::{Decided, Evaluation, EvaluationKey, Placement, TweetId, Verdict};
 use crate::post_evaluator::PostEvaluation;
 use crate::rules::{QuoteEntries, RerenderReason, RuleId, SafetyLevel};
-use std::collections::HashMap;
+use crate::treatment;
+use rustc_hash::FxHashMap;
 use std::num::NonZeroU64;
 
-#[derive(Clone, Debug, PartialEq, strum::IntoStaticStr)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
 pub(crate) enum PassOutcome {
     OuterWithheld,
@@ -35,7 +36,7 @@ impl PassOutcome {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Rerendered {
     pub(crate) by: RuleId,
     pub(crate) reason: RerenderReason,
@@ -43,16 +44,15 @@ pub(crate) struct Rerendered {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum QuoteRendering<'a> {
-    Served,
-    Rerendered(&'a Rerendered),
-    Omitted,
+        Served,
+            Rerendered(&'a Rerendered),
+        Omitted,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct QuotePass {
-    pub(crate) key: EvaluationKey,
     pub(crate) outcome: PassOutcome,
-    pub(crate) author: Option<Evaluation>,
+    pub(crate) author_rule: Option<&'static str>,
 }
 
 fn is_unquoted(hydration: &Hydration, inner: TweetId, outer: TweetId) -> bool {
@@ -74,99 +74,86 @@ fn outer_quoted_tweet_id(hydration: &Hydration, outer: TweetId) -> Option<Option
     Some(carrier.tweet_features.quoted_tweet_id)
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Passes {
-    Skipped,
-    Ran(Vec<QuotePass>),
-}
-
-impl Passes {
-    pub(crate) fn ran(&self) -> &[QuotePass] {
-        match self {
-            Self::Ran(passes) => passes,
-            Self::Skipped => &[],
-        }
-    }
-}
-
-pub(crate) fn run_pass(
+pub(crate) fn apply_pass(
     level: SafetyLevel,
     hydration: &Hydration,
-    outcomes: &[PostEvaluation],
-    judge_author: impl FnMut(EvaluationKey, QuoteEntry) -> Evaluation,
-    metrics: &RequestMetrics,
-) -> Vec<QuotePass> {
-    let passes = passes(level, hydration, outcomes, judge_author);
-    record(metrics, &passes);
-    passes
-}
-
-fn passes(
-    level: SafetyLevel,
-    hydration: &Hydration,
-    outcomes: &[PostEvaluation],
+    outcomes: &mut [PostEvaluation],
     mut judge_author: impl FnMut(EvaluationKey, QuoteEntry) -> Evaluation,
-) -> Vec<QuotePass> {
-    let outers: HashMap<_, _> = outcomes
+    metrics: &RequestMetrics,
+) {
+    let outers: FxHashMap<TweetId, bool> = outcomes
         .iter()
         .filter(|outcome| outcome.placement == Placement::Standalone)
-        .map(|outcome| (outcome.tweet_id, &outcome.evaluation))
+        .map(|outcome| (outcome.tweet_id, is_outer_shown(&outcome.evaluation)))
         .collect();
-    outcomes
-        .iter()
-        .filter_map(|outcome| {
-            let Placement::InnerQuoted { outer } = outcome.placement else {
-                return None;
-            };
-            let key = outcome.key();
-            let unquoted = is_unquoted(hydration, outcome.tweet_id, outer);
-            let author = (!unquoted).then(|| {
-                judge_author(
-                    key,
-                    QuoteEntry {
-                        inner: outcome.tweet_id,
-                        outer,
-                    },
-                )
-            });
-            Some(QuotePass {
+    let mut author_evals = Vec::new();
+    for outcome in outcomes.iter_mut() {
+        let Placement::InnerQuoted { outer } = outcome.placement else {
+            continue;
+        };
+        let key = outcome.key();
+        let unquoted = is_unquoted(hydration, outcome.tweet_id, outer);
+        let author = (!unquoted).then(|| {
+            judge_author(
                 key,
-                outcome: pass(
-                    level,
-                    outers.get(&outer).copied(),
-                    unquoted,
-                    &outcome.evaluation,
-                    author.as_ref(),
-                ),
-                author: author.filter(|eval| !matches!(eval, Evaluation::NotFound(_))),
-            })
-        })
-        .collect()
+                QuoteEntry {
+                    inner: outcome.tweet_id,
+                    outer,
+                },
+            )
+        });
+        let pass_outcome = pass(
+            level,
+            outers.get(&outer).copied(),
+            unquoted,
+            &outcome.evaluation,
+            author.as_ref(),
+        );
+        let author = author.filter(|eval| !matches!(eval, Evaluation::NotFound(_)));
+        let author_rule = author
+            .as_ref()
+            .and_then(|eval| treatment::decided_by(eval.verdict()));
+        if matches!(pass_outcome, PassOutcome::Dropped(_) | PassOutcome::Passed)
+            && let Some(author) = author
+        {
+            author_evals.push(author);
+        }
+        outcome.quote_pass = Some(QuotePass {
+            outcome: pass_outcome,
+            author_rule,
+        });
+    }
+    record(metrics, outcomes, &author_evals);
+}
+
+fn is_outer_shown(evaluation: &Evaluation) -> bool {
+    match evaluation {
+        Evaluation::Complete {
+            verdict: Verdict::Fosnr(_) | Verdict::Shown { .. },
+            ..
+        } => true,
+        Evaluation::Complete {
+            verdict: Verdict::Withheld(_),
+            ..
+        }
+        | Evaluation::Partial { .. }
+        | Evaluation::NotFound(_)
+        | Evaluation::Deleted(_)
+        | Evaluation::Failed(_) => false,
+    }
 }
 
 fn pass(
     level: SafetyLevel,
-    outer: Option<&Evaluation>,
+    outer_shown: Option<bool>,
     unquoted: bool,
     inner: &Evaluation,
     author: Option<&Evaluation>,
 ) -> PassOutcome {
-    match outer {
+    match outer_shown {
         None => return PassOutcome::OuterAbsent,
-        Some(Evaluation::Complete {
-            verdict: Verdict::Fosnr(_) | Verdict::Shown { .. },
-            ..
-        }) => {}
-        Some(
-            Evaluation::Complete {
-                verdict: Verdict::Withheld(_),
-                ..
-            }
-            | Evaluation::Partial { .. }
-            | Evaluation::NotFound(_)
-            | Evaluation::Deleted(_)
-            | Evaluation::Failed(_),
-        ) => return PassOutcome::OuterWithheld,
+        Some(true) => {}
+        Some(false) => return PassOutcome::OuterWithheld,
     }
     if unquoted {
         return PassOutcome::Unquoted;
@@ -212,28 +199,15 @@ fn rerender(level: SafetyLevel, by: RuleId) -> Option<Rerendered> {
     Some(Rerendered { by, reason })
 }
 
-fn record(metrics: &RequestMetrics, passes: &[QuotePass]) {
-    let mut counts: HashMap<&'static str, u64> = HashMap::new();
-    for pass in passes {
+fn record(metrics: &RequestMetrics, outcomes: &[PostEvaluation], author_evals: &[Evaluation]) {
+    let mut counts: FxHashMap<&'static str, u64> = FxHashMap::default();
+    for pass in outcomes.iter().filter_map(|outcome| outcome.quote_pass) {
         *counts.entry((&pass.outcome).into()).or_default() += 1;
     }
     for (outcome, count) in counts {
         metrics.count(&QUOTE_PASS_ENTRIES, [outcome], count);
     }
-    ft_metrics::record_verdicts(
-        metrics,
-        passes.iter().filter_map(|pass| match pass.outcome {
-            PassOutcome::Dropped(_) | PassOutcome::Passed => {
-                pass.author.as_ref().map(Evaluation::verdict)
-            }
-            PassOutcome::OuterWithheld
-            | PassOutcome::OuterAbsent
-            | PassOutcome::Unquoted
-            | PassOutcome::InnerUnresolved
-            | PassOutcome::FailedOpen
-            | PassOutcome::NotRerendered => None,
-        }),
-    );
+    ft_metrics::record_verdicts(metrics, author_evals.iter().map(Evaluation::verdict));
 }
 
 #[cfg(test)]

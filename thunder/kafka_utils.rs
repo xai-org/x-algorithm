@@ -56,18 +56,12 @@ pub async fn start_kafka(
     post_store: Arc<crate::posts::post_store::PostStore>,
     xai_user: &str,
     tx: tokio::sync::mpsc::Sender<i64>,
-) -> Result<()> {
-    let sasl_password = std::env::var("SASL_PASSWORD")
-        .ok()
-        .or(args.sasl_password.clone())
-        .context(
-            "SASL password must be provided via SASL_PASSWORD env var or --sasl-password arg",
-        )?;
-
+) -> Result<usize> {
     let producer_sasl_password = std::env::var("PRODUCER_SASL_PASSWORD")
         .ok()
         .or(args.producer_sasl_password.clone());
 
+    let mut num_catchup_signals = 0;
     if args.is_serving {
         let unique_id = uuid::Uuid::new_v4().to_string();
         let group_id = format!("{}-{}", args.kafka_group_id, unique_id);
@@ -104,7 +98,7 @@ pub async fn start_kafka(
             .with_max_partition_fetch_bytes(1024 * 1024 * 100)
             .with_skip_to_latest(args.skip_to_latest);
 
-        start_tweet_event_processing_v2(
+        num_catchup_signals = start_tweet_event_processing_v2(
             v2_tweet_events_consumer_config,
             Arc::clone(&post_store),
             args,
@@ -114,6 +108,13 @@ pub async fn start_kafka(
     }
 
     if !args.is_serving {
+        let sasl_password = std::env::var("SASL_PASSWORD")
+            .ok()
+            .or(args.sasl_password.clone())
+            .context(
+                "SASL password must be provided via SASL_PASSWORD env var or --sasl-password arg",
+            )?;
+
         let tweet_events_consumer_config = KafkaConsumerBuilder::new(
             TWEET_EVENT_DEST.to_string(),
             TWEET_EVENT_TOPIC.to_string(),
@@ -162,7 +163,7 @@ pub async fn start_kafka(
         start_tweet_event_processing(tweet_events_consumer_config, producer_config, args).await;
     }
 
-    Ok(())
+    Ok(num_catchup_signals)
 }
 
 #[cfg(test)]

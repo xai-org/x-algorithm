@@ -1,6 +1,6 @@
 use crate::hydration::fallback_cache::FallbackCaches;
 use crate::hydration::sources::Sources;
-use crate::hydration::{request_context, HydratedTweet, Hydration, Hydrator, Hydrators, Lookup};
+use crate::hydration::{request_context, HydratedTweet, Hydration, Hydrators, Lookup};
 use crate::ingress;
 use crate::metrics::{Endpoint, Metrics, RequestLevel};
 use crate::models::viewer::Client;
@@ -8,8 +8,8 @@ use crate::models::{
     Evaluation, EvaluationKey, PlacedCandidate, Placement, RawCandidate, RequestViewer, TweetId,
 };
 use crate::params::{ClientSwitches, CountryLists, Experiments};
-use crate::post_evaluator::{self, MergeSelection, PostEvaluator};
-use crate::quote::{PassOutcome, QuoteRendering};
+use crate::post_evaluator::{self, MergeSelection, PostEvaluation, PostEvaluator};
+use crate::quote::PassOutcome;
 use crate::result_label::{
     evaluate_tweets_label, filter_label, label, state_label, Class, Label, NONE,
 };
@@ -192,7 +192,7 @@ impl Why {
             .post_evaluator
             .metrics()
             .request(endpoint, RequestLevel::Named(level));
-        let (hydrated, outcomes, quote_passes, mut traced) = request_context(Instant::now(), None)
+        let (hydrated, outcomes, mut traced) = request_context(Instant::now(), None)
             .scope(post_evaluator::hydrate_and_trace(
                 &self.post_evaluator,
                 request,
@@ -208,22 +208,15 @@ impl Why {
             .map_or(Evaluation::Failed(Lookup::Tweet), |outcome| {
                 outcome.evaluation.clone()
             });
-        let quote_pass = ask.quoted_by.and_then(|_| {
-            quote_passes
-                .ran()
-                .iter()
-                .find(|pass| pass.key == requested.key())
-        });
+        let quote_pass = ask.quoted_by.and_then(|_| outcome.as_ref()?.quote_pass);
         let served = match rpc {
             Rpc::FilterTweets => outcome.map_or_else(
                 || label(Class::Missing, NONE),
                 |outcome| filter_label(&treatment::filter_tweets_result(outcome)),
             ),
-            Rpc::EvaluateTweets => match quote_pass.map(|pass| pass.outcome.rendering()) {
-                Some(QuoteRendering::Rerendered(rerendered)) => {
-                    state_label(&treatment::rerendered_state(rerendered.reason))
-                }
-                Some(QuoteRendering::Served | QuoteRendering::Omitted) | None => {
+            Rpc::EvaluateTweets => match outcome.as_ref().and_then(PostEvaluation::rerendered) {
+                Some(rerendered) => state_label(&treatment::rerendered_state(rerendered.reason)),
+                None => {
                     let policies = self.client_switches.limited_actions_policies(
                         hydration.viewer().facts.viewer(),
                         evaluation.verdict().limited_engagement_reasons(),
@@ -246,7 +239,7 @@ impl Why {
                 source_decided_by: traced
                     .policies
                     .remove(&EvaluationKey::retweet_source(source))
-                    .and_then(|trace| treatment::decided_by(trace.evaluation.verdict())),
+                    .and_then(|evaluation| treatment::decided_by(evaluation.verdict())),
             });
         let quote = ask.quoted_by.zip(quote_pass).map(|(outer, pass)| {
             let author_decided_by = match pass.outcome {
@@ -260,7 +253,7 @@ impl Why {
                 | PassOutcome::Passed => traced
                     .quote_policies
                     .remove(&requested.key())
-                    .and_then(|trace| treatment::decided_by(trace.evaluation.verdict())),
+                    .and_then(|evaluation| treatment::decided_by(evaluation.verdict())),
             };
             QuoteWhy {
                 outer: TweetId(outer),
@@ -284,9 +277,17 @@ impl ViewerResolution {
     fn of(hydration: &Hydration) -> Self {
         if hydration.viewer().facts.viewer_id().is_none() {
             Self::LoggedOut
-        } else if !hydration.planned().contains(Hydrator::ViewerProfile) {
+        } else if hydration
+            .planned()
+            .intersection(Hydrators::VIEWER_GIZMODUCK)
+            .is_empty()
+        {
             Self::NotRead
-        } else if hydration.viewer_failed().contains(Hydrator::ViewerProfile) {
+        } else if !hydration
+            .viewer_failed()
+            .intersection(Hydrators::VIEWER_GIZMODUCK)
+            .is_empty()
+        {
             Self::LookupFailed
         } else if hydration.viewer_found() {
             Self::Found
@@ -351,69 +352,6 @@ impl fmt::Display for LevelWhy {
             )?;
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-impl Why {
-    pub(crate) fn for_tests(
-        sources: Arc<impl Sources + 'static>,
-        fallback_caches: FallbackCaches,
-        country_lists: Arc<CountryLists>,
-        client_switches: ClientSwitches,
-        metrics: Metrics,
-    ) -> Self {
-        Self::new(
-            sources,
-            fallback_caches,
-            country_lists,
-            client_switches,
-            metrics,
-        )
-    }
-}
-
-#[cfg(test)]
-impl Ask {
-    pub(crate) fn for_tests(
-        post: u64,
-        viewer: Option<u64>,
-        country: String,
-        client: Client,
-        levels: &[SafetyLevel],
-        quoted_by: Option<u64>,
-    ) -> Self {
-        Self {
-            post,
-            viewer,
-            country,
-            client,
-            levels: levels.iter().copied().filter_map(Route::of).collect(),
-            quoted_by,
-        }
-    }
-}
-
-#[cfg(test)]
-impl LevelWhy {
-    pub(crate) fn level(&self) -> SafetyLevel {
-        self.route.level
-    }
-
-    pub(crate) fn rpc(&self) -> Rpc {
-        self.route.rpc
-    }
-
-    pub(crate) fn served(&self) -> &Label {
-        &self.served
-    }
-
-    pub(crate) fn evaluation(&self) -> &Evaluation {
-        &self.evaluation
-    }
-
-    pub(crate) fn quote_outcome(&self) -> Option<&'static str> {
-        self.quote.as_ref().map(|q| q.outcome)
     }
 }
 

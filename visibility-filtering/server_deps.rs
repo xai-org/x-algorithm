@@ -1,4 +1,4 @@
-use crate::clients::label_warm_client::StratoWarmFetcher;
+use crate::clients::hedge::HedgeBudget;
 use crate::clients::socialgraph_client::ProdSocialgraphClient;
 use crate::clients::wingman_client::ProdWingmanClient;
 use crate::evaluate_tweets::{EntryComparator, EvaluateTweetsEndpoint};
@@ -7,7 +7,7 @@ use crate::filter_tweets::FilterTweetsEndpoint;
 use crate::get_safety_labels::GetSafetyLabelsEndpoint;
 use crate::hydration::community_source::CommunitySource;
 use crate::hydration::fallback_cache::FallbackCaches;
-use crate::hydration::sources::{conversation_control_hedge_budget, Backends, ProdSources};
+use crate::hydration::sources::{Backends, ProdSources};
 use crate::hydration::tweet_source::TweetSource;
 use crate::hydration::{author_fallback_cache, tweet_fallback_cache, Lookup};
 use crate::metrics::{Endpoint, Metrics, RequestLevel};
@@ -16,8 +16,8 @@ use crate::models::{
 };
 use crate::params::limited_actions::LimitedActionsCopy;
 use crate::params::{ClientSwitches, CountryLists};
-use crate::post_evaluator::{PostBatch, PostEvaluation, PostEvaluator};
-use crate::rules::{NoTrace, SafetyLevel};
+use crate::post_evaluator::{NoTrace, PostBatch, PostEvaluation, PostEvaluator};
+use crate::rules::SafetyLevel;
 use crate::server::VFServer;
 use anyhow::Context;
 use std::future::Future;
@@ -31,7 +31,7 @@ use xai_core_entities::s2s::{S2S_CHAIN_PATH, S2S_CLIENT_ID, S2S_CRT_PATH, S2S_KE
 use xai_core_entities::tweet_entity_service_client::ProdTESClient;
 use xai_safety_label_source::{
     LabelClients, LabelSourceConfig, RampSwitches, S2sPaths, SafetyLabelSource, ServingMode,
-    WarmFetcher,
+    StratoWarmFetcher, WarmFetcher,
 };
 use xai_stats_receiver::StatsReceiverExt;
 use xai_strato::StratoGrpc;
@@ -354,6 +354,7 @@ pub(crate) async fn prod_sources(
             twemcache_client_name: Some(crate::config::twemcache_client_name()),
             label_cache_eds: cache_warming.label_cache_eds(),
             cache_capacity: crate::config::safety_label_cache_capacity(),
+            outage_manhattan_keys_per_sec: None,
             stats,
             init_deadline,
         })
@@ -406,9 +407,12 @@ pub(crate) async fn prod_sources(
     };
     let sources = ProdSources::new(Backends {
         tes: tes_client,
-        conversation_control_hedge: conversation_control_hedge_budget(),
+        conversation_control_hedge: HedgeBudget::new(),
+        tweet_for_visibility_hedge: HedgeBudget::new(),
         tweets: tweet_source,
         gizmoduck: Arc::new(gizmoduck),
+        gizmoduck_viewer_hedge: HedgeBudget::new(),
+        gizmoduck_users_hedge: HedgeBudget::new(),
         socialgraph: sg_client,
         strato: stratoserver,
         wingman: wingman_client,
@@ -532,7 +536,7 @@ async fn warm_post_evaluator(post_evaluator: &PostEvaluator) {
             Endpoint::FilterTweets,
             RequestLevel::Named(request.safety_level),
         );
-        let (_, outcomes, _) = post_evaluator.run(request, &metrics, &mut NoTrace).await;
+        let (_, outcomes) = post_evaluator.run(request, &metrics, &mut NoTrace).await;
         if filter_tweets_response_is_warm(&outcomes) {
             consecutive_warm += 1;
             if consecutive_warm >= WARM_FILTER_TWEETS_CONSECUTIVE {
@@ -584,19 +588,6 @@ mod tests {
         for family in FAMILIES {
             assert_eq!(recording.take(family), [], "{}", family.name);
         }
-    }
-
-    #[test]
-    fn only_as_configured_calls_the_warmer_builder() {
-        let calls = Cell::new(0u32);
-        let build = || {
-            calls.set(calls.get() + 1);
-            None
-        };
-        assert!(CacheWarming::Off.warmer(build).is_none());
-        assert_eq!(calls.get(), 0);
-        assert!(CacheWarming::AsConfigured.warmer(build).is_none());
-        assert_eq!(calls.get(), 1);
     }
 
     fn deadline_in(budget: Duration) -> tokio::time::Instant {

@@ -48,6 +48,7 @@ from xrex.data.recsys import (
     reply_features,
     teacher_distill,
 )
+from xrex.data.recsys import teacher_ad_table as teacher_ad
 from xrex.data.recsys.ad_side_ids import AD_SIDE_FIELD_COLUMNS
 from xrex.data.recsys.constants import SEARCH_TEACHER_LOGIT_COLUMNS
 from xrex.data.recsys.feature_config import (
@@ -88,6 +89,7 @@ from xrex.data.streaming.kafkaconsumer import (
     consume_messages,
     discover_partition_count,
     set_expected_inner_list_widths,
+    set_kafka_timestamp_column,
     validate_offset_map,
     validate_seek_options,
 )
@@ -193,6 +195,8 @@ _queue_size_values: dict[tuple[str, str, str], int] = {}
 _partition_delivered_offsets: dict[tuple[str, str, str, int], int] = {}
 
 _training_metric_values: dict[tuple[str, str], float] = {}
+
+_teacher_ad_chains: dict[tuple[str, str, str], teacher_ad.TeacherAdChain] = {}
 
 _training_cluster_name: str = "unknown"
 
@@ -622,6 +626,17 @@ def _init_otel_metrics(
         callbacks=[_get_partition_delivered_offset_callback],
     )
 
+    _meter.create_observable_gauge(
+        name="recsys_kafka_teacher_ad_table_age_seconds",
+        description=(
+            "Seconds since the end of the newest snapshot in the reader's per-ad teacher table "
+            "(teacher_ad_table_refresh_s > 0); up to ~1.5 h plus the refresh interval at the "
+            "live edge"
+        ),
+        unit="1",
+        callbacks=[_teacher_ad_table_age_callback],
+    )
+
     global _TRAINER_KEY_MAP
     _TRAINER_KEY_MAP = {
         "origin-loss": "origin_loss",
@@ -719,6 +734,16 @@ def _init_otel_metrics(
         worker_rank,
     )
     return True
+
+
+def _teacher_ad_table_age_callback(_options):
+    assert metrics is not None
+    now_ms = time.time() * 1000
+    for (name, topic, ranker_idx), chain in list(_teacher_ad_chains.items()):
+        yield metrics.Observation(
+            (now_ms - chain.table.newest_hour_end_ms) / 1000,
+            {"training_name": name, "topic": topic, "ranker_index": ranker_idx},
+        )
 
 
 def report_training_metrics(
@@ -1178,6 +1203,7 @@ class PhoenixKafkaDataset(PhoenixDataset):
 
     history_url_embedding_cache: str = ""
     history_url_embedding_dc: str = "atla"
+    history_url_embedding_required: bool = True
     history_url_ranked_pages: bool = False
     history_url_embedding_cache_entries: int = 200_000
     history_url_embedding_timeout_s: float = 0.1
@@ -1226,6 +1252,10 @@ class PhoenixKafkaDataset(PhoenixDataset):
             required_columns = [c for c in required_columns if c not in excluded]
         if self.user_history_stats_dim:
             required_columns = list(dict.fromkeys(required_columns + HISTORY_STATS_COLUMNS))
+        if self.teacher_ad_emb_dim:
+            required_columns = list(
+                dict.fromkeys([*required_columns, teacher_ad.RECORD_TIME_COLUMN])
+            )
 
         if not self._logged_schema and batch:
             first_rb = batch[0]
@@ -1263,6 +1293,8 @@ class PhoenixKafkaDataset(PhoenixDataset):
             optional_columns = [*optional_columns, teacher_distill.COLUMN]
         if self.search_distill:
             optional_columns = [*optional_columns, *SEARCH_TEACHER_LOGIT_COLUMNS]
+        if self.teacher_ad_emb_dim and self.teacher_ad_emb_hist_exact:
+            optional_columns = [*optional_columns, teacher_ad.HIST_EXACT_COLUMN]
         candidate_mm_lookup = self._candidate_mm_lookup
         embedding_col_name: str | None = None
         if self.multimodal_embedding_type is not None and candidate_mm_lookup is None:
@@ -1360,6 +1392,12 @@ class PhoenixKafkaDataset(PhoenixDataset):
             ad_side_fields=self.ad_side_field_names,
             drop_unimpressed_candidates=self.drop_unimpressed_candidates,
             drop_counts=self.unimpressed_drop_counts,
+            teacher_ad_emb_dim=self.teacher_ad_emb_dim,
+            teacher_ad_emb_hist=self.teacher_ad_emb_hist,
+            teacher_ad_emb_hist_exact=self.teacher_ad_emb_hist_exact,
+            teacher_ad_emb_cand=self.teacher_ad_emb_cand,
+            teacher_ad_table=self._teacher_ad_tables if self.teacher_ad_emb_dim else None,
+            teacher_ad_table_lag_ms=self.teacher_ad_table_lag_ms,
         )
 
         cardinality = inspect_prepared_batch(
@@ -1438,6 +1476,7 @@ class PhoenixKafkaDataset(PhoenixDataset):
             key_fn=partial(
                 url_embedding_key, model_version=self.history_url_embedding_model_version
             ),
+            required=self.history_url_embedding_required,
         )
 
     @cached_property
@@ -1468,6 +1507,22 @@ class PhoenixKafkaDataset(PhoenixDataset):
             ),
             name="Candidate MM embeddings",
         )
+
+    @cached_property
+    def _teacher_ad_tables(self) -> teacher_ad.TeacherAdTable | teacher_ad.TeacherAdChain | None:
+        table = self._load_teacher_ad_table()
+        if (
+            isinstance(table, teacher_ad.TeacherAdTable)
+            and self.teacher_ad_table is not None
+            and os.path.exists(os.path.join(self.teacher_ad_table, "_manifest.json"))
+        ):
+            rank_logger.warning(
+                f"teacher ad table {self.teacher_ad_table!r} is a chain loaded once "
+                "(teacher_ad_table_refresh_s=0): this online run will not pick up the hourly "
+                "segments added after it starts; set teacher_ad_table_refresh_s (e.g. 600) to "
+                "refresh it"
+            )
+        return table
 
     def exports_python_otel(self, shard_index: int, num_shards: int) -> bool:
         return True
@@ -1556,6 +1611,7 @@ class PhoenixKafkaDataset(PhoenixDataset):
             type(self.expected_prepared_rows) is not int or self.expected_prepared_rows <= 0
         ):
             raise ValueError("expected_prepared_rows must be a positive integer")
+        teacher_ad_tables = self._teacher_ad_tables
         global consumer, stop_event, _kafka_reset_event
         if consumer is not None:
             if consumer.is_alive():
@@ -1598,6 +1654,8 @@ class PhoenixKafkaDataset(PhoenixDataset):
                 )
             except Exception as e:
                 logger.warning(f"Failed to initialize OTel push metrics: {e}")
+        if self.export_metrics and isinstance(teacher_ad_tables, teacher_ad.TeacherAdChain):
+            _teacher_ad_chains[(self.name, self.topic_name, str(shard_index))] = teacher_ad_tables
 
         if (
             not self.is_eval
@@ -1836,6 +1894,9 @@ class PhoenixKafkaDataset(PhoenixDataset):
         reset_event: threading.Event | None = None,
     ) -> None:
         set_expected_inner_list_widths(self.expected_inner_list_widths())
+        set_kafka_timestamp_column(
+            teacher_ad.RECORD_TIME_COLUMN if self.teacher_ad_emb_dim else None
+        )
         try:
             self._run_kafka_consumer_arrow(
                 example_queue,
@@ -2023,6 +2084,7 @@ class PhoenixKafkaDataset(PhoenixDataset):
 
         _training_metric_values.clear()
         _partition_delivered_offsets.clear()
+        _teacher_ad_chains.clear()
 
         if self.export_metrics and _OTEL_AVAILABLE:
             try:

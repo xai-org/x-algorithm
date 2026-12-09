@@ -6,7 +6,7 @@ use crate::hydration::inventory::Answer;
 use crate::hydration::sources::Batches;
 use crate::hydration::Hydrator;
 
-impl Store {
+impl Store<'_> {
     pub(super) fn claim_viewer_edge(&mut self, node: Hydrator, keys: Vec<u64>) -> Vec<u64> {
         let (Some(source), Some(edge)) = (self.facts.viewer_id(), node.edge()) else {
             return Vec::new();
@@ -43,7 +43,7 @@ impl Store {
         self.fetchers.edges_mut(fetcher)
     }
 
-    pub(super) fn answer(&self, node: Hydrator, key: u64) -> Option<Answer> {
+    pub(in crate::hydration) fn answer(&self, node: Hydrator, key: u64) -> Option<Answer> {
         if node.is_edge() {
             return Some(
                 self.edge_fetcher(node)?
@@ -53,7 +53,7 @@ impl Store {
         self.keyed_answer(node, key)
     }
 
-    pub(super) fn edge_holds(&self, node: Hydrator, key: u64) -> Option<bool> {
+    pub(in crate::hydration) fn edge_holds(&self, node: Hydrator, key: u64) -> Option<bool> {
         self.edge_fetcher(node)?
             .get(self.viewer_edge(node, key)?)
             .copied()

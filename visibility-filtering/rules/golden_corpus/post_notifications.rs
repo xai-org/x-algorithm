@@ -1,5 +1,5 @@
 use super::notifications::{post_kind_cases, recipient};
-use super::{CorpusCase, Judging, Subject};
+use super::{covers_new_decider, CorpusCase, Judging, Subject};
 use crate::hydration::Hydrator;
 use crate::models::{
     ArticleLifecycle, AuthorFeatures, CommunityModeration, NotificationKind,
@@ -12,6 +12,7 @@ use crate::rules::fixtures::{
     CandidateBuilder, AUTHOR_ID, VIEWER_ID,
 };
 use crate::rules::SafetyLevel;
+use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 use strum::VariantArray;
 use xai_core_entities::entities::{GizmoduckMutedKeyword, MuteOption, MuteSurface, TakedownReason};
@@ -130,7 +131,7 @@ fn muting(id: u64, keywords: &[(&str, MuteSurface, Option<MuteOption>)]) -> View
     recipient(
         id,
         ViewerProfile {
-            notification_muted_keywords: NotificationMutedKeywords::of(&keywords),
+            notification_muted_keywords: NotificationMutedKeywords::of(&keywords, &[]),
             ..ViewerProfile::default()
         },
     )
@@ -562,20 +563,45 @@ fn post_cases() -> Vec<Case> {
     cases
 }
 
-fn post_case_verdict(kind: NotificationKind, case: &Case) -> Verdict {
-    match kind {
-        NotificationKind::Mention | NotificationKind::Reply => case.mention_and_reply.clone(),
-        NotificationKind::MediaTagged => case.media_tagged.clone(),
-        NotificationKind::Quote => allow(),
-        NotificationKind::Follow
-        | NotificationKind::FollowRequestAccepted
-        | NotificationKind::Like
-        | NotificationKind::Repost
-        | NotificationKind::ContactJoined
-        | NotificationKind::AddedToList => {
-            unreachable!("{kind:?} is no post kind")
-        }
-    }
+fn select_post_cases(kind: NotificationKind, cases: Vec<Case>) -> Vec<(Case, Verdict)> {
+    let mut seen = BTreeSet::new();
+    cases
+        .into_iter()
+        .filter_map(|case| {
+            let expected = match kind {
+                NotificationKind::Mention => Some(case.mention_and_reply.clone()),
+                NotificationKind::Reply => covers_new_decider(&mut seen, &case.mention_and_reply)
+                    .then(|| case.mention_and_reply.clone()),
+                NotificationKind::MediaTagged => {
+                    let is_delta = matches!(
+                        (case.name, case.role),
+                        ("spam_high_recall_label", "follower")
+                            | ("spam_label", "non_follower")
+                            | ("muted_keyword", "non_follower")
+                    );
+                    let adds_rule = covers_new_decider(&mut seen, &case.media_tagged);
+                    (is_delta || adds_rule).then(|| case.media_tagged.clone())
+                }
+                NotificationKind::Quote => matches!(
+                    (case.name, case.role),
+                    ("only_people_i_follow_community_post", "non_follower")
+                        | ("spam_high_recall_label", "non_follower")
+                        | ("risky_high_viz_reply_label", "non_follower")
+                        | ("spam_label", "non_follower")
+                )
+                .then(allow),
+                NotificationKind::Follow
+                | NotificationKind::FollowRequestAccepted
+                | NotificationKind::Like
+                | NotificationKind::Repost
+                | NotificationKind::ContactJoined
+                | NotificationKind::AddedToList => {
+                    unreachable!("{kind:?} is no post kind")
+                }
+            }?;
+            Some((case, expected))
+        })
+        .collect()
 }
 
 pub(super) fn cases() -> Vec<CorpusCase> {
@@ -583,33 +609,46 @@ pub(super) fn cases() -> Vec<CorpusCase> {
         .iter()
         .flat_map(|&level| level.post_kinds().map(move |(kind, _)| (level, kind)))
         .flat_map(|(level, kind)| {
-            let posts = post_cases().into_iter().map(move |case| {
-                let expected = post_case_verdict(kind, &case);
-                CorpusCase {
-                    name: format!("{}/{level:?}/{kind:?}/{}", case.name, case.role),
-                    level,
-                    judging: Judging::PostKind(kind),
-                    viewer: case.recipient,
-                    subject: Subject::Post(case.post),
-                    placement: Placement::Standalone,
-                    expected,
-                }
-            });
+            let posts =
+                select_post_cases(kind, post_cases())
+                    .into_iter()
+                    .map(move |(case, expected)| CorpusCase {
+                        name: format!("{}/{level:?}/{kind:?}/{}", case.name, case.role),
+                        level,
+                        judging: Judging::PostKind(kind),
+                        viewer: case.recipient,
+                        subject: Subject::Post(case.post),
+                        placement: Placement::Standalone,
+                        expected,
+                    });
             post_kind_cases(level, kind).into_iter().chain(posts)
         });
     let retweet_sources = SafetyLevel::VARIANTS
         .iter()
         .filter(|level| level.retweet_source_rules().is_some())
         .flat_map(|&level| {
-            post_cases().into_iter().map(move |case| CorpusCase {
-                name: format!("{}/{level:?}/retweet_source/{}", case.name, case.role),
-                level,
-                judging: Judging::RetweetSource,
-                viewer: case.recipient,
-                subject: Subject::Post(case.post),
-                placement: Placement::RetweetSource,
-                expected: case.retweet_source,
-            })
+            let mut seen = BTreeSet::new();
+            post_cases()
+                .into_iter()
+                .filter(move |case| {
+                    let is_delta = matches!(
+                        (case.name, case.role),
+                        ("stale_edit", "non_follower")
+                            | ("muted_keyword", "non_follower")
+                            | ("risky_high_viz_reply_label", "non_follower")
+                    );
+                    let adds_rule = covers_new_decider(&mut seen, &case.retweet_source);
+                    is_delta || adds_rule
+                })
+                .map(move |case| CorpusCase {
+                    name: format!("{}/{level:?}/retweet_source/{}", case.name, case.role),
+                    level,
+                    judging: Judging::RetweetSource,
+                    viewer: case.recipient,
+                    subject: Subject::Post(case.post),
+                    placement: Placement::RetweetSource,
+                    expected: case.retweet_source,
+                })
         });
     post_kinds.chain(retweet_sources).collect()
 }

@@ -23,6 +23,7 @@ from xrex.data.recsys import (
     long_term_author_profile,
     reply_features,
 )
+from xrex.data.recsys import teacher_ad_table as teacher_ad
 from xrex.data.recsys.ads_head_masking import build_trained_candidate_mask
 from xrex.data.recsys.ads_late_window import (
     ADS_LATE_ENGAGEMENT_COUNTERPART_INDICES,
@@ -444,6 +445,8 @@ class PostSeq(TypedDict):
     ads_count_buckets: NotRequired[npt.NDArray[np.uint8]]
     ads_ctr_buckets: NotRequired[npt.NDArray[np.uint8]]
     ad_side_ids: NotRequired[npt.NDArray[np.int32]]
+    teacher_ad_emb: NotRequired[npt.NDArray[np.int8]]
+    teacher_ad_src: NotRequired[npt.NDArray[np.int8]]
     rl_served_slot: NotRequired[npt.NDArray[np.int32]]
     rl_weighted_score: NotRequired[npt.NDArray[np.float32]]
     rl_final_score: NotRequired[npt.NDArray[np.float32]]
@@ -1123,7 +1126,28 @@ def from_record_batch(
     drop_counts: CandidateDropCounts | None = None,
     search_distill: bool = False,
     candidate_set_attention: bool = False,
+    teacher_ad_emb_dim: int = 0,
+    teacher_ad_emb_hist: bool = False,
+    teacher_ad_emb_hist_exact: bool = False,
+    teacher_ad_emb_cand: bool = False,
+    teacher_ad_table: teacher_ad.TeacherAdTable | teacher_ad.TeacherAdChain | None = None,
+    teacher_ad_table_lag_ms: int = teacher_ad.DEFAULT_LAG_MS,
 ) -> RecsysFeaturesBatch:
+    if teacher_ad_emb_dim and not (
+        teacher_ad_emb_hist or teacher_ad_emb_cand or teacher_ad_emb_hist_exact
+    ):
+        raise ValueError(
+            "teacher_ad_emb_dim needs teacher_ad_emb_hist or teacher_ad_emb_cand, or "
+            "teacher_ad_emb_hist_exact"
+        )
+    if (
+        teacher_ad_emb_dim
+        and teacher_ad_emb_cand
+        and (num_negatives_per_example or num_global_negatives_per_example)
+    ):
+        raise ValueError(
+            "teacher_ad_emb_cand fills real candidate slots only; negatives are unsupported"
+        )
     if drop_unimpressed_candidates and page_records:
         raise ValueError(
             "drop_unimpressed_candidates removes the backfilled slots page RL reads; page_records "
@@ -1724,6 +1748,17 @@ def from_record_batch(
             copy_len = min(max_candidates_for_embeddings, max_candidate_post_action_pairs)
             candidate_embedding[:, :copy_len, :] = embedding_raw[:, :copy_len, :]
 
+    teacher_ad_hist_pos = (
+        np.full(hist_shape_2d, -1, dtype=np.int32)
+        if teacher_ad_emb_dim and (teacher_ad_emb_hist or teacher_ad_emb_hist_exact)
+        else None
+    )
+    teacher_ad_cand_pos = (
+        np.full(cand_shape_2d, -1, dtype=np.int32)
+        if teacher_ad_emb_dim and teacher_ad_emb_cand
+        else None
+    )
+
     for user_idx in range(batch_size):
         user_new_event_mask = new_event_mask[user_idx]
         user_padding_mask = padding_mask[user_idx]
@@ -1755,6 +1790,8 @@ def from_record_batch(
             history_safety_label_mask[*hslice] = safety_label_mask[*dslice]
             history_actions[*hslice, :] = actions[*dslice, :]
             history_continuous_actions[*hslice, :] = continuous_actions[*dslice, :]
+            if teacher_ad_hist_pos is not None:
+                teacher_ad_hist_pos[*hslice] = user_history_indices[-num_history:]
 
             src_indices = user_history_indices[-num_history:]
             _stack_features(
@@ -1866,6 +1903,8 @@ def from_record_batch(
                     search_teacher_logits[*dslice, :]
                 )
             candidate_promoted_ids[*cslice] = promoted_ids[*dslice]
+            if teacher_ad_cand_pos is not None:
+                teacher_ad_cand_pos[*cslice] = user_candidate_indices[:num_candidates]
             if candidate_sample_weight is not None and sample_weight_seq is not None:
                 candidate_sample_weight[*cslice] = sample_weight_seq[*dslice]
             candidate_line_item_objective[*cslice] = line_item_objective[*dslice]
@@ -1966,6 +2005,8 @@ def from_record_batch(
             for values in candidate_teacher_probs.values():
                 values[not_found] = np.nan
             candidate_promoted_ids[not_found] = 0
+            if teacher_ad_cand_pos is not None:
+                teacher_ad_cand_pos[not_found] = -1
             if candidate_sample_weight is not None:
                 candidate_sample_weight[not_found] = 0
             candidate_line_item_objective[not_found] = 0
@@ -2195,6 +2236,37 @@ def from_record_batch(
         )
     if candidate_ad_side is not None:
         candidate_seq_with_negatives["ad_side_ids"] = candidate_ad_side
+    teacher_ad_version = teacher_ad.current(teacher_ad_table)
+    hist_teacher_ad: tuple[np.ndarray, np.ndarray] | None = None
+    for seq, positions, ad_rows_only in (
+        (history_seq, teacher_ad_hist_pos if teacher_ad_emb_hist else None, True),
+        (candidate_seq_with_negatives, teacher_ad_cand_pos, False),
+    ):
+        if positions is not None:
+            per_ad = teacher_ad.per_ad_slots(
+                teacher_ad_version,
+                record_batch,
+                teacher_ad_emb_dim,
+                teacher_ad_table_lag_ms,
+                tweet_ids,
+                promoted_ids,
+                positions,
+                ad_rows_only=ad_rows_only,
+                alloc=alloc,
+                zero_pad=teacher_ad_emb_hist_exact,
+            )
+            seq["teacher_ad_emb"], seq["teacher_ad_src"] = per_ad
+            if ad_rows_only:
+                hist_teacher_ad = per_ad
+    if teacher_ad_hist_pos is not None and teacher_ad_emb_hist_exact:
+        history_seq["teacher_ad_emb"], history_seq["teacher_ad_src"] = teacher_ad.exact_hist_slots(
+            record_batch,
+            teacher_ad_emb_dim,
+            promoted_ids,
+            teacher_ad_hist_pos,
+            alloc=alloc,
+            per_ad=hist_teacher_ad,
+        )
     record_sample_weights = (
         dump_keep_sample_weights(actions, new_event_mask, dump_keep_rate_per_10000)
         if dump_keep_rate_per_10000 is not None

@@ -35,7 +35,6 @@ const DEFAULT_VF_XDS_LISTENER: &str = "xai-vf-service.prod.visibility:grpc";
 pub(crate) const VF_XDS_LISTENER_ENV: &str = "VF_CLIENT_XDS_LISTENER";
 const VF_DNS_POLL_INTERVAL: Duration = Duration::from_millis(5_000);
 const VF_XDS_BUILD_TIMEOUT: Duration = Duration::from_secs(10);
-const VF_XDS_EAGER_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(5);
 const VF_READINESS_PROBE_PORT: u16 = 9090;
 const VF_READINESS_PROBE_PATH: &str = "/readyz";
 const VF_APERTURE_SIZE: usize = 16;
@@ -310,7 +309,6 @@ async fn build_xds_channel(
             e @ XdsChannelBuildError::Bootstrap { .. } => VfChannelError::Config(e.into()),
             e => VfChannelError::Connect(e.into()),
         })?
-        .eager_resolution(VF_XDS_EAGER_RESOLUTION_TIMEOUT)
         .readiness_probe(VF_READINESS_PROBE_PORT, VF_READINESS_PROBE_PATH)
         .buffer_max_wait(DEFAULT_BUFFER_MAX_WAIT)
         .total_timeout(DEFAULT_TOTAL_TIMEOUT)
@@ -328,7 +326,7 @@ async fn build_xds_channel(
     info!(
         channel = name,
         xds_listener = listener,
-        "VF xDS channel ready"
+        "VF xDS channel built"
     );
     Ok(channel)
 }

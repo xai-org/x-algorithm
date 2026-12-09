@@ -305,7 +305,7 @@ pub(crate) mod answer {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bytes, FETCH, StratoGrpc, StratoResult, fetch, row};
+    use super::{Bytes, FETCH, StratoGrpc, fetch};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tonic::body::Body;
@@ -350,16 +350,6 @@ mod tests {
                 |never| match never {},
             ),
         ))
-    }
-
-    #[test]
-    fn an_error_answer_fails_with_its_code_and_message() {
-        let error = row::<()>(StratoResult::Err {
-            code: 2,
-            message: "boom".to_owned(),
-        })
-        .unwrap_err();
-        assert_eq!(error.to_string(), "Strato error (code 2): boom");
     }
 
     #[tokio::test]

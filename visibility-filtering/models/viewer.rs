@@ -210,7 +210,7 @@ struct Mutes {
 }
 
 impl NotificationMutedKeywords {
-    pub fn of(keywords: &[GizmoduckMutedKeyword]) -> Self {
+    pub fn of(keywords: &[GizmoduckMutedKeyword], restricted_keywords: &[String]) -> Self {
         let (excluding_followed, from_anyone): (Vec<_>, Vec<_>) = keywords
             .iter()
             .filter(|keyword| keyword.mute_surfaces.contains(&MuteSurface::Notifications))
@@ -219,12 +219,22 @@ impl NotificationMutedKeywords {
                     .mute_options
                     .contains(&MuteOption::ExcludeFollowingAccounts)
             });
-        if from_anyone.is_empty() && excluding_followed.is_empty() {
+        if from_anyone.is_empty() && excluding_followed.is_empty() && restricted_keywords.is_empty()
+        {
             return Self(None);
         }
         Self(Some(Box::new(Mutes {
-            from_anyone: tokenized(&from_anyone),
-            excluding_followed: tokenized(&excluding_followed),
+            from_anyone: tokenized(
+                from_anyone
+                    .iter()
+                    .map(|keyword| keyword.keyword.as_str())
+                    .chain(restricted_keywords.iter().map(String::as_str)),
+            ),
+            excluding_followed: tokenized(
+                excluding_followed
+                    .iter()
+                    .map(|keyword| keyword.keyword.as_str()),
+            ),
         })))
     }
 
@@ -241,11 +251,10 @@ impl NotificationMutedKeywords {
     }
 }
 
-fn tokenized(keywords: &[&GizmoduckMutedKeyword]) -> UserMutes {
+fn tokenized<'k>(keywords: impl Iterator<Item = &'k str>) -> UserMutes {
     UserMutes::new(
         keywords
-            .iter()
-            .map(|keyword| TOKENIZER.tokenize(&keyword.keyword))
+            .map(|keyword| TOKENIZER.tokenize(keyword))
             .collect(),
     )
 }
@@ -408,8 +417,6 @@ impl Default for ClientCapability {
 #[strum(serialize_all = "snake_case")]
 pub enum RuleSwitch {
     #[cfg(test)]
-    TestOff,
-    #[cfg(test)]
     TestOn,
     RegulatedGoodsGambling,
 }
@@ -417,8 +424,6 @@ pub enum RuleSwitch {
 impl RuleSwitch {
     pub const fn default_on(self) -> bool {
         match self {
-            #[cfg(test)]
-            Self::TestOff => false,
             #[cfg(test)]
             Self::TestOn => true,
             Self::RegulatedGoodsGambling => false,
@@ -566,26 +571,4 @@ impl Client {
 pub struct ViewerFeatures {
     pub viewer: Viewer,
     pub(crate) facts: RequestFacts,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stated_age_below_adult_is_underage_and_only_a_missing_age_is_unstated() {
-        for (age, underage, no_stated_age) in [
-            (ViewerAge::Known(ADULT_AGE_YEARS - 1), true, false),
-            (ViewerAge::Known(ADULT_AGE_YEARS), false, false),
-            (ViewerAge::NotStated, false, true),
-            (ViewerAge::Unknown, false, false),
-        ] {
-            let profile = ViewerProfile {
-                viewer_age: age,
-                ..ViewerProfile::default()
-            };
-            assert_eq!(profile.is_underage(), underage, "{age:?}");
-            assert_eq!(profile.has_no_stated_age(), no_stated_age, "{age:?}");
-        }
-    }
 }

@@ -3,6 +3,7 @@ mod author_rules;
 #[cfg(test)]
 mod catalog;
 mod context;
+mod demand;
 pub mod engine;
 mod experiment;
 #[cfg(test)]
@@ -28,8 +29,6 @@ pub use rule_spec::Predicate;
 pub(crate) use rule_spec::RuleId;
 #[cfg(test)]
 pub(crate) use rule_spec::laws::ACCEPTED_BEST_EFFORT_READS;
-pub(crate) use rule_spec::observed::NoTrace;
-pub use rule_spec::observed::PolicyTrace;
 pub(crate) use safety_level::{
     Judged, LevelError, LevelSpec, QuoteEntries, RerenderReason, WireLevel, judged_notification,
 };
@@ -52,5 +51,10 @@ pub(crate) fn placed_test_context<'a>(
     use std::sync::LazyLock;
 
     static COUNTRY_LISTS: LazyLock<CountryLists> = LazyLock::new(CountryLists::starting_at_default);
-    RuleContext::for_post(viewer, candidate, placement, &COUNTRY_LISTS)
+    RuleContext::for_post(
+        viewer,
+        candidate,
+        placement,
+        context::viewer_countries(viewer, &COUNTRY_LISTS),
+    )
 }

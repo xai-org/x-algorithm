@@ -57,11 +57,6 @@ lazy_static! {
         "Total number of posts in PostStore"
     )
     .unwrap();
-    pub static ref POST_STORE_MAX_POSTS_PER_USER: Gauge = register_gauge!(
-        "post_store_max_posts_per_user",
-        "Maximum number of posts from a single user"
-    )
-    .unwrap();
     pub static ref POST_STORE_DELETED_POSTS: Gauge = register_gauge!(
         "post_store_deleted_posts",
         "Number of deleted posts in PostStore"
@@ -75,19 +70,9 @@ lazy_static! {
         &["type"]
     )
     .unwrap();
-    pub static ref POST_STORE_USER_POSTS_DISTRIBUTION: Histogram = register_histogram!(
-        "post_store_user_posts_distribution",
-        "Distribution of number of posts per user",
-        prometheus::exponential_buckets(1.0, 1.3, 55).unwrap()
-    )
-    .unwrap();
-    pub static ref POST_STORE_REPLIES_FILTERED: HistogramVec = register_histogram_vec!(
-        HistogramOpts::new(
-            "post_store_replies_filtered",
-            "Number of replies filtered out during retrieval"
-        )
-        .buckets(prometheus::exponential_buckets(1.0, 1.3, 55).unwrap()),
-        &["reason"]
+    pub static ref POST_STORE_FUTURE_POSTS_DROPPED: Counter = register_counter!(
+        "post_store_future_posts_dropped_total",
+        "Posts dropped at insert because their created_at is ahead of this pod's clock"
     )
     .unwrap();
     pub static ref POST_STORE_POSTS_RETURNED: Histogram = register_histogram!(
@@ -189,12 +174,12 @@ lazy_static! {
         .unwrap();
     pub static ref POST_STORE_REQUEST_TIMEOUTS: Counter = register_counter!(
         "post_store_request_timeouts_total",
-        "Total number of request timeouts in PostStore get_posts_by_users"
+        "Total number of PostStore requests that timed out (counted once per request)"
     )
     .unwrap();
     pub static ref POST_STORE_REQUESTS: Counter = register_counter!(
         "post_store_requests_total",
-        "Total number of requests to PostStore get_posts_by_users"
+        "Total number of PostStore requests (counted once per request)"
     )
     .unwrap();
     pub static ref POST_STORE_POSTS_RETURNED_RATIO: Histogram = register_histogram!(

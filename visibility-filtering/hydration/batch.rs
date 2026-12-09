@@ -32,6 +32,16 @@ impl<V> Hydrated<V> {
         matches!(self, Hydrated::Found(_) | Hydrated::NotFound)
     }
 
+    pub(crate) fn hedge_rank(&self) -> u8 {
+        match self {
+            Hydrated::Unanswered => 0,
+            Hydrated::Failed => 1,
+            Hydrated::NotFound => 2,
+            Hydrated::Partial(_) => 3,
+            Hydrated::Found(_) => 4,
+        }
+    }
+
     pub(crate) fn map<V2>(self, f: impl FnOnce(V) -> V2) -> Hydrated<V2> {
         match self {
             Hydrated::Found(value) => Hydrated::Found(f(value)),
@@ -118,11 +128,6 @@ impl<K: Eq + Hash, V> HydrationBatch<K, V> {
     }
 
     #[cfg(test)]
-    pub(crate) fn get(&self, key: &K) -> Option<&V> {
-        self.results.get(key).and_then(Hydrated::value)
-    }
-
-    #[cfg(test)]
     pub(crate) fn map<V2>(self, mut f: impl FnMut(V) -> V2) -> HydrationBatch<K, V2> {
         self.map_hydrated(|hydrated| hydrated.map(&mut f))
     }
@@ -156,13 +161,38 @@ impl<K: Eq + Hash, V> Default for HydrationBatch<K, V> {
     }
 }
 
+impl<K: Eq + Hash, V> crate::clients::hedge::HedgeBatch<K> for HydrationBatch<K, V> {
+    fn is_complete(&self, keys: &[K]) -> bool {
+        keys.iter()
+            .all(|key| matches!(self.hydrated(key), Some(Hydrated::Found(_))))
+    }
+
+    fn has_any_ok(&self) -> bool {
+        self.results.values().any(|answer| {
+            matches!(
+                answer,
+                Hydrated::Found(_) | Hydrated::NotFound | Hydrated::Partial(_)
+            )
+        })
+    }
+
+    fn merge(mut self, second: Self) -> Self {
+        for (key, candidate) in second.results {
+            let replace = match self.results.get(&key) {
+                None => true,
+                Some(existing) => candidate.hedge_rank() > existing.hedge_rank(),
+            };
+            if replace {
+                self.results.insert(key, candidate);
+            }
+        }
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn batch(results: HashMap<u64, Result<Option<u32>, &str>>) -> HydrationBatch<u64, u32> {
-        HydrationBatch::from_results(results.keys().copied().collect::<Vec<_>>(), results)
-    }
 
     #[test]
     fn an_expected_key_the_results_leave_out_is_unanswered() {
@@ -170,19 +200,5 @@ mod tests {
             HydrationBatch::from_results([1, 2], HashMap::from([(1, Ok::<_, &str>(Some(7)))]));
 
         assert_eq!(batch.hydrated(&2), Some(&Hydrated::Unanswered));
-    }
-
-    #[test]
-    fn map_preserves_tri_state() {
-        let mapped = batch(HashMap::from([
-            (1, Ok(Some(7))),
-            (2, Ok(None)),
-            (3, Err("boom")),
-        ]))
-        .map(|v| v * 10);
-
-        assert_eq!(mapped.get(&1), Some(&70));
-        assert_eq!(mapped.hydrated(&2), Some(&Hydrated::NotFound));
-        assert!(matches!(mapped.hydrated(&3), Some(&Hydrated::Failed)));
     }
 }

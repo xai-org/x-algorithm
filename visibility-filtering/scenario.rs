@@ -4,15 +4,15 @@ use crate::hydration::sources::Sources;
 use crate::hydration::{
     HydratedTweet, Hydration, HydrationPlan, Hydrators, QuoteEntry, Unresolved,
 };
-use crate::metrics::{Endpoint, Metrics, RequestLevel, RequestMetrics, RetweetSources};
+use crate::metrics::{Endpoint, Metrics, RequestLevel, RequestMetrics};
 use crate::models::{
     ClientCapability, Evaluation, PlacedCandidate, PostCandidate, RawCandidate, ReactionContext,
     RequestFacts, RequestViewer, RetweetMerge, SafetyLabelType, TweetFeatures, TweetId,
     ViewerFeatures,
 };
 use crate::params::ClientSwitches;
-use crate::post_evaluator::{PostBatch, PostEvaluation, PostEvaluator, PostObserver};
-use crate::rules::{NoTrace, RuleEngine, SafetyLevel};
+use crate::post_evaluator::{NoTrace, PostBatch, PostEvaluation, PostEvaluator, PostObserver};
+use crate::rules::{RuleEngine, SafetyLevel};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tonic::{Request, Status};
@@ -88,7 +88,6 @@ pub(crate) struct InRequestOrder {
 
 pub(crate) struct Evaluated {
     pub(crate) outcomes: Vec<PostEvaluation>,
-    pub(crate) retweet_sources: RetweetSources,
 }
 
 impl Evaluated {
@@ -196,13 +195,10 @@ impl<S: Sources + 'static> Scenario<S> {
         let sources = Arc::clone(&self.sources) as Arc<dyn Sources>;
         let caches = Arc::clone(&self.fallback_caches);
         let post_evaluator = PostEvaluator::new(sources, rule_engine, caches, self.metrics.clone());
-        let (hydrated, outcomes, _) = post_evaluator
+        let (_, outcomes) = post_evaluator
             .run(self.request(raw), &self.request_metrics(), observer)
             .await;
-        Evaluated {
-            outcomes,
-            retweet_sources: hydrated.retweet_sources(),
-        }
+        Evaluated { outcomes }
     }
 
     fn request_metrics(&self) -> RequestMetrics {

@@ -842,6 +842,10 @@ class Transformer(hk.Module):
             ) -> DecoderOutput:
                 run_layer = partial(run_decoder_layer, fp8_gemms=Fp8Gemms.OFF, **layer_kwargs)
                 if use_candidate_only_kernel:
+                    if update_user_token and num_candidate_only_layers > 1:
+                        history_states = history_states.at[rows, user_positions].set(
+                            candidate_states[:, -user_positions.shape[1] :]
+                        )
                     if update_user_token and positions is not None:
                         user_token_positions = take_user_rows(positions)
                         run_layer = partial(

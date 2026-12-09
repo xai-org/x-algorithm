@@ -492,6 +492,22 @@ def set_expected_inner_list_widths(widths: typing.Mapping[str, int]) -> None:
     _expected_inner_list_widths = dict(widths)
 
 
+_kafka_timestamp_column: str | None = None
+
+
+def set_kafka_timestamp_column(name: str | None) -> None:
+    global _kafka_timestamp_column
+    _kafka_timestamp_column = name
+
+
+def with_kafka_timestamp(rb: pa.RecordBatch, name: str, timestamp_ms: int | None) -> pa.RecordBatch:
+    names = rb.schema.names
+    if name in names:
+        rb = rb.select([i for i, column in enumerate(names) if column != name])
+    value = -1 if timestamp_ms is None else timestamp_ms
+    return rb.append_column(name, pa.array([value] * rb.num_rows, type=pa.int64()))
+
+
 def inner_list_width_mismatch(
     rb: pa.RecordBatch, expected: typing.Mapping[str, int]
 ) -> tuple[str, int, int] | None:
@@ -592,6 +608,10 @@ def _decode_training_message(
             weight_array,
         )
 
+    if _kafka_timestamp_column is not None:
+        user_action_sequence = with_kafka_timestamp(
+            user_action_sequence, _kafka_timestamp_column, msg.timestamp
+        )
     return user_action_sequence
 
 

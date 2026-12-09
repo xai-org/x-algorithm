@@ -290,9 +290,11 @@ async fn process_message_batch(
             let producer_clone = Arc::clone(producer);
             send_tasks.push(tokio::spawn(async move {
                 let producer_lock = producer_clone.read().await;
-                if let Err(e) = producer_lock.send(&payload).await {
+                let result = producer_lock.send(&payload).await;
+                if let Err(e) = &result {
                     warn!("Failed to send InNetworkEvent to producer: {:#}", e);
                 }
+                result
             }));
         }
 
@@ -309,16 +311,32 @@ async fn process_message_batch(
             let producer_clone = Arc::clone(producer);
             send_tasks.push(tokio::spawn(async move {
                 let producer_lock = producer_clone.read().await;
-                if let Err(e) = producer_lock.send(&payload).await {
+                let result = producer_lock.send(&payload).await;
+                if let Err(e) = &result {
                     warn!("Failed to send InNetworkEvent to producer: {:#}", e);
                 }
+                result
             }));
         }
 
+        let mut failed_sends = 0;
         for task in send_tasks {
-            if let Err(e) = task.await {
-                error!("Error writing to kafka {}", e);
+            match task.await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => failed_sends += 1,
+                Err(e) => {
+                    error!("Error writing to kafka {}", e);
+                    failed_sends += 1;
+                }
             }
+        }
+        if failed_sends > 0 {
+            anyhow::bail!(
+                "{} of {} InNetworkEvent sends failed in batch {}",
+                failed_sends,
+                create_tweets.len() + delete_tweets.len(),
+                batch_num
+            );
         }
     }
 

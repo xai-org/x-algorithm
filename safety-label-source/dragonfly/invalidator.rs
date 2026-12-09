@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, sleep_until, timeout_at, Instant};
 use tracing::warn;
 
-use crate::metrics::{self, DeleteAttempt, DeleteResult, LabelMetrics};
+use crate::metrics::LabelMetrics;
 use crate::remote::CacheWrite;
 
 use super::envelope::cache_key;
@@ -37,20 +37,41 @@ const RETRY_DELAYS: [Duration; 5] = [
 const DELETE_FAIL_LOGS_PER_SEC: u32 = 10;
 
 pub struct LabelCacheInvalidator {
-    cache: Arc<dyn CacheWrite>,
+    target: Arc<DeleteTarget>,
     permits: Arc<Semaphore>,
     retry_permits: Arc<Semaphore>,
-    repeat_tx: mpsc::Sender<Repeat>,
+    repeat_tx: mpsc::Sender<(u64, Instant)>,
     retry_tx: mpsc::Sender<u64>,
     repeats: JoinHandle<()>,
     retries: JoinHandle<()>,
-    delete_fail_logs: Arc<DefaultDirectRateLimiter>,
+}
+
+struct DeleteTarget {
+    cache: Arc<dyn CacheWrite>,
+    fail_logs: DefaultDirectRateLimiter,
     metrics: LabelMetrics,
 }
 
-struct Repeat {
-    tweet_id: u64,
-    due: Instant,
+impl DeleteTarget {
+    async fn delete(&self, tweet_id: u64, attempt: &'static str) -> bool {
+        let key = cache_key(tweet_id);
+        let mut backoffs = DELETE_RETRY_BACKOFFS.into_iter();
+        loop {
+            match self.cache.delete(&key).await {
+                Ok(()) => return true,
+                Err(error) => {
+                    if let Some(backoff) = backoffs.next() {
+                        sleep(backoff).await;
+                    } else {
+                        if self.fail_logs.check().is_ok() {
+                            warn!(tweet_id, attempt, %error, "label cache delete failed");
+                        }
+                        return false;
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Eq, PartialEq, Ord, PartialOrd)]
@@ -95,35 +116,33 @@ impl LabelCacheInvalidator {
         let (retry_tx, retry_rx) = mpsc::channel(retry_queue.clamp(1, RETRY_CHANNEL_CAP));
         let permits = Arc::new(Semaphore::new(DELETE_PERMITS as usize));
         let retry_permits = Arc::new(Semaphore::new(RETRY_PERMITS as usize));
-        let delete_fail_logs = Arc::new(RateLimiter::direct(Quota::per_second(
-            NonZeroU32::new(DELETE_FAIL_LOGS_PER_SEC).unwrap_or(NonZeroU32::MIN),
-        )));
+        let target = Arc::new(DeleteTarget {
+            cache,
+            fail_logs: RateLimiter::direct(Quota::per_second(
+                NonZeroU32::new(DELETE_FAIL_LOGS_PER_SEC).unwrap_or(NonZeroU32::MIN),
+            )),
+            metrics,
+        });
         let repeats = tokio::spawn(repeat(
             repeat_rx,
-            Arc::clone(&cache),
+            Arc::clone(&target),
             Arc::clone(&permits),
             retry_tx.clone(),
-            Arc::clone(&delete_fail_logs),
-            metrics.clone(),
         ));
         let retries = tokio::spawn(retry_loop(
             retry_rx,
-            Arc::clone(&cache),
+            Arc::clone(&target),
             Arc::clone(&retry_permits),
-            Arc::clone(&delete_fail_logs),
-            metrics.clone(),
             retry_queue,
         ));
         Self {
-            cache,
+            target,
             permits,
             retry_permits,
             repeat_tx,
             retry_tx,
             repeats,
             retries,
-            delete_fail_logs,
-            metrics,
         }
     }
 
@@ -160,128 +179,56 @@ impl LabelCacheInvalidator {
     }
 
     pub async fn invalidate(&self, tweet_ids: &[u64]) {
+        if tweet_ids.is_empty() {
+            return;
+        }
         let results = futures::future::join_all(tweet_ids.iter().map(|&tweet_id| async move {
             let Ok(_permit) = self.permits.acquire().await else {
-                return (tweet_id, DeleteResult::Failed);
+                return (tweet_id, false);
             };
-            let result = delete(
-                self.cache.as_ref(),
-                tweet_id,
-                DeleteAttempt::First,
-                self.delete_fail_logs.as_ref(),
-            )
-            .await;
-            (tweet_id, result)
+            (tweet_id, self.target.delete(tweet_id, "first").await)
         }))
         .await;
         let mut failed = 0;
         let mut retry_dropped = 0;
-        for (tweet_id, result) in results {
-            if result == DeleteResult::Failed {
+        for (tweet_id, deleted) in results {
+            if !deleted {
                 failed += 1;
                 if matches!(self.retry_tx.try_send(tweet_id), Err(TrySendError::Full(_))) {
                     retry_dropped += 1;
                 }
             }
         }
-        metrics::record_deletes(
-            &self.metrics,
-            DeleteAttempt::First,
-            DeleteResult::Deleted,
-            tweet_ids.len() - failed,
-        );
-        metrics::record_deletes(
-            &self.metrics,
-            DeleteAttempt::First,
-            DeleteResult::Failed,
-            failed,
-        );
-        metrics::record_deletes(
-            &self.metrics,
-            DeleteAttempt::Retry,
-            DeleteResult::DroppedQueueFull,
-            retry_dropped,
-        );
-
         let due = Instant::now() + REPEAT_AFTER;
         let dropped = tweet_ids
             .iter()
-            .filter(|&&tweet_id| self.repeat_tx.try_send(Repeat { tweet_id, due }).is_err())
+            .filter(|&&tweet_id| self.repeat_tx.try_send((tweet_id, due)).is_err())
             .count();
-        metrics::record_deletes(
-            &self.metrics,
-            DeleteAttempt::Repeat,
-            DeleteResult::DroppedQueueFull,
-            dropped,
-        );
-    }
-}
-
-async fn delete(
-    cache: &dyn CacheWrite,
-    tweet_id: u64,
-    attempt: DeleteAttempt,
-    fail_logs: &DefaultDirectRateLimiter,
-) -> DeleteResult {
-    let key = cache_key(tweet_id);
-    let mut backoffs = DELETE_RETRY_BACKOFFS.into_iter();
-    loop {
-        match cache.delete(&key).await {
-            Ok(()) => return DeleteResult::Deleted,
-            Err(error) => {
-                if let Some(backoff) = backoffs.next() {
-                    sleep(backoff).await;
-                } else {
-                    if fail_logs.check().is_ok() {
-                        warn!(
-                            tweet_id,
-                            attempt = <&'static str>::from(attempt),
-                            %error,
-                            "label cache delete failed"
-                        );
-                    }
-                    return DeleteResult::Failed;
-                }
-            }
-        }
+        self.target
+            .metrics
+            .first_deletes(tweet_ids.len() - failed, failed, dropped);
+        self.target.metrics.retry_dropped(retry_dropped);
     }
 }
 
 async fn repeat(
-    mut rx: mpsc::Receiver<Repeat>,
-    cache: Arc<dyn CacheWrite>,
+    mut rx: mpsc::Receiver<(u64, Instant)>,
+    target: Arc<DeleteTarget>,
     permits: Arc<Semaphore>,
     retry_tx: mpsc::Sender<u64>,
-    fail_logs: Arc<DefaultDirectRateLimiter>,
-    metrics: LabelMetrics,
 ) {
-    while let Some(Repeat { tweet_id, due }) = rx.recv().await {
+    while let Some((tweet_id, due)) = rx.recv().await {
         sleep_until(due).await;
         let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
             return;
         };
-        let cache = Arc::clone(&cache);
+        let target = Arc::clone(&target);
         let retry_tx = retry_tx.clone();
-        let fail_logs = Arc::clone(&fail_logs);
-        let metrics = metrics.clone();
         tokio::spawn(async move {
-            let result = delete(
-                cache.as_ref(),
-                tweet_id,
-                DeleteAttempt::Repeat,
-                fail_logs.as_ref(),
-            )
-            .await;
-            metrics::record_deletes(&metrics, DeleteAttempt::Repeat, result, 1);
-            if result == DeleteResult::Failed
-                && matches!(retry_tx.try_send(tweet_id), Err(TrySendError::Full(_)))
-            {
-                metrics::record_deletes(
-                    &metrics,
-                    DeleteAttempt::Retry,
-                    DeleteResult::DroppedQueueFull,
-                    1,
-                );
+            let deleted = target.delete(tweet_id, "repeat").await;
+            target.metrics.repeat_delete(deleted);
+            if !deleted && matches!(retry_tx.try_send(tweet_id), Err(TrySendError::Full(_))) {
+                target.metrics.retry_dropped(1);
             }
             drop(permit);
         });
@@ -309,12 +256,7 @@ fn enqueue_new_retry(
         return;
     }
     if queued.len() + in_flight.len() >= max_queue {
-        metrics::record_deletes(
-            metrics,
-            DeleteAttempt::Retry,
-            DeleteResult::DroppedQueueFull,
-            1,
-        );
+        metrics.retry_dropped(1);
         return;
     }
     queued.insert(tweet_id);
@@ -334,10 +276,8 @@ async fn wait_next_due(
 
 async fn retry_loop(
     mut incoming_rx: mpsc::Receiver<u64>,
-    cache: Arc<dyn CacheWrite>,
+    target: Arc<DeleteTarget>,
     permits: Arc<Semaphore>,
-    fail_logs: Arc<DefaultDirectRateLimiter>,
-    metrics: LabelMetrics,
     max_queue: usize,
 ) {
     let (done_tx, mut done_rx) = mpsc::channel::<RetryDone>(RETRY_PERMITS as usize);
@@ -362,7 +302,7 @@ async fn retry_loop(
                     &mut in_flight,
                     max_queue,
                     tweet_id,
-                    &metrics,
+                    &target.metrics,
                 );
             }
             Some(RetryDone { item, failed }) = done_rx.recv() => {
@@ -396,10 +336,8 @@ async fn retry_loop(
                 in_flight.insert(item.tweet_id, false);
                 spawn_retry(
                     item,
-                    Arc::clone(&cache),
+                    Arc::clone(&target),
                     done_tx.clone(),
-                    Arc::clone(&fail_logs),
-                    metrics.clone(),
                     permit,
                 );
             }
@@ -409,35 +347,28 @@ async fn retry_loop(
 
 fn spawn_retry(
     item: Retry,
-    cache: Arc<dyn CacheWrite>,
+    target: Arc<DeleteTarget>,
     done_tx: mpsc::Sender<RetryDone>,
-    fail_logs: Arc<DefaultDirectRateLimiter>,
-    metrics: LabelMetrics,
     permit: OwnedSemaphorePermit,
 ) {
     tokio::spawn(async move {
         let key = cache_key(item.tweet_id);
-        let failed = match cache.delete(&key).await {
+        let failed = match target.cache.delete(&key).await {
             Ok(()) => {
-                metrics::record_deletes(&metrics, DeleteAttempt::Retry, DeleteResult::Deleted, 1);
+                target.metrics.retry_delete(true);
                 false
             }
             Err(error) => {
                 if item.next().is_none() {
-                    if fail_logs.check().is_ok() {
+                    if target.fail_logs.check().is_ok() {
                         warn!(
                             tweet_id = item.tweet_id,
-                            attempt = <&'static str>::from(DeleteAttempt::Retry),
+                            attempt = "retry",
                             %error,
                             "label cache delete retries exhausted"
                         );
                     }
-                    metrics::record_deletes(
-                        &metrics,
-                        DeleteAttempt::Retry,
-                        DeleteResult::Failed,
-                        1,
-                    );
+                    target.metrics.retry_delete(false);
                 }
                 true
             }
@@ -788,5 +719,43 @@ mod tests {
 
         assert_eq!(w.dragonfly.deleted(), keys(&[1]));
         assert_eq!(deletes(&w, "repeat", "deleted"), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invalidate_caps_concurrency_at_delete_permits_and_conserves_delete_metrics() {
+        let w = world_every_post(LabelCachePolicy::default());
+        let repeat_cap = 300usize;
+        let batch_len = 400usize;
+        let invalidator = invalidator(&w, repeat_cap);
+        *w.dragonfly.delete_latency.lock().unwrap() = Duration::from_millis(5);
+        w.dragonfly
+            .fail_deletes_remaining
+            .store(10, Ordering::SeqCst);
+
+        let ids: Vec<u64> = (1..=batch_len as u64).collect();
+        invalidator.invalidate(&ids).await;
+        invalidator
+            .drain(tokio::time::Instant::now() + REPEAT_AFTER + Duration::from_secs(30))
+            .await;
+
+        let peak = w.dragonfly.max_in_flight_deletes.load(Ordering::SeqCst);
+        assert!(
+            peak <= DELETE_PERMITS as usize,
+            "peak in-flight deletes {peak} exceeded DELETE_PERMITS ({DELETE_PERMITS})"
+        );
+        assert_eq!(
+            deletes(&w, "first", "deleted") + deletes(&w, "first", "failed"),
+            batch_len as u64
+        );
+        assert_eq!(
+            deletes(&w, "repeat", "deleted")
+                + deletes(&w, "repeat", "failed")
+                + deletes(&w, "repeat", "dropped_queue_full"),
+            batch_len as u64
+        );
+        assert_eq!(
+            deletes(&w, "repeat", "dropped_queue_full"),
+            (batch_len - repeat_cap) as u64
+        );
     }
 }

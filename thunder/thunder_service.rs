@@ -251,8 +251,10 @@ impl InNetworkPostsService for ThunderServiceImpl {
                 following_count, MAX_INPUT_LIST_SIZE, req.user_id
             );
         }
+        let mut seen_user_ids = HashSet::new();
         let following_user_ids: Vec<u64> = following_user_ids
             .into_iter()
+            .filter(|id| seen_user_ids.insert(*id))
             .take(MAX_INPUT_LIST_SIZE)
             .collect();
 
@@ -340,4 +342,43 @@ fn score_recent(mut light_posts: Vec<LightPost>, max_results: usize) -> Vec<Ligh
     light_posts.sort_unstable_by_key(|post| Reverse(post.created_at));
 
     light_posts.into_iter().take(max_results).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_duplicate_following_ids_return_each_post_once() {
+        let post_store = Arc::new(PostStore::default());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        post_store.insert_posts(
+            (1..=10)
+                .map(|post_id| LightPost {
+                    post_id,
+                    author_id: 7,
+                    created_at: now - post_id,
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        let service = ThunderServiceImpl::new(post_store, Arc::new(StratoClient::new()), 1000);
+
+        let response = service
+            .get_in_network_posts(Request::new(GetInNetworkPostsRequest {
+                user_id: 1,
+                following_user_ids: vec![7, 7, 7],
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        let unique: HashSet<i64> = response.posts.iter().map(|p| p.post_id).collect();
+        assert_eq!(response.posts.len(), 10);
+        assert_eq!(unique.len(), 10);
+    }
 }

@@ -1,7 +1,6 @@
 use super::{RequestRow, Store};
 use crate::hydration::decode::author::{DecodedActor, DecodedAuthor};
 use crate::hydration::hydrator::Names;
-use crate::hydration::inventory::Answer;
 use crate::hydration::relation::Relation;
 use crate::hydration::sources::source;
 use crate::hydration::{
@@ -14,18 +13,17 @@ use crate::models::{
 use rustc_hash::FxHashMap;
 use xai_core_entities::entities::ConversationControlArm;
 
-impl Store {
+impl Store<'_> {
     pub(super) fn hydrated_tweet(
         &self,
         row: &RequestRow,
         position: usize,
         id: TweetId,
         tweet_misses: &FxHashMap<TweetId, Option<Cause>>,
-        unclaimed: &mut Vec<(Hydrator, u64)>,
     ) -> HydratedTweet {
         match self.resolve(row, id, tweet_misses) {
             Ok(author_id) => HydratedTweet::Resolved {
-                candidate: self.candidate(row, position, id, author_id, unclaimed),
+                candidate: self.candidate(row, position, id, author_id),
                 safety_labels: None,
             },
             Err(reason) => HydratedTweet::Unresolved {
@@ -45,12 +43,11 @@ impl Store {
         row: &RequestRow,
         position: usize,
         user: AuthorId,
-        unclaimed: &mut Vec<(Hydrator, u64)>,
     ) -> HydratedUser {
         match self.author_miss(user) {
             Some(cause) => HydratedUser::Unresolved(cause),
             None => {
-                let (edges, failed) = self.edges_and_failed(row, position, unclaimed);
+                let (edges, failed) = self.edges_and_failed(row, position);
                 HydratedUser::Resolved {
                     user: self.actor(row, position, user),
                     edges,
@@ -121,21 +118,10 @@ impl Store {
             .filter(move |&node| self.spec(node).names == names)
     }
 
-    pub(super) fn tweet_miss(
-        &self,
-        tweet_id: TweetId,
-        unclaimed: &mut Vec<(Hydrator, u64)>,
-    ) -> Option<Cause> {
+    pub(super) fn tweet_miss(&self, tweet_id: TweetId) -> Option<Cause> {
         let key = tweet_id.0;
-        let has_joined_retweet_sources = self.has_joined_retweet_sources();
         self.unresolving(Names::Post)
-            .filter_map(|node| {
-                if has_joined_retweet_sources && self.keyed_answer(node, key)? == Answer::Unclaimed
-                {
-                    unclaimed.push((node, key));
-                }
-                self.existence_miss(node, key)
-            })
+            .filter_map(|node| self.existence_miss(node, key))
             .min()
     }
 
@@ -188,12 +174,11 @@ impl Store {
         position: usize,
         tweet_id: TweetId,
         author_id: AuthorId,
-        unclaimed: &mut Vec<(Hydrator, u64)>,
     ) -> PostCandidate {
         let id = tweet_id.0;
-        let (edges, failed) = self.edges_and_failed(row, position, unclaimed);
+        let (edges, failed) = self.edges_and_failed(row, position);
         PostCandidate {
-            author: match self.request_rows {
+            author: match self.plan.rows() {
                 RequestRows::ActorPosts => self.actor(row, position, author_id),
                 RequestRows::Posts | RequestRows::Users => self.author(author_id),
             },
@@ -255,10 +240,8 @@ impl Store {
                 reacted_to_author_is_protected: self
                     .read::<source::GizmoduckAuthor>(Hydrator::ReactedToAuthorSafety, row, position)
                     .is_some_and(|author| author.features.is_protected),
-                conversation_root_author_blocks_viewer:
-                    Hydrators::BLOCKED_BY_CONVERSATION_ROOT_AUTHOR
-                        .iter()
-                        .any(|node| edges.contains(node)),
+                conversation_root_author_blocks_viewer: edges
+                    .intersects(Hydrators::BLOCKED_BY_CONVERSATION_ROOT_AUTHOR),
             },
             failed,
         }

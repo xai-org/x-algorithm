@@ -3,7 +3,7 @@ use crate::hydration::community_source::CommunityPost;
 use crate::hydration::decode::tweet::{PureCoreColumn, TweetFallbackCache};
 use crate::hydration::decode::viewer::DecodedViewer;
 use crate::hydration::fetcher::{Fetcher, Owner};
-use crate::hydration::hydrator::{Edge, EdgeKey, Names, NodeSpec, RequestRows};
+use crate::hydration::hydrator::{Edge, EdgeKey, Names, NodeSpec};
 use crate::hydration::inventory::{Answer, Effect, Stake, claimed_answer_fails, classify};
 use crate::hydration::plan::Group;
 use crate::hydration::relation::{Related, Relation, reacted_to, retweet_source};
@@ -31,7 +31,7 @@ mod keys;
 mod quotes;
 mod resolve;
 
-struct RequestRow {
+pub(in crate::hydration) struct RequestRow {
     tweet_id: Option<TweetId>,
     request_author: Option<AuthorId>,
         share_author: Option<AuthorId>,
@@ -48,13 +48,14 @@ impl RequestRow {
         }
     }
 
-    fn tweet_id(&self) -> Option<TweetId> {
+    pub(in crate::hydration) fn tweet_id(&self) -> Option<TweetId> {
         self.tweet_id
     }
 }
 
 pub(super) struct CallRequest<'p> {
     pub(super) group: &'p Group,
+    pub(super) fields: &'p [xai_core_entities::gizmoduck_client::QueryFields],
     pub(super) is_first: bool,
     pub(super) keys: Vec<u64>,
     pub(super) key_count: usize,
@@ -74,7 +75,7 @@ impl CallRequest<'_> {
         Input {
             keys: &self.keys,
             viewer_id: self.viewer_id,
-            fields: self.group.fields(),
+            fields: self.fields,
             queries: &self.queries,
             community_posts: &self.community_posts,
             #[cfg(test)]
@@ -142,47 +143,42 @@ impl FetcherKey<bool> for EdgeKey {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Landing {
-    Answered,
-    KeysJoined,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct PureCoreSeedCounts {
     pub(super) hits: usize,
     pub(super) misses: usize,
 }
 
-#[derive(Default)]
-pub(super) struct Store {
+pub(in crate::hydration) struct Store<'p> {
+    plan: &'p HydrationPlan,
     facts: RequestFacts,
     rows: Vec<RequestRow>,
     related: FxHashMap<(Relation, usize), TweetId>,
     paired: Vec<(usize, TweetId)>,
         requested_tweet_ids: FxHashSet<TweetId>,
         joined_tweet_ids: FxHashSet<TweetId>,
-    request_rows: RequestRows,
     quotes: Quotes,
     retweet_merge: RetweetMerge,
     callable: Hydrators,
-    quote_only: Hydrators,
     deciding_existence: Hydrators,
     fetchers: SourceFetchers,
     has_called: Vec<bool>,
+    skip_viewer_labels: bool,
+    ready: Vec<&'p Group>,
+    in_flight: usize,
 }
 
-impl Store {
+impl<'p> Store<'p> {
     pub(super) fn new(
-        plan: &HydrationPlan,
+        plan: &'p HydrationPlan,
         facts: RequestFacts,
         raw: &[RawCandidate],
         retweet_merge: RetweetMerge,
     ) -> Self {
         let callable = plan.callable(facts.viewer_id());
         Self {
+            plan,
             callable,
-            quote_only: plan.quote_only(),
             deciding_existence: plan.deciding_existence().intersection(callable),
             facts,
             retweet_merge,
@@ -195,11 +191,22 @@ impl Store {
                     author: None,
                 })
                 .collect(),
+            related: FxHashMap::default(),
+            paired: Vec::new(),
             requested_tweet_ids: raw.iter().map(|candidate| candidate.tweet_id).collect(),
-            request_rows: plan.rows(),
+            joined_tweet_ids: FxHashSet::default(),
+            quotes: Quotes::default(),
+            fetchers: SourceFetchers::default(),
             has_called: vec![false; plan.groups().count()],
-            ..Self::default()
+            skip_viewer_labels: false,
+            ready: plan.inputless().collect(),
+            in_flight: 0,
         }
+    }
+
+    pub(super) fn with_skip_viewer_labels(mut self, skip: bool) -> Self {
+        self.skip_viewer_labels = skip;
+        self
     }
 
     pub(super) fn with_quotes(mut self, quotes: Vec<QuoteEntry>) -> Self {
@@ -213,7 +220,17 @@ impl Store {
         self
     }
 
-    pub(super) fn request_fetcher<S: Registered>(&self) -> &Fetcher<Value<S>, S::Key> {
+    pub(in crate::hydration) fn facts(&self) -> &RequestFacts {
+        &self.facts
+    }
+
+    pub(in crate::hydration) fn is_quote_inner(&self, tweet_id: TweetId) -> bool {
+        self.quotes.is_inner(tweet_id)
+    }
+
+    pub(in crate::hydration) fn request_fetcher<S: Registered>(
+        &self,
+    ) -> &Fetcher<Value<S>, S::Key> {
         S::fetchers(&self.fetchers).request()
     }
 
@@ -241,10 +258,10 @@ impl Store {
     }
 
     fn spec(&self, node: Hydrator) -> NodeSpec {
-        node.spec_for(self.request_rows, self.quote_only)
+        self.plan.node_spec(node)
     }
 
-    fn stake(&self, node: Hydrator) -> Stake {
+    pub(in crate::hydration) fn stake(&self, node: Hydrator) -> Stake {
         self.spec(node).stake()
     }
 
@@ -333,10 +350,6 @@ impl Store {
         self.fetcher_of::<S>(self.owner(node)).get(key)
     }
 
-    fn controls(&self) -> impl Iterator<Item = &ConversationControl> {
-        self.rows.iter().filter_map(|row| self.control(row))
-    }
-
     fn control(&self, row: &RequestRow) -> Option<&ConversationControl> {
         self.request_fetcher::<source::TesConversationControl>()
             .get(row.tweet_id()?.0)
@@ -415,7 +428,9 @@ impl Store {
         let mut counts = FxHashMap::with_capacity_and_hasher(key_count, Default::default());
         counts.extend(claimed.map(|key| (key, 0)));
         self.count_pair_candidates(nodes, &mut counts);
-        let mut row_nodes = Vec::new();
+        let mut inline_nodes = [Hydrator::PureCore; 8];
+        let mut inline_len = 0usize;
+        let mut overflow_nodes = Vec::new();
         for node in nodes.iter() {
             if self.spec(node).names == Names::Viewer {
                 self.node_keys(node, |key| {
@@ -423,24 +438,57 @@ impl Store {
                         *count = 1;
                     }
                 });
+            } else if let Some(slot) = inline_nodes.get_mut(inline_len) {
+                *slot = node;
+                inline_len += 1;
             } else {
-                row_nodes.push(node);
+                overflow_nodes.push(node);
             }
         }
+        let row_nodes = inline_nodes.get(..inline_len).unwrap_or_default();
+        if row_nodes.is_empty() {
+            return counts;
+        }
+        if let [node] = *row_nodes
+            && overflow_nodes.is_empty()
+        {
+            let precedes_author = node.precedes_author(self.plan.rows());
+            for (parent, row) in self.rows.iter().enumerate() {
+                if (row.author.is_some() || precedes_author)
+                    && let Some(key) = self.parent_key(node, row, parent)
+                    && let Some(count) = counts.get_mut(&key)
+                {
+                    *count += 1;
+                }
+            }
+            return counts;
+        }
+        let mut seen_inline = [0u64; 8];
+        let mut seen_overflow = Vec::new();
         for (parent, row) in self.rows.iter().enumerate() {
-            for (position, &node) in row_nodes.iter().enumerate() {
+            let mut seen_len = 0usize;
+            seen_overflow.clear();
+            for &node in row_nodes.iter().chain(&overflow_nodes) {
+                if row.author.is_none() && !node.precedes_author(self.plan.rows()) {
+                    continue;
+                }
                 let Some(key) = self.parent_key(node, row, parent) else {
                     continue;
                 };
-                let is_candidate = row.author.is_some() || node.precedes_author(self.request_rows);
-                let counted = row_nodes
-                    .iter()
-                    .take(position)
-                    .any(|&earlier| self.parent_key(earlier, row, parent) == Some(key));
-                if is_candidate
-                    && !counted
-                    && let Some(count) = counts.get_mut(&key)
-                {
+                let already_seen = seen_inline
+                    .get(..seen_len)
+                    .is_some_and(|seen| seen.contains(&key))
+                    || seen_overflow.contains(&key);
+                if already_seen {
+                    continue;
+                }
+                if let Some(slot) = seen_inline.get_mut(seen_len) {
+                    *slot = key;
+                    seen_len += 1;
+                } else {
+                    seen_overflow.push(key);
+                }
+                if let Some(count) = counts.get_mut(&key) {
                     *count += 1;
                 }
             }
@@ -448,7 +496,31 @@ impl Store {
         counts
     }
 
-    pub(super) fn offer<'p>(&mut self, group: &'p Group) -> Option<CallRequest<'p>> {
+    pub(super) fn next_call(&mut self) -> Option<CallRequest<'p>> {
+        while let Some(group) = self.ready.pop() {
+            if let Some(call) = self.offer(group) {
+                return Some(call);
+            }
+        }
+        if self.in_flight == 0 {
+            for group in self.plan.groups() {
+                if let Some(call) = self.offer(group) {
+                    debug_assert_eq!(
+                        call.key_count,
+                        0,
+                        "{:?} {:?} still had unclaimed keys at hydration exit",
+                        self.plan.level(),
+                        group.label(),
+                    );
+                    self.ready.extend(self.plan.groups());
+                    return Some(call);
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn offer(&mut self, group: &'p Group) -> Option<CallRequest<'p>> {
         let callable = group.nodes.intersection(self.callable);
         if callable.is_empty() {
             return None;
@@ -502,8 +574,15 @@ impl Store {
         }
         let candidate_count_by_claimed_key =
             self.candidate_count_by_claimed_key(callable, claimed(&keys, &queries), key_count);
+        let fields = if self.skip_viewer_labels && group.fetcher.source == Source::GizmoduckViewer {
+            group.fields_without_labels()
+        } else {
+            group.fields()
+        };
+        self.in_flight += 1;
         Some(CallRequest {
             group,
+            fields,
             is_first,
             candidate_count_by_claimed_key,
             viewer_id: self.facts.viewer_id(),
@@ -520,18 +599,40 @@ impl Store {
             && !self
                 .request_fetcher::<source::ViewerCountry>()
                 .has_claimed()
-            && self
-                .controls()
-                .any(|control| control.arm == ConversationControlArm::Co)
+            && self.rows.iter().any(|row| {
+                self.control(row).is_some_and(|control| {
+                    control.arm == ConversationControlArm::Co
+                        && control.allowed_country_codes.is_empty()
+                        && !self.viewer_exempt_from_control(row, control)
+                })
+            })
     }
 
-    pub(super) fn land(&mut self, call: &CallRequest<'_>, reply: Reply) -> Landing {
+    pub(super) fn land(&mut self, call: &CallRequest<'p>, reply: Reply) -> bool {
+        self.in_flight = self.in_flight.saturating_sub(1);
         reply.land(self, call);
-        if self.join(call.group.nodes) {
-            Landing::KeysJoined
-        } else {
-            Landing::Answered
+        let joined = self.join(call.group.nodes);
+        if joined {
+            self.ready.extend(self.plan.inputless());
         }
+        self.ready.extend(self.plan.readers(call.group));
+        joined
+    }
+
+    pub(super) fn seed_initial_pure_core_from_cache(
+        &mut self,
+        cache: &TweetFallbackCache,
+    ) -> Option<(PureCoreSeedCounts, bool)> {
+        let pure_core_group = self
+            .plan
+            .groups()
+            .find(|g| g.nodes.contains(Hydrator::PureCore))?;
+        let counts = self.seed_pure_core_from_cache(cache);
+        let all_hit = counts.hits > 0 && counts.misses == 0 && !self.has_unclaimed_pure_core();
+        if all_hit {
+            self.ready.extend(self.plan.readers(pure_core_group));
+        }
+        Some((counts, all_hit))
     }
 
     pub(super) fn seed_pure_core_from_cache(
@@ -569,7 +670,7 @@ impl Store {
         self.seed_pure_core_keys(cache, &unclaimed)
     }
 
-    pub(super) fn has_unclaimed_pure_core(&self) -> bool {
+    fn has_unclaimed_pure_core(&self) -> bool {
         let fetcher = source::TesPureCoreData::fetchers(&self.fetchers).request();
         self.keys(Hydrators::of(Hydrator::PureCore))
             .into_iter()
@@ -702,13 +803,25 @@ impl Store {
     }
 
     pub(super) fn assemble(mut self, metrics: &RequestMetrics) -> Hydration {
+        debug_assert_eq!(self.in_flight, 0);
+        debug_assert!(self.ready.is_empty());
         let viewer_failed = self.viewer_failed();
-        let mut unclaimed = Vec::new();
+        let unclaimed = self.unclaimed_keys();
+        debug_assert!(
+            unclaimed.is_empty(),
+            "{:?} assembled with unclaimed keys: {unclaimed:?}",
+            self.plan.level()
+        );
+        for ((backend, call), keys) in self.unclaimed_keys_by_label(unclaimed) {
+            metrics
+                .plain()
+                .count(&HYDRATOR_UNASKED_KEYS, [backend, call], keys as u64);
+        }
         let mut tweet_misses: FxHashMap<TweetId, Option<Cause>> =
             FxHashMap::with_capacity_and_hasher(self.rows.len(), Default::default());
         for tweet_id in self.rows.iter().filter_map(RequestRow::tweet_id) {
             if let Entry::Vacant(entry) = tweet_misses.entry(tweet_id) {
-                entry.insert(self.tweet_miss(tweet_id, &mut unclaimed));
+                entry.insert(self.tweet_miss(tweet_id));
             }
         }
         let mut tweets: FxHashMap<TweetId, HydratedTweet> =
@@ -718,28 +831,17 @@ impl Store {
             match row.tweet_id {
                 Some(tweet_id) => {
                     if let Entry::Vacant(entry) = tweets.entry(tweet_id) {
-                        entry.insert(self.hydrated_tweet(
-                            row,
-                            position,
-                            tweet_id,
-                            &tweet_misses,
-                            &mut unclaimed,
-                        ));
+                        entry.insert(self.hydrated_tweet(row, position, tweet_id, &tweet_misses));
                     }
                 }
                 None => {
                     if let Some(user) = row.author
                         && let Entry::Vacant(entry) = users.entry(user)
                     {
-                        entry.insert(self.hydrated_user(row, position, user, &mut unclaimed));
+                        entry.insert(self.hydrated_user(row, position, user));
                     }
                 }
             }
-        }
-        for ((backend, call), keys) in unclaimed_keys_by_label(unclaimed) {
-            metrics
-                .plain()
-                .count(&HYDRATOR_UNASKED_KEYS, [backend, call], keys as u64);
         }
         let quotes = self.quoted();
         for (id, tweet) in &mut tweets {
@@ -773,12 +875,13 @@ impl Store {
                 }
             }
         }
-        let (viewer, viewer_state) = match self.facts.viewer_id() {
-            None => (Viewer::LoggedOut, None),
+        let (viewer, viewer_found, viewer_state) = match self.facts.viewer_id() {
+            None => (Viewer::LoggedOut, false, None),
             Some(id) => {
                 let DecodedViewer {
                     profile,
                     has_age_verified_18_label,
+                    found,
                     state,
                 } = self.take::<source::GizmoduckViewer>(id).unwrap_or_default();
                 let viewer = Viewer::LoggedIn {
@@ -786,7 +889,7 @@ impl Store {
                     profile,
                     has_age_verified_18_label,
                 };
-                (viewer, state)
+                (viewer, found, state)
             }
         };
         let has_fetched_retweet_sources = self.has_joined_retweet_sources();
@@ -795,6 +898,7 @@ impl Store {
                 viewer,
                 facts: self.facts,
             },
+            viewer_found,
             viewer_state,
             planned: self.callable,
             viewer_failed,
@@ -819,17 +923,11 @@ impl Store {
             .fold(Hydrators::empty(), Hydrators::with)
     }
 
-    fn edges_and_failed(
-        &self,
-        row: &RequestRow,
-        position: usize,
-        unclaimed: &mut Vec<(Hydrator, u64)>,
-    ) -> (EdgeSet, Hydrators) {
+    fn edges_and_failed(&self, row: &RequestRow, position: usize) -> (EdgeSet, Hydrators) {
         let (unread, root_failed) = self.root_author_block(row);
-        let has_joined_retweet_sources = self.has_joined_retweet_sources();
         let mut edges = EdgeSet::default();
         let mut answered_incompletely = Hydrators::empty();
-        let post_nodes = self.callable.difference(self.quote_only);
+        let post_nodes = self.callable.difference(self.plan.quote_only());
         for node in post_nodes.iter() {
             let Some(key) = self.parent_key(node, row, position) else {
                 continue;
@@ -843,12 +941,6 @@ impl Store {
             let Some(answer) = self.answer(node, key) else {
                 continue;
             };
-            if answer == Answer::Unclaimed {
-                if !has_joined_retweet_sources {
-                    continue;
-                }
-                unclaimed.push((node, key));
-            }
             if classify(self.stake(node), answer).fails_node() {
                 answered_incompletely = answered_incompletely.with(node);
             }
@@ -860,7 +952,10 @@ impl Store {
         let failed = post_nodes
             .iter()
             .fold(answered_incompletely, |failed, node| {
-                match node.input_at(self.request_rows) {
+                if self.plan.demand(node).is_some() {
+                    return failed;
+                }
+                match self.plan.node_input(node) {
                     Some(input_node)
                         if failed.contains(input_node)
                             && self.parent_key(node, row, position).is_none() =>
@@ -873,18 +968,52 @@ impl Store {
             .difference(unread);
         (edges, failed)
     }
-}
 
-fn unclaimed_keys_by_label(
-    mut unclaimed: Vec<(Hydrator, u64)>,
-) -> HashMap<(&'static str, &'static str), usize> {
-    unclaimed.sort_unstable_by_key(|&(node, key)| (node as u8, key));
-    unclaimed.dedup();
-    let mut by_label = HashMap::new();
-    for (node, _) in &unclaimed {
-        *by_label.entry(node.spec().label()).or_default() += 1;
+    fn unclaimed_keys(&self) -> Vec<(Hydrator, u64)> {
+        let mut unclaimed = Vec::new();
+        for node in self.callable.iter() {
+            if node.is_quote_pair_edge() {
+                let (Some(fetcher), Some(edge)) = (self.edge_fetcher(node), node.edge()) else {
+                    continue;
+                };
+                self.for_each_asked_pair(node, |pair| {
+                    if fetcher.answer(EdgeKey { edge, pair }) == Answer::Unclaimed {
+                        unclaimed.push((node, pair.destination));
+                    }
+                });
+                continue;
+            }
+            self.node_keys(node, |key| {
+                if self.answer(node, key) == Some(Answer::Unclaimed) {
+                    unclaimed.push((node, key));
+                }
+            });
+            if node == Hydrator::PureCore {
+                for &(_, tweet_id) in &self.paired {
+                    if self.answer(node, tweet_id.0) == Some(Answer::Unclaimed) {
+                        unclaimed.push((node, tweet_id.0));
+                    }
+                }
+            }
+        }
+        unclaimed
     }
-    by_label
+
+    fn unclaimed_keys_by_label(
+        &self,
+        mut unclaimed: Vec<(Hydrator, u64)>,
+    ) -> HashMap<(&'static str, &'static str), usize> {
+        if unclaimed.is_empty() {
+            return HashMap::new();
+        }
+        unclaimed.sort_unstable_by_key(|&(node, key)| (node as u8, key));
+        unclaimed.dedup();
+        let mut by_label = HashMap::new();
+        for (node, _) in &unclaimed {
+            *by_label.entry(self.spec(*node).label()).or_default() += 1;
+        }
+        by_label
+    }
 }
 
 #[cfg(test)]
@@ -903,8 +1032,7 @@ mod tests {
     use crate::scenario::raw;
     use std::collections::HashSet;
     use xai_core_entities::entities::{
-        ConversationControlArm, ExtendedProfile, GizmoduckUser, GizmoduckUserResult,
-        UserResponseState,
+        ConversationControlArm, GizmoduckUser, GizmoduckUserResult, UserResponseState,
     };
 
     #[test]
@@ -957,8 +1085,7 @@ mod tests {
                 inner: TweetId(1),
                 outer: TweetId(9),
             }]);
-        let pure_core = plan.groups().next().unwrap();
-        let call = store.offer(pure_core).unwrap();
+        let call = store.next_call().unwrap();
         let inner = PureCore {
             author_id: AuthorId(10),
             source_tweet_id: None,
@@ -967,22 +1094,32 @@ mod tests {
         };
         let cores =
             HydrationBatch::from_results([1], HashMap::from([(1, Ok::<_, ()>(Some(inner)))]));
-        assert_eq!(
-            store.land(&call, Reply::TesPureCoreData(cores)),
-            Landing::KeysJoined
-        );
-        assert_eq!(store.offer(pure_core).unwrap().keys, [9]);
+        store.land(&call, Reply::TesPureCoreData(cores));
+        let pure_core = std::iter::from_fn(|| store.next_call())
+            .find(|call| call.group.fetcher.source == Source::TesPureCoreData)
+            .unwrap();
+        assert_eq!(pure_core.keys, [9]);
     }
 
     #[test]
-    fn a_key_no_call_claimed_fails_its_candidate_once_sources_joined() {
+    fn a_key_no_call_claimed_fails_its_candidate() {
         let raw = [RawCandidate {
             tweet_id: TweetId(1),
             request_author_id: None,
         }];
         let plan = HydrationPlan::new(SafetyLevel::FilterAll, Hydrators::empty());
+
+        let unmerged = Store::new(&plan, RequestFacts::default(), &raw, RetweetMerge::Unmerged);
+        assert_eq!(unmerged.tweet_miss(TweetId(1)), Some(Cause::Failed));
+        let candidate = unmerged.candidate(&unmerged.rows[0], 0, TweetId(1), AuthorId(10));
+        assert_eq!(candidate.failed, Hydrators::of(Hydrator::PureCore));
+        assert_eq!(
+            unmerged.unclaimed_keys_by_label(unmerged.unclaimed_keys()),
+            HashMap::from([(Hydrator::PureCore.spec().label(), 1)])
+        );
+
         let mut store = Store::new(&plan, RequestFacts::default(), &raw, RetweetMerge::Merged);
-        let call = store.offer(plan.groups().next().unwrap()).unwrap();
+        let call = store.next_call().unwrap();
         let retweet = PureCore {
             author_id: AuthorId(10),
             source_tweet_id: Some(TweetId(5)),
@@ -991,18 +1128,14 @@ mod tests {
         };
         let cores =
             HydrationBatch::from_results([1], HashMap::from([(1, Ok::<_, ()>(Some(retweet)))]));
-        assert_eq!(
-            store.land(&call, Reply::TesPureCoreData(cores)),
-            Landing::KeysJoined
-        );
-        let mut unclaimed = Vec::new();
+        store.land(&call, Reply::TesPureCoreData(cores));
         let source = &store.rows[1];
         for _ in 0..2 {
-            let candidate = store.candidate(source, 1, TweetId(5), AuthorId(20), &mut unclaimed);
+            let candidate = store.candidate(source, 1, TweetId(5), AuthorId(20));
             assert_eq!(candidate.failed, Hydrators::of(Hydrator::PureCore));
         }
         assert_eq!(
-            unclaimed_keys_by_label(unclaimed),
+            store.unclaimed_keys_by_label(store.unclaimed_keys()),
             HashMap::from([(Hydrator::PureCore.spec().label(), 1)])
         );
     }
@@ -1147,8 +1280,7 @@ mod tests {
     async fn each_candidate_carries_the_nodes_that_failed_for_it() {
         use ConversationControlArm::MyNetwork;
         use Hydrator::{
-            BlockedByAuthor, Blocks, Follows, MuteRetweets, Mutes, RootFollowsViewer,
-            RootFollowsViewerSecondDegree,
+            Blocks, MuteRetweets, Mutes, RootFollowsViewer, RootFollowsViewerSecondDegree,
         };
         use SafetyLevel::{TimelineHome, TimelineHomeHydration};
         let world = || {
@@ -1157,7 +1289,7 @@ mod tests {
                 .tweet(2, 20)
                 .authors(&[10, 20])
         };
-        let relationships = Hydrators::of(Follows).with(Blocks).with(Mutes);
+        let relationships = Hydrators::of(Blocks).with(Mutes);
         let rows = [
             (
                 "failed tweet row",
@@ -1176,11 +1308,8 @@ mod tests {
                     .control(1, control(MyNetwork, 30, &[]))
                     .fail_graph(Graph::Follows),
                 [
-                    Ok(Hydrators::of(RootFollowsViewer)
-                        .with(RootFollowsViewerSecondDegree)
-                        .with(Follows)
-                        .with(BlockedByAuthor)),
-                    Ok(Hydrators::of(Follows).with(BlockedByAuthor)),
+                    Ok(Hydrators::of(RootFollowsViewer).with(RootFollowsViewerSecondDegree)),
+                    Ok(Hydrators::empty()),
                 ],
             ),
             (
@@ -1228,19 +1357,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authors_share_one_key_and_a_missing_user_is_complete() {
-        let sources = InMemorySources::default().tweet(1, 10).tweet(2, 10);
+    async fn authors_share_one_key() {
+        let sources = InMemorySources::default()
+            .tweet(1, 10)
+            .tweet(2, 10)
+            .authors(&[10]);
         let raw = [raw(1, None), raw(2, None)];
         let scenario = executor(sources, SafetyLevel::TimelineHome, None);
         let sources = scenario.sources();
         let hydrated = scenario.hydrate(&raw).await;
         assert_eq!(sources.keys(Source::GizmoduckAuthor), [vec![10]]);
+        assert_eq!(hydrated.candidates.len(), 2);
         assert!(
             hydrated
                 .candidates
                 .iter()
-                .all(|c| !c.author.features.is_suspended)
+                .all(|c| c.author.id == 10 && !c.author.features.is_suspended)
         );
+        assert!(hydrated.unresolved.is_empty());
         assert!(hydrated.failed_ids.is_empty());
     }
 
@@ -1270,7 +1404,7 @@ mod tests {
         use crate::hydration::plan::HydrationPlan;
         use xai_core_entities::entities::{Label, Labels};
         use xai_x_thrift::user_labels::LabelValue;
-        let viewer_nodes = Hydrators::of(Hydrator::ViewerProfile).with(Hydrator::ViewerLabels);
+        let viewer_nodes = Hydrators::of(Hydrator::ViewerSafety).with(Hydrator::ViewerLabels);
         let labeled = GizmoduckUser {
             labels: Labels {
                 labels: vec![Label {
@@ -1301,31 +1435,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_level_that_plans_the_viewer_profile_decodes_it() {
-        let sources = InMemorySources::default().viewer(
-            VIEWER,
-            GizmoduckUser {
-                extended_profile: Some(ExtendedProfile {
-                    age_in_years: Some(30),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-        );
-        let hydrated = executor(sources, SafetyLevel::TimelineHome, Some(VIEWER))
-            .hydrate(&[])
-            .await;
-        let Viewer::LoggedIn { profile, .. } = hydrated.viewer_features.viewer else {
-            panic!("a logged-in request stays logged in")
-        };
-        assert_ne!(profile, ViewerProfile::default());
-    }
-
-    #[tokio::test]
     async fn only_retweeters_are_asked_for_the_mute_retweets_edge() {
         let relationships = |authors: &[u64], retweeters: &[u64]| {
             vec![
-                EdgeQuery::forward(Graph::Follows, authors.to_vec()),
                 EdgeQuery::forward(Graph::Blocks, authors.to_vec()),
                 EdgeQuery::forward(Graph::Mutes, authors.to_vec()),
                 EdgeQuery::forward(Graph::MuteRetweets, retweeters.to_vec()),

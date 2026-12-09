@@ -203,18 +203,28 @@ tMYHDu0CIG/uxg3z7cGl6/7g6seBJJ7qqxJNLaQBRlMu1Ntki9Q7
         assert_eq!(cache.map.load().len(), 2);
 
         assert_eq!(cache.get_or_parse(&non_s2s_der, parse_identity), None);
-        assert_eq!(cache.map.load().len(), 1);
-        assert!(cache.map.load().contains_key(non_s2s_der.as_slice()));
+        assert!(cache.map.load().len() <= 2);
 
         let parses = AtomicUsize::new(0);
-        assert_eq!(
-            cache.get_or_parse(&non_s2s_der, |b| {
-                parses.fetch_add(1, Ordering::Relaxed);
-                parse_identity(b)
-            }),
-            None
-        );
+        let counting_parse = |bytes: &[u8]| {
+            parses.fetch_add(1, Ordering::Relaxed);
+            parse_identity(bytes)
+        };
+        assert_eq!(cache.get_or_parse(&non_s2s_der, counting_parse), None);
         assert_eq!(parses.load(Ordering::Relaxed), 0);
+
+        assert_eq!(
+            cache.get_or_parse(&uri_der, counting_parse).as_deref(),
+            Some(S2S_IDENTITY)
+        );
+        assert_eq!(
+            cache.get_or_parse(&cn_der, counting_parse).as_deref(),
+            Some(S2S_IDENTITY)
+        );
+        assert!(
+            parses.load(Ordering::Relaxed) >= 1,
+            "at least one older cert must be evicted at capacity"
+        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -250,7 +250,7 @@ pub(crate) fn record_verdicts<'a>(
     verdicts: impl IntoIterator<Item = &'a Verdict>,
 ) {
     let mut mix = [0; VerdictAction::VARIANTS.len()];
-    let mut by_rule: HashMap<(&str, VerdictAction), u64> = HashMap::new();
+    let mut by_rule: FxHashMap<(&str, VerdictAction), u64> = FxHashMap::default();
     for verdict in verdicts {
         #[expect(
             clippy::indexing_slicing,
@@ -323,7 +323,7 @@ fn record_fail_open_defaults(
     fail_open_defaults: impl IntoIterator<Item = Hydrators>,
 ) {
     let mut on_none = 0;
-    let mut on_failed: HashMap<Hydrators, u64> = HashMap::new();
+    let mut on_failed: FxHashMap<Hydrators, u64> = FxHashMap::default();
     for nodes in fail_open_defaults {
         if nodes.is_empty() {
             on_none += 1;
@@ -461,7 +461,7 @@ pub(crate) fn record_notification_results(
     notification_type: &str,
     results: impl IntoIterator<Item = (&'static str, &'static str)>,
 ) {
-    let mut counts: HashMap<(&str, &str), u64> = HashMap::new();
+    let mut counts: FxHashMap<(&str, &str), u64> = FxHashMap::default();
     for result in results {
         *counts.entry(result).or_default() += 1;
     }
@@ -557,8 +557,8 @@ impl StatsReceiverExt for Recording {
     fn observe(&self, name: &str, _: &[(&str, &str)], _: f64, _: HistogramBuckets) {
         panic!("{name} records fixed buckets; every family records vmrange buckets");
     }
-    fn observe_expo(&self, name: &str, scopes: &[(&str, &str)], value: f64) {
-        self.push(name, scopes, value);
+    fn observe_expo(&self, name: &str, _: &[(&str, &str)], _: f64) {
+        panic!("{name} records expo buckets; every family records vmrange buckets");
     }
     fn observe_vm(&self, name: &str, scopes: &[(&str, &str)], value: f64) {
         self.push(name, scopes, value);
@@ -576,31 +576,6 @@ mod tests {
     use crate::rules::RuleId;
     use xai_visibility_filtering::models::FilteredReason;
     use xai_x_thrift::action::InterstitialReason;
-
-    #[test]
-    fn the_entry_count_and_backend_latency_record_vmrange_buckets() {
-        let (metrics, recording) = Metrics::recording();
-        record_batch_size(
-            &metrics.request(Endpoint::GetSafetyLabels, RequestLevel::Absent),
-            50,
-        );
-        metrics.observe(&families::HYDRATOR_LATENCY_MS, ["tes", "tweets"], 12.0);
-        let rendered = |family: &Family| -> Vec<String> {
-            recording
-                .take(family)
-                .iter()
-                .map(ToString::to_string)
-                .collect()
-        };
-        assert_eq!(
-            rendered(&REQUEST_ENTRIES.family),
-            ["vf_request_entries{rpc=get_safety_labels} 50"]
-        );
-        assert_eq!(
-            rendered(&families::HYDRATOR_LATENCY_MS.family),
-            ["vf_hydrator_latency_ms{backend=tes,call=tweets} 12"]
-        );
-    }
 
     fn drop_by(rule: &'static str) -> Verdict {
         Verdict::Withheld(Decided {

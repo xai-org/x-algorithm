@@ -136,12 +136,7 @@ fn match_pairs(sets: &[&[bool]], pool: &[bool]) -> Option<Vec<[usize; 2]>> {
             return None;
         }
     }
-    Some(
-        assigned
-            .chunks_exact(2)
-            .map(|pair| [pair[0], pair[1]])
-            .collect(),
-    )
+    Some(assigned.as_chunks::<2>().0.to_vec())
 }
 
 fn augment(

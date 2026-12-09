@@ -70,6 +70,8 @@ fn compile(
         .file_descriptor_set_path(out_dir.join(descriptor))
         .generate_default_stubs(default_stubs)
         .bytes(".")
+        .boxed(".xai.recsys.v1.PredictNextActionsRequest.reply_ranking_context")
+        .boxed(".xai.recsys.v1.TweetInfo.reply_candidate_features")
         .compile_with_config(config, protos, &["proto/"])?;
     Ok(())
 }

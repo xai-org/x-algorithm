@@ -10,7 +10,7 @@ use tracing::info;
 use xai_visibility_filtering_proto as vf_pb;
 
 use super::dragonfly::{LabelCachePolicy, RampSwitches};
-use super::metrics::{self, CacheKeyCounts, CacheTier, LabelMetrics, OutageResult};
+use super::metrics::{CacheKeyCounts, CacheTier, LabelMetrics};
 use super::remote::{FailureKind, LookupError, LookupResults, RemoteLabels, StaleEntries};
 
 const TTL: Duration = Duration::from_secs(10);
@@ -36,7 +36,7 @@ pub(crate) fn system_unix_ms() -> i64 {
     i64::try_from(millis).unwrap_or(i64::MAX)
 }
 
-fn label_is_live(expires_at_msec: Option<i64>, now_ms: i64) -> bool {
+pub(crate) fn label_is_live(expires_at_msec: Option<i64>, now_ms: i64) -> bool {
     match expires_at_msec {
         Some(expires_at_msec) => expires_at_msec.wrapping_sub(now_ms) > 0,
         None => true,
@@ -148,36 +148,58 @@ impl SafetyLabelSource {
     }
 
         pub async fn get_marking_stale(&self, ids: &[u64], deadline: Option<Instant>) -> LabelResults {
+        if ids.is_empty() {
+            return LabelResults {
+                labels: FxHashMap::default(),
+                stale: Vec::new(),
+            };
+        }
         let mut results: FxHashMap<u64, Result<Arc<vf_pb::SafetyLabelMap>, LookupError>> =
             FxHashMap::with_capacity_and_hasher(ids.len(), Default::default());
 
         let (local_hits, local_misses, stale) = self.get_local(ids, &mut results);
         let (batch_size, expired) = (local_misses.len(), stale.len());
 
-        let answer_by =
-            deadline.map(|deadline| deadline.checked_sub(REPLY_ALLOWANCE).unwrap_or(deadline));
-        let remote_results = self.remote.get(&local_misses, &stale, answer_by).await;
-        let failed = self.backfill_local(remote_results, &mut results);
-        let mut stale_answers = if failed.is_empty() {
+        let mut stale_answers = if local_misses.is_empty() {
             Vec::new()
         } else {
-            self.serve_stale(failed, stale)
+            let answer_by =
+                deadline.map(|deadline| deadline.checked_sub(REPLY_ALLOWANCE).unwrap_or(deadline));
+            let remote_results = self.remote.get(&local_misses, &stale, answer_by).await;
+            let failed = self.backfill_local(remote_results, &mut results);
+            if failed.is_empty() {
+                Vec::new()
+            } else {
+                self.serve_stale(failed, stale)
+            }
         };
 
-        self.emit_stats(local_hits, batch_size, expired);
+        self.metrics.cache_keys(
+            CacheTier::Local,
+            &CacheKeyCounts {
+                hit: local_hits,
+                miss: batch_size - expired,
+                expired,
+                ..CacheKeyCounts::default()
+            },
+        );
 
-        let now_ms = (self.now_ms)();
+        let mut now_ms = None;
         let mut dropped = 0;
         let answered = results
             .values_mut()
             .filter_map(|result| result.as_mut().ok());
         for map in answered.chain(stale_answers.iter_mut().map(|(_, labels)| labels)) {
-            if map
-                .labels
-                .values()
-                .any(|label| !label_is_live(label.expires_at_msec, now_ms))
-            {
-                let live = drop_expired_labels(map, now_ms);
+            let has_expired = map.labels.values().any(|label| {
+                label.expires_at_msec.is_some()
+                    && !label_is_live(
+                        label.expires_at_msec,
+                        *now_ms.get_or_insert_with(|| (self.now_ms)()),
+                    )
+            });
+            if has_expired {
+                let now = *now_ms.get_or_insert_with(|| (self.now_ms)());
+                let live = drop_expired_labels(map, now);
                 dropped += map.labels.len() - live.labels.len();
                 *map = if live.labels.is_empty() {
                     empty_labels()
@@ -186,7 +208,7 @@ impl SafetyLabelSource {
                 };
             }
         }
-        metrics::record_expired_labels(&self.metrics, dropped);
+        self.metrics.expired_labels(dropped);
 
         LabelResults {
             labels: results,
@@ -234,8 +256,7 @@ impl SafetyLabelSource {
             }
         }
         for (kind, (answered, unanswered)) in counts {
-            metrics::record_outage_keys(&self.metrics, OutageResult::Stale, kind, answered);
-            metrics::record_outage_keys(&self.metrics, OutageResult::Failed, kind, unanswered);
+            self.metrics.outage_resolved(kind, answered, unanswered);
         }
         answers
     }
@@ -245,23 +266,23 @@ impl SafetyLabelSource {
         ids: &[u64],
         results: &mut FxHashMap<u64, Result<Arc<vf_pb::SafetyLabelMap>, LookupError>>,
     ) -> (usize, Vec<u64>, StaleEntries) {
-        let mut seen = (ids.len() > 1)
-            .then(|| FxHashSet::with_capacity_and_hasher(ids.len(), Default::default()));
         let Some(cache) = &self.cache else {
-            let misses = match &mut seen {
-                Some(seen) => ids.iter().copied().filter(|&id| seen.insert(id)).collect(),
-                None => ids.to_vec(),
+            let misses = if ids.len() > 1 {
+                let mut seen = FxHashSet::with_capacity_and_hasher(ids.len(), Default::default());
+                ids.iter().copied().filter(|&id| seen.insert(id)).collect()
+            } else {
+                ids.to_vec()
             };
             return (0, misses, StaleEntries::default());
         };
         let mut hits = 0;
-        let mut misses = Vec::with_capacity(ids.len());
+        let mut misses = Vec::new();
+        let mut seen_misses = FxHashSet::default();
         let mut stale = StaleEntries::default();
         let now = self.clock.now();
+        let dedup = ids.len() > 1;
         for &tweet_id in ids {
-            if let Some(seen) = &mut seen
-                && !seen.insert(tweet_id)
-            {
+            if dedup && (results.contains_key(&tweet_id) || seen_misses.contains(&tweet_id)) {
                 continue;
             }
             match cache.get(&tweet_id) {
@@ -269,11 +290,15 @@ impl SafetyLabelSource {
                     hits += 1;
                     results.insert(tweet_id, Ok(entry.labels()));
                 }
-                Some(entry) => {
-                    stale.insert(tweet_id, entry.labels());
+                entry => {
+                    if dedup {
+                        seen_misses.insert(tweet_id);
+                    }
+                    if let Some(entry) = entry {
+                        stale.insert(tweet_id, entry.labels());
+                    }
                     misses.push(tweet_id);
                 }
-                None => misses.push(tweet_id),
             }
         }
         (hits, misses, stale)
@@ -284,7 +309,7 @@ impl SafetyLabelSource {
         remote_results: LookupResults,
         results: &mut FxHashMap<u64, Result<Arc<vf_pb::SafetyLabelMap>, LookupError>>,
     ) -> Vec<(u64, FailureKind)> {
-        let wall_now = SystemTime::now();
+        let mut wall_now = None;
         let mut expires_at = None;
         let mut failed = Vec::new();
         for (id, result) in remote_results {
@@ -300,7 +325,7 @@ impl SafetyLabelSource {
             });
             if let Some(cache) = &self.cache
                 && let Ok(label_map) = &result
-                && !is_future_dated(id, wall_now)
+                && !is_future_dated(id, *wall_now.get_or_insert_with(SystemTime::now))
             {
                 let labels = (!label_map.labels.is_empty()).then(|| Arc::clone(label_map));
                 cache.insert(
@@ -314,16 +339,6 @@ impl SafetyLabelSource {
             results.insert(id, result);
         }
         failed
-    }
-
-    fn emit_stats(&self, hits: usize, batch_size: usize, expired: usize) {
-        let counts = CacheKeyCounts {
-            hit: hits,
-            miss: batch_size - expired,
-            expired,
-            ..CacheKeyCounts::default()
-        };
-        metrics::record_cache_keys(&self.metrics, CacheTier::Local, &counts);
     }
 }
 
@@ -716,5 +731,92 @@ mod tests {
             )
         };
         assert_eq!((local("hit"), local("expired"), local("miss")), (1, 1, 2));
+    }
+
+    #[tokio::test]
+    async fn get_marking_stale_and_get_satisfy_completeness_and_expiry_laws() {
+        let now_ms = 10_000i64;
+        let (clock, _mock) = Clock::mock();
+        let remote = FakeRemote::new(HashMap::from([
+            (
+                1,
+                Ok(vf_pb::SafetyLabelMap {
+                    labels: HashMap::from([
+                        (10, proto_label(None)),
+                        (11, proto_label(Some(now_ms))),
+                    ]),
+                }),
+            ),
+            (
+                2,
+                Err(LookupError::new(FailureKind::ManhattanFetch, "down")),
+            ),
+            (
+                3,
+                Err(LookupError::new(FailureKind::LabelCacheUnavailable, "down")),
+            ),
+            (
+                4,
+                Ok(vf_pb::SafetyLabelMap {
+                    labels: HashMap::from([
+                        (20, proto_label(Some(now_ms - 1))),
+                        (21, proto_label(Some(now_ms + 1))),
+                    ]),
+                }),
+            ),
+        ]));
+        let source = SafetyLabelSource::with_clocks(
+            remote,
+            Some(32),
+            clock,
+            Arc::new(move || now_ms),
+            LabelMetrics::default(),
+        );
+        source.get(&[1], None).await;
+        source.hold_expired(
+            2,
+            Arc::new(vf_pb::SafetyLabelMap {
+                labels: HashMap::from([
+                    (30, proto_label(Some(now_ms - 5))),
+                    (31, proto_label(Some(now_ms + 5))),
+                ]),
+            }),
+        );
+
+        let request = [1, 2, 3, 4, 2, 1, 4, 3];
+        let marked = source.get_marking_stale(&request, None).await;
+        assert_eq!(marked.labels.len(), 4);
+        assert_eq!(marked.stale.len(), 1);
+        assert_eq!(marked.stale[0].0, 2);
+        assert!(marked.labels[&2].is_err());
+        assert!(marked.labels[&3].is_err());
+        for (_, map) in &marked.stale {
+            assert!(
+                map.labels
+                    .values()
+                    .all(|l| label_is_live(l.expires_at_msec, now_ms))
+            );
+        }
+        for map in marked.labels.values().filter_map(|r| r.as_ref().ok()) {
+            assert!(
+                map.labels
+                    .values()
+                    .all(|l| label_is_live(l.expires_at_msec, now_ms))
+            );
+        }
+
+        let merged = source.get(&request, None).await;
+        assert_eq!(merged.len(), 4);
+        assert!(merged[&1].is_ok());
+        assert!(merged[&2].is_ok());
+        assert!(merged[&3].is_err());
+        assert!(merged[&4].is_ok());
+        for map in merged.values().filter_map(|r| r.as_ref().ok()) {
+            assert!(
+                map.labels
+                    .values()
+                    .all(|l| label_is_live(l.expires_at_msec, now_ms))
+            );
+        }
     }
 }

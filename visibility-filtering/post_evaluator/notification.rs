@@ -1,5 +1,5 @@
 use super::author::viewer_lookup_failed;
-use super::{push_once, PostEvaluator};
+use super::{push_once, NoTrace, PostEvaluator};
 use crate::hydration::{HydratedTweet, Hydration, HydrationPlan, HydrationRequest, Lookup};
 use crate::ingress::{NotificationPost, NotificationUser};
 use crate::metrics::RequestMetrics;
@@ -8,7 +8,8 @@ use crate::models::{
     RetweetMerge, TweetId, Verdict,
 };
 use crate::rules::engine::RecipientPosts;
-use crate::rules::{NoTrace, SafetyLevel};
+use crate::rules::SafetyLevel;
+use rustc_hash::FxHashMap;
 use std::collections::HashMap;
 use tracing::warn;
 
@@ -85,7 +86,7 @@ impl PostEvaluator {
         let hydration = self.hydrate_posts(plan, facts, &ids, metrics).await;
         let viewer_failed = viewer_lookup_failed(&hydration);
         let mut admitted = HashMap::new();
-        let mut firsts = (ids.len() < rows.len()).then(HashMap::new);
+        let mut firsts = (ids.len() < rows.len()).then(FxHashMap::default);
         let mut evaluations = Vec::with_capacity(rows.len());
         for &(kind, NotificationPost { post, actor }) in rows {
             push_once(

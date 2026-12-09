@@ -1,7 +1,7 @@
 use crate::dark_traffic_setup;
 use crate::evaluate_tweets::EvaluateTweetsEndpoint;
 use crate::filter_notifications::FilterNotificationsEndpoint;
-use crate::filter_tweets::FilterTweetsEndpoint;
+use crate::filter_tweets::{FilterTweetsCodec, FilterTweetsEndpoint};
 use crate::get_safety_labels::{GetSafetyLabelsCodec, GetSafetyLabelsEndpoint};
 use crate::hydration::sources::test_users_metadata;
 use crate::server_deps;
@@ -86,6 +86,8 @@ const ACCEPTED_ENCODINGS: [CompressionEncoding; 2] =
 
 const GET_SAFETY_LABELS_PATH: &str =
     "/xai.visibility_filtering.v1.VisibilityFilteringService/GetSafetyLabels";
+const FILTER_TWEETS_PATH: &str =
+    "/xai.visibility_filtering.v1.VisibilityFilteringService/FilterTweets";
 
 #[derive(Clone)]
 struct VFRouter {
@@ -95,6 +97,14 @@ struct VFRouter {
 
 impl NamedService for VFRouter {
     const NAME: &'static str = vf_pb::visibility_filtering_service_server::SERVICE_NAME;
+}
+
+fn unary_grpc<C: tonic::codec::Codec>(codec: C) -> Grpc<C> {
+    ACCEPTED_ENCODINGS
+        .into_iter()
+        .fold(Grpc::new(codec), |grpc, encoding| {
+            grpc.accept_compressed(encoding)
+        })
 }
 
 impl Service<http::Request<Body>> for VFRouter {
@@ -107,22 +117,31 @@ impl Service<http::Request<Body>> for VFRouter {
     }
 
     fn call(&mut self, request: http::Request<Body>) -> Self::Future {
-        if request.uri().path() != GET_SAFETY_LABELS_PATH {
-            return self.generated_server.call(request);
+        match request.uri().path() {
+            GET_SAFETY_LABELS_PATH => {
+                let vf_server = Arc::clone(&self.vf_server);
+                Box::pin(async move {
+                    let method = tower::service_fn(move |request| {
+                        let vf_server = Arc::clone(&vf_server);
+                        async move { vf_server.get_safety_labels.handle(request).await }
+                    });
+                    Ok(unary_grpc(GetSafetyLabelsCodec)
+                        .unary(method, request)
+                        .await)
+                })
+            }
+            FILTER_TWEETS_PATH => {
+                let vf_server = Arc::clone(&self.vf_server);
+                Box::pin(async move {
+                    let method = tower::service_fn(move |request| {
+                        let vf_server = Arc::clone(&vf_server);
+                        async move { vf_server.filter_tweets.handle_direct(request).await }
+                    });
+                    Ok(unary_grpc(FilterTweetsCodec).unary(method, request).await)
+                })
+            }
+            _ => self.generated_server.call(request),
         }
-        let vf_server = Arc::clone(&self.vf_server);
-        Box::pin(async move {
-            let method = tower::service_fn(move |request| {
-                let vf_server = Arc::clone(&vf_server);
-                async move { vf_server.get_safety_labels.handle(request).await }
-            });
-            let mut grpc = ACCEPTED_ENCODINGS
-                .into_iter()
-                .fold(Grpc::new(GetSafetyLabelsCodec), |grpc, encoding| {
-                    grpc.accept_compressed(encoding)
-                });
-            Ok(grpc.unary(method, request).await)
-        })
     }
 }
 
@@ -316,8 +335,22 @@ mod tests {
 
     #[tokio::test]
     async fn filter_tweets_loopback() {
+        let post_two_labels = vf_pb::SafetyLabelMap {
+            labels: HashMap::from([(
+                999_999,
+                vf_pb::SafetyLabel {
+                    score: Some(0.5),
+                    source: Some("botmaker".to_owned()),
+                    applicable_countries: vec!["us".to_owned()],
+                    ..Default::default()
+                },
+            )]),
+        };
         let (channel, handle) = serve(server(
-            InMemorySources::default().tweet(2, 20).authors(&[20]),
+            InMemorySources::default()
+                .tweet(2, 20)
+                .authors(&[20])
+                .labels(2, post_two_labels.clone()),
         ))
         .await;
         let mut client = VisibilityFilteringServiceClient::new(channel)
@@ -344,6 +377,7 @@ mod tests {
                 result.tweet_id,
                 result.action.and_then(|a| a.kind),
                 result.filtered_reason.clone().and_then(|r| r.reason),
+                result.safety_labels.clone(),
             )
         };
         let allow = vf_pb::action::Kind::Allow(true);
@@ -352,9 +386,9 @@ mod tests {
         assert_eq!(
             results.iter().map(wire).collect::<Vec<_>>(),
             vec![
-                (2, Some(allow), None),
-                (1, Some(drop), Some(unspecified)),
-                (2, Some(allow), None),
+                (2, Some(allow), None, Some(post_two_labels.clone())),
+                (1, Some(drop), Some(unspecified), None),
+                (2, Some(allow), None, Some(post_two_labels)),
             ]
         );
     }

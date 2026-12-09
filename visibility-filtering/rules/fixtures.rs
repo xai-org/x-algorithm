@@ -489,6 +489,24 @@ pub(crate) fn sensitive_opt_in_viewer() -> ViewerFeatures {
     })
 }
 
+pub(crate) fn age_verified_viewer() -> ViewerFeatures {
+    ViewerFeatures {
+        viewer: Viewer::LoggedIn {
+            id: VIEWER_ID,
+            profile: ViewerProfile::default(),
+            has_age_verified_18_label: true,
+        },
+        ..ViewerFeatures::default()
+    }
+}
+
+pub(crate) fn idv_premium_viewer() -> ViewerFeatures {
+    viewer_with_profile(ViewerProfile {
+        has_idv_premium: true,
+        ..ViewerProfile::default()
+    })
+}
+
 pub(super) fn conversation_control(
     arm: ConversationControlArm,
     root_author_id: u64,

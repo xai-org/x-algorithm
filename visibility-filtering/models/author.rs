@@ -49,4 +49,9 @@ impl AuthorLabelSet {
     pub fn has_label(self, label: AuthorLabel) -> bool {
         self.0 & (1 << label as u8) != 0
     }
+
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
 }

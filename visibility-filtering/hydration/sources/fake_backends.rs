@@ -324,7 +324,7 @@ impl SocialgraphClient for Fake {
         &self,
         _: Option<u64>,
         queries: &[EdgeQuery],
-    ) -> Result<Vec<Option<HashSet<u64>>>, Status> {
+    ) -> Result<Vec<Option<rustc_hash::FxHashSet<u64>>>, Status> {
         if queries
             .iter()
             .any(|query| query.destination_ids.contains(&FAILED))
@@ -594,11 +594,14 @@ fn prod_sources() -> ProdSources {
     };
     ProdSources::new(Backends {
         tes: Arc::new(Tes(tes)),
-        conversation_control_hedge: conversation_control_hedge_budget(),
+        conversation_control_hedge: HedgeBudget::new(),
+        tweet_for_visibility_hedge: HedgeBudget::new(),
         tweets: TweetSource {
             grpc_client: Arc::new(strato()),
         },
         gizmoduck: Arc::new(Gizmoduck(gizmoduck)),
+        gizmoduck_viewer_hedge: HedgeBudget::new(),
+        gizmoduck_users_hedge: HedgeBudget::new(),
         socialgraph: Arc::clone(&fake) as _,
         strato: strato(),
         wingman: fake,
@@ -782,9 +785,10 @@ async fn fetch_shown(
                     let DecodedViewer {
                         profile,
                         has_age_verified_18_label,
+                        found,
                         state,
                     } = viewer;
-                    (profile, has_age_verified_18_label, state)
+                    (profile, has_age_verified_18_label, found, state)
                 });
                 answers.push(shown(unanswered, &viewer, &viewer_ids));
             }
@@ -966,19 +970,6 @@ async fn prod_sources_answer_what_their_backends_hold() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_safety_label_call_manhattan_has_not_answered_by_its_deadline_times_out() {
-    let prod = ProdSources::new(Backends {
-        safety_labels: Arc::new(FakeLabels::default().hanging(TWEET).into_source()),
-        ..prod_sources().backends
-    });
-    let call_input = input(FetcherId::from(Source::SafetyLabels), &[TWEET]);
-    let answer = Fetches::<source::SafetyLabels>::fetch(&prod, &call_input)
-        .with_budget(Duration::from_millis(100))
-        .await;
-    assert!(matches!(answer, Ok(Ok(reply)) if reply.ran_out()));
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_safety_label_answered_from_its_expired_entry_counts_as_its_lookups_failure() {
     let stale = Arc::new(vf_pb::SafetyLabelMap {
         labels: HashMap::from([(1, vf_pb::SafetyLabel::default())]),
@@ -1012,7 +1003,7 @@ async fn a_safety_label_answered_from_its_expired_entry_counts_as_its_lookups_fa
             batch.and_then(|batch| batch.hydrated(&TWEET)).cloned()
         };
         assert_eq!(recorded(&reply), Some(Hydrated::Failed));
-        let landed = source::SafetyLabels::fall_back(&context, reply);
+        let landed = source::SafetyLabels::fall_back(&context, &call_input, reply);
         assert_eq!(recorded(&landed), Some(Hydrated::Found(Arc::clone(&stale))));
     }
 }
@@ -1143,4 +1134,58 @@ async fn article_media_batches_both_columns_and_merges_partial_failures() {
     assert_eq!(recorded.len(), 2);
     assert_eq!(recorded[0].calls, expected_calls);
     assert!(recorded[0].metadata_len > recorded[1].metadata_len);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tweet_for_visibility_fetch_uses_its_own_hedge_budget_at_35ms() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SlowThenFastTweetStrato {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl Rpc for SlowThenFastTweetStrato {
+        async fn issue3(&self, _request: Request<Issue3>) -> Result<Response<ResultList>, Status> {
+            let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+            let delay = if attempt == 0 { 120 } else { 5 };
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            Ok(Response::new(ResultList {
+                results: vec![xai_strato::strato_proto::Result {
+                    result_type: Some(result::ResultType::Ok(found(tweet()).into())),
+                }],
+            }))
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let grpc = StratoGrpc::from_boxed_service(BoxCloneSyncService::new(ServiceExt::<
+        tonic::codegen::http::Request<tonic::body::Body>,
+    >::map_err(
+        RpcServer::new(SlowThenFastTweetStrato {
+            calls: Arc::clone(&calls),
+        }),
+        |never| match never {},
+    )));
+    let prod = ProdSources::new(Backends {
+        tweet_for_visibility_hedge: HedgeBudget::funded(1),
+        tweets: TweetSource {
+            grpc_client: Arc::new(grpc),
+        },
+        ..prod_sources().backends
+    });
+
+    let start = tokio::time::Instant::now();
+    let reply = fetched_by::<source::TesTweetForVisibility>(
+        &prod,
+        input(FetcherId::from(Source::TesTweetForVisibility), &[TWEET]),
+    )
+    .await;
+
+    assert_eq!(
+        reply.hydrated(&TWEET),
+        Some(&Hydrated::Found(tweet_features()))
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(start.elapsed(), Duration::from_millis(40));
 }

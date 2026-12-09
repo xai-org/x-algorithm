@@ -2,9 +2,8 @@ use super::{
     get_tweet_fields, BatchOutcome, Compared, Lens, TpResult, TweetypieReference, TWEETYPIE_TIMEOUT,
 };
 use crate::models::viewer::Client;
-use crate::models::{EvaluationKey, Placement, RequestViewer, TweetId};
+use crate::models::{Placement, RequestViewer, TweetId};
 use crate::post_evaluator::PostEvaluation;
-use crate::quote::QuotePass;
 use crate::result_label::{label, Class, NONE};
 use crate::rules::{QuoteEntries, SafetyLevel};
 use std::collections::{HashMap, HashSet};
@@ -38,7 +37,6 @@ impl TweetypieReference {
         viewer: &RequestViewer,
         safety_level: SafetyLevel,
         outcomes: &[PostEvaluation],
-        quote_passes: &[QuotePass],
     ) {
         let Some(viewer_id) = viewer.id() else {
             return;
@@ -46,7 +44,7 @@ impl TweetypieReference {
         if !self.sample.selects(viewer_id, outcomes) {
             return;
         }
-        let Some(entries) = entry_comparisons(safety_level, outcomes, quote_passes) else {
+        let Some(entries) = entry_comparisons(safety_level, outcomes) else {
             return;
         };
         let client = TwitterContextViewer {
@@ -92,7 +90,6 @@ impl TweetypieReference {
             country_code: country_code.as_deref(),
             tp,
             vf: Some(&served.outcome),
-            pass: served.pass.as_ref(),
         }));
         BatchOutcome::Compared
     }
@@ -102,7 +99,6 @@ struct Served {
     lens: Lens,
     fetched: TweetId,
     outcome: PostEvaluation,
-    pass: Option<QuotePass>,
 }
 
 struct EntryComparisons {
@@ -113,7 +109,6 @@ struct EntryComparisons {
 fn entry_comparisons(
     safety_level: SafetyLevel,
     outcomes: &[PostEvaluation],
-    quote_passes: &[QuotePass],
 ) -> Option<EntryComparisons> {
     let QuoteEntries::JudgedWithQuotePass { .. } = safety_level.spec().quote_entries() else {
         return None;
@@ -125,8 +120,6 @@ fn entry_comparisons(
             Placement::Standalone | Placement::RetweetSource => None,
         })
         .collect();
-    let passes: HashMap<EvaluationKey, &QuotePass> =
-        quote_passes.iter().map(|pass| (pass.key, pass)).collect();
     let mut seen = HashSet::new();
     let mut fetched = Vec::new();
     let mut served = Vec::new();
@@ -145,20 +138,17 @@ fn entry_comparisons(
         if !fetched.contains(&id) {
             fetched.push(id);
         }
-        let pass = passes.get(&outcome.key()).map(|&pass| pass.clone());
-        if let Some(pass) = &pass {
+        if outcome.quote_pass.is_some() {
             served.push(Served {
                 lens: Lens::QuotePass,
                 fetched: id,
                 outcome: outcome.clone(),
-                pass: Some(pass.clone()),
             });
         }
         served.push(Served {
             lens,
             fetched: id,
             outcome: outcome.clone(),
-            pass,
         });
     }
     (!served.is_empty()).then_some(EntryComparisons { fetched, served })
@@ -171,7 +161,7 @@ mod tests {
     use super::*;
     use crate::hydration::{Hydrators, Lookup};
     use crate::models::{Decided, DropReason, Evaluation, Verdict, Withholding};
-    use crate::quote::{PassOutcome, Rerendered};
+    use crate::quote::{PassOutcome, QuotePass, Rerendered};
     use crate::result_label::Failure;
     use crate::rules::fixtures::allow;
     use crate::rules::{RerenderReason, RuleId};
@@ -229,52 +219,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_quote_entry_is_labelled_with_the_quoted_tweet_rules_rule_that_drops_its_author() {
-        let tp = TpResult {
-            label: pair("allow", NONE),
-            result: None,
-            strato_error: None,
-            quoted: None,
-        };
-        let vf = PostEvaluation {
-            placement: Placement::InnerQuoted { outer: TweetId(7) },
-            ..outcome(allow())
-        };
-        let muted = Evaluation::complete(Verdict::Withheld(Decided {
-            value: Withholding::Drop(DropReason::Legacy(VfFilteredReason::ViewerMutesAuthor)),
-            id: RuleId::QuotedViewerMutesAuthorNotFollowing,
-            by: "quoted_viewer_mutes_author_not_following/drop",
-        }));
-        let allowed = Evaluation::complete(allow());
-        let pass = |author| QuotePass {
-            key: vf.key(),
-            outcome: PassOutcome::Passed,
-            author,
-        };
-        for (pass, rule) in [
-            (
-                Some(pass(Some(muted.clone()))),
-                "quoted_viewer_mutes_author_not_following/drop",
-            ),
-            (Some(pass(Some(allowed.clone()))), NONE),
-            (Some(pass(None)), NONE),
-            (None, NONE),
-        ] {
-            let compared = Compared {
-                lens: Lens::InnerQuoted,
-                pass: pass.as_ref(),
-                ..compared(&tp, Some(&vf))
-            };
-            let bucket = compared.bucket();
-            assert_eq!(counted(&bucket).label("quoted_tweet_rule"), Some(rule));
-            assert_eq!(
-                compared.to_json(&bucket, "sha", None)["quoted_tweet_rule"],
-                rule
-            );
-        }
-    }
-
     fn entry(tweet_id: u64, placement: Placement) -> PostEvaluation {
         PostEvaluation {
             tweet_id: TweetId(tweet_id),
@@ -288,7 +232,7 @@ mod tests {
         let quoting = |outer| Placement::InnerQuoted {
             outer: TweetId(outer),
         };
-        let request = [
+        let mut request = [
             entry(10, Placement::Standalone),
             entry(1, quoting(10)),
             entry(3, Placement::Standalone),
@@ -297,7 +241,7 @@ mod tests {
             entry(2, quoting(20)),
         ];
         let selected = |level, outcomes: &[PostEvaluation]| {
-            entry_comparisons(level, outcomes, &[]).map(|entries| {
+            entry_comparisons(level, outcomes).map(|entries| {
                 let served: Vec<_> = entries
                     .served
                     .iter()
@@ -327,12 +271,11 @@ mod tests {
             selected(SAFETY_LEVEL, &request[2..3]),
             Some((vec![TweetId(3)], vec![(Lens::Standalone, 3, 3)]))
         );
-        let passes = [QuotePass {
-            key: request[1].key(),
+        request[1].quote_pass = Some(QuotePass {
             outcome: PassOutcome::Passed,
-            author: None,
-        }];
-        let lenses: Vec<_> = entry_comparisons(SAFETY_LEVEL, &request, &passes)
+            author_rule: None,
+        });
+        let lenses: Vec<_> = entry_comparisons(SAFETY_LEVEL, &request)
             .unwrap()
             .served
             .iter()
@@ -340,7 +283,7 @@ mod tests {
                 (
                     served.lens,
                     served.outcome.tweet_id.0,
-                    served.pass.is_some(),
+                    served.outcome.quote_pass.is_some(),
                 )
             })
             .collect();
@@ -380,7 +323,7 @@ mod tests {
                 ..entry(3, Placement::Standalone)
             },
         ];
-        let entries = entry_comparisons(SafetyLevel::TimelineHomeHydration, &request, &[]).unwrap();
+        let entries = entry_comparisons(SafetyLevel::TimelineHomeHydration, &request).unwrap();
         assert_eq!(entries.fetched, [TweetId(1), TweetId(2), TweetId(3)]);
         let tp = TpResult {
             label: pair("allow", NONE),
@@ -418,68 +361,85 @@ mod tests {
             strato_error: None,
             quoted: None,
         };
-        let inner = PostEvaluation {
-            placement: Placement::InnerQuoted { outer: TweetId(7) },
-            ..outcome(allow())
-        };
-        let suspended = Evaluation::complete(Verdict::Withheld(Decided {
-            value: Withholding::Drop(DropReason::Legacy(VfFilteredReason::AuthorIsSuspended)),
-            id: RuleId::SuspendedAuthor,
-            by: "suspended_author/drop",
-        }));
         let dropped = PassOutcome::Dropped(Rerendered {
             by: RuleId::SuspendedAuthor,
             reason: RerenderReason::AuthorSuspended,
         });
-        for (outcome, lens, vf, quote_pass) in [
+        let pass = |outcome, author_rule| {
+            Some(QuotePass {
+                outcome,
+                author_rule,
+            })
+        };
+        for (quote_pass, lens, vf, quote_pass_label, quoted_tweet_rule) in [
             (
-                dropped.clone(),
+                pass(dropped, Some("suspended_author/drop")),
                 Lens::QuotePass,
                 pair("drop", "author_is_suspended"),
                 "dropped",
+                "suspended_author/drop",
             ),
-            (dropped, Lens::InnerQuoted, pair("allow", NONE), NONE),
             (
-                PassOutcome::OuterWithheld,
+                pass(dropped, Some("suspended_author/drop")),
+                Lens::InnerQuoted,
+                pair("allow", NONE),
+                NONE,
+                "suspended_author/drop",
+            ),
+            (
+                pass(PassOutcome::OuterWithheld, Some("suspended_author/drop")),
                 Lens::QuotePass,
                 pair("missing", NONE),
                 "outer_withheld",
+                "suspended_author/drop",
             ),
             (
-                PassOutcome::FailedOpen,
+                pass(PassOutcome::FailedOpen, Some("suspended_author/drop")),
                 Lens::QuotePass,
                 pair("allow", NONE),
                 "failed_open",
+                "suspended_author/drop",
             ),
             (
-                PassOutcome::Unquoted,
+                pass(PassOutcome::Unquoted, Some("suspended_author/drop")),
                 Lens::QuotePass,
                 pair("allow", NONE),
                 "unquoted",
+                "suspended_author/drop",
             ),
+            (
+                pass(PassOutcome::Passed, None),
+                Lens::InnerQuoted,
+                pair("allow", NONE),
+                NONE,
+                NONE,
+            ),
+            (None, Lens::InnerQuoted, pair("allow", NONE), NONE, NONE),
         ] {
-            let pass = QuotePass {
-                key: inner.key(),
-                outcome,
-                author: Some(suspended.clone()),
+            let inner = PostEvaluation {
+                placement: Placement::InnerQuoted { outer: TweetId(7) },
+                quote_pass,
+                ..outcome(allow())
             };
             let compared = Compared {
                 lens,
-                pass: Some(&pass),
                 ..compared(&tp, Some(&inner))
             };
             let bucket = compared.bucket();
             assert_eq!(
                 (&bucket.vf, bucket.quote_pass, bucket.quoted_tweet_rule),
-                (&vf, quote_pass, "suspended_author/drop"),
+                (&vf, quote_pass_label, quoted_tweet_rule),
                 "{lens:?} {:?}",
-                pass.outcome
+                quote_pass.map(|p| p.outcome)
             );
-            assert_eq!(counted(&bucket).label("quote_pass"), Some(quote_pass));
+            assert_eq!(counted(&bucket).label("quote_pass"), Some(quote_pass_label));
             assert_eq!(
-                compared.to_json(&bucket, "sha", None)["quote_pass"],
-                quote_pass
+                counted(&bucket).label("quoted_tweet_rule"),
+                Some(quoted_tweet_rule)
             );
+            let json = compared.to_json(&bucket, "sha", None);
+            assert_eq!(json["quote_pass"], quote_pass_label);
+            assert_eq!(json["quoted_tweet_rule"], quoted_tweet_rule);
         }
     }
 }

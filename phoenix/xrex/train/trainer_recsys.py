@@ -71,6 +71,7 @@ else:
 from xrex.data.recsys import teacher_distill
 from xrex.data.recsys.array_allocator import ArrayAllocator
 from xrex.data.recsys.constants import EXPLICIT_NEGATIVE_ACTIONS
+from xrex.data.recsys.feature_config import Int64Feature
 from xrex.data.recsys.recsys_batch import RecsysFeaturesBatch, compute_time_gap_timestamps
 from xrex.data.recsys.sequence_packing import (
     PACK_BLOCK_SIZE,
@@ -104,7 +105,13 @@ from xrex.models.recsys_model import (
 from xrex.models.recsys_overarch_model import RecsysOverArchModel, RecsysOverArchModelConfig
 from xrex.models.recsys_two_tower_model import RecsysTwoTowerModel, scale_post_table_slots
 from xrex.models.sharding_context import make_legacy_sharding_context
-from xrex.optimizers.optim import InjectHyperparamsState, apply_updates, partition_grad_norms
+from xrex.optimizers.optim import (
+    InjectHyperparamsState,
+    apply_updates,
+    cap_norm_gain_rms,
+    parse_norm_gain_rms_caps,
+    partition_grad_norms,
+)
 from xrex.optimizers.recsys import RecsysEmbeddingOptimConfig
 from xrex.optimizers.recsys.protocol import AsyncEmbOptimizer
 from xrex.train import retrieval_corpus_stager as corpus_stager
@@ -746,6 +753,7 @@ class RecsysTrainer(Trainer):
     exclude_nodes_file: str | None = None
     enable_metrics_file: bool = False
     emb_optim_config: RecsysEmbeddingOptimConfig = field(default_factory=RecsysEmbeddingOptimConfig)
+    norm_gain_rms_caps: str = ""
 
     stop_at_data_end: bool = False
     follow_data_end: bool = False
@@ -854,6 +862,7 @@ class RecsysTrainer(Trainer):
             raise ValueError("retrieval_post_table_chunk_rows must be positive")
         if self.retrieval_staged_corpus_poll_seconds <= 0:
             raise ValueError("retrieval_staged_corpus_poll_seconds must be positive")
+        parse_norm_gain_rms_caps(self.norm_gain_rms_caps)
         if self.using_seqpack and self.seqpack_fixed_length:
             assert isinstance(self.model_config, RecsysAggregatedModelConfig)
             hl = self.model_config.history_seq_len
@@ -1408,6 +1417,7 @@ class RecsysTrainer(Trainer):
         return max(1, int(1.0 / rate)) if rate > 0 else 0
 
     def _apply_per_history_user_dropout(self, batch: RecsysFeaturesBatch, rate: float) -> int:
+        assert isinstance(self.dataset, PhoenixDataset)
         if self._history_user_dropout_rng is None:
             self._history_user_dropout_rng = np.random.default_rng(
                 self.rng_seed + self.data_rank + 1
@@ -1426,6 +1436,9 @@ class RecsysTrainer(Trainer):
             batch["user_hashes"][drop_mask] = 0
         if batch.get("user_ip_hashes") is not None:
             batch["user_ip_hashes"][drop_mask] = 0
+        if not self.dataset.reply_parent_mode:
+            latest_history_ts_index = Int64Feature.latestHistoryImpressionTimeSecSeq
+            batch["candidate_seq"]["int64_features"][drop_mask, :, latest_history_ts_index] = 0
         return n_dropped
 
     def _apply_recent_history_dropout(
@@ -1545,6 +1558,11 @@ class RecsysTrainer(Trainer):
                     batch["user_hashes"] = np.zeros_like(batch["user_hashes"])
                 if batch.get("user_ip_hashes") is not None:
                     batch["user_ip_hashes"] = np.zeros_like(batch["user_ip_hashes"])
+                if not self.dataset.reply_parent_mode:
+                    latest_history_ts_index = Int64Feature.latestHistoryImpressionTimeSecSeq
+                    candidate_int64_features = batch["candidate_seq"]["int64_features"].copy()
+                    candidate_int64_features[..., latest_history_ts_index] = 0
+                    batch["candidate_seq"]["int64_features"] = candidate_int64_features
                 yield (
                     self.local_global_hack(self.prepare_data(batch, candidate_tokens_per_user)),
                     offsets,
@@ -2407,9 +2425,15 @@ class RecsysTrainer(Trainer):
             gradients = jax.tree.map(lambda x: x.astype(jnp.float32), gradients)
         emb_gradients = jax.tree.map(lambda x: x.astype(jnp.bfloat16), emb_gradients)
 
-        updates, new_opt_state = self.optim.update(gradients, state.opt_state, params=fprop_params)
+        optim_params = state.params if self.optim_config.optim == "muon_h" else fprop_params
+        updates, new_opt_state = self.optim.update(
+            gradients, state.opt_state, params=optim_params, lr=lr
+        )
         new_opt_state = typing.cast(InjectHyperparamsState, new_opt_state)
         new_params: Parameter = apply_updates(state.params, updates, lr)
+        new_params, norm_gain_metrics = cap_norm_gain_rms(
+            new_params, parse_norm_gain_rms_caps(self.norm_gain_rms_caps)
+        )
 
         valid_step, grad_norm = self.is_valid_step(gradients)
 
@@ -2444,6 +2468,7 @@ class RecsysTrainer(Trainer):
         }
         if self.optim_config.clip_partitions:
             metrics.update(partition_grad_norms(gradients, self.optim_config.clip_partitions))
+        metrics.update(norm_gain_metrics)
         if self.track_norm_metrics:
             metrics.update(norm_metrics(new_params, new_opt_state, gradients, updates))
 
@@ -2850,9 +2875,15 @@ class RecsysTrainer(Trainer):
         if self.precision_level >= 2:
             gradients = jax.tree.map(lambda x: x.astype(jnp.float32), gradients)
 
-        updates, new_opt_state = self.optim.update(gradients, state.opt_state, params=fprop_params)
+        optim_params = state.params if self.optim_config.optim == "muon_h" else fprop_params
+        updates, new_opt_state = self.optim.update(
+            gradients, state.opt_state, params=optim_params, lr=lr
+        )
         new_opt_state = typing.cast(InjectHyperparamsState, new_opt_state)
         new_params: Parameter = apply_updates(state.params, updates, lr)
+        new_params, norm_gain_metrics = cap_norm_gain_rms(
+            new_params, parse_norm_gain_rms_caps(self.norm_gain_rms_caps)
+        )
 
         valid_step, grad_norm = self.is_valid_step(gradients)
 
@@ -2883,6 +2914,7 @@ class RecsysTrainer(Trainer):
         }
         if self.optim_config.clip_partitions:
             metrics.update(partition_grad_norms(gradients, self.optim_config.clip_partitions))
+        metrics.update(norm_gain_metrics)
         metrics.update(emb_optim_metrics)
         if self.track_norm_metrics:
             metrics.update(norm_metrics(new_params, new_opt_state, gradients, updates))

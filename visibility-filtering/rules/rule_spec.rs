@@ -2,11 +2,11 @@ use crate::hydration::{Hydrator, Hydrators};
 use crate::models::{
     DropReason, EmergencyCopy, FosnrReason, LabelInterstitial, LimitedActionType,
     LimitedEngagementReason, MediaInterstitial, MediaRestriction, Notice, NsfwViewerDropReason,
-    PublicInterest, SafetyLabelMap, SafetyLabelType, TombstoneReason, ViewerProfile, Withholding,
+    PublicInterest, SafetyLabelMap, SafetyLabelType, TombstoneReason, Withholding,
 };
 use crate::result_label::snake as snake_case;
-use crate::rules::action_kind::ActionKind;
 use crate::rules::RuleContext;
+use crate::rules::action_kind::ActionKind;
 use rule::{NamedCond, RuleCond};
 use std::ops::Not;
 #[cfg(test)]
@@ -145,6 +145,7 @@ pub(crate) enum RuleId {
     LookupFailed,
 }
 
+pub(super) mod compiled;
 pub(super) mod conditions;
 #[cfg(test)]
 pub(super) mod laws;
@@ -232,12 +233,12 @@ pub(super) struct FosnrNotice {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LabelInterstitialSpec {
-    PublicInterest,
-    EmergencyDynamic,
+        PublicInterest,
+        EmergencyDynamic,
 }
 
 impl LabelInterstitialSpec {
-    pub(super) const fn labels(self) -> &'static [SafetyLabelType] {
+        pub(super) const fn labels(self) -> &'static [SafetyLabelType] {
         match self {
             Self::PublicInterest => &PUBLIC_INTEREST_LABELS,
             Self::EmergencyDynamic => &[SafetyLabelType::FOR_EMERGENCY_USE_ONLY],
@@ -252,7 +253,7 @@ pub(super) enum ActionSpec {
     MediaRestriction(MediaRestriction),
     SoftIntervention(FosnrNotice),
     LimitedEngagement(LimitedEngagementReason),
-    Appealable(&'static [FosnrViolation]),
+        Appealable(&'static [FosnrViolation]),
     LabelInterstitial(LabelInterstitialSpec),
 }
 
@@ -454,12 +455,11 @@ impl ActionSpec {
         )
     }
 
-    #[inline]
-    pub(super) fn complete(&self, context: &RuleContext<'_>) -> (Option<Contribution>, Hydrators) {
+        #[inline]
+    pub(super) fn complete(&self, context: &RuleContext<'_>) -> Option<Contribution> {
         let required = self.requirements();
         let ctx = context.narrow(required);
-        let failed = context.failed().intersection(required);
-        let value = match self {
+        match self {
             Self::Drop(reason) => Some(Contribution::Withholding(Withholding::Drop(
                 reason.reason(),
             ))),
@@ -493,8 +493,7 @@ impl ActionSpec {
                     }
                 })
                 .map(Contribution::LabelInterstitial),
-        };
-        (value, failed)
+        }
     }
 
     pub(super) const fn kind(&self) -> ActionKind {
@@ -726,37 +725,13 @@ fn emergency_dynamic(labels: &SafetyLabelMap) -> Option<LabelInterstitial> {
     )))
 }
 
-fn account_or_request_country_in(
-    profile: Option<&ViewerProfile>,
-    request_country: Option<&str>,
-    in_list: impl FnOnce(&str) -> bool,
-) -> bool {
-    profile
-        .and_then(|profile| profile.account_country_code.as_deref())
-        .or(request_country)
-        .is_some_and(in_list)
-}
-
 #[cfg(test)]
 mod tests {
     use super::leaves::*;
     use super::*;
-    use crate::hydration::Hydrator;
-    use crate::models::{
-        ClientCapability, ClientSwitch, PostCandidate, RequestFacts, VerifyBlurSupport, Viewer,
-        ViewerFeatures,
-    };
-    use crate::params::CountryList;
-    use crate::rules::fixtures::{
-        candidate, logged_out_viewer, viewer, viewer_with_profile, VIEWER_ID,
-    };
+    use crate::models::{PostCandidate, ViewerFeatures};
+    use crate::rules::fixtures::{candidate, viewer};
     use crate::rules::test_context;
-
-    impl Predicate {
-        fn holds_for(self, viewer: &ViewerFeatures, candidate: &PostCandidate) -> bool {
-            self.holds(&test_context(viewer, candidate).hydrated_by(self.requirements()))
-        }
-    }
 
     #[test]
     fn created_after_is_strict_at_the_unix_millisecond_boundary() {
@@ -781,106 +756,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn age_verified_is_the_label_or_idv_premium_and_the_request_country_is_never_unknown() {
-        let in_country = |country: Option<&str>, profile: ViewerProfile| ViewerFeatures {
-            facts: country.map_or_else(RequestFacts::default, |country| {
-                RequestFacts::default().with_country(country)
-            }),
-            ..viewer_with_profile(profile)
-        };
-        let labeled = ViewerFeatures {
-            viewer: Viewer::LoggedIn {
-                id: VIEWER_ID,
-                profile: ViewerProfile::default(),
-                has_age_verified_18_label: true,
-            },
-            ..ViewerFeatures::default()
-        };
-        let idv_premium = ViewerProfile {
-            has_idv_premium: true,
-            ..ViewerProfile::default()
-        };
-        let account_in_fr = ViewerProfile {
-            account_country_code: Some("fr".into()),
-            ..ViewerProfile::default()
-        };
-        let request_country_in = Predicate::User(RequestCountryIn(CountryList::AgeVerification));
-        let age_verified = Predicate::Post(ViewerAgeVerified);
-        let candidate = candidate().build();
-        for (predicate, viewer, expected) in [
-            (age_verified, labeled, true),
-            (age_verified, in_country(None, idv_premium), true),
-            (
-                age_verified,
-                in_country(None, ViewerProfile::default()),
-                false,
-            ),
-            (age_verified, logged_out_viewer(), false),
-            (
-                request_country_in,
-                in_country(Some("fr"), ViewerProfile::default()),
-                true,
-            ),
-            (
-                request_country_in,
-                in_country(Some("us"), account_in_fr),
-                false,
-            ),
-            (
-                request_country_in,
-                in_country(None, ViewerProfile::default()),
-                false,
-            ),
-        ] {
-            assert_eq!(predicate.holds_for(&viewer, &candidate), expected);
-        }
-
-        let mut failed = candidate;
-        failed.failed = Hydrators::all();
-        let viewer = in_country(Some("fr"), ViewerProfile::default());
-        let context = test_context(&viewer, &failed);
-        assert_eq!(
-            age_verified.truth(&context),
-            Truth::Unknown {
-                default: false,
-                failed: Hydrators::of(Hydrator::ViewerProfile).with(Hydrator::ViewerLabels),
-            }
-        );
-        assert_eq!(request_country_in.truth(&context), Truth::True);
-    }
-
-    #[test]
-    fn the_client_checks_read_the_resolved_capability_and_are_never_unknown() {
-        use strum::VariantArray;
-        use VerifyBlurSupport::{IosNeedsUpdate, Supported};
-        let viewer = ViewerFeatures {
-            facts: RequestFacts::default().with_client(ClientCapability {
-                verify_blur_support: Some(IosNeedsUpdate),
-                switches_on: ClientSwitch::VARIANTS.iter().copied().collect(),
-            }),
-            ..viewer(VIEWER_ID)
-        };
-        let mut failed = candidate().build();
-        failed.failed = Hydrators::all();
-        let context = test_context(&viewer, &failed);
-        for (support, expected) in [(IosNeedsUpdate, Truth::True), (Supported, Truth::False)] {
-            let check = Predicate::User(ClientVerifyBlurSupportIs(support));
-            assert_eq!(check.truth(&context), expected, "{support:?}");
-        }
-        for switch in [
-            ClientSwitch::ModernBlur,
-            ClientSwitch::CommunityViewerRemovedLimits,
-        ] {
-            let check = Predicate::User(ClientHas(switch));
-            assert_eq!(check.truth(&context), Truth::True, "{switch:?}");
-        }
-    }
-
-    #[tokio::test]
+        #[tokio::test]
     async fn a_fosnr_label_an_agent_applied_reads_from_twemcache_as_not_proactive() {
         use crate::models::{Evaluation, Placement};
-        use crate::rules::fixtures::{appealed, AUTHOR_ID};
+        use crate::rules::fixtures::{AUTHOR_ID, appealed};
         use crate::rules::{RuleEngine, SafetyLevel};
         use xai_safety_label_source::testing::FakeLabels;
 

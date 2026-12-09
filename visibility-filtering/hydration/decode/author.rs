@@ -3,7 +3,6 @@ use crate::hydration::batch::{Hydrated, HydrationBatch, RawHydrationBatch};
 use crate::hydration::fallback_cache::{Column, FallbackCache};
 use crate::models::{AuthorFeatures, AuthorLabel, AuthorLabelSet, AuthorProfile};
 use std::time::Duration;
-use strum::VariantArray;
 use xai_core_entities::entities::{GizmoduckUser, GizmoduckUserResult, UserResponseState};
 use xai_x_thrift::user_labels::LabelValue;
 
@@ -19,33 +18,103 @@ pub(crate) struct DecodedActor {
     pub(crate) profile: AuthorProfile,
 }
 
-pub(crate) type AuthorFallbackCache = FallbackCache<Option<DecodedAuthor>>;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CachedAuthor {
+    #[default]
+    Empty,
+    Safety(AuthorFeatures),
+    Full {
+        features: AuthorFeatures,
+        labels: AuthorLabelSet,
+    },
+}
 
-const _: () = assert!(size_of::<Option<DecodedAuthor>>() == size_of::<DecodedAuthor>());
+pub(crate) type AuthorFallbackCache = FallbackCache<CachedAuthor>;
+
+const _: () = assert!(size_of::<CachedAuthor>() == 16);
 
 pub(crate) fn fallback_cache(capacity: usize) -> AuthorFallbackCache {
     FallbackCache::new("author", capacity)
 }
 
-pub(crate) struct AuthorColumn;
+pub(crate) struct AuthorSafetyColumn;
 
-impl Column for AuthorColumn {
-    type Entry = Option<DecodedAuthor>;
+impl Column for AuthorSafetyColumn {
+    type Entry = CachedAuthor;
+    type Value = DecodedAuthor;
+    type Stored = AuthorFeatures;
+    const NAME: &'static str = "author";
+    const EVICTS_ENTRY_ON_NOT_FOUND: bool = true;
+
+    fn store(value: &DecodedAuthor) -> AuthorFeatures {
+        value.features
+    }
+    fn read(entry: &CachedAuthor) -> Option<DecodedAuthor> {
+        match *entry {
+            CachedAuthor::Empty => None,
+            CachedAuthor::Safety(features) | CachedAuthor::Full { features, .. } => {
+                Some(DecodedAuthor {
+                    features,
+                    labels: AuthorLabelSet::default(),
+                })
+            }
+        }
+    }
+    fn write(entry: &mut CachedAuthor, stored: AuthorFeatures) -> Option<AuthorFeatures> {
+        match entry {
+            CachedAuthor::Empty => {
+                *entry = CachedAuthor::Safety(stored);
+                None
+            }
+            CachedAuthor::Safety(features) | CachedAuthor::Full { features, .. } => {
+                Some(std::mem::replace(features, stored))
+            }
+        }
+    }
+    fn clear(entry: &mut CachedAuthor) -> Option<AuthorFeatures> {
+        match std::mem::take(entry) {
+            CachedAuthor::Empty => None,
+            CachedAuthor::Safety(features) | CachedAuthor::Full { features, .. } => Some(features),
+        }
+    }
+    fn holds(entry: &CachedAuthor) -> bool {
+        !matches!(entry, CachedAuthor::Empty)
+    }
+}
+
+pub(crate) struct AuthorWithLabelsColumn;
+
+impl Column for AuthorWithLabelsColumn {
+    type Entry = CachedAuthor;
     type Value = DecodedAuthor;
     type Stored = DecodedAuthor;
     const NAME: &'static str = "author";
+    const EVICTS_ENTRY_ON_NOT_FOUND: bool = true;
 
     fn store(value: &DecodedAuthor) -> DecodedAuthor {
         *value
     }
-    fn read(stored: &DecodedAuthor) -> DecodedAuthor {
-        *stored
+    fn read(entry: &CachedAuthor) -> Option<DecodedAuthor> {
+        match *entry {
+            CachedAuthor::Full { features, labels } => Some(DecodedAuthor { features, labels }),
+            CachedAuthor::Empty | CachedAuthor::Safety(_) => None,
+        }
     }
-    fn slot(entry: &Option<DecodedAuthor>) -> Option<&DecodedAuthor> {
-        entry.as_ref()
+    fn write(entry: &mut CachedAuthor, stored: DecodedAuthor) -> Option<DecodedAuthor> {
+        let previous = Self::read(entry);
+        *entry = CachedAuthor::Full {
+            features: stored.features,
+            labels: stored.labels,
+        };
+        previous
     }
-    fn slot_mut(entry: &mut Option<DecodedAuthor>) -> &mut Option<DecodedAuthor> {
-        entry
+    fn clear(entry: &mut CachedAuthor) -> Option<DecodedAuthor> {
+        let previous = Self::read(entry);
+        *entry = CachedAuthor::Empty;
+        previous
+    }
+    fn holds(entry: &CachedAuthor) -> bool {
+        matches!(entry, CachedAuthor::Full { .. })
     }
 }
 
@@ -167,32 +236,27 @@ fn author_features(user_result: GizmoduckUserResult) -> DecodedAuthor {
         .unwrap_or_default()
 }
 
-fn author_label(value: LabelValue) -> Option<AuthorLabel> {
-    AuthorLabel::VARIANTS
-        .iter()
-        .copied()
-        .find(|&label| gizmoduck_label(label) == value)
-}
-
-const fn gizmoduck_label(label: AuthorLabel) -> LabelValue {
-    match label {
-        AuthorLabel::NsfwHighRecall => LabelValue::NSFW_HIGH_RECALL,
-        AuthorLabel::NsfwHighPrecision => LabelValue::NSFW_HIGH_PRECISION,
-        AuthorLabel::NsfwNearPerfect => LabelValue::NSFW_NEAR_PERFECT,
-        AuthorLabel::NsfwAvatarImage => LabelValue::NSFW_AVATAR_IMAGE,
-        AuthorLabel::NsfwBannerImage => LabelValue::NSFW_BANNER_IMAGE,
-        AuthorLabel::SpamHighRecall => LabelValue::SPAM_HIGH_RECALL,
-        AuthorLabel::AbusiveHighRecall => LabelValue::ABUSIVE_HIGH_RECALL,
-        AuthorLabel::Compromised => LabelValue::COMPROMISED,
-        AuthorLabel::ReadOnly => LabelValue::READ_ONLY,
-        AuthorLabel::ImpersonationHighPrecision => LabelValue::IMPERSONATION_HIGH_PRECISION,
-        AuthorLabel::DoNotAmplify => LabelValue::DO_NOT_AMPLIFY,
-        AuthorLabel::NotGraduated => LabelValue::NOT_GRADUATED,
-        AuthorLabel::AgathaSpamTopUser => LabelValue::AGATHA_SPAM_TOP_USER,
-        AuthorLabel::EngagementSpammer => LabelValue::ENGAGEMENT_SPAMMER,
-        AuthorLabel::BlinkWorst => LabelValue::BLINK_WORST,
-        AuthorLabel::DownrankSpamReply => LabelValue::DOWNRANK_SPAM_REPLY,
-    }
+#[inline]
+const fn author_label(value: LabelValue) -> Option<AuthorLabel> {
+    Some(match value {
+        LabelValue::NSFW_HIGH_RECALL => AuthorLabel::NsfwHighRecall,
+        LabelValue::NSFW_HIGH_PRECISION => AuthorLabel::NsfwHighPrecision,
+        LabelValue::NSFW_NEAR_PERFECT => AuthorLabel::NsfwNearPerfect,
+        LabelValue::NSFW_AVATAR_IMAGE => AuthorLabel::NsfwAvatarImage,
+        LabelValue::NSFW_BANNER_IMAGE => AuthorLabel::NsfwBannerImage,
+        LabelValue::SPAM_HIGH_RECALL => AuthorLabel::SpamHighRecall,
+        LabelValue::ABUSIVE_HIGH_RECALL => AuthorLabel::AbusiveHighRecall,
+        LabelValue::COMPROMISED => AuthorLabel::Compromised,
+        LabelValue::READ_ONLY => AuthorLabel::ReadOnly,
+        LabelValue::IMPERSONATION_HIGH_PRECISION => AuthorLabel::ImpersonationHighPrecision,
+        LabelValue::DO_NOT_AMPLIFY => AuthorLabel::DoNotAmplify,
+        LabelValue::NOT_GRADUATED => AuthorLabel::NotGraduated,
+        LabelValue::AGATHA_SPAM_TOP_USER => AuthorLabel::AgathaSpamTopUser,
+        LabelValue::ENGAGEMENT_SPAMMER => AuthorLabel::EngagementSpammer,
+        LabelValue::BLINK_WORST => AuthorLabel::BlinkWorst,
+        LabelValue::DOWNRANK_SPAM_REPLY => AuthorLabel::DownrankSpamReply,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -242,10 +306,6 @@ mod tests {
                 assert!(author.features.is_suspended, "{state:?}");
             }
         }
-    }
-
-    #[test]
-    fn a_success_state_without_a_user_is_not_found() {
         for state in [
             None,
             Some(UserResponseState::Found),
@@ -255,7 +315,7 @@ mod tests {
                 response_state: state,
                 user: None,
             });
-            assert_eq!(shape(&author), Hydrated::NotFound, "{state:?}");
+            assert_eq!(shape(&author), Hydrated::NotFound, "{state:?} without user");
         }
     }
 
@@ -290,7 +350,9 @@ mod tests {
 
     #[test]
     fn every_author_label_variant_round_trips_from_its_thrift_constant() {
-        for (thrift, variant) in [
+        use strum::VariantArray;
+
+        let mappings = [
             (LabelValue::NSFW_HIGH_RECALL, AuthorLabel::NsfwHighRecall),
             (
                 LabelValue::NSFW_HIGH_PRECISION,
@@ -311,9 +373,34 @@ mod tests {
                 AuthorLabel::ImpersonationHighPrecision,
             ),
             (LabelValue::DO_NOT_AMPLIFY, AuthorLabel::DoNotAmplify),
-        ] {
+            (LabelValue::NOT_GRADUATED, AuthorLabel::NotGraduated),
+            (
+                LabelValue::AGATHA_SPAM_TOP_USER,
+                AuthorLabel::AgathaSpamTopUser,
+            ),
+            (
+                LabelValue::ENGAGEMENT_SPAMMER,
+                AuthorLabel::EngagementSpammer,
+            ),
+            (LabelValue::BLINK_WORST, AuthorLabel::BlinkWorst),
+            (
+                LabelValue::DOWNRANK_SPAM_REPLY,
+                AuthorLabel::DownrankSpamReply,
+            ),
+        ];
+
+        let mut seen = AuthorLabelSet::default();
+        for (thrift, variant) in mappings {
+            assert_eq!(author_label(thrift), Some(variant), "{thrift:?}");
             let labels = author_features(user_with_labels(&[thrift.0])).labels;
             assert!(labels.has_label(variant), "{thrift:?}");
+            seen.insert(variant);
+        }
+        for &variant in AuthorLabel::VARIANTS {
+            assert!(
+                seen.has_label(variant),
+                "{variant:?} has no thrift mapping in author_label"
+            );
         }
 
         for unmodelled in [

@@ -1,4 +1,4 @@
-// mirrored from config feature-switch defaults; last sync 2026-12-07T16:00:33Z
+// mirrored from config feature-switch defaults; last sync 2026-12-09T00:49:33Z
 use xai_feature_switches::param;
 
 param!(
@@ -105,7 +105,7 @@ param!(
         "Experiment22Fou:0.3".to_string(),
         "Experiment23Fou:0.3".to_string(),
         "Experiment24Fou:0.3".to_string(),
-        "Experiment25Fou:0".to_string(),
+        "Experiment25Fou:0.3".to_string(),
         "Experiment26Fou:0.3".to_string(),
         "Experiment27Fou:0".to_string(),
         "Experiment28Fou:0.3".to_string(),
@@ -1115,7 +1115,7 @@ param!(
     EnableNonNsfwConsumerSoftNsfwFilter,
     bool,
     "rust_home_mixer_enable_non_nsfw_consumer_soft_nsfw_filter",
-    true
+    false
 );
 param!(
     NewUserMinEngagementFilterMaxResurrectionAgeSecs,
@@ -1263,6 +1263,12 @@ param!(
     vec![]
 );
 param!(
+    AdsUserStateFirstAdAfterPosts,
+    Vec<u64>,
+    "rust_home_mixer_ads_user_state_first_ad_after_posts",
+    vec![]
+);
+param!(
     AdsPageScoreKeepPct,
     Vec<u64>,
     "rust_home_mixer_ads_page_score_keep_pct",
@@ -1297,6 +1303,18 @@ param!(
     bool,
     "rust_home_mixer_ads_user_load_even_spread",
     false
+);
+param!(
+    AdsTopFirstAdAfterPosts,
+    u32,
+    "rust_home_mixer_ads_top_first_ad_after_posts",
+    0
+);
+param!(
+    AdsLaterKeepPct,
+    u64,
+    "rust_home_mixer_ads_later_keep_pct",
+    100
 );
 param!(
     EnableAdsOnlyTimeline,
@@ -1628,10 +1646,10 @@ param!(
     0
 );
 param!(
-    VideoCarouselBackoffViewsSinceMs,
-    i64,
-    "rust_home_mixer_video_carousel_backoff_views_since_ms",
-    0
+    VideoCarouselBackoffScheduleMinutes,
+    Vec<u64>,
+    "rust_home_mixer_video_carousel_backoff_schedule_minutes",
+    vec![]
 );
 param!(
     EnableVideoCarouselAuthorDedupe,

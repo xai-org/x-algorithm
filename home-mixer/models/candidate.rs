@@ -522,6 +522,7 @@ impl CandidateHelpers for PostCandidate {
                 } else {
                     None
                 },
+                account_age_secs: None,
             }),
             semantic_ids: self.semantic_ids.clone().unwrap_or_default(),
             content_features: Some(content_features::build(self)),

@@ -148,6 +148,13 @@ pub(super) fn rows() -> Vec<Row> {
                 t.media.geo_allow_list = vec!["US".to_string()]
             })),
             expect: vec![
+                (
+                    Role::As("in_de", viewer_in_country("de")),
+                    dropped(
+                        FilteredReason::UnspecifiedReason,
+                        "geo_restricted_media/drop/unspecified",
+                    ),
+                ),
                 (Role::As("in_us", viewer_in_country("us")), allow()),
                 (Role::Author, allow()),
             ],

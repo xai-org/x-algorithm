@@ -46,8 +46,6 @@ const fn age_verification_key(support: VerifyBlurSupport) -> &'static str {
 const fn rule_switch_key(switch: RuleSwitch) -> &'static str {
     match switch {
         #[cfg(test)]
-        RuleSwitch::TestOff => "rust_vf_test_off_rule_enabled",
-        #[cfg(test)]
         RuleSwitch::TestOn => "rust_vf_test_on_rule_enabled",
         RuleSwitch::RegulatedGoodsGambling => "regulated_goods_gambling_rule_enabled",
     }
@@ -675,7 +673,7 @@ mod tests {
 
     #[test]
     fn rule_switches_follow_country_and_roles_for_wired_switches_only() {
-        use RuleSwitch::{TestOff, TestOn};
+        use RuleSwitch::{RegulatedGoodsGambling, TestOn};
         let switches_from = |visibility| {
             ClientSwitches::new(
                 Arc::new(ArcSwap::from_pointee(SwitchEngines {
@@ -687,15 +685,17 @@ mod tests {
         };
         let switches = switches_from(
             FeatureSwitches::load_string(
-                "rust_vf:\n  parameters:\n    rust_vf_test_off_rule_enabled: {type: boolean, default: false}\n    rust_vf_test_on_rule_enabled: {type: boolean, default: true}\n  rules:\n  - query: \"[country eq ID]\"\n    values: {rust_vf_test_off_rule_enabled: true, rust_vf_test_on_rule_enabled: false}\n  - query: \"[user_role contains employee]\"\n    values: {rust_vf_test_off_rule_enabled: true}\n",
+                "regulated_goods_gambling:\n  parameters:\n    regulated_goods_gambling_rule_enabled: {type: boolean, default: false}\n  rules:\n  - query: \"[country eq ID]\"\n    values: {regulated_goods_gambling_rule_enabled: true}\n  - query: \"[user_role contains employee]\"\n    values: {regulated_goods_gambling_rule_enabled: true}\nrust_vf:\n  parameters:\n    rust_vf_test_on_rule_enabled: {type: boolean, default: true}\n  rules:\n  - query: \"[country eq ID]\"\n    values: {rust_vf_test_on_rule_enabled: false}\n",
             )
             .unwrap(),
         );
-        let both = RuleSwitchSet::NONE.with(TestOff).with(TestOn);
-        let only_off = RuleSwitchSet::NONE.with(TestOff);
-        let with_context = |country: &str, roles: &[&str]| {
+        let both = RuleSwitchSet::NONE
+            .with(RegulatedGoodsGambling)
+            .with(TestOn);
+        let only_gambling = RuleSwitchSet::NONE.with(RegulatedGoodsGambling);
+        let with_context = |id: Option<u64>, country: &str, roles: &[&str]| {
             RequestViewer::with_context(
-                Some(1),
+                id,
                 Some(TwitterContextViewer {
                     request_country_code: country.into(),
                     user_roles: roles.iter().map(|role| (*role).to_string()).collect(),
@@ -715,17 +715,27 @@ mod tests {
         };
 
         for (viewer, wired, expected) in [
-            (with_context("id", &[]), both, only_off),
-            (RequestViewer::new(None, Some("ID".into())), both, only_off),
-            (with_context("us", &["employee"]), both, both),
+            (with_context(Some(1), "id", &[]), both, only_gambling),
+            (with_context(None, "id", &[]), both, only_gambling),
             (
-                with_context("us", &["other"]),
+                RequestViewer::new(None, Some("ID".into())),
+                both,
+                only_gambling,
+            ),
+            (with_context(Some(1), "us", &["employee"]), both, both),
+            (
+                with_context(Some(1), "us", &["other"]),
+                both,
+                RuleSwitchSet::DEFAULT_ON,
+            ),
+            (
+                RequestViewer::new(Some(1), None),
                 both,
                 RuleSwitchSet::DEFAULT_ON,
             ),
             (
                 RequestViewer::new(Some(1), Some("ID".into())),
-                only_off,
+                only_gambling,
                 both,
             ),
             (
@@ -741,60 +751,5 @@ mod tests {
             resolve(&empty, RequestViewer::new(Some(1), Some("ID".into())), both),
             RuleSwitchSet::DEFAULT_ON
         );
-    }
-
-    #[test]
-    fn regulated_goods_gambling_follows_country_and_roles() {
-        use RuleSwitch::RegulatedGoodsGambling;
-        let switches = ClientSwitches::new(
-            Arc::new(ArcSwap::from_pointee(SwitchEngines {
-                visibility: FeatureSwitches::load_string(
-                    "regulated_goods_gambling:\n  parameters:\n    regulated_goods_gambling_rule_enabled: {type: boolean, default: false}\n  rules:\n  - query: \"[country eq ID]\"\n    values: {regulated_goods_gambling_rule_enabled: true}\n  - query: \"[user_role contains employee]\"\n    values: {regulated_goods_gambling_rule_enabled: true}\n",
-                )
-                .unwrap(),
-                limited_actions: FeatureSwitches::null().unwrap(),
-            })),
-            LimitedActionsCopy::from_json("[]"),
-        );
-        let wired = RuleSwitchSet::NONE.with(RegulatedGoodsGambling);
-        let on = |viewer| {
-            switches
-                .resolve_facts(
-                    viewer,
-                    RequestedSwitches {
-                        rule_switches: wired,
-                        ..RequestedSwitches::default()
-                    },
-                )
-                .rule_switches()
-                .contains(RegulatedGoodsGambling)
-        };
-        let with_context = |country: &str, roles: &[&str]| {
-            RequestViewer::with_context(
-                Some(1),
-                Some(TwitterContextViewer {
-                    request_country_code: country.into(),
-                    user_roles: roles.iter().map(|role| (*role).to_string()).collect(),
-                    ..TwitterContextViewer::default()
-                }),
-            )
-        };
-
-        assert!(on(with_context("id", &[])));
-        assert!(on(with_context("ID", &[])));
-        assert!(!on(with_context("us", &[])));
-        assert!(on(with_context("us", &["employee"])));
-        assert!(!on(with_context("us", &["other"])));
-        assert!(on(RequestViewer::with_context(
-            None,
-            Some(TwitterContextViewer {
-                request_country_code: "id".into(),
-                ..TwitterContextViewer::default()
-            }),
-        )));
-        assert!(on(RequestViewer::new(None, Some("id".into()))));
-        assert!(on(RequestViewer::new(Some(1), Some("ID".into()))));
-        assert!(!on(RequestViewer::new(Some(1), Some("us".into()))));
-        assert!(!on(RequestViewer::new(Some(1), None)));
     }
 }

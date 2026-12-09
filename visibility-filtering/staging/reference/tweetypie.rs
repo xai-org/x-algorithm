@@ -8,7 +8,6 @@ use crate::metrics::families::{TWEETYPIE_REFERENCE_BATCHES, TWEETYPIE_REFERENCE_
 use crate::models::{Evaluation, Placement, TweetId};
 use crate::params::LimitedActionsPolicies;
 use crate::post_evaluator::PostEvaluation;
-use crate::quote::QuotePass;
 use crate::result_label::{
     Class, Failure, Label, NONE, evaluate_tweets_label, failed, label, quote_label, renders_alike,
     state_label,
@@ -309,7 +308,6 @@ struct Compared<'a> {
     country_code: Option<&'a str>,
     tp: &'a TpResult,
     vf: Option<&'a PostEvaluation>,
-    pass: Option<&'a QuotePass>,
 }
 
 impl Compared<'_> {
@@ -325,7 +323,8 @@ impl Compared<'_> {
             }) if !fail_open_defaults.is_empty() => label(Class::Failed, BEST_EFFORT_DEFAULTS),
             Some(outcome) => vf_label(outcome, SAFETY_LEVEL),
         };
-        let (vf, quote_pass) = match (self.lens, self.pass) {
+        let pass = self.vf.and_then(|outcome| outcome.quote_pass);
+        let (vf, quote_pass) = match (self.lens, pass) {
             (Lens::QuotePass, Some(pass)) => (
                 quote_label(pass.outcome.rendering(), vf),
                 (&pass.outcome).into(),
@@ -342,11 +341,7 @@ impl Compared<'_> {
             .vf
             .and_then(|outcome| treatment::decided_by(outcome.evaluation.verdict()))
             .unwrap_or(NONE);
-        let quoted_tweet_rule = self
-            .pass
-            .and_then(|pass| pass.author.as_ref())
-            .and_then(|evaluation| treatment::decided_by(evaluation.verdict()))
-            .unwrap_or(NONE);
+        let quoted_tweet_rule = pass.and_then(|pass| pass.author_rule).unwrap_or(NONE);
         Bucket {
             lens: self.lens,
             renders_alike: renders_alike(&vf, &tp),
@@ -479,6 +474,7 @@ mod tests {
             source_tweet_id: None,
             evaluation: Evaluation::complete(verdict),
             safety_labels: None,
+            quote_pass: None,
         }
     }
 
@@ -494,7 +490,6 @@ mod tests {
             country_code: Some("us"),
             tp,
             vf,
-            pass: None,
         }
     }
 

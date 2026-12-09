@@ -3,8 +3,20 @@ use crate::models::{
     ClientCapability, EdgeSet, Placement, PostCandidate, PostEntity, Quote, RequestFacts,
     RuleSwitchSet, UserCandidate, UserEntity, Viewer, ViewerFeatures, ViewerProfile,
 };
-use crate::params::{CountryList, CountryLists};
+use crate::params::{CountryList, CountryLists, ViewerCountryMatch};
 use crate::rules::RequestExperiments;
+
+#[inline]
+pub(super) fn viewer_countries(
+    viewer: &ViewerFeatures,
+    country_lists: &CountryLists,
+) -> ViewerCountryMatch {
+    let account_country = match &viewer.viewer {
+        Viewer::LoggedIn { profile, .. } => profile.account_country_code.as_deref(),
+        Viewer::LoggedOut => None,
+    };
+    country_lists.match_viewer(viewer.facts.request_country(), account_country)
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct RuleContext<'a> {
@@ -15,7 +27,7 @@ pub(crate) struct RuleContext<'a> {
     post: Option<&'a PostEntity>,
     failed: Hydrators,
     placement: Placement,
-    country_lists: &'a CountryLists,
+    countries: ViewerCountryMatch,
     #[cfg(test)]
     hydrated: Hydrators,
     #[cfg(test)]
@@ -23,11 +35,12 @@ pub(crate) struct RuleContext<'a> {
 }
 
 impl<'a> RuleContext<'a> {
+    #[inline]
     pub(super) fn for_post(
         viewer: &'a ViewerFeatures,
         candidate: &'a PostCandidate,
         placement: Placement,
-        country_lists: &'a CountryLists,
+        countries: ViewerCountryMatch,
     ) -> Self {
         Self {
             viewer,
@@ -37,7 +50,7 @@ impl<'a> RuleContext<'a> {
             post: Some(&candidate.post),
             failed: candidate.failed,
             placement,
-            country_lists,
+            countries,
             #[cfg(test)]
             hydrated: Hydrators::all(),
             #[cfg(test)]
@@ -45,12 +58,13 @@ impl<'a> RuleContext<'a> {
         }
     }
 
+    #[inline]
     pub(super) fn for_post_author(
         viewer: &'a ViewerFeatures,
         candidate: &'a PostCandidate,
         user_reads: Hydrators,
         placement: Placement,
-        country_lists: &'a CountryLists,
+        countries: ViewerCountryMatch,
     ) -> Self {
         Self {
             viewer,
@@ -60,7 +74,7 @@ impl<'a> RuleContext<'a> {
             post: None,
             failed: candidate.failed.intersection(user_reads),
             placement,
-            country_lists,
+            countries,
             #[cfg(test)]
             hydrated: Hydrators::all(),
             #[cfg(test)]
@@ -68,11 +82,12 @@ impl<'a> RuleContext<'a> {
         }
     }
 
+    #[inline]
     pub(super) fn for_user(
         viewer: &'a ViewerFeatures,
         user: &'a UserCandidate,
         placement: Placement,
-        country_lists: &'a CountryLists,
+        countries: ViewerCountryMatch,
     ) -> Self {
         Self {
             viewer,
@@ -82,7 +97,7 @@ impl<'a> RuleContext<'a> {
             post: None,
             failed: user.failed,
             placement,
-            country_lists,
+            countries,
             #[cfg(test)]
             hydrated: Hydrators::all(),
             #[cfg(test)]
@@ -98,11 +113,11 @@ impl<'a> RuleContext<'a> {
     #[inline]
     pub(super) fn narrow(&self, required: Hydrators) -> Self {
         #[cfg(test)]
-        for hydrator in required.iter() {
-            assert!(
-                self.hydrated.contains(hydrator),
-                "a rule reads {hydrator:?}, which its policy does not derive"
-            );
+        {
+            let missing = required.difference(self.hydrated);
+            if let Some(hydrator) = missing.iter().next() {
+                panic!("a rule reads {hydrator:?}, which its policy does not derive");
+            }
         }
         #[cfg(not(test))]
         let _ = required;
@@ -116,11 +131,11 @@ impl<'a> RuleContext<'a> {
     #[inline]
     fn check(&self, required: Hydrators) -> &Self {
         #[cfg(test)]
-        for hydrator in required.iter() {
-            assert!(
-                self.allowed.contains(hydrator),
-                "a leaf read {hydrator:?} without declaring it in requirements()"
-            );
+        {
+            let missing = required.difference(self.allowed);
+            if let Some(hydrator) = missing.iter().next() {
+                panic!("a leaf read {hydrator:?} without declaring it in requirements()");
+            }
         }
         #[cfg(not(test))]
         let _ = required;
@@ -168,8 +183,16 @@ impl<'a> RuleContext<'a> {
     }
 
     #[inline]
-    pub(super) fn in_country_list(&self, list: CountryList, country_code: &str) -> bool {
-        self.country_lists.contains(list, country_code)
+    pub(super) fn request_country_in(&self, list: CountryList) -> bool {
+        self.countries.request.contains(list)
+    }
+
+    #[inline]
+    pub(super) fn account_or_request_country_in(&self, list: CountryList) -> bool {
+        self.check(Hydrators::of(Hydrator::ViewerAccount))
+            .countries
+            .account_or_request
+            .contains(list)
     }
 
     #[inline]
@@ -213,6 +236,33 @@ impl<'a> RuleContext<'a> {
     #[inline]
     pub(super) fn post_for(&self, nodes: Hydrators) -> Option<&'a PostEntity> {
         self.check(nodes).post
+    }
+
+    #[inline]
+    pub(super) fn author_raw(&self) -> &'a UserEntity {
+        self.author
+    }
+
+    #[inline]
+    pub(super) fn post_raw(&self) -> Option<&'a PostEntity> {
+        self.post
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn viewer_raw(&self) -> &'a ViewerFeatures {
+        self.viewer
+    }
+
+    #[inline]
+    pub(super) fn edges_raw(&self) -> EdgeSet {
+        self.edges
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn countries(&self) -> ViewerCountryMatch {
+        self.countries
     }
 
     #[inline]

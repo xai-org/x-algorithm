@@ -27,6 +27,9 @@ RETRIEVAL_KAFKA_TOPIC: str = os.environ.get(
 RETRIEVAL_RUST_KAFKA_TOPIC: str = os.environ.get(
     "XREX_RETRIEVAL_RUST_KAFKA_TOPIC", "recsys_retrieval_training"
 )
+HOME_RETRIEVAL_RUST_KAFKA_TOPIC: str = os.environ.get(
+    "XREX_HOME_RETRIEVAL_RUST_KAFKA_TOPIC", "recsys_retrieval_training"
+)
 
 KAFKA_BOOTSTRAP_SERVERS: str = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", "")
 KAFKA_SASL_USERNAME: str = os.environ.get("KAFKA_SASL_USERNAME", "")

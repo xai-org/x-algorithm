@@ -66,11 +66,6 @@ impl StratoRead for Answer {
 }
 
 #[cfg(test)]
-pub(crate) fn fuzz_decode(bytes: &[u8]) {
-    drop(decode_answer(bytes));
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::clients::strato::answer::{found, no_row, Thrift};

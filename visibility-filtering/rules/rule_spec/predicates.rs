@@ -1,4 +1,4 @@
-use super::{account_or_request_country_in, RuleCond, Truth};
+use super::{RuleCond, Truth};
 use crate::hydration::{Hydrator, Hydrators};
 use crate::models::region::allows_country;
 use crate::models::{
@@ -150,16 +150,17 @@ impl UserLeaf {
             | Self::RuleSwitchEnabled(_)
             | Self::ViewerIsAuthor
             | Self::IsSelfQuote => Hydrators::empty(),
-            Self::ViewerUnderage
-            | Self::ViewerNoStatedAge
-            | Self::ViewerAllowsSensitiveMedia
+            Self::ViewerUnderage | Self::ViewerNoStatedAge => {
+                Hydrators::of(H::ViewerExtendedProfile)
+            }
+            Self::ViewerAllowsSensitiveMedia
             | Self::ViewerAccountOrRequestCountryIn(_)
-            | Self::ViewerHasVerifiedBadge
+            | Self::ViewerMentionFilterIsFollowing => Hydrators::of(H::ViewerAccount),
+            Self::ViewerHasVerifiedBadge
             | Self::ViewerReadOnly
             | Self::ViewerIsSuspended
             | Self::ViewerIsDeactivated
-            | Self::ViewerHasUqfEnabled
-            | Self::ViewerMentionFilterIsFollowing => Hydrators::of(H::ViewerProfile),
+            | Self::ViewerHasUqfEnabled => Hydrators::of(H::ViewerSafety),
             Self::ViewerHasBlinkLabel => Hydrators::of(H::ViewerLabels),
             Self::ViewerFiltersNoConfirmedEmail
             | Self::ViewerFiltersNoConfirmedPhone
@@ -192,7 +193,9 @@ impl UserLeaf {
     #[inline]
     fn holds(self, ctx: &RuleContext<'_>) -> bool {
         use Hydrator as H;
-        let profile = || ctx.viewer_profile(H::ViewerProfile);
+        let account = || ctx.viewer_profile(H::ViewerAccount);
+        let extended = || ctx.viewer_profile(H::ViewerExtendedProfile);
+        let safety = || ctx.viewer_profile(H::ViewerSafety);
         let filters = || ctx.viewer_profile(H::ViewerNotificationFilters);
         match self {
             Self::ViewerLoggedOut => ctx.viewer_id().is_none(),
@@ -200,9 +203,7 @@ impl UserLeaf {
                 matches!(ctx.placement(), Placement::InnerQuoted { .. })
             }
             Self::IsSourceTweet => ctx.placement() == Placement::RetweetSource,
-            Self::RequestCountryIn(list) => ctx
-                .request_country()
-                .is_some_and(|country| ctx.in_country_list(list, country)),
+            Self::RequestCountryIn(list) => ctx.request_country_in(list),
             Self::RequestCountryIs(country) => ctx.request_country() == Some(country),
             Self::ClientVerifyBlurSupportIs(support) => {
                 ctx.client_capability().verify_blur_support == Some(support)
@@ -210,25 +211,21 @@ impl UserLeaf {
             Self::ClientHas(switch) => ctx.client_capability().has(switch),
             Self::RuleSwitchEnabled(switch) => ctx.rule_switches().contains(switch),
 
-            Self::ViewerUnderage => profile().is_some_and(ViewerProfile::is_underage),
-            Self::ViewerNoStatedAge => profile().is_some_and(ViewerProfile::has_no_stated_age),
+            Self::ViewerUnderage => extended().is_some_and(ViewerProfile::is_underage),
+            Self::ViewerNoStatedAge => extended().is_some_and(ViewerProfile::has_no_stated_age),
             Self::ViewerAllowsSensitiveMedia => {
-                profile().is_some_and(|profile| profile.allows_sensitive_media)
+                account().is_some_and(|profile| profile.allows_sensitive_media)
             }
-            Self::ViewerAccountOrRequestCountryIn(list) => {
-                account_or_request_country_in(profile(), ctx.request_country(), |c| {
-                    ctx.in_country_list(list, c)
-                })
-            }
+            Self::ViewerAccountOrRequestCountryIn(list) => ctx.account_or_request_country_in(list),
             Self::ViewerHasVerifiedBadge => {
-                profile().is_some_and(|profile| profile.has_verified_badge)
+                safety().is_some_and(|profile| profile.has_verified_badge)
             }
-            Self::ViewerReadOnly => profile().is_some_and(|profile| profile.is_read_only),
-            Self::ViewerIsSuspended => profile().is_some_and(|profile| profile.is_suspended),
-            Self::ViewerIsDeactivated => profile().is_some_and(|profile| profile.is_deactivated),
-            Self::ViewerHasUqfEnabled => profile().is_some_and(|profile| profile.has_uqf_enabled),
+            Self::ViewerReadOnly => safety().is_some_and(|profile| profile.is_read_only),
+            Self::ViewerIsSuspended => safety().is_some_and(|profile| profile.is_suspended),
+            Self::ViewerIsDeactivated => safety().is_some_and(|profile| profile.is_deactivated),
+            Self::ViewerHasUqfEnabled => safety().is_some_and(|profile| profile.has_uqf_enabled),
             Self::ViewerMentionFilterIsFollowing => {
-                profile().is_some_and(|profile| profile.mention_filter_is_following)
+                account().is_some_and(|profile| profile.mention_filter_is_following)
             }
             Self::ViewerHasBlinkLabel => ctx
                 .viewer_profile(H::ViewerLabels)
@@ -375,7 +372,7 @@ impl PostLeaf {
             Self::ReactedToPostHasLabel(_) => Hydrators::of(H::ReactedToPostSafetyLabels),
             Self::ReactedToAuthorIsProtected => Hydrators::of(H::ReactedToAuthorSafety),
             Self::TweetHasMedia => Hydrators::of(H::Tweet).with(H::ArticleMedia),
-            Self::ViewerAgeVerified => Hydrators::of(H::ViewerProfile).with(H::ViewerLabels),
+            Self::ViewerAgeVerified => Hydrators::of(H::ViewerSafety).with(H::ViewerLabels),
             Self::ViewerSuperFollowsAuthor => {
                 Hydrators::of(H::Tweet).with(H::SuperFollowsExclusive)
             }
@@ -387,7 +384,7 @@ impl PostLeaf {
             }
             Self::ViewerHasMatchingMutedKeyword
             | Self::ViewerHasMatchingMutedKeywordExcludingFollowed => {
-                Hydrators::of(H::Tweet).with(H::ViewerNotificationFilters)
+                Hydrators::of(H::Tweet).with(H::ViewerMutedKeywords)
             }
             Self::ViewerIsInAllowedCountry => {
                 Hydrators::of(H::ConversationControl).with(H::ViewerCountry)
@@ -515,7 +512,7 @@ impl PostLeaf {
                         ..
                     }
                 ) || ctx
-                    .viewer_profile(H::ViewerProfile)
+                    .viewer_profile(H::ViewerSafety)
                     .is_some_and(|profile| profile.has_idv_premium)
             }
             Self::ViewerSuperFollowsAuthor => {
@@ -529,14 +526,14 @@ impl PostLeaf {
                 .post_for(Hydrators::BLOCKED_BY_CONVERSATION_ROOT_AUTHOR)
                 .is_some_and(|post| post.conversation_root_author_blocks_viewer),
             Self::ViewerHasMatchingMutedKeyword => tweet()
-                .zip(ctx.viewer_profile(H::ViewerNotificationFilters))
+                .zip(ctx.viewer_profile(H::ViewerMutedKeywords))
                 .is_some_and(|(tweet, profile)| {
                     profile
                         .notification_muted_keywords
                         .mutes_from_anyone(&tweet.text)
                 }),
             Self::ViewerHasMatchingMutedKeywordExcludingFollowed => tweet()
-                .zip(ctx.viewer_profile(H::ViewerNotificationFilters))
+                .zip(ctx.viewer_profile(H::ViewerMutedKeywords))
                 .is_some_and(|(tweet, profile)| {
                     profile
                         .notification_muted_keywords
@@ -633,12 +630,7 @@ impl Predicate {
 
     #[cfg(test)]
     pub(super) fn holds(self, context: &RuleContext<'_>) -> bool {
-        self.truth(context).resolves_true()
-    }
-
-    #[cfg(test)]
-    pub(in crate::rules) fn truth(self, context: &RuleContext<'_>) -> Truth {
-        truth_of(self, context)
+        truth_of(self, context).resolves_true()
     }
 }
 

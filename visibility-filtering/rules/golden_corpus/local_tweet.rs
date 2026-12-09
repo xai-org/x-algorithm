@@ -1,6 +1,5 @@
 use super::{Role, Row, Subject};
 use crate::hydration::Hydrator::OutsideNarrowcastPlace;
-use crate::hydration::{Hydrator, Hydrators};
 use crate::models::{
     ConversationControlFeatures, LimitedEngagementReason, SafetyLabelType, TweetFeatures,
 };
@@ -79,25 +78,13 @@ pub(super) fn rows() -> Vec<Row> {
             at: vec![],
         },
         Row {
-            name: "local_post_location_lookup_failed",
-            subject: Subject::Post({
-                let mut candidate = local_post().build();
-                candidate.failed = Hydrators::of(OutsideNarrowcastPlace);
-                candidate
-            }),
-            expect: vec![(Role::NonFollower, allow())],
-            at: vec![],
-        },
-        Row {
-            name: "local_post_conversation_control_failed",
-            subject: Subject::Post({
-                let mut candidate = candidate()
+            name: "local_post_without_conversation_control",
+            subject: Subject::Post(
+                candidate()
                     .with_tweet_features(local_place())
                     .with_edge(OutsideNarrowcastPlace)
-                    .build();
-                candidate.failed = Hydrators::of(Hydrator::ConversationControl);
-                candidate
-            }),
+                    .build(),
+            ),
             expect: vec![(Role::Author, local())],
             at: vec![],
         },

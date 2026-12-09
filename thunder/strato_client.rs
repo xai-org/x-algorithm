@@ -30,6 +30,14 @@ where
     }
 }
 
+fn response_preview(text: &str) -> &str {
+    let mut end = text.len().min(300);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 #[derive(Debug, Deserialize)]
 struct UserProfile {
     name: String,
@@ -154,7 +162,7 @@ impl StratoClient {
                     "Failed to parse following list response for {}: {}. Response preview: {}",
                     user_id,
                     e,
-                    &text[..text.len().min(300)]
+                    response_preview(&text)
                 );
                 Err(anyhow!(e))
             }
@@ -224,10 +232,22 @@ impl StratoClient {
                     "Failed to parse user metadata response for {}: {}. Response preview: {}",
                     user_id,
                     e,
-                    &text[..text.len().min(300)]
+                    response_preview(&text)
                 );
                 Ok(None)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_response_preview_cuts_on_char_boundary() {
+        let text = format!("{}é{}", "a".repeat(299), "b".repeat(10));
+        assert_eq!(response_preview(&text), "a".repeat(299));
+        assert_eq!(response_preview("short"), "short");
     }
 }

@@ -30,19 +30,16 @@ pub struct Args {
     #[arg(long, default_value = "120")]
     pub tweet_events_num_partitions: i32,
 
-    #[arg(long, default_value = "180")]
-    pub timeline_events_num_partitions: i32,
-
     #[arg(long, default_value = "false")]
     pub skip_to_latest: bool,
 
     #[arg(long, default_value = "30")]
     pub lag_monitor_interval_secs: u64,
 
-    #[arg(long, default_value_t = 9090)]
+    #[arg(long, env = "GRPC_PORT", default_value_t = 9090)]
     pub grpc_port: u16,
 
-    #[arg(long, default_value_t = 8080)]
+    #[arg(long, env = "HTTP_PORT", default_value_t = 8080)]
     pub http_port: u16,
 
     #[arg(long, default_value_t = 172800)]
@@ -74,12 +71,6 @@ pub struct Args {
 
     #[arg(long)]
     pub in_network_events_producer_mtls_zone: Option<String>,
-
-    #[arg(long, default_value = "innetwork-posts")]
-    pub o2_bucket: String,
-
-    #[arg(long)]
-    pub o2_prefix: Option<String>,
 
     #[arg(long, default_value_t = false)]
     pub enable_profiling: bool,

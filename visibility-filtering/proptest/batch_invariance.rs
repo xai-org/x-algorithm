@@ -1,37 +1,25 @@
 use super::world::{
-    evaluate_tweets_levels, post_levels, proto_level_for, thrift_level_for, SwappableSources,
-    WorldSpec,
+    evaluate_tweets_levels, post_levels, proto_level_for, run_post_evaluator, thrift_level_for,
+    SwappableSources, WorldHarness, WorldSpec,
 };
 use super::{check_async_prop, shrink_vec, Rng, Shrink};
-use crate::evaluate_tweets::EvaluateTweetsEndpoint;
 use crate::filter_notifications::FilterNotificationsEndpoint;
-use crate::filter_tweets::FilterTweetsEndpoint;
 use crate::hydration::fallback_cache::FallbackCaches;
 use crate::hydration::{author_fallback_cache, tweet_fallback_cache};
-use crate::metrics::{Endpoint, Metrics, RequestLevel};
-use crate::models::{
-    Evaluation, PlacedCandidate, Placement, RawCandidate, RequestViewer, RetweetMerge, TweetId,
-};
+use crate::metrics::Metrics;
+use crate::models::{Evaluation, RetweetMerge};
 use crate::params::ClientSwitches;
-use crate::post_evaluator::PostEvaluator;
-use crate::rules::{NoTrace, RuleEngine, SafetyLevel};
-use crate::scenario::tweet_data;
+use crate::post_evaluator::{NoTrace, PostEvaluator};
+use crate::rules::{RuleEngine, SafetyLevel};
 use std::sync::Arc;
 use tonic::Request;
-use vf_pb::tweet_evaluation::Outcome;
 use xai_visibility_filtering_proto as vf_pb;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BatchItem {
-    tweet_id: u64,
-    outer_tweet_id: Option<u64>,
-}
 
 #[derive(Clone, Debug)]
 struct BatchCase {
     world: WorldSpec,
     level: SafetyLevel,
-    items: Vec<BatchItem>,
+    items: Vec<(u64, Option<u64>)>,
     perm_seed: u64,
 }
 
@@ -78,10 +66,7 @@ impl BatchCase {
             } else {
                 None
             };
-            items.push(BatchItem {
-                tweet_id,
-                outer_tweet_id,
-            });
+            items.push((tweet_id, outer_tweet_id));
         }
         Self {
             world,
@@ -109,9 +94,9 @@ impl Shrink for BatchCase {
             });
         }
         for i in 0..self.items.len() {
-            if self.items[i].outer_tweet_id.is_some() {
+            if self.items[i].1.is_some() {
                 let mut items = self.items.clone();
-                items[i].outer_tweet_id = None;
+                items[i].1 = None;
                 out.push(Self {
                     items,
                     ..self.clone()
@@ -128,162 +113,9 @@ impl Shrink for BatchCase {
     }
 }
 
-struct BatchHarness {
-    sources: Arc<SwappableSources>,
-    switches: ClientSwitches,
-    evaluate_tweets: EvaluateTweetsEndpoint,
-    filter_tweets: FilterTweetsEndpoint,
-}
-
-impl BatchHarness {
-    fn new() -> Self {
-        let sources = Arc::new(SwappableSources::new());
-        let switches = ClientSwitches::for_tests();
-        let evaluator = Arc::new(PostEvaluator::new(
-            Arc::clone(&sources) as _,
-            RuleEngine::for_tests(),
-            Arc::default(),
-            Metrics::none(),
-        ));
-        let evaluate_tweets =
-            EvaluateTweetsEndpoint::new(Arc::clone(&evaluator), switches.clone(), None);
-        let filter_tweets = FilterTweetsEndpoint::new(evaluator, switches.clone());
-        Self {
-            sources,
-            switches,
-            evaluate_tweets,
-            filter_tweets,
-        }
-    }
-
-    async fn evaluate_tweets(
-        &self,
-        world: &WorldSpec,
-        level: SafetyLevel,
-        items: &[BatchItem],
-    ) -> Vec<Outcome> {
-        self.sources.set(world.build_sources());
-        let req = vf_pb::EvaluateTweetsRequest {
-            safety_level: thrift_level_for(level).unwrap(),
-            viewer_id: world.viewer.id,
-            tweets: items
-                .iter()
-                .map(|item| tweet_data(item.tweet_id, item.outer_tweet_id))
-                .collect(),
-        };
-        let ctx = world
-            .viewer
-            .client
-            .context(world.viewer.id, world.viewer.country.as_deref());
-        let mut request = Request::new(req);
-        request.metadata_mut().insert(
-            "twittercontext",
-            xai_twittercontext::hydrate_twitter_context(&ctx).unwrap(),
-        );
-        self.evaluate_tweets
-            .handle(request)
-            .await
-            .unwrap()
-            .into_inner()
-            .results
-            .into_iter()
-            .map(|r| r.outcome.unwrap())
-            .collect()
-    }
-
-    async fn filter_tweets(
-        &self,
-        world: &WorldSpec,
-        level: SafetyLevel,
-        items: &[BatchItem],
-    ) -> Vec<vf_pb::TweetVisibilityResult> {
-        self.sources.set(world.build_sources());
-        let req = vf_pb::VisibilityFilterRequest {
-            safety_level: proto_level_for(level).unwrap().into(),
-            viewer_id: world.viewer.id,
-            country_code: world.viewer.country.clone(),
-            tweets: items
-                .iter()
-                .map(|item| vf_pb::TweetInput {
-                    tweet_id: item.tweet_id,
-                    author_id: None,
-                })
-                .collect(),
-        };
-        self.filter_tweets
-            .handle(Request::new(req))
-            .await
-            .unwrap()
-            .into_inner()
-            .results
-    }
-}
-
-async fn run_post_evaluator(
-    sources_slot: &Arc<SwappableSources>,
-    evaluator: &PostEvaluator,
-    switches: &ClientSwitches,
-    world: &WorldSpec,
-    level: SafetyLevel,
-    items: &[BatchItem],
-    retweet_merge: RetweetMerge,
-) -> Vec<Evaluation> {
-    sources_slot.set(world.build_sources());
-    let viewer = match retweet_merge {
-        RetweetMerge::Merged => RequestViewer::with_context(
-            world.viewer.id,
-            Some(
-                world
-                    .viewer
-                    .client
-                    .context(world.viewer.id, world.viewer.country.as_deref()),
-            ),
-        ),
-        RetweetMerge::Unmerged => RequestViewer::new(world.viewer.id, world.viewer.country.clone()),
-    };
-    let candidates: Vec<PlacedCandidate> = items
-        .iter()
-        .map(|item| PlacedCandidate {
-            candidate: RawCandidate {
-                tweet_id: TweetId(item.tweet_id),
-                request_author_id: None,
-            },
-            placement: match item.outer_tweet_id {
-                Some(outer) => Placement::InnerQuoted {
-                    outer: TweetId(outer),
-                },
-                None => Placement::Standalone,
-            },
-        })
-        .collect();
-    let batch = match retweet_merge {
-        RetweetMerge::Merged => crate::ingress::evaluate_tweets_batch(
-            evaluator.rule_engine(),
-            switches,
-            viewer,
-            level,
-            candidates,
-        ),
-        RetweetMerge::Unmerged => crate::ingress::filter_tweets_batch(
-            evaluator.rule_engine(),
-            switches,
-            viewer,
-            level,
-            candidates,
-        ),
-    };
-    let endpoint = match retweet_merge {
-        RetweetMerge::Merged => Endpoint::EvaluateTweets,
-        RetweetMerge::Unmerged => Endpoint::FilterTweets,
-    };
-    let metrics = Metrics::none().request(endpoint, RequestLevel::Named(level));
-    let (_, outcomes, _) = evaluator.run(batch, &metrics, &mut NoTrace).await;
-    outcomes.into_iter().map(|o| o.evaluation).collect()
-}
-
 #[tokio::test(start_paused = true)]
 async fn permutation_invariance_holds_across_post_levels_and_wire_endpoints() {
-    let harness = Arc::new(BatchHarness::new());
+    let harness = Arc::new(WorldHarness::new());
     check_async_prop(
         "permutation_invariance_holds_across_post_levels_and_wire_endpoints",
         100,
@@ -292,7 +124,8 @@ async fn permutation_invariance_holds_across_post_levels_and_wire_endpoints() {
             let harness = Arc::clone(&harness);
             async move {
                 let perm = case.permutation();
-                let permuted: Vec<BatchItem> = perm.iter().map(|&i| case.items[i]).collect();
+                let permuted: Vec<(u64, Option<u64>)> =
+                    perm.iter().map(|&i| case.items[i]).collect();
 
                 if thrift_level_for(case.level).is_some() {
                     let whole = harness
@@ -335,7 +168,7 @@ async fn permutation_invariance_holds_across_post_levels_and_wire_endpoints() {
 
 #[tokio::test(start_paused = true)]
 async fn batch_splitting_singleton_invariance_on_healthy_worlds() {
-    let harness = Arc::new(BatchHarness::new());
+    let harness = Arc::new(WorldHarness::new());
     check_async_prop(
         "batch_splitting_singleton_invariance_on_healthy_worlds",
         100,
@@ -350,23 +183,17 @@ async fn batch_splitting_singleton_invariance_on_healthy_worlds() {
                     let standalone_ids: Vec<u64> = case
                         .items
                         .iter()
-                        .filter(|item| item.outer_tweet_id.is_none())
-                        .map(|item| item.tweet_id)
+                        .filter(|&&(_, outer)| outer.is_none())
+                        .map(|&(tid, _)| tid)
                         .collect();
                     for (pos, &item) in case.items.iter().enumerate() {
-                        let single_outcome = match item.outer_tweet_id {
+                        let single_outcome = match item.1 {
                             None => harness
                                 .evaluate_tweets(&case.world, case.level, &[item])
                                 .await
                                 .remove(0),
                             Some(outer) if standalone_ids.contains(&outer) => {
-                                let pair = [
-                                    BatchItem {
-                                        tweet_id: outer,
-                                        outer_tweet_id: None,
-                                    },
-                                    item,
-                                ];
+                                let pair = [(outer, None), item];
                                 harness
                                     .evaluate_tweets(&case.world, case.level, &pair)
                                     .await
@@ -411,7 +238,7 @@ async fn batch_splitting_singleton_invariance_on_healthy_worlds() {
 
 #[tokio::test(start_paused = true)]
 async fn pure_core_read_through_cache_matches_cold_evaluation_on_healthy_worlds() {
-    let harness = Arc::new(BatchHarness::new());
+    let switches = ClientSwitches::for_tests();
     let cold_sources = Arc::new(SwappableSources::new());
     let cold_eval = Arc::new(PostEvaluator::new(
         Arc::clone(&cold_sources) as _,
@@ -419,27 +246,18 @@ async fn pure_core_read_through_cache_matches_cold_evaluation_on_healthy_worlds(
         Arc::default(),
         Metrics::none(),
     ));
+    let warm_sources = Arc::new(SwappableSources::new());
     check_async_prop(
         "pure_core_read_through_cache_matches_cold_evaluation_on_healthy_worlds",
         80,
         |rng| BatchCase::generate(rng, &evaluate_tweets_levels(), false, true),
         |case| {
-            let switches = harness.switches.clone();
+            let switches = switches.clone();
             let cold_sources = Arc::clone(&cold_sources);
             let cold_eval = Arc::clone(&cold_eval);
+            let warm_sources = Arc::clone(&warm_sources);
             async move {
-                let cold = run_post_evaluator(
-                    &cold_sources,
-                    &cold_eval,
-                    &switches,
-                    &case.world,
-                    case.level,
-                    &case.items,
-                    RetweetMerge::Merged,
-                )
-                .await;
-                let warm_sources = Arc::new(SwappableSources::new());
-                let caches = Arc::new(FallbackCaches {
+                let warm_caches = Arc::new(FallbackCaches {
                     tweets: Some(tweet_fallback_cache(64)),
                     authors: Some(author_fallback_cache(64)),
                     pure_core_read_through: true,
@@ -447,9 +265,23 @@ async fn pure_core_read_through_cache_matches_cold_evaluation_on_healthy_worlds(
                 let warm_eval = PostEvaluator::new(
                     Arc::clone(&warm_sources) as _,
                     RuleEngine::for_tests(),
-                    caches,
+                    warm_caches,
                     Metrics::none(),
                 );
+                let cold: Vec<Evaluation> = run_post_evaluator(
+                    &cold_sources,
+                    &cold_eval,
+                    &switches,
+                    &case.world,
+                    case.level,
+                    &case.items,
+                    RetweetMerge::Merged,
+                    &mut NoTrace,
+                )
+                .await
+                .into_iter()
+                .map(|o| o.evaluation)
+                .collect();
                 let warm_items = &case.items[..1.max(case.items.len() / 2)];
                 let _ = run_post_evaluator(
                     &warm_sources,
@@ -459,9 +291,10 @@ async fn pure_core_read_through_cache_matches_cold_evaluation_on_healthy_worlds(
                     case.level,
                     warm_items,
                     RetweetMerge::Merged,
+                    &mut NoTrace,
                 )
                 .await;
-                let warm = run_post_evaluator(
+                let warm: Vec<Evaluation> = run_post_evaluator(
                     &warm_sources,
                     &warm_eval,
                     &switches,
@@ -469,8 +302,12 @@ async fn pure_core_read_through_cache_matches_cold_evaluation_on_healthy_worlds(
                     case.level,
                     &case.items,
                     RetweetMerge::Merged,
+                    &mut NoTrace,
                 )
-                .await;
+                .await
+                .into_iter()
+                .map(|o| o.evaluation)
+                .collect();
                 if cold != warm {
                     return Err(format!(
                         "warm pure-core read-through cache diverged from cold on {:?}:\n  cold: {cold:?}\n  warm: {warm:?}",
