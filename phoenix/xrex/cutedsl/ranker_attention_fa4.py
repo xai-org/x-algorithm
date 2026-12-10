@@ -2,6 +2,8 @@
 # Copyright 2026 X.AI Corp.
 from __future__ import annotations
 
+import math
+
 import jax
 import jax.numpy as jnp
 from jax.ad_checkpoint import checkpoint_name
@@ -14,9 +16,12 @@ _FA4_KERNEL_CACHE = {}
 def attention_delta(out, grad_out, padded_len):
     batch, seq_len, heads, dim = out.shape
     grad_out = grad_out.astype(out.dtype)
-    pad = ((0, 0), (0, padded_len - seq_len), (0, 0), (0, 0))
-    out_tiles = jnp.pad(out, pad).reshape(-1, 32, dim)
-    grad_tiles = jnp.pad(grad_out, pad).reshape(-1, 32, dim)
+
+    token_alignment = 32 // math.gcd(32, heads)
+    aligned_len = (seq_len + token_alignment - 1) // token_alignment * token_alignment
+    tile_pad = ((0, 0), (0, aligned_len - seq_len), (0, 0), (0, 0))
+    out_tiles = jnp.pad(out, tile_pad).reshape(-1, 32, dim)
+    grad_tiles = jnp.pad(grad_out, tile_pad).reshape(-1, 32, dim)
     dots = jnp.einsum(
         "bid,bjd->bij",
         out_tiles,
@@ -24,9 +29,13 @@ def attention_delta(out, grad_out, padded_len):
         preferred_element_type=jnp.float32,
         precision=jax.lax.Precision.HIGHEST,
     )
-    return (
-        jnp.diagonal(dots, axis1=-2, axis2=-1).reshape(batch, padded_len, heads).transpose(0, 2, 1)
+
+    delta = (
+        jnp.diagonal(dots, axis1=-2, axis2=-1)
+        .reshape(batch, aligned_len, heads)[:, :seq_len]
+        .transpose(0, 2, 1)
     )
+    return jnp.pad(delta, ((0, 0), (0, 0), (0, padded_len - seq_len)))
 
 
 def pad_softmax_stats(softmax_stats, padded_len):
@@ -281,7 +290,8 @@ def ranker_attention_fa4(
     hdr = ((head_dim + 31) // 32) * 32
     sr_q = ((seq_len + m_block - 1) // m_block) * m_block
     sr_k = ((seq_len + n_block - 1) // n_block) * n_block
-    dKV_postprocess = qhead_per_kvhead > 1
+    qhead_loop = arch == 90 and qhead_per_kvhead > 1
+    dKV_postprocess = qhead_per_kvhead > 1 and not qhead_loop
     if arch == 80:
         assert seq_len % m_block == 0, "SM80 cutedsl ranker attention requires seq_len % 128 == 0"
         bwd_tile_m = 64
@@ -342,32 +352,35 @@ def ranker_attention_fa4(
         )
 
         dq_accum_shape = (batch_size, num_q_heads, sr_q * hdr)
+        dq_accum_out = jax.ShapeDtypeStruct(dq_accum_shape, jnp.float32)
         rows_shape = (batch_size, num_q_heads, sr_q)
-        fa_pre = FlashAttentionBackwardPreprocess(
-            cutlass.BFloat16, head_dim, head_dim, tile_m=m_block
-        )
+        pre_call = None
+        if not centered_stats:
+            fa_pre = FlashAttentionBackwardPreprocess(
+                cutlass.BFloat16, head_dim, head_dim, tile_m=m_block
+            )
 
-        @cute.jit
-        def launch_pre(
-            stream: cuda_driver.CUstream,
-            mO: cute.Tensor,
-            mdO: cute.Tensor,
-            mLSE: cute.Tensor,
-            mPdPsum: cute.Tensor,
-            mLSElog2: cute.Tensor,
-            mdQaccum: cute.Tensor,
-        ):
-            fa_pre(mO, mdO, mPdPsum, mLSE, mLSElog2, mdQaccum, None, None, None, stream)
+            @cute.jit
+            def launch_pre(
+                stream: cuda_driver.CUstream,
+                mO: cute.Tensor,
+                mdO: cute.Tensor,
+                mLSE: cute.Tensor,
+                mPdPsum: cute.Tensor,
+                mLSElog2: cute.Tensor,
+                mdQaccum: cute.Tensor,
+            ):
+                fa_pre(mO, mdO, mPdPsum, mLSE, mLSElog2, mdQaccum, None, None, None, stream)
 
-        pre_call = cutlass_call(
-            launch_pre,
-            output_shape_dtype=[
-                jax.ShapeDtypeStruct(rows_shape, jnp.float32),
-                jax.ShapeDtypeStruct(rows_shape, jnp.float32),
-                jax.ShapeDtypeStruct(dq_accum_shape, jnp.float32),
-            ],
-            use_static_tensors=False,
-        )
+            pre_call = cutlass_call(
+                launch_pre,
+                output_shape_dtype=[
+                    jax.ShapeDtypeStruct(rows_shape, jnp.float32),
+                    jax.ShapeDtypeStruct(rows_shape, jnp.float32),
+                    dq_accum_out,
+                ],
+                use_static_tensors=False,
+            )
 
         if arch == 80:
             from xrex.cutedsl.ranker_fa4.flash_bwd import FlashAttentionBackwardSm80
@@ -424,6 +437,7 @@ def ranker_attention_fa4(
                 score_mod=score_mod,
                 score_mod_bwd=score_mod_bwd,
                 subtile_factor=m_block // bwd_tile_m,
+                qhead_loop=qhead_loop,
             )
             post_threads = 256
             post_dq_atom_layout = 1
@@ -519,11 +533,7 @@ def ranker_attention_fa4(
 
         bwd_call = cutlass_call(
             launch_bwd,
-            output_shape_dtype=[
-                jax.ShapeDtypeStruct(dq_accum_shape, jnp.float32),
-                dkv_out,
-                dkv_out,
-            ],
+            output_shape_dtype=[dq_accum_out, dkv_out, dkv_out],
             input_output_aliases=(
                 {16: 0, 17: 1, 18: 2} if centered_stats else {14: 0, 15: 1, 16: 2}
             ),
@@ -617,6 +627,7 @@ def ranker_attention_fa4(
             post_dk_call=post_dk_call,
             post_dv_call=post_dv_call,
             dKV_postprocess=dKV_postprocess,
+            dq_accum_out=dq_accum_out,
             dkv_out=dkv_out,
         )
 
@@ -633,27 +644,36 @@ def ranker_attention_fa4(
         fbs = bs_args[:6]
         valid_bounds = bs_args[12:]
         out, lse, *softmax_stats = c["fwd_call"](q, k, v, *fbs, *valid_bounds)
-        out = checkpoint_name(out, "cutedsl_attn_outputs")
-        lse = checkpoint_name(lse, "cutedsl_attn_outputs")
+        out_bits = jax.lax.bitcast_convert_type(out, jnp.uint16)
+        out_bits = checkpoint_name(out_bits, "cutedsl_attn_outputs")
+        out = jax.lax.bitcast_convert_type(out_bits, jnp.bfloat16)
+        lse = None if centered_stats else checkpoint_name(lse, "cutedsl_attn_outputs")
         softmax_stats = tuple(checkpoint_name(t, "cutedsl_attn_outputs") for t in softmax_stats)
-        return out, (q, k, v, out, lse, softmax_stats, bs_args)
+        return out, (q, k, v, out_bits, lse, softmax_stats, bs_args)
 
     def _attention_bwd(res, g):
-        q, k, v, out, lse, softmax_stats, bs_args = res
+        q, k, v, out_bits, lse, softmax_stats, bs_args = res
+        out = jax.lax.bitcast_convert_type(out_bits, jnp.bfloat16)
         bbs = bs_args[6:12]
         valid_bounds = bs_args[12:]
 
-        _, lse_log2, dq_accum_init = c["pre_call"](out, g.astype(out.dtype), lse)
         dpsum = attention_delta(out, g, sr_q)
         softmax_stats = pad_softmax_stats(softmax_stats, sr_q)
 
-        dk_init, dv_init = zeros_after(g, c["dkv_out"], c["dkv_out"])
+        if centered_stats:
+            lse_slot_input = softmax_stats[0]
+            dq_accum_init, dk_init, dv_init = zeros_after(
+                g, c["dq_accum_out"], c["dkv_out"], c["dkv_out"]
+            )
+        else:
+            _, lse_slot_input, dq_accum_init = c["pre_call"](out, g.astype(out.dtype), lse)
+            dk_init, dv_init = zeros_after(g, c["dkv_out"], c["dkv_out"])
         dq_accum, dk, dv = c["bwd_call"](
             q,
             k,
             v,
             g,
-            lse_log2,
+            lse_slot_input,
             dpsum,
             *bbs,
             *valid_bounds,

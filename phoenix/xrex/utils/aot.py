@@ -814,6 +814,8 @@ class JittedOrCompiled(Wrapped):
     __slots__: tuple[str, ...] = ("jitted", "fun_name")
 
     def __init__(self, jitted, name=None):
+        if name is None and isinstance(jitted, Wrapped):
+            name = getattr(jitted._fun, "__name__", str(jitted._fun))
         self.fun_name = name
         self.jitted = jitted
 
@@ -828,11 +830,9 @@ class JittedOrCompiled(Wrapped):
         return self.jitted.trace(*args, **kwargs)
 
     def name(self):
-        if self.fun_name is not None:
-            return self.fun_name
-        if isinstance(self.jitted, Wrapped):
-            return getattr(self.jitted._fun, "__name__", str(self.jitted._fun))
-        raise TypeError(f"Unsupported type: {type(self.jitted)}.")
+        if self.fun_name is None:
+            raise TypeError(f"Unsupported type: {type(self.jitted)}.")
+        return self.fun_name
 
     def __call__(self, *args, **kwargs):
         return self.jitted(*args, **kwargs)

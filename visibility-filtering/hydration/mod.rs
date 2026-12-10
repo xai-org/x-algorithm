@@ -63,7 +63,7 @@ use xai_visibility_filtering_proto as vf_pb;
 pub(crate) const HYDRATION_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_CALLER_BUDGET: Duration = Duration::from_secs(1);
 pub(crate) const BEST_EFFORT_HYDRATION_TIMEOUT: Duration = Duration::from_millis(100);
-pub(crate) const INBOUND_ALLOWANCE: Duration = Duration::from_millis(5);
+pub(crate) use xai_visibility_common::deadline::INBOUND_ALLOWANCE;
 
 const _: () = {
     assert!(HYDRATION_TIMEOUT.as_nanos() >= MAX_CALLER_BUDGET.as_nanos());
@@ -75,14 +75,10 @@ pub(crate) fn request_context(
     entered: tokio::time::Instant,
     grpc_timeout: Option<Duration>,
 ) -> xai_x_rpc::CallContext {
-    xai_x_rpc::CallContext {
-        deadline: Some(
-            entered
-                + grpc_timeout
-                    .unwrap_or(HYDRATION_TIMEOUT)
-                    .saturating_sub(INBOUND_ALLOWANCE),
-        ),
-    }
+    let deadline = grpc_timeout
+        .and_then(|timeout| entered.checked_add(timeout.saturating_sub(INBOUND_ALLOWANCE)))
+        .or_else(|| entered.checked_add(HYDRATION_TIMEOUT.saturating_sub(INBOUND_ALLOWANCE)));
+    xai_x_rpc::CallContext { deadline }
 }
 
 pub(crate) struct HydrationRequest<'a> {
@@ -350,6 +346,10 @@ mod tests {
         );
         assert_eq!(
             request_context(entered, None).deadline,
+            Some(entered + HYDRATION_TIMEOUT - INBOUND_ALLOWANCE)
+        );
+        assert_eq!(
+            request_context(entered, Some(Duration::MAX)).deadline,
             Some(entered + HYDRATION_TIMEOUT - INBOUND_ALLOWANCE)
         );
     }

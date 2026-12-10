@@ -116,11 +116,17 @@ class WilyNs:
             for endpoint in ordered_endpoints:
                 try:
                     logger.debug(f"Attempting to resolve against {endpoint}")
-                    return await self._resolve(wily_path, dtab, endpoint)
-                except httpx.RequestError:
-                    logger.debug(
-                        f"Could not connect to {endpoint}. Trying the next one."
+                    instances = await self._resolve(wily_path, dtab, endpoint)
+                except httpx.RequestError as e:
+                    logger.warning(
+                        f"Could not resolve {wily_path} against {endpoint}: {e!r}"
                     )
+                    continue
+                if endpoint != self.endpoint:
+                    logger.warning(
+                        f"Resolved {wily_path} against {endpoint} because home endpoint {self.endpoint} failed"
+                    )
+                return instances
         else:
             return await self._resolve(wily_path, dtab, self.endpoint)
 

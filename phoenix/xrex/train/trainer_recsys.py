@@ -2684,7 +2684,8 @@ class RecsysTrainer(Trainer):
                 )
                 gradients = accumulate(gradients, pool_param_gradients)
                 emb_gradients = jax.tree.map(jnp.add, emb_gradients, pool_emb_gradients)
-            gradients = jax.tree.map(lambda g, p: g.astype(p.dtype), gradients, params)
+            if self.precision_level < 2:
+                gradients = jax.tree.map(lambda g, p: g.astype(p.dtype), gradients, params)
             loss_sum, stats = jax.tree.map(lambda x: x.sum(0), (losses, stats))
             joined = jax.tree.map(
                 lambda x: x.reshape(x.shape[0] * x.shape[1], *x.shape[2:]),

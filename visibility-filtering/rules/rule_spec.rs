@@ -74,9 +74,11 @@ pub(crate) enum RuleId {
     NsfwSensitiveViewerUser,
 
     ExclusiveTweet,
+    AllExclusiveTweets,
     AuthorBlocksViewerExclusiveContent,
     CreatorTweetNsfw,
     TrustedFriendsTweet,
+    AllTrustedFriendsTweets,
 
     NsfwHighPrecision,
     GoreAndViolenceHighPrecision,
@@ -295,6 +297,7 @@ pub(super) enum DropAs {
     #[strum(serialize = "no_stated_age")]
     NsfwViewerHasNoStatedAge,
     LocalLawsWithheld,
+    TrustedFriendsTweet,
 }
 
 impl DropAs {
@@ -329,6 +332,7 @@ impl DropAs {
                 return DropReason::NsfwViewer(NsfwViewerDropReason::HasNoStatedAge);
             }
             DropAs::LocalLawsWithheld => return DropReason::LocalLawsWithheld,
+            DropAs::TrustedFriendsTweet => return DropReason::TrustedFriendsTweet,
         };
         DropReason::Legacy(legacy)
     }

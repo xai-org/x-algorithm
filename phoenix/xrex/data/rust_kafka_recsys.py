@@ -54,6 +54,9 @@ class RustKafkaDataset(PhoenixKafkaDataset):
     """First source-reader port on each host."""
     max_redistribution_bytes: int = 256 << 20
     """Maximum encoded size of one redistributed Arrow batch."""
+    kafka_column_whitelist: bool = True
+    """Give the reader the columns ``kafka_to_training_batch`` keeps, so it drops the rest before
+    batching and redistribution; False carries every upstream column to conversion."""
 
     iceberg_table: str | None = None
     """Read the topic from its Iceberg dump table instead of the brokers: ``catalog.namespace.table``,
@@ -317,6 +320,14 @@ class RustKafkaDataset(PhoenixKafkaDataset):
                     "ssl_key_location": auth.key_path,
                 }
 
+            required_columns: list[str] | None = None
+            optional_columns: list[str] | None = None
+            if self.kafka_column_whitelist and self.iceberg_table is None:
+                required_columns, optional_columns = self.kafka_columns(
+                    candidate_mm_column=True,
+                    history_url_columns=self.history_url_embedding_dim > 0,
+                )
+
             provider = RecordBatchProvider(
                 topic=self.topic_name,
                 group_id=self.group_id,
@@ -334,8 +345,8 @@ class RustKafkaDataset(PhoenixKafkaDataset):
                 seek_to_timestamp_ms=(None if self.reset_to_latest else self.seek_to_timestamp_ms),
                 sampling_factor=self.sampling_factor,
                 keep_per_factor=self.keep_per_factor,
-                required_columns=None,
-                optional_columns=None,
+                required_columns=required_columns,
+                optional_columns=optional_columns,
                 **(
                     {"kafka_timestamp_column": teacher_ad.RECORD_TIME_COLUMN}
                     if self.teacher_ad_emb_dim

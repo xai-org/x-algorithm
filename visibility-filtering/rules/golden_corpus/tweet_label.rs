@@ -7,7 +7,7 @@ use crate::rules::fixtures::{
     allow, appealed, author_viewer, candidate, dropped, labeled, limited, local_laws_withheld,
     logged_out_viewer, tombstoned, viewer, VIEWER_ID,
 };
-use crate::rules::SafetyLevel::{TimelineHome, TimelineHomeHydration};
+use crate::rules::SafetyLevel::{DesTweetDetail, TimelineHome, TimelineHomeHydration};
 use std::num::NonZeroU64;
 use xai_visibility_filtering::models::{
     Action, DropReason, FilteredReason, SafetyResult, SafetyResultReason,
@@ -108,7 +108,11 @@ pub(super) fn rows() -> Vec<Row> {
                     tombstoned(TombstoneReason::Bounced, "bounce_quoted/tombstone/bounced"),
                 ),
             ],
-            at: vec![],
+            at: vec![(
+                DesTweetDetail,
+                Role::InnerQuoted(Box::new(Role::Author)),
+                allow(),
+            )],
         },
         Row {
             name: "spam_label",

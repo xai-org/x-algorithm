@@ -2,8 +2,8 @@ use super::*;
 use crate::models::VerdictAction;
 use crate::rules::fixtures::{
     allow, appealed, blurred, blurred_and_limited, dropped, fosnr, label_interstitial,
-    legacy_interstitial, limited, limited_for, local_laws_withheld, tombstoned, verify_blurred,
-    with_label_interstitial,
+    legacy_interstitial, limited, limited_for, local_laws_withheld, tombstoned,
+    trusted_friends_dropped, verify_blurred, with_label_interstitial,
 };
 use crate::rules::RuleId;
 use crate::treatment::proto_action;
@@ -101,7 +101,7 @@ struct Projected {
     rows: &'static [(&'static str, &'static str)],
 }
 
-fn verdict_cases() -> [(Verdict, Projected); 20] {
+fn verdict_cases() -> [(Verdict, Projected); 21] {
     use action::LimitedActionType as T;
     let proto_drop = Kind::Drop(vf_pb::DropReason {});
     let tombstone = |reason, code| {
@@ -173,6 +173,19 @@ fn verdict_cases() -> [(Verdict, Projected); 20] {
             Projected {
                 thrift: Some(Action::Drop(action::Drop::new(
                     Some(action::DropReason::LocalLawsWithheld(true)),
+                    None,
+                ))),
+                proto: proto_drop,
+                reason: Some(FilteredReason::UnspecifiedReason),
+                label: "drop",
+                rows: &[("rule", "drop")],
+            },
+        ),
+        (
+            trusted_friends_dropped("rule"),
+            Projected {
+                thrift: Some(Action::Drop(action::Drop::new(
+                    Some(action::DropReason::TrustedFriendsTweet(true)),
                     None,
                 ))),
                 proto: proto_drop,

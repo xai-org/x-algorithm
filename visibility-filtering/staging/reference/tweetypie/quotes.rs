@@ -5,7 +5,7 @@ use crate::models::viewer::Client;
 use crate::models::{Placement, RequestViewer, TweetId};
 use crate::post_evaluator::PostEvaluation;
 use crate::result_label::{label, Class, NONE};
-use crate::rules::{QuoteEntries, SafetyLevel};
+use crate::rules::SafetyLevel;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::time::timeout;
@@ -110,9 +110,18 @@ fn entry_comparisons(
     safety_level: SafetyLevel,
     outcomes: &[PostEvaluation],
 ) -> Option<EntryComparisons> {
-    let QuoteEntries::JudgedWithQuotePass { .. } = safety_level.spec().quote_entries() else {
-        return None;
-    };
+    match safety_level {
+        SafetyLevel::TimelineHomeHydration => {}
+        SafetyLevel::FilterAll
+        | SafetyLevel::TimelineHome
+        | SafetyLevel::TimelineHomeRecommendations
+        | SafetyLevel::TimelineHomePromotedHydration
+        | SafetyLevel::DesTweetDetail
+        | SafetyLevel::ImmersiveExpandedRecommendations
+        | SafetyLevel::QuotedTweetRules
+        | SafetyLevel::NotificationsFollow
+        | SafetyLevel::NotificationsWriterV2 => return None,
+    }
     let outers: HashSet<TweetId> = outcomes
         .iter()
         .filter_map(|outcome| match outcome.placement {

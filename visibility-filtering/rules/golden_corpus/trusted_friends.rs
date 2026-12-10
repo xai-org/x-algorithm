@@ -1,7 +1,10 @@
 use super::{Role, Row, Subject};
 use crate::hydration::Hydrator::TrustedFriends;
 use crate::models::TweetFeatures;
-use crate::rules::fixtures::{allow, candidate, dropped, CandidateBuilder};
+use crate::rules::fixtures::{
+    allow, candidate, dropped, trusted_friends_dropped, CandidateBuilder,
+};
+use crate::rules::SafetyLevel::DesTweetDetail;
 use xai_visibility_filtering::models::FilteredReason;
 
 pub(super) fn rows() -> Vec<Row> {
@@ -11,6 +14,7 @@ pub(super) fn rows() -> Vec<Row> {
             "trusted_friends_tweet/drop/unspecified",
         )
     };
+    let all_trusted_friends = || trusted_friends_dropped("all_trusted_friends_tweets/drop");
     vec![
         Row {
             name: "trusted_friends",
@@ -22,13 +26,22 @@ pub(super) fn rows() -> Vec<Row> {
                 ),
                 (Role::Author, allow()),
             ],
-            at: vec![],
+            at: vec![(
+                DesTweetDetail,
+                Role::each([
+                    Role::NonFollower,
+                    Role::Follower,
+                    Role::LoggedOut,
+                    Role::Author,
+                ]),
+                all_trusted_friends(),
+            )],
         },
         Row {
             name: "trusted_friends_list_member_or_owner",
             subject: Subject::Post(trusted_friends_post().with_edge(TrustedFriends).build()),
             expect: vec![(Role::NonFollower, allow())],
-            at: vec![],
+            at: vec![(DesTweetDetail, Role::NonFollower, all_trusted_friends())],
         },
     ]
 }

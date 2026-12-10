@@ -96,6 +96,18 @@ def require_h100() -> None:
         pytest.skip("Needs an H100")
 
 
+def require_gb300() -> None:
+    if jax.default_backend() != "gpu" or gpu_arch() != GpuArch.GB300:
+        pytest.skip("Needs a GB300")
+
+
+def require_fp8_transpose_kernels() -> None:
+    from xrex.cutedsl import fp8_transpose
+
+    if not fp8_transpose.supported_on(jax.devices()[0]):
+        pytest.skip("Needs a GPU supported by fp8_transpose")
+
+
 def trainer_mesh(expert: int = 1, data: int = 1, model: int = 1) -> Mesh:
     sizes = dict.fromkeys(ParallelConfig().axis_names, 1) | {
         "expert": expert,

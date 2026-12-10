@@ -1,4 +1,4 @@
-// mirrored from config feature-switch defaults; last sync 2026-12-09T00:49:33Z
+// mirrored from config feature-switch defaults; last sync 2026-12-09T16:00:34Z
 use xai_feature_switches::param;
 
 param!(
@@ -737,7 +737,7 @@ param!(
     VMRankerSendContentDedupInputs,
     bool,
     "rust_home_mixer_vm_ranker_send_content_dedup_inputs",
-    false
+    true
 );
 param!(
     VMRankerDppHistoryMaxItems,
@@ -1625,7 +1625,7 @@ param!(
     VideoCarouselSeeLessOftenHideHours,
     u32,
     "rust_home_mixer_video_carousel_see_less_often_hide_hours",
-    72
+    720
 );
 param!(
     VideoCarouselBackoffIgnoredCount,
@@ -1673,7 +1673,7 @@ param!(
     VideoCarouselEmbeddingDedupeThreshold,
     f64,
     "rust_home_mixer_video_carousel_embedding_dedupe_threshold",
-    0.72
+    0.75
 );
 param!(
     EnableVideoCarouselCtrModel,
@@ -1691,7 +1691,7 @@ param!(
     VideoCarouselEmbeddingVersion,
     String,
     "rust_home_mixer_video_carousel_embedding_version",
-    "v8_search_1"
+    "v8_search_video_1"
 );
 param!(
     EnableVideoCarouselHighRiskFilter,

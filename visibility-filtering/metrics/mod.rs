@@ -3,14 +3,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use strum::VariantArray;
-use tonic::metadata::MetadataMap;
 use tonic::{Request, Status};
-#[cfg(test)]
-use xai_stats_receiver::HistogramBuckets;
 use xai_stats_receiver::StatsReceiverExt;
+use xai_visibility_common::deadline::{DeadlineOutcome, RequestOutcome};
+#[cfg(test)]
+pub(crate) use xai_visibility_common::testing::Recorded;
+#[cfg(test)]
+use xai_visibility_common::testing::Recording as CommonRecording;
+use xai_x_rpc::{caller_identity, parse_grpc_timeout};
 
-use crate::caller_identity;
-use crate::hydration::{Cause, Hydrators, Lookup, INBOUND_ALLOWANCE};
+use crate::hydration::{Cause, Hydrators, Lookup};
 use crate::models::{Evaluation, Verdict, VerdictAction};
 use crate::rules::SafetyLevel;
 use crate::treatment;
@@ -55,52 +57,6 @@ impl From<RequestLevel> for &'static str {
             RequestLevel::Named(level) => level.into(),
             RequestLevel::Unknown => "unknown",
             RequestLevel::Absent => "none",
-        }
-    }
-}
-
-#[derive(Clone, Copy, strum::IntoStaticStr)]
-#[strum(serialize_all = "snake_case")]
-pub(crate) enum RequestOutcome {
-    Started,
-    Cancelled,
-    Success,
-    Failure,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr)]
-#[strum(serialize_all = "snake_case")]
-pub(crate) enum DeadlineOutcome {
-    Absent,
-    Within,
-    Overrun,
-    CancelledEarly,
-    CancelledAtDeadline,
-    CancelledNoDeadline,
-}
-
-impl DeadlineOutcome {
-    pub(crate) fn of(
-        outcome: RequestOutcome,
-        grpc_timeout: Option<Duration>,
-        elapsed: Duration,
-    ) -> Option<Self> {
-        match (outcome, grpc_timeout) {
-            (RequestOutcome::Started | RequestOutcome::Failure, _) => None,
-            (RequestOutcome::Success, None) => Some(Self::Absent),
-            (RequestOutcome::Cancelled, None) => Some(Self::CancelledNoDeadline),
-            (RequestOutcome::Success, Some(deadline)) => Some(if elapsed <= deadline {
-                Self::Within
-            } else {
-                Self::Overrun
-            }),
-            (RequestOutcome::Cancelled, Some(deadline)) => {
-                Some(if elapsed + INBOUND_ALLOWANCE < deadline {
-                    Self::CancelledEarly
-                } else {
-                    Self::CancelledAtDeadline
-                })
-            }
         }
     }
 }
@@ -373,25 +329,6 @@ where
     result
 }
 
-pub(crate) fn parse_grpc_timeout(metadata: &MetadataMap) -> Option<Duration> {
-    let raw = metadata.get("grpc-timeout")?.to_str().ok()?;
-    let (digits, unit) = raw.split_at(raw.len().checked_sub(1)?);
-    if digits.is_empty() || digits.len() > 8 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let value: u64 = digits.parse().ok()?;
-    let nanos_per_unit = match unit {
-        "H" => 3_600_000_000_000,
-        "M" => 60_000_000_000,
-        "S" => 1_000_000_000,
-        "m" => 1_000_000,
-        "u" => 1_000,
-        "n" => 1,
-        _ => return None,
-    };
-    Some(Duration::from_nanos(value.checked_mul(nanos_per_unit)?))
-}
-
 struct RequestMetricsGuard {
     metrics: RequestMetrics,
     caller_identity: Option<Arc<str>>,
@@ -475,96 +412,35 @@ pub(crate) fn record_batch_size(metrics: &RequestMetrics, size: usize) {
 }
 
 #[cfg(test)]
-#[derive(Default)]
-pub(crate) struct Recording(std::sync::Mutex<Vec<Recorded>>);
+pub(crate) struct Recording(Arc<CommonRecording>);
 
 #[cfg(test)]
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Recorded {
-    pub(crate) name: String,
-    pub(crate) labels: Vec<(String, String)>,
-    pub(crate) value: f64,
-}
-
-#[cfg(test)]
-impl Recorded {
-    pub(crate) fn label(&self, key: &str) -> Option<&str> {
-        self.labels
-            .iter()
-            .find(|(label, _)| label == key)
-            .map(|(_, value)| value.as_str())
+impl Recording {
+    pub(crate) fn take(&self, family: &Family) -> Vec<Recorded> {
+        self.0.take(family.name)
     }
-}
 
-#[cfg(test)]
-impl std::fmt::Display for Recorded {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let labels: Vec<String> = self
-            .labels
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect();
-        write!(f, "{}{{{}}} {}", self.name, labels.join(","), self.value)
+    pub(crate) fn take_rendered(&self, family: &Family) -> Vec<String> {
+        self.0.take_rendered(family.name)
     }
 }
 
 #[cfg(test)]
 impl Metrics {
     pub(crate) fn recording() -> (Self, Arc<Recording>) {
-        let recording = Arc::new(Recording::default());
-        let sink: Arc<dyn StatsReceiverExt> = Arc::<Recording>::clone(&recording);
-        (Self::new(Some(sink)), recording)
-    }
-}
-
-#[cfg(test)]
-impl Recording {
-    pub(crate) fn take(&self, family: &Family) -> Vec<Recorded> {
-        let mut recorded = self.0.lock().unwrap();
-        let (taken, kept) = recorded
-            .drain(..)
-            .partition(|sample| sample.name == family.name);
-        *recorded = kept;
-        taken
-    }
-
-    fn push(&self, name: &str, scopes: &[(&str, &str)], value: f64) {
-        let declared = families::FAMILIES.iter().any(|family| {
-            family.name == name
-                && family.all_labels().count() == scopes.len()
-                && family
-                    .all_labels()
-                    .zip(scopes)
-                    .all(|(declared, &(key, _))| declared == key)
-        });
-        assert!(declared, "{name}{scopes:?} matches no family in FAMILIES");
-        self.0.lock().unwrap().push(Recorded {
-            name: name.to_owned(),
-            labels: scopes
-                .iter()
-                .map(|&(key, value)| (key.to_owned(), value.to_owned()))
-                .collect(),
-            value,
-        });
-    }
-}
-
-#[cfg(test)]
-impl StatsReceiverExt for Recording {
-    fn incr(&self, name: &str, scopes: &[(&str, &str)], count: u64) {
-        self.push(name, scopes, count as f64);
-    }
-    fn observe(&self, name: &str, _: &[(&str, &str)], _: f64, _: HistogramBuckets) {
-        panic!("{name} records fixed buckets; every family records vmrange buckets");
-    }
-    fn observe_expo(&self, name: &str, _: &[(&str, &str)], _: f64) {
-        panic!("{name} records expo buckets; every family records vmrange buckets");
-    }
-    fn observe_vm(&self, name: &str, scopes: &[(&str, &str)], value: f64) {
-        self.push(name, scopes, value);
-    }
-    fn gauge(&self, name: &str, scopes: &[(&str, &str)], value: f64) {
-        self.push(name, scopes, value);
+        let inner = Arc::new(CommonRecording::with_validator(|name, scopes| {
+            let declared = families::FAMILIES.iter().any(|family| {
+                family.name == name
+                    && family.all_labels().count() == scopes.len()
+                    && family
+                        .all_labels()
+                        .zip(scopes)
+                        .all(|(declared, &(key, _))| declared == key)
+            });
+            assert!(declared, "{name}{scopes:?} matches no family in FAMILIES");
+        }));
+        let sink: Arc<dyn StatsReceiverExt> = Arc::<CommonRecording>::clone(&inner);
+        (Self::new(Some(sink)), Arc::new(Recording(inner)))
     }
 }
 
@@ -606,15 +482,8 @@ mod tests {
             });
             guard.emit(Duration::from_millis(100));
         }
-        let rendered = |family: &Family| -> Vec<String> {
-            recording
-                .take(family)
-                .iter()
-                .map(ToString::to_string)
-                .collect()
-        };
         assert_eq!(
-            rendered(&REQUESTS.family),
+            recording.take_rendered(&REQUESTS.family),
             [
                 "vf_requests{outcome=success,rpc=filter_notifications,safety_level=notifications_follow} 1",
                 "vf_requests{outcome=failure,rpc=filter_notifications,safety_level=notifications_follow} 1",
@@ -622,7 +491,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            rendered(&REQUESTS_BY_CALLER.family),
+            recording.take_rendered(&REQUESTS_BY_CALLER.family),
             [
                 "vf_requests_by_caller{caller_identity=unknown,rpc=filter_notifications,outcome=success} 1",
                 "vf_requests_by_caller{caller_identity=unknown,rpc=filter_notifications,outcome=failure} 1",
@@ -630,17 +499,17 @@ mod tests {
             ]
         );
         assert_eq!(
-            rendered(&REQUEST_LATENCY_MS.family),
+            recording.take_rendered(&REQUEST_LATENCY_MS.family),
             ["vf_request_latency_ms{rpc=filter_notifications} 100"]
         );
         assert_eq!(
-            rendered(&REQUEST_LATENCY_BY_CALLER_MS.family),
+            recording.take_rendered(&REQUEST_LATENCY_BY_CALLER_MS.family),
             [
                 "vf_request_latency_by_caller_ms{caller_identity=unknown,rpc=filter_notifications} 100"
             ]
         );
         assert_eq!(
-            rendered(&REQUESTS_BY_DEADLINE.family),
+            recording.take_rendered(&REQUESTS_BY_DEADLINE.family),
             [
                 "vf_requests_by_deadline{outcome=within,rpc=filter_notifications,safety_level=notifications_follow} 1",
                 "vf_requests_by_deadline{outcome=cancelled_early,rpc=filter_notifications,safety_level=notifications_follow} 1",
@@ -687,41 +556,6 @@ mod tests {
             };
             assert_eq!(recorded, [labels("started"), labels("success")], "{rpc}");
         }
-    }
-
-    #[test]
-    fn a_cancel_counts_whether_the_caller_hung_up_before_its_deadline() {
-        let deadline = Some(Duration::from_millis(400));
-        let of = |outcome, ms| DeadlineOutcome::of(outcome, deadline, Duration::from_millis(ms));
-        assert_eq!(
-            of(RequestOutcome::Cancelled, 394),
-            Some(DeadlineOutcome::CancelledEarly)
-        );
-        assert_eq!(
-            of(RequestOutcome::Cancelled, 395),
-            Some(DeadlineOutcome::CancelledAtDeadline)
-        );
-        assert_eq!(
-            of(RequestOutcome::Cancelled, 401),
-            Some(DeadlineOutcome::CancelledAtDeadline)
-        );
-        assert_eq!(
-            DeadlineOutcome::of(RequestOutcome::Cancelled, None, Duration::ZERO),
-            Some(DeadlineOutcome::CancelledNoDeadline)
-        );
-        assert_eq!(
-            DeadlineOutcome::of(RequestOutcome::Success, None, Duration::ZERO),
-            Some(DeadlineOutcome::Absent)
-        );
-        assert_eq!(
-            of(RequestOutcome::Success, 400),
-            Some(DeadlineOutcome::Within)
-        );
-        assert_eq!(
-            of(RequestOutcome::Success, 401),
-            Some(DeadlineOutcome::Overrun)
-        );
-        assert_eq!(of(RequestOutcome::Failure, 5), None);
     }
 
     #[test]
@@ -827,27 +661,5 @@ mod tests {
                 row("tweet", "not_found", 2.0),
             ]
         );
-    }
-
-    #[test]
-    fn parse_grpc_timeout_units_and_garbage() {
-        let parsed = |value: &str| {
-            let mut metadata = MetadataMap::new();
-            metadata.insert("grpc-timeout", value.parse().unwrap());
-            parse_grpc_timeout(&metadata)
-        };
-        assert_eq!(parsed("400m"), Some(Duration::from_millis(400)));
-        assert_eq!(parsed("1S"), Some(Duration::from_secs(1)));
-        assert_eq!(parsed("2M"), Some(Duration::from_secs(120)));
-        assert_eq!(parsed("500u"), Some(Duration::from_micros(500)));
-        assert_eq!(parsed("3H"), Some(Duration::from_secs(10_800)));
-        assert_eq!(parsed("9n"), Some(Duration::from_nanos(9)));
-        assert_eq!(parsed("400"), None);
-        assert_eq!(parsed("m"), None);
-        assert_eq!(parsed("400x"), None);
-        assert_eq!(parsed("+400m"), None);
-        assert_eq!(parsed("12345678m"), Some(Duration::from_millis(12_345_678)));
-        assert_eq!(parsed("123456789m"), None);
-        assert_eq!(parse_grpc_timeout(&MetadataMap::new()), None);
     }
 }

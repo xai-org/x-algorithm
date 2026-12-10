@@ -51,7 +51,6 @@
     )
 )]
 
-pub(crate) mod caller_identity;
 pub(crate) mod clients;
 pub mod config;
 pub mod dark_traffic_setup;

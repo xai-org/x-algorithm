@@ -479,6 +479,9 @@ fn drop_reason(reason: &DropReason, level: SafetyLevel) -> Option<action::DropRe
             });
         }
         DropReason::LocalLawsWithheld => return Some(action::DropReason::LocalLawsWithheld(true)),
+        DropReason::TrustedFriendsTweet => {
+            return Some(action::DropReason::TrustedFriendsTweet(true));
+        }
     };
     Some(match legacy {
         FilteredReason::ViewerBlocksAuthor => action::DropReason::ViewerBlocksAuthor(true),

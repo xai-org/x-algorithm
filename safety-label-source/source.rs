@@ -11,6 +11,7 @@ use xai_visibility_filtering_proto as vf_pb;
 
 use super::dragonfly::{LabelCachePolicy, RampSwitches};
 use super::metrics::{CacheKeyCounts, CacheTier, LabelMetrics};
+use super::probe::{DedupProbe, StaleAgeBucket, StaleAgeCounts, TweetAge};
 use super::remote::{FailureKind, LookupError, LookupResults, RemoteLabels, StaleEntries};
 
 const TTL: Duration = Duration::from_secs(10);
@@ -90,6 +91,7 @@ pub struct SafetyLabelSource {
     remote: Arc<dyn RemoteLabels>,
     now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
     metrics: LabelMetrics,
+    probe: Option<Box<DedupProbe>>,
 }
 
 impl SafetyLabelSource {
@@ -130,7 +132,14 @@ impl SafetyLabelSource {
             remote,
             now_ms,
             metrics,
+            probe: None,
         }
+    }
+
+        #[must_use]
+    pub fn with_dedup_probe(mut self) -> Self {
+        self.probe = Some(Box::new(DedupProbe::new()));
+        self
     }
 
             pub async fn get(
@@ -159,14 +168,24 @@ impl SafetyLabelSource {
 
         let (local_hits, local_misses, stale) = self.get_local(ids, &mut results);
         let (batch_size, expired) = (local_misses.len(), stale.len());
+        let mut now_ms = None;
 
         let mut stale_answers = if local_misses.is_empty() {
             Vec::new()
         } else {
             let answer_by =
                 deadline.map(|deadline| deadline.checked_sub(REPLY_ALLOWANCE).unwrap_or(deadline));
+            let in_flight = self
+                .probe
+                .as_deref()
+                .map(|probe| probe.begin(&local_misses, &self.metrics));
             let remote_results = self.remote.get(&local_misses, &stale, answer_by).await;
             let failed = self.backfill_local(remote_results, &mut results);
+            drop(in_flight);
+            if self.probe.is_some() && !stale.is_empty() {
+                let now = *now_ms.get_or_insert_with(|| (self.now_ms)());
+                DedupProbe::record_refetch(&stale, &results, now, &self.metrics);
+            }
             if failed.is_empty() {
                 Vec::new()
             } else {
@@ -184,7 +203,6 @@ impl SafetyLabelSource {
             },
         );
 
-        let mut now_ms = None;
         let mut dropped = 0;
         let answered = results
             .values_mut()
@@ -279,6 +297,8 @@ impl SafetyLabelSource {
         let mut misses = Vec::new();
         let mut seen_misses = FxHashSet::default();
         let mut stale = StaleEntries::default();
+        let mut stale_ages = self.probe.is_some().then(StaleAgeCounts::default);
+        let mut wall_now_ms = None;
         let now = self.clock.now();
         let dedup = ids.len() > 1;
         for &tweet_id in ids {
@@ -295,11 +315,22 @@ impl SafetyLabelSource {
                         seen_misses.insert(tweet_id);
                     }
                     if let Some(entry) = entry {
+                        if let Some(stale_ages) = &mut stale_ages {
+                            let now_ms = *wall_now_ms.get_or_insert_with(|| (self.now_ms)());
+                            let bucket =
+                                StaleAgeBucket::of(now.saturating_duration_since(entry.expires_at));
+                            stale_ages[TweetAge::of(tweet_id, now_ms)][bucket] += 1;
+                        }
                         stale.insert(tweet_id, entry.labels());
                     }
                     misses.push(tweet_id);
                 }
             }
+        }
+        if let Some(stale_ages) = stale_ages
+            && !stale.is_empty()
+        {
+            self.metrics.stale_age_keys(&stale_ages);
         }
         (hits, misses, stale)
     }
@@ -818,5 +849,155 @@ mod tests {
                     .all(|l| label_is_live(l.expires_at_msec, now_ms))
             );
         }
+    }
+
+    struct GatedRemote {
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        results: HashMap<u64, Result<vf_pb::SafetyLabelMap, LookupError>>,
+    }
+
+    #[async_trait]
+    impl RemoteLabels for GatedRemote {
+        async fn get(
+            &self,
+            ids: &[u64],
+            _stale: &StaleEntries,
+            _answer_by: Option<Instant>,
+        ) -> LookupResults {
+            self.started.notify_one();
+            self.release.notified().await;
+            ids.iter()
+                .filter_map(|id| self.results.get(id).map(|r| (*id, r.clone())))
+                .collect()
+        }
+
+        fn set_policy(&self, _policy: LabelCachePolicy) {}
+
+        fn set_ramp(&self, _switches: RampSwitches) {}
+    }
+
+    #[tokio::test]
+    async fn dedup_probe_records_inflight_overlap_stale_age_and_refetch_diffs_only_when_enabled() {
+        let now_time = SystemTime::now();
+        let now_ms =
+            i64::try_from(now_time.duration_since(UNIX_EPOCH).unwrap().as_millis()).unwrap();
+        let new_id = tweet_id_created_at(now_time - Duration::from_secs(60));
+        let old_id = tweet_id_created_at(now_time - Duration::from_secs(600));
+        let miss_id = tweet_id_created_at(now_time - Duration::from_secs(120));
+
+        let unchanged = vf_pb::SafetyLabelMap {
+            labels: HashMap::from([(1, proto_label(None))]),
+        };
+        let changed = vf_pb::SafetyLabelMap {
+            labels: HashMap::from([(2, proto_label(None))]),
+        };
+        let remote_results = HashMap::from([
+            (new_id, Ok(unchanged.clone())),
+            (old_id, Ok(changed)),
+            (miss_id, Ok(vf_pb::SafetyLabelMap::default())),
+        ]);
+
+        let off_stats = Arc::new(RecordedStats::default());
+        let (off_clock, off_mock) = Clock::mock();
+        let off_source = SafetyLabelSource::with_clocks(
+            FakeRemote::new(remote_results.clone()),
+            Some(32),
+            off_clock,
+            Arc::new(move || now_ms),
+            LabelMetrics::new(Some(Arc::<RecordedStats>::clone(&off_stats) as _)),
+        );
+        off_source.hold_expired(new_id, Arc::new(unchanged.clone()));
+        off_mock.increment(Duration::from_secs(3));
+        off_source.get(&[new_id, miss_id], None).await;
+        assert_eq!(
+            off_stats.count("vf_label_source_coalesce_keys", &[("role", "led")]),
+            0
+        );
+        assert_eq!(
+            off_stats.count(
+                "vf_label_source_stale_age_keys",
+                &[("bucket", "le_5s"), ("tweet_age", "new")]
+            ),
+            0
+        );
+        assert_eq!(
+            off_stats.count(
+                "vf_label_source_stale_refetch_keys",
+                &[("result", "unchanged"), ("tweet_age", "new")]
+            ),
+            0
+        );
+
+        let stats = Arc::new(RecordedStats::default());
+        let (clock, mock) = Clock::mock();
+        let gated = Arc::new(GatedRemote {
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            results: remote_results,
+        });
+        let source = Arc::new(
+            SafetyLabelSource::with_clocks(
+                Arc::<GatedRemote>::clone(&gated),
+                Some(32),
+                clock,
+                Arc::new(move || now_ms),
+                LabelMetrics::new(Some(Arc::<RecordedStats>::clone(&stats) as _)),
+            )
+            .with_dedup_probe(),
+        );
+        source.hold_expired(new_id, Arc::new(unchanged.clone()));
+        mock.increment(Duration::from_secs(3));
+        source.hold_expired(old_id, Arc::new(unchanged));
+        mock.increment(Duration::from_secs(12));
+
+        let s1 = Arc::clone(&source);
+        let first = tokio::spawn(async move { s1.get(&[new_id, old_id], None).await });
+        gated.started.notified().await;
+
+        let s2 = Arc::clone(&source);
+        let second = tokio::spawn(async move { s2.get(&[old_id, miss_id], None).await });
+        gated.started.notified().await;
+
+        gated.release.notify_waiters();
+        first.await.unwrap();
+        second.await.unwrap();
+
+        assert_eq!(
+            stats.count("vf_label_source_coalesce_keys", &[("role", "led")]),
+            3
+        );
+        assert_eq!(
+            stats.count("vf_label_source_coalesce_keys", &[("role", "joined")]),
+            1
+        );
+        assert_eq!(
+            stats.count(
+                "vf_label_source_stale_age_keys",
+                &[("bucket", "le_30s"), ("tweet_age", "new")]
+            ),
+            1
+        );
+        assert_eq!(
+            stats.count(
+                "vf_label_source_stale_age_keys",
+                &[("bucket", "le_30s"), ("tweet_age", "old")]
+            ),
+            2
+        );
+        assert_eq!(
+            stats.count(
+                "vf_label_source_stale_refetch_keys",
+                &[("result", "unchanged"), ("tweet_age", "new")]
+            ),
+            1
+        );
+        assert_eq!(
+            stats.count(
+                "vf_label_source_stale_refetch_keys",
+                &[("result", "changed"), ("tweet_age", "old")]
+            ),
+            2
+        );
     }
 }

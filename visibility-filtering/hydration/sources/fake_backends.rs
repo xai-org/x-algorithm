@@ -25,8 +25,8 @@ use xai_core_entities::entities::{
     ApiCounts, CashtagAttachments, ConversationControl, ConversationControlArm, EditControl,
     EscherbirdEntityAnnotation, ExclusiveTweetControl, GizmoduckAccount, GizmoduckUser,
     GizmoduckUserResult, MediaEntities, MentionEntities, NoteTweet, PCFLabel, PureCoreData,
-    QuotedTweet, ReactionContext, Safety, SelfThreadMetadata, TakedownReason,
-    TrustedFriendsControl, UrlEntities, UserResponseState,
+    QuotedTweet, ReactionContext, Safety, SelfThreadMetadata, TakedownReason, TextRange,
+    TimestampEntity, TrustedFriendsControl, UrlEntities, UserResponseState,
 };
 use xai_core_entities::gizmoduck_client::{
     GizmoduckClient, LookupContext, MockGizmoduckClient, UserFields, ViewerData,
@@ -244,6 +244,14 @@ impl TESClient for Tes {
     }
 
     async fn get_mentions(&self, _: Vec<u64>) -> Answers<MentionEntities> {
+        unreachable!()
+    }
+
+    async fn get_timestamps(&self, _: Vec<u64>) -> Answers<Vec<TimestampEntity>> {
+        unreachable!()
+    }
+
+    async fn get_visible_text_ranges(&self, _: Vec<u64>) -> Answers<TextRange> {
         unreachable!()
     }
 

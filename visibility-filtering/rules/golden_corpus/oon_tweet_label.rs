@@ -7,7 +7,9 @@ use crate::rules::fixtures::{
     allow, appealed, blurred, candidate, controlled_root, dropped, fosnr, labeled, on_client,
     viewer, viewer_in_country, viewer_with_profile, AUTHOR_ID, VIEWER_ID,
 };
-use crate::rules::SafetyLevel::{TimelineHome, TimelineHomeHydration, TimelineHomeRecommendations};
+use crate::rules::SafetyLevel::{
+    DesTweetDetail, TimelineHome, TimelineHomeHydration, TimelineHomeRecommendations,
+};
 use xai_core_entities::entities::ConversationControlArm;
 use xai_visibility_filtering::models::FilteredReason;
 use xai_x_thrift::action::{AppealablePolicy, InterstitialReason};
@@ -191,6 +193,11 @@ pub(super) fn rows() -> Vec<Row> {
                         FilteredReason::PossiblyUndesirable,
                         "fosnr_abuse_insults/drop/undesirable",
                     ),
+                ),
+                (
+                    DesTweetDetail,
+                    Role::each([Role::NonFollower, Role::Follower, Role::LoggedOut]),
+                    fosnr(true, false, "fosnr_abuse_insults/soft_intervention/abuse"),
                 ),
             ],
         },

@@ -1238,12 +1238,15 @@ class PhoenixKafkaDataset(PhoenixDataset):
         )
         return dataclasses.replace(self, seek_to_timestamp_ms=None, seek_to_offset=validated)
 
-    def kafka_to_training_batch(
-        self, batch: list[pa.RecordBatch], batch_size: int, shard_index: int = 0
-    ) -> RecsysFeaturesBatch:
-        del batch_size
-        start_time = time.time()
+    @property
+    def _history_url_id_columns(self) -> tuple[str, ...]:
+        if self.history_url_ranked_pages:
+            return HISTORY_RANKED_URL_ID_COLUMNS
+        return (HISTORY_URL_ID_COLUMN,)
 
+    def kafka_columns(
+        self, *, candidate_mm_column: bool, history_url_columns: bool
+    ) -> tuple[list[str], list[str]]:
         required_columns: list[str] = list(REQUIRED_COLUMNS)
         if self.read_video_duration:
             required_columns.append(VIDEO_DURATION_COLUMN)
@@ -1256,19 +1259,6 @@ class PhoenixKafkaDataset(PhoenixDataset):
             required_columns = list(
                 dict.fromkeys([*required_columns, teacher_ad.RECORD_TIME_COLUMN])
             )
-
-        if not self._logged_schema and batch:
-            first_rb = batch[0]
-            available_cols = first_rb.schema.names
-            missing_cols = [col for col in required_columns if col not in available_cols]
-            if missing_cols:
-                rank_logger.error(
-                    f"Schema mismatch! Missing required columns: {missing_cols}. "
-                    f"Available columns: {available_cols}"
-                )
-            else:
-                rank_logger.info(f"Schema validated. Available columns: {available_cols}")
-            self._logged_schema = True
 
         optional_columns = OPTIONAL_COLUMNS
         if self.reply_parent_mode:
@@ -1295,19 +1285,46 @@ class PhoenixKafkaDataset(PhoenixDataset):
             optional_columns = [*optional_columns, *SEARCH_TEACHER_LOGIT_COLUMNS]
         if self.teacher_ad_emb_dim and self.teacher_ad_emb_hist_exact:
             optional_columns = [*optional_columns, teacher_ad.HIST_EXACT_COLUMN]
+        if candidate_mm_column and self.multimodal_embedding_type is not None:
+            embedding_col_name, _ = EMBEDDING_CONFIG[self.multimodal_embedding_type]
+            optional_columns = [*optional_columns, embedding_col_name]
+        if history_url_columns:
+            optional_columns = [*optional_columns, *self._history_url_id_columns]
+        required_columns = list(dict.fromkeys(required_columns))
+        required = set(required_columns)
+        optional_columns = [c for c in dict.fromkeys(optional_columns) if c not in required]
+        return required_columns, optional_columns
+
+    def kafka_to_training_batch(
+        self, batch: list[pa.RecordBatch], batch_size: int, shard_index: int = 0
+    ) -> RecsysFeaturesBatch:
+        del batch_size
+        start_time = time.time()
+
         candidate_mm_lookup = self._candidate_mm_lookup
+        history_url_lookup = self._history_url_lookup
+        required_columns, optional_columns = self.kafka_columns(
+            candidate_mm_column=candidate_mm_lookup is None,
+            history_url_columns=history_url_lookup is not None,
+        )
+
+        if not self._logged_schema and batch:
+            first_rb = batch[0]
+            available_cols = first_rb.schema.names
+            missing_cols = [col for col in required_columns if col not in available_cols]
+            if missing_cols:
+                rank_logger.error(
+                    f"Schema mismatch! Missing required columns: {missing_cols}. "
+                    f"Available columns: {available_cols}"
+                )
+            else:
+                rank_logger.info(f"Schema validated. Available columns: {available_cols}")
+            self._logged_schema = True
+
         embedding_col_name: str | None = None
         if self.multimodal_embedding_type is not None and candidate_mm_lookup is None:
             embedding_col_name, _ = EMBEDDING_CONFIG[self.multimodal_embedding_type]
-            optional_columns = [*optional_columns, embedding_col_name]
-        history_url_lookup = self._history_url_lookup
-        url_id_columns = (
-            HISTORY_RANKED_URL_ID_COLUMNS
-            if self.history_url_ranked_pages
-            else (HISTORY_URL_ID_COLUMN,)
-        )
-        if history_url_lookup is not None:
-            optional_columns = [*optional_columns, *url_id_columns]
+        url_id_columns = self._history_url_id_columns
         unified_batches = _unify_record_batch_schemas(batch, required_columns, optional_columns)
 
         t = time.time()

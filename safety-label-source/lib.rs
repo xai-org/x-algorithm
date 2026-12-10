@@ -55,6 +55,7 @@ mod connect;
 mod decode;
 mod dragonfly;
 mod metrics;
+mod probe;
 mod remote;
 mod response;
 mod source;

@@ -186,6 +186,20 @@ pub(super) const FOSNR_ABUSE_INSULTS_DROP_UNDESIRABLE: Rule = Rule {
     action: drop_post(DropAs::PossiblyUndesirable),
 };
 
+pub(super) const FOSNR_ABUSE_INSULTS_SOFT_INTERVENTION_ABUSE: Rule = Rule {
+    id: RuleId::FosnrAbuseInsults,
+    audience: NonAuthors,
+    when: all![
+        TweetHasLabel(SafetyLabelType::FOSNR_ABUSE_INSULTS),
+        ClientHas(ClientSwitch::FosnrRules)
+    ],
+    action: soft_intervention(
+        SafetyLabelType::FOSNR_ABUSE_INSULTS,
+        AppealablePolicy::ABUSE,
+        1,
+    ),
+};
+
 pub(super) const FOSNR_ABUSE_INSULTS_NON_FOLLOWER_DROP_UNDESIRABLE: Rule = Rule {
     id: RuleId::FosnrAbuseInsultsNonFollower,
     audience: NonFollowers,
@@ -446,6 +460,13 @@ pub(super) const EXCLUSIVE_TWEET_DROP_NON_SUPER_FOLLOWER: Rule = Rule {
     action: drop_post(DropAs::ExclusiveTweet),
 };
 
+pub(super) const ALL_EXCLUSIVE_TWEETS_DROP: Rule = Rule {
+    id: RuleId::AllExclusiveTweets,
+    audience: Everyone,
+    when: all![TweetHasExclusiveContent],
+    action: drop_post(DropAs::ExclusiveTweet),
+};
+
 pub(super) const AUTHOR_BLOCKS_VIEWER_EXCLUSIVE_CONTENT_DROP_UNSPECIFIED: Rule = Rule {
     id: RuleId::AuthorBlocksViewerExclusiveContent,
     audience: NonAuthors,
@@ -472,6 +493,13 @@ pub(super) const TRUSTED_FRIENDS_TWEET_DROP_UNSPECIFIED: Rule = Rule {
         !ViewerIsTrustedFriendsListMemberOrOwner
     ],
     action: drop_post(DropAs::UnspecifiedReason),
+};
+
+pub(super) const ALL_TRUSTED_FRIENDS_TWEETS_DROP: Rule = Rule {
+    id: RuleId::AllTrustedFriendsTweets,
+    audience: Everyone,
+    when: all![TweetIsTrustedFriendsTweet],
+    action: drop_post(DropAs::TrustedFriendsTweet),
 };
 
 const NSFW_HIGH_PRECISION_CHANGED_AT: u64 = 1705536000000;

@@ -1,5 +1,5 @@
 id: '21599'
-description:\nevent: bqbm_scheduled_queries
+description:\nevent: query_to_botmaker
 condition: |
   Exists(entityId) &&
   Exists(jobName) &&

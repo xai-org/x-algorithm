@@ -49,6 +49,7 @@ pub enum SafetyLevel {
     TimelineHomeRecommendations,
     TimelineHomeHydration,
     TimelineHomePromotedHydration,
+    DesTweetDetail,
     ImmersiveExpandedRecommendations,
     QuotedTweetRules,
     NotificationsFollow,
@@ -172,6 +173,15 @@ impl SafetyLevel {
                 rules: levels::TIMELINE_HOME_PROMOTED_HYDRATION,
                 unspecified_drop_is_exact: false,
                 quote_entries: QuoteEntries::Judged,
+            }),
+            SafetyLevel::DesTweetDetail => LevelSpec::Posts(PostLevel {
+                proto: None,
+                evaluate_tweets: Some(ThriftLevel::DES_TWEET_DETAIL),
+                rules: levels::DES_TWEET_DETAIL,
+                unspecified_drop_is_exact: false,
+                quote_entries: QuoteEntries::JudgedWithQuotePass {
+                    rerenders: &TIMELINE_HOME_HYDRATION_QUOTE_RERENDERS,
+                },
             }),
             SafetyLevel::ImmersiveExpandedRecommendations => LevelSpec::Posts(PostLevel {
                 proto: Some(vf_pb::SafetyLevel::ImmersiveExpandedRecommendations),
@@ -396,6 +406,7 @@ mod tests {
                     ThriftLevel::TIMELINE_HOME_PROMOTED_HYDRATION,
                     SafetyLevel::TimelineHomePromotedHydration
                 ),
+                (ThriftLevel::DES_TWEET_DETAIL, SafetyLevel::DesTweetDetail),
             ]
         );
     }
@@ -422,6 +433,7 @@ mod tests {
                 Some(61),
                 Some(82),
                 Some(124),
+                Some(152),
                 None,
                 None,
                 Some(246),

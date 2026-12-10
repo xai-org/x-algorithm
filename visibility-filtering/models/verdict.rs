@@ -163,6 +163,7 @@ pub enum DropReason {
     Legacy(FilteredReason),
     NsfwViewer(NsfwViewerDropReason),
     LocalLawsWithheld,
+    TrustedFriendsTweet,
 }
 
 impl DropReason {
@@ -170,7 +171,9 @@ impl DropReason {
         match self {
             Self::Legacy(reason) => reason,
             Self::NsfwViewer(_) => &FilteredReason::ContainNsfwMedia,
-            Self::LocalLawsWithheld => &FilteredReason::UnspecifiedReason,
+            Self::LocalLawsWithheld | Self::TrustedFriendsTweet => {
+                &FilteredReason::UnspecifiedReason
+            }
         }
     }
 }

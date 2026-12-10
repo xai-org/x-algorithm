@@ -14,12 +14,14 @@ class RematType(enum.IntEnum):
     SAVE_GB300_RECSYS = 29
     SAVE_H100_RECSYS = 32
     SAVE_H100_RECSYS_PALLAS_ATTN = 33
+    SAVE_H100_RECSYS_PRIMER_NORM = 37
 
 
+FP8_SAVE_POLICIES = (RematType.SAVE_H100_RECSYS, RematType.SAVE_H100_RECSYS_PRIMER_NORM)
 POST_ATTN_RESIDUAL = "post_attn_residual"
 NORM_STATS = "norm_stats"
-ATTN_FP8_T = "attn_fp8_t"
-DENSE_GELU_FP8_T = "dense_gelu_fp8_t"
+ATTN_FP8 = "attn_fp8"
+DENSE_GELU_FP8 = "dense_gelu_fp8"
 
 
 def custom_remat_policy(policy: RematType):
@@ -54,13 +56,18 @@ def custom_remat_policy(policy: RematType):
             "scalar_stats",
             POST_ATTN_RESIDUAL,
             NORM_STATS,
-            ATTN_FP8_T,
-            DENSE_GELU_FP8_T,
+            ATTN_FP8,
+            DENSE_GELU_FP8,
         )
     elif policy == RematType.SAVE_H100_RECSYS_PALLAS_ATTN:
         return jax.checkpoint_policies.save_from_both_policies(
             custom_remat_policy(RematType.SAVE_H100_RECSYS),
             jax.checkpoint_policies.save_only_these_names("pallas_attn_outputs"),
+        )
+    elif policy == RematType.SAVE_H100_RECSYS_PRIMER_NORM:
+        return jax.checkpoint_policies.save_from_both_policies(
+            custom_remat_policy(RematType.SAVE_H100_RECSYS),
+            jax.checkpoint_policies.save_only_these_names("dense_outputs"),
         )
     else:
         raise NotImplementedError(f"Unknown remat policy: {policy}")

@@ -15,7 +15,7 @@ use crate::rules::fixtures::{
     nsfw_viewer_dropped, on_client, sensitive_opt_in_viewer, tombstoned, verify_blurred, viewer,
     viewer_with_profile, AUTHOR_ID, CLIENT_CLASSES, VIEWER_ID,
 };
-use crate::rules::SafetyLevel::{TimelineHome, TimelineHomeHydration};
+use crate::rules::SafetyLevel::{DesTweetDetail, TimelineHome, TimelineHomeHydration};
 use xai_x_thrift::action::InterstitialReason;
 
 fn client_classes() -> impl Iterator<Item = (VerifyBlurSupport, Role)> {
@@ -254,14 +254,24 @@ pub(super) fn rows() -> Vec<Row> {
         .into_iter()
         .map(|(support, role)| (TimelineHomeHydration, role, gore(support)))
         .collect();
-    gore_at.push((
-        TimelineHomeHydration,
-        author_web_in_us(),
-        blurred(
-            InterstitialReason::Violence(true),
-            "gore_and_violence_high_precision/blur",
+    gore_at.extend([
+        (
+            TimelineHomeHydration,
+            author_web_in_us(),
+            blurred(
+                InterstitialReason::Violence(true),
+                "gore_and_violence_high_precision/blur",
+            ),
         ),
-    ));
+        (
+            DesTweetDetail,
+            web_in_fr(),
+            blurred(
+                InterstitialReason::Violence(true),
+                "gore_and_violence_high_precision/blur",
+            ),
+        ),
+    ]);
     vec![
         Row {
             name: "nsfw_high_precision_media",
@@ -346,6 +356,18 @@ pub(super) fn rows() -> Vec<Row> {
                     ),
                     plain_high_precision(),
                 ),
+                (DesTweetDetail, web_in_us(), plain_high_precision()),
+                (
+                    DesTweetDetail,
+                    Role::As(
+                        "logged_out_web_in_fr",
+                        ViewerFeatures {
+                            viewer: Viewer::LoggedOut,
+                            ..on_client("web", "fr", viewer(VIEWER_ID))
+                        },
+                    ),
+                    verify_high_precision(),
+                ),
             ],
         },
         Row {
@@ -369,6 +391,14 @@ pub(super) fn rows() -> Vec<Row> {
                         "nsfw_admin/blur/sensitive",
                     ),
                 ),
+                (
+                    DesTweetDetail,
+                    web_in_us(),
+                    blurred(
+                        InterstitialReason::Sensitive(true),
+                        "nsfw_admin/blur/sensitive",
+                    ),
+                ),
             ],
         },
         Row {
@@ -387,6 +417,14 @@ pub(super) fn rows() -> Vec<Row> {
                 (
                     TimelineHomeHydration,
                     author_web_in_fr(),
+                    blurred(
+                        InterstitialReason::Sensitive(true),
+                        "nsfw_card_image/blur/sensitive",
+                    ),
+                ),
+                (
+                    DesTweetDetail,
+                    web_in_us(),
                     blurred(
                         InterstitialReason::Sensitive(true),
                         "nsfw_card_image/blur/sensitive",
@@ -465,6 +503,14 @@ pub(super) fn rows() -> Vec<Row> {
                         "nsfw_high_precision/blur/nudity",
                     ),
                 ),
+                (
+                    DesTweetDetail,
+                    web_in_us(),
+                    blurred(
+                        InterstitialReason::Nudity(true),
+                        "nsfw_high_precision/blur/nudity",
+                    ),
+                ),
             ],
         },
         Row {
@@ -538,6 +584,14 @@ pub(super) fn rows() -> Vec<Row> {
                 (
                     TimelineHomeHydration,
                     author_web_in_us(),
+                    blurred(
+                        InterstitialReason::SensitiveUser(true),
+                        "nsfw_user/blur/sensitive_user",
+                    ),
+                ),
+                (
+                    DesTweetDetail,
+                    web_in_us(),
                     blurred(
                         InterstitialReason::SensitiveUser(true),
                         "nsfw_user/blur/sensitive_user",

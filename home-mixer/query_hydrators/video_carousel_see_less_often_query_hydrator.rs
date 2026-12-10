@@ -64,7 +64,8 @@ mod tests {
             ..Default::default()
         };
 
-        for (tapped_hours_ago, shown) in [(71, false), (73, true)] {
+        let hide_hours = query.params.get(VideoCarouselSeeLessOftenHideHours) as i64;
+        for (tapped_hours_ago, shown) in [(hide_hours - 1, false), (hide_hours + 1, true)] {
             redis
                 .set_ex(
                     format!("{KEY_PREFIX}7"),

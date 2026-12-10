@@ -3,6 +3,7 @@ use std::sync::Arc;
 use enum_map::EnumMap;
 use xai_stats_receiver::StatsReceiverExt;
 
+use super::probe::{StaleAgeCounts, StaleRefetchCounts};
 use super::remote::{FailureKind, FallbackReason, LabelSource};
 
 const SOURCE_REQUESTS: &str = "vf_label_source_requests";
@@ -18,6 +19,9 @@ const SHADOW_KEYS: &str = "vf_label_source_shadow_keys";
 const SHADOW_MANHATTAN_KEYS: &str = "vf_label_source_shadow_manhattan_keys";
 const SHADOW_MANHATTAN_CHECK_KEYS: &str = "vf_label_source_shadow_manhattan_check_keys";
 const OUTAGE_KEYS: &str = "vf_label_source_outage_keys";
+const COALESCE_KEYS: &str = "vf_label_source_coalesce_keys";
+const STALE_AGE_KEYS: &str = "vf_label_source_stale_age_keys";
+const STALE_REFETCH_KEYS: &str = "vf_label_source_stale_refetch_keys";
 const DELETES: &str = "vf_label_store_deletes";
 
 #[derive(Clone, Copy, strum::IntoStaticStr)]
@@ -271,5 +275,39 @@ impl LabelMetrics {
 
     pub(crate) fn expired_labels(&self, count: usize) {
         self.incr(EXPIRED_LABELS, &[], count);
+    }
+
+    pub(crate) fn coalesce_keys(&self, led: usize, joined: usize) {
+        self.incr(COALESCE_KEYS, &[("role", "led")], led);
+        self.incr(COALESCE_KEYS, &[("role", "joined")], joined);
+    }
+
+    pub(crate) fn stale_age_keys(&self, counts: &StaleAgeCounts) {
+        for (tweet_age, buckets) in counts {
+            let tweet_age = ("tweet_age", tweet_age.into());
+            for (bucket, &count) in buckets {
+                self.incr(
+                    STALE_AGE_KEYS,
+                    &[("bucket", bucket.into()), tweet_age],
+                    count,
+                );
+            }
+        }
+    }
+
+    pub(crate) fn stale_refetch_keys(&self, counts: &StaleRefetchCounts) {
+        for (tweet_age, count) in counts {
+            let tweet_age = ("tweet_age", tweet_age.into());
+            self.incr(
+                STALE_REFETCH_KEYS,
+                &[("result", "unchanged"), tweet_age],
+                count.unchanged,
+            );
+            self.incr(
+                STALE_REFETCH_KEYS,
+                &[("result", "changed"), tweet_age],
+                count.changed,
+            );
+        }
     }
 }

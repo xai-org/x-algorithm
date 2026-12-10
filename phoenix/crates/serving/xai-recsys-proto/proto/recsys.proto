@@ -449,12 +449,13 @@ message ScorePostsResponse {
 message RetrieveTopKUsersRequest {
   repeated TweetInfo posts = 1;
   uint32 top_k = 2;
-  uint32 max_age_seconds = 3;
+  uint32 max_user_age_seconds = 4;
 }
 
 message ScoredUser {
   uint64 user_id = 1;
   float score = 2;
+  uint32 embedding_age_seconds = 3;
 }
 
 message ScoredUsers {

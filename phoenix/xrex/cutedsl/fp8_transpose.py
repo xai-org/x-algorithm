@@ -6,6 +6,9 @@ import jax
 import jax.numpy as jnp
 from jax.typing import DTypeLike
 
+from xrex.utils import gpu
+
+_HOPPER, _GB300 = (9, 0), (10, 3)
 _ROWS = 16
 _LANES_M = 4
 _WARPS = 8
@@ -14,6 +17,14 @@ _LANES_N = _WARP_SIZE // _LANES_M
 _QUANTIZE_COLS = 8
 _TRANSPOSE_COLS = 16
 _PTX_CVT_TYPE = {"float8_e4m3fn": "e4m3x2", "float8_e5m2": "e5m2x2"}
+
+
+def supported_on(device: jax.Device) -> bool:
+    return gpu.cuda_compute_capability(device) in (_HOPPER, _GB300)
+
+
+def needs_transposed_operands(device: jax.Device) -> bool:
+    return gpu.cuda_compute_capability(device) == _HOPPER
 
 
 def quantize_transposed_supported(shape: tuple[int, ...]) -> bool:
@@ -47,6 +58,16 @@ def quantize_transposed(
     return q, q_t
 
 
+def quantize(x: jax.Array, inv_scale: jax.Array, dtype: DTypeLike) -> jax.Array:
+    m, n = x.shape
+    assert x.dtype == jnp.bfloat16 and quantize_transposed_supported(x.shape), (x.dtype, x.shape)
+    ptx_cvt_type = _PTX_CVT_TYPE[jnp.dtype(dtype).name]
+    call = _compiled_kernel(m, n, ptx_cvt_type, with_untransposed=True, with_transposed=False)
+    x_words = jax.lax.bitcast_convert_type(x.reshape(m, n // 2, 2), jnp.int32)
+    (q,) = call(x_words, inv_scale.astype(jnp.float32).reshape(1))
+    return jax.lax.bitcast_convert_type(q, dtype).reshape(m, n)
+
+
 def transpose(q: jax.Array) -> jax.Array:
     m, n = q.shape
     assert q.dtype.itemsize == 1 and transpose_supported(q.shape), (q.dtype, q.shape)
@@ -77,7 +98,9 @@ def _store_transposed(words, num_words, m_q_t, col, row0):
 
 
 @functools.cache
-def _compiled_kernel(m: int, n: int, ptx_cvt_type: str | None, with_untransposed: bool):
+def _compiled_kernel(
+    m: int, n: int, ptx_cvt_type: str | None, with_untransposed: bool, with_transposed: bool = True
+):
     import cuda.bindings.driver as cuda_driver
     import cutlass
     import cutlass.cute as cute
@@ -86,8 +109,9 @@ def _compiled_kernel(m: int, n: int, ptx_cvt_type: str | None, with_untransposed
     from cutlass.cutlass_dsl import T, dsl_user_op
     from cutlass.jax import cutlass_call
 
-    quantize = ptx_cvt_type is not None
-    cols = _QUANTIZE_COLS if quantize else _TRANSPOSE_COLS
+    assert with_untransposed or with_transposed
+    quantize_op = ptx_cvt_type is not None
+    cols = _QUANTIZE_COLS if quantize_op else _TRANSPOSE_COLS
     num_warp_rows = m // (_ROWS * _LANES_M)
     grid = [n // (cols * _LANES_N), -(-num_warp_rows // _WARPS), 1]
     block = [_WARP_SIZE * _WARPS, 1, 1]
@@ -129,12 +153,12 @@ def _compiled_kernel(m: int, n: int, ptx_cvt_type: str | None, with_untransposed
         if warp_row < num_warp_rows:
             col = (bx * _LANES_N + lane % _LANES_N) * cols
             row0 = (warp_row * _LANES_M + lane // _LANES_N) * _ROWS
-            if const_expr(quantize):
+            if const_expr(quantize_op):
                 inv = mInv[0]
             words = [cute.make_rmem_tensor((1, 4), Int32) for _ in range(_ROWS)]
             for r in cutlass.range_constexpr(_ROWS):
                 cute.autovec_copy(cute.local_tile(mIn, (1, 4), (row0 + r, col // cols)), words[r])
-            if const_expr(quantize):
+            if const_expr(quantize_op):
                 q = [cute.make_rmem_tensor((1, 2), Int32) for _ in range(_ROWS)]
                 for r in cutlass.range_constexpr(_ROWS):
                     q[r][0, 0] = quantize4(words[r][0, 0], words[r][0, 1], inv)
@@ -144,7 +168,8 @@ def _compiled_kernel(m: int, n: int, ptx_cvt_type: str | None, with_untransposed
                             q[r], cute.local_tile(mQ, (1, 2), (row0 + r, col // cols))
                         )
                 words = q
-            _store_transposed(words, cols // 4, mQT, col, row0)
+            if const_expr(mQT is not None):
+                _store_transposed(words, cols // 4, mQT, col, row0)
 
     @cute.jit
     def launch(stream: cuda_driver.CUstream, mIn, mInv, mQ, mQT):
@@ -155,11 +180,15 @@ def _compiled_kernel(m: int, n: int, ptx_cvt_type: str | None, with_untransposed
         launch(stream, mIn, mInv, None, mQT)
 
     @cute.jit
+    def launch_quantize_untransposed_only(stream: cuda_driver.CUstream, mIn, mInv, mQ):
+        launch(stream, mIn, mInv, mQ, None)
+
+    @cute.jit
     def launch_transpose(stream: cuda_driver.CUstream, mIn, mQT):
         launch(stream, mIn, None, None, mQT)
 
     q_t_spec = jax.ShapeDtypeStruct((n, m // 4), jnp.int32)
-    if not quantize:
+    if not quantize_op:
         return cutlass_call(
             launch_transpose, output_shape_dtype=[q_t_spec], use_static_tensors=True
         )
@@ -168,4 +197,8 @@ def _compiled_kernel(m: int, n: int, ptx_cvt_type: str | None, with_untransposed
             launch_quantize_transposed_only, output_shape_dtype=[q_t_spec], use_static_tensors=True
         )
     q_spec = jax.ShapeDtypeStruct((m, n // 4), jnp.int32)
+    if not with_transposed:
+        return cutlass_call(
+            launch_quantize_untransposed_only, output_shape_dtype=[q_spec], use_static_tensors=True
+        )
     return cutlass_call(launch, output_shape_dtype=[q_spec, q_t_spec], use_static_tensors=True)

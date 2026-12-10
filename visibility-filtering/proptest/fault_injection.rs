@@ -148,7 +148,9 @@ impl BestEffortCase {
             faults.missing_graphs.push(Graph::Follows);
         }
         let best_effort_viewer_edges = match level {
-            SafetyLevel::TimelineHomeHydration | SafetyLevel::TimelineHomePromotedHydration => true,
+            SafetyLevel::TimelineHomeHydration
+            | SafetyLevel::TimelineHomePromotedHydration
+            | SafetyLevel::DesTweetDetail => true,
             SafetyLevel::FilterAll
             | SafetyLevel::TimelineHome
             | SafetyLevel::TimelineHomeRecommendations

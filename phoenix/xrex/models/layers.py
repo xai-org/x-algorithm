@@ -546,7 +546,7 @@ class MultiHeadAttention(hk.Module):
             dot=Fp8Dot(
                 self.fp8_gemms,
                 input_is_materialized=True,
-                transposed_input_checkpoint_name=self.out_proj_fp8_input_name,
+                fp8_input_checkpoint_name=self.out_proj_fp8_input_name,
             ),
         )
         embeddings = final_projection(x)

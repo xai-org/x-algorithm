@@ -2,6 +2,7 @@ use super::{Role, Row, Subject};
 use crate::hydration::Hydrator;
 use crate::models::{PostCandidate, SafetyLabelType};
 use crate::rules::fixtures::{allow, candidate, dropped, CandidateBuilder};
+use crate::rules::SafetyLevel::DesTweetDetail;
 use xai_visibility_filtering::models::FilteredReason;
 
 pub(super) fn rows() -> Vec<Row> {
@@ -16,7 +17,11 @@ pub(super) fn rows() -> Vec<Row> {
                 ),
                 (Role::Author, allow()),
             ],
-            at: vec![],
+            at: vec![(
+                DesTweetDetail,
+                Role::each([Role::NonFollower, Role::LoggedOut, Role::Author]),
+                dropped(FilteredReason::ExclusiveTweet, "all_exclusive_tweets/drop"),
+            )],
         },
         Row {
             name: "exclusive_super_followed",
@@ -24,7 +29,11 @@ pub(super) fn rows() -> Vec<Row> {
                 candidate().with_edge(Hydrator::SuperFollowsExclusive),
             )),
             expect: vec![(Role::NonFollower, allow())],
-            at: vec![],
+            at: vec![(
+                DesTweetDetail,
+                Role::NonFollower,
+                dropped(FilteredReason::ExclusiveTweet, "all_exclusive_tweets/drop"),
+            )],
         },
         Row {
             name: "exclusive_retweet",

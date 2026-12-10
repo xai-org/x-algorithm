@@ -28,8 +28,9 @@ from xrex.models.layers import (
 )
 from xrex.models.normalization import RMSNorm
 from xrex.models.remat import (
-    ATTN_FP8_T,
-    DENSE_GELU_FP8_T,
+    ATTN_FP8,
+    DENSE_GELU_FP8,
+    FP8_SAVE_POLICIES,
     NORM_STATS,
     POST_ATTN_RESIDUAL,
     RematType,
@@ -194,7 +195,7 @@ class MHABlock(hk.Module):
                     w_init=initializer,
                     sharding_context=self.sharding_context,
                     fp8_gemms=self.fp8_gemms,
-                    out_proj_fp8_input_name=ATTN_FP8_T if self.fp8_remat_saves else None,
+                    out_proj_fp8_input_name=ATTN_FP8 if self.fp8_remat_saves else None,
                 )(
                     input_to_query,
                     input_to_key,
@@ -353,8 +354,8 @@ class DenseBlock(hk.Module):
                 dot=fp8_dot,
             )(combined)
         else:
-            gelu_fp8_name = DENSE_GELU_FP8_T if self.fp8_remat_saves else None
-            down_dot = Fp8Dot(self.fp8_gemms, transposed_input_checkpoint_name=gelu_fp8_name)
+            gelu_fp8_name = DENSE_GELU_FP8 if self.fp8_remat_saves else None
+            down_dot = Fp8Dot(self.fp8_gemms, fp8_input_checkpoint_name=gelu_fp8_name)
             up_dot = Fp8Dot(self.fp8_gemms, fuse_gradient_amax=self.fp8_remat_saves)
             h_up = Linear(
                 ffn_size_,
@@ -407,6 +408,7 @@ class FFNLayer(hk.Module):
     sharding_context: ShardingContext = None
     fp8_gemms: Fp8Gemms = Fp8Gemms.OFF
     fp8_remat_saves: bool = False
+    save_dense_outputs_as_bits: bool = False
 
     @hk.transparent
     def __call__(
@@ -433,7 +435,10 @@ class FFNLayer(hk.Module):
 
         h_dense = base_dense_block(h_ln, widening_factor=self.ffn_config.widening_factor)
 
-        h_dense = checkpoint_name(h_dense, "dense_outputs")
+        if self.save_dense_outputs_as_bits:
+            h_dense = checkpoint_as_bits(h_dense, "dense_outputs", barrier=False)
+        else:
+            h_dense = checkpoint_name(h_dense, "dense_outputs")
 
         return FFNLayerOutput(
             output=h_dense,
@@ -457,6 +462,7 @@ class DecoderLayer(hk.Module):
     pre_ffn_norm_name: str = "pre_ffn_norm"
     fp8_gemms: Fp8Gemms = Fp8Gemms.OFF
     fp8_remat_saves: bool = False
+    save_dense_outputs_as_bits: bool = False
 
     def __call__(
         self,
@@ -562,6 +568,7 @@ class DecoderLayer(hk.Module):
                 sharding_context=self.sharding_context,
                 fp8_gemms=self.fp8_gemms,
                 fp8_remat_saves=self.fp8_remat_saves,
+                save_dense_outputs_as_bits=self.save_dense_outputs_as_bits,
             )(
                 h_ln=h_ln,
                 is_training=is_training,
@@ -740,7 +747,12 @@ class Transformer(hk.Module):
             prevent_cse=config.prevent_cse,
         )
         fp8_remat_saves = config.fp8_gemms == Fp8Gemms.ALL and (
-            config.use_remat and config.remat_policy == RematType.SAVE_H100_RECSYS
+            config.use_remat and config.remat_policy in FP8_SAVE_POLICIES
+        )
+        save_dense_outputs_as_bits = (
+            config.use_remat
+            and config.remat_policy == RematType.SAVE_H100_RECSYS_PRIMER_NORM
+            and (not config.ffn_config.with_bias or gpu.bf16_arithmetic_is_native(jax.devices()[0]))
         )
 
         def run_decoder_layer(
@@ -771,6 +783,7 @@ class Transformer(hk.Module):
                     num_layers=config.num_layers,
                     fp8_gemms=fp8_gemms,
                     fp8_remat_saves=fp8_remat_saves,
+                    save_dense_outputs_as_bits=save_dense_outputs_as_bits,
                 )
             )(
                 hidden_states,

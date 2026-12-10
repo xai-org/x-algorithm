@@ -594,6 +594,63 @@ def _take_candidate_slots_bwd(num_rows, slot_maps, d_candidates):
 take_candidate_slots.defvjp(_take_candidate_slots_fwd, _take_candidate_slots_bwd)
 
 
+@functools.partial(jax.custom_vjp, nondiff_argnums=(2, 3, 4))
+def _dpa_sid_lookup_sum(
+    table: jax.Array,
+    codes: jax.Array,
+    codebook_size: int,
+    output_dtype: jnp.dtype,
+    table_dtype: jnp.dtype,
+) -> jax.Array:
+    del codebook_size, table_dtype
+    nonzero_mask = codes > 0
+    summed_embeddings = jnp.zeros((*codes.shape[:-1], table.shape[-1]), dtype=jnp.float32)
+    for level in range(table.shape[0]):
+        level_embeddings = jnp.take(table[level], codes[..., level], axis=0).astype(jnp.float32)
+        summed_embeddings = summed_embeddings + jnp.where(
+            nonzero_mask[..., level, None], level_embeddings, 0.0
+        )
+    return summed_embeddings.astype(output_dtype)
+
+
+def _dpa_sid_lookup_sum_fwd(
+    table: jax.Array,
+    codes: jax.Array,
+    codebook_size: int,
+    output_dtype: jnp.dtype,
+    table_dtype: jnp.dtype,
+) -> tuple[jax.Array, jax.Array]:
+    outputs = _dpa_sid_lookup_sum(table, codes, codebook_size, output_dtype, table_dtype)
+    return outputs, codes.astype(jnp.uint16)
+
+
+def _dpa_sid_lookup_sum_bwd(
+    codebook_size: int,
+    output_dtype: jnp.dtype,
+    table_dtype: jnp.dtype,
+    codes_uint16: jax.Array,
+    grad_outputs: jax.Array,
+) -> tuple[jax.Array, None]:
+    del output_dtype
+    nonzero_code_values = jnp.arange(1, codebook_size + 1, dtype=jnp.uint16)
+    multi_hot = (codes_uint16[..., None] == nonzero_code_values).astype(grad_outputs.dtype)
+    contract_axes = tuple(range(codes_uint16.ndim - 1))
+    precision = jax.lax.Precision.HIGHEST if grad_outputs.dtype == jnp.float32 else None
+    grad_nonzero_rows = jax.lax.dot_general(
+        multi_hot,
+        grad_outputs,
+        dimension_numbers=((contract_axes, contract_axes), ((), ())),
+        precision=precision,
+        preferred_element_type=jnp.float32,
+    ).astype(table_dtype)
+
+    grad_table = jnp.pad(grad_nonzero_rows, ((0, 0), (1, 0), (0, 0)))
+    return grad_table, None
+
+
+_dpa_sid_lookup_sum.defvjp(_dpa_sid_lookup_sum_fwd, _dpa_sid_lookup_sum_bwd)
+
+
 @configclass
 class NormConfig(Config):
     norm_scale: float = 30.0
@@ -4793,14 +4850,13 @@ class RecsysAggregatedModel(hk.Module):
             f"dpa sid shape {values.shape} must match candidate embeddings "
             f"{candidate_embeddings.shape[:2]}"
         )
-        table = table.at[:, 0, :].set(0.0)
         codes = jnp.clip(
             values[:, :, _DPA_SID_LEVEL_SLOTS].astype(jnp.int32), 0, DPA_SID_CODEBOOK_SIZE
         )
-        emb = jnp.zeros(candidate_embeddings.shape, dtype=jnp.float32)
-        for level in range(DPA_SID_NUM_LEVELS):
-            emb = emb + jnp.take(table[level], codes[..., level], axis=0)
-        return candidate_embeddings + emb.astype(candidate_embeddings.dtype)
+        sid_embeddings = _dpa_sid_lookup_sum(
+            table, codes, DPA_SID_CODEBOOK_SIZE, candidate_embeddings.dtype, table.dtype
+        )
+        return candidate_embeddings + sid_embeddings
 
     @hk.transparent
     def build_inputs(

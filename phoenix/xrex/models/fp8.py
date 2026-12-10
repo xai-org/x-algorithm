@@ -4,6 +4,7 @@ import collections
 import dataclasses
 import enum
 import functools
+import logging
 import math
 import re
 
@@ -15,7 +16,8 @@ from jax.sharding import AxisType
 from jax.typing import DTypeLike
 
 from xrex.cutedsl import fp8_transpose
-from xrex.utils import gpu
+
+rank_logger = logging.getLogger("rank")
 
 
 class Fp8Gemms(enum.StrEnum):
@@ -33,13 +35,21 @@ _NT = (((1,), (1,)), ((), ()))
 _TN = (((0,), (0,)), ((), ()))
 _CUBLASLT_FP8_GEMM = 'custom_call_target="__cublas$lt$matmul$f8"'
 _OPERAND_PRECISION = re.compile(r'"operand_precision":\[([^]]*)\]')
+_CONTRACTS_FIRST_DIMENSIONS = (
+    '"lhs_contracting_dimensions":["0"],"rhs_contracting_dimensions":["0"]'
+)
+_CUTEDSL_CALL = re.compile(
+    r'\s*(?:ROOT )?%(\S+) = [^=]* custom-call\(.*?custom_call_target="CuteDSLRT_NvJaxCutlassCall'
+)
+_TUPLE_ELEMENT = re.compile(r"\s*(?:ROOT )?%(\S+) = [^=]* get-tuple-element\(%([^)]+)\)")
+_FP8_VIEW = re.compile(r"\s*(?:ROOT )?%\S+ = (f8e5m2|u8)\[[^=]* bitcast\(%([^)]+)\)")
 
 
 @dataclasses.dataclass(frozen=True)
 class Fp8Dot:
     gemms: Fp8Gemms = Fp8Gemms.OFF
     input_is_materialized: bool = False
-    transposed_input_checkpoint_name: str | None = None
+    fp8_input_checkpoint_name: str | None = None
     fuse_gradient_amax: bool = False
 
     def __call__(self, x: jax.Array, w: jax.Array) -> jax.Array:
@@ -69,9 +79,59 @@ def count_compiled_fp8_gemms(hlo: str) -> tuple[int, int]:
     return forward, gradient
 
 
+def count_compiled_kernel_dots(hlo: str) -> tuple[int, int]:
+    lines = hlo.splitlines()
+    calls = {match[1] for line in lines if (match := _CUTEDSL_CALL.match(line))}
+    call_of = {call: call for call in calls} | {
+        match[1]: match[2]
+        for line in lines
+        if (match := _TUPLE_ELEMENT.match(line)) and match[2] in calls
+    }
+    views = [
+        (match[1], call_of[match[2]])
+        for line in lines
+        if (match := _FP8_VIEW.match(line)) and match[2] in call_of
+    ]
+    gradient_calls = {call for dtype, call in views if dtype == "f8e5m2"}
+    return len(gradient_calls), sum(dtype == "u8" for dtype, _ in views)
+
+
+def count_compiled_token_major_weight_gradients(hlo: str) -> int:
+    return sum(
+        _CUBLASLT_FP8_GEMM in line and _CONTRACTS_FIRST_DIMENSIONS in line
+        for line in hlo.splitlines()
+    )
+
+
 def check_compiled_fp8_gemms(program_name: str, hlo: str, gemms: Fp8Gemms) -> None:
     forward, gradient = count_compiled_fp8_gemms(hlo)
-    min_forward = gradient // 2 if gemms == Fp8Gemms.ALL else 0
+    dots = gradient // 2
+    kernel_dots, saved_inputs = count_compiled_kernel_dots(hlo)
+    rank_logger.info(
+        "%s compiled %d forward and %d gradient FP8 GEMMs: transpose kernels on %d of %d FP8 "
+        "dots, %d with a saved input, %d weight gradients on token-major operands",
+        program_name,
+        forward,
+        gradient,
+        kernel_dots,
+        dots,
+        saved_inputs,
+        count_compiled_token_major_weight_gradients(hlo),
+    )
+    if (
+        gemms == Fp8Gemms.ALL
+        and kernel_dots < dots
+        and fp8_transpose.supported_on(jax.devices()[0])
+    ):
+        rank_logger.warning(
+            "%s runs %d of its %d FP8 dots without the transpose kernels on a GPU that takes "
+            "them: their dtype or shape does not fit, or the step does not run in a shard_map "
+            "over its devices (fp8._use_transpose_kernels)",
+            program_name,
+            dots - kernel_dots,
+            dots,
+        )
+    min_forward = dots if gemms == Fp8Gemms.ALL else 0
     if not gradient or forward < min_forward:
         raise ValueError(
             f"{program_name} compiled {forward} forward and {gradient} gradient FP8 GEMMs "
@@ -94,7 +154,7 @@ def _use_transpose_kernels(
     )
     return (
         gemms == Fp8Gemms.ALL
-        and (gpu.cuda_compute_capability(jax.devices()[0]) or (0, 0)) >= (9, 0)
+        and fp8_transpose.supported_on(jax.devices()[0])
         and dtype == jnp.bfloat16
         and fp8_transpose.transpose_supported(x_2d_shape)
         and fp8_transpose.quantize_transposed_supported(x_2d_shape)
@@ -144,23 +204,26 @@ def _fp8_dot_fwd(x, w, dot: Fp8Dot, use_transpose_kernels: bool):
         return jnp.dot(x, w), (x, w, None, w_scale, None)
     x_2d = x.reshape(-1, x.shape[-1])
     x_scale = _scale(x_2d, _E4M3)
-    x_q_t_bits = None
-    if use_transpose_kernels and dot.transposed_input_checkpoint_name is not None:
-        x_q, x_q_t = fp8_transpose.quantize_transposed(x_2d, 1.0 / x_scale, _E4M3)
+    x_q_bits = None
+    if use_transpose_kernels and dot.fp8_input_checkpoint_name is not None:
+        if fp8_transpose.needs_transposed_operands(jax.devices()[0]):
+            x_q, x_q_saved = fp8_transpose.quantize_transposed(x_2d, 1.0 / x_scale, _E4M3)
+        else:
+            x_q = x_q_saved = fp8_transpose.quantize(x_2d, 1.0 / x_scale, _E4M3)
         x_fp8 = _dequantize(x_q, x_scale, x_2d.dtype)
-        x_q_t_bits = checkpoint_name(
-            lax.bitcast_convert_type(x_q_t, jnp.uint8), dot.transposed_input_checkpoint_name
+        x_q_bits = checkpoint_name(
+            lax.bitcast_convert_type(x_q_saved, jnp.uint8), dot.fp8_input_checkpoint_name
         )
     else:
         x_fp8 = _quantize_dequantize(x_2d, x_scale, _E4M3)
     y = _matmul(x_fp8, _quantize_dequantize(w, w_scale, _E4M3), _NN, _FWD_PRECISION)
     x_scale = checkpoint_name(x_scale, "scalar_stats")
-    x_residual = None if x_q_t_bits is not None else x
-    return y.reshape(*x.shape[:-1], w.shape[1]), (x_residual, w, x_scale, w_scale, x_q_t_bits)
+    x_residual = None if x_q_bits is not None else x
+    return y.reshape(*x.shape[:-1], w.shape[1]), (x_residual, w, x_scale, w_scale, x_q_bits)
 
 
 def _fp8_dot_bwd(dot: Fp8Dot, use_transpose_kernels: bool, residuals, g):
-    x, w, x_scale, w_scale, x_q_t_bits = residuals
+    x, w, x_scale, w_scale, x_q_bits = residuals
     g_2d = g.reshape(-1, g.shape[-1])
     x_2d = None if x is None else x.reshape(-1, x.shape[-1])
     if x_scale is None:
@@ -178,10 +241,24 @@ def _fp8_dot_bwd(dot: Fp8Dot, use_transpose_kernels: bool, residuals, g):
     else:
         g_2d = lax.optimization_barrier(g_2d)
     g_scale = _scale(g_2d, _E5M2)
+
+    if not fp8_transpose.needs_transposed_operands(jax.devices()[0]):
+        g_q = fp8_transpose.quantize(g_2d, 1.0 / g_scale, _E5M2)
+        g_fp8 = _dequantize(g_q, g_scale, g_2d.dtype)
+        dx = _matmul(g_fp8, w_fp8, _NT, _GRAD_PRECISION)
+        if x_q_bits is not None:
+            x_q = lax.bitcast_convert_type(x_q_bits, _E4M3)
+        elif dot.input_is_materialized:
+            x_q = fp8_transpose.quantize(x_2d, 1.0 / x_scale, _E4M3)
+        else:
+            x_q = _quantize(x_2d, x_scale, _E4M3)
+        dw = _matmul(_dequantize(x_q, x_scale, g_2d.dtype), g_fp8, _TN, _GRAD_PRECISION)
+        return dx.reshape(*g.shape[:-1], w.shape[0]), dw
+
     g_q, g_q_t = fp8_transpose.quantize_transposed(g_2d, 1.0 / g_scale, _E5M2)
     dx = _matmul(_dequantize(g_q, g_scale, g_2d.dtype), w_fp8, _NT, _GRAD_PRECISION)
-    if x_q_t_bits is not None:
-        x_q_t = lax.bitcast_convert_type(x_q_t_bits, _E4M3)
+    if x_q_bits is not None:
+        x_q_t = lax.bitcast_convert_type(x_q_bits, _E4M3)
     elif dot.input_is_materialized:
         _, x_q_t = fp8_transpose.quantize_transposed(
             x_2d, 1.0 / x_scale, _E4M3, with_untransposed=False

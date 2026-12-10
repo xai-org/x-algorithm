@@ -1,4 +1,4 @@
-// mirrored from config feature-switch defaults; last sync 2026-12-09T00:49:33Z
+// mirrored from config feature-switch defaults; last sync 2026-12-09T16:00:34Z
 use xai_feature_switches::param;
 
 param!(
@@ -352,7 +352,7 @@ param!(
     ContentDedupEnabled,
     bool,
     "rust_home_mixer_vm_ranker_content_dedup_enabled",
-    false
+    true
 );
 param!(
     ContentDedupUseMd5,

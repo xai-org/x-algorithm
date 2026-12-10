@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 X.AI Corp.
+import functools
+import math
 from collections import abc
 from typing import Callable, Optional, Sequence, Union
 
@@ -7,8 +9,10 @@ import haiku as hk
 import jax
 import jax.numpy as jnp
 from jax.ad_checkpoint import checkpoint_name
+from jax.sharding import AxisType
 from jax.sharding import PartitionSpec as P
 
+from xrex.cutedsl.rms_norm_backward import rms_norm_backward, rms_norm_backward_supported
 from xrex.models.model_utils import get_parameter
 from xrex.models.scaling import ScaleConfig
 from xrex.utils.sharding import with_sharding_constraint_unless_manual
@@ -107,7 +111,30 @@ class RMSNorm(hk.Module):
         return 1.0 + scale if self.reparameterize else scale
 
 
-def rms_normalize(
+def _use_fused_backward(inputs: jax.Array, gain: jax.Array | float) -> bool:
+    if (
+        inputs.ndim < 2
+        or not isinstance(gain, jax.Array)
+        or gain.shape != (inputs.shape[-1],)
+        or gain.dtype != jnp.float32
+    ):
+        return False
+
+    mesh = jax.sharding.get_abstract_mesh()
+    per_device_operands = jax.device_count() == 1 or (
+        not mesh.empty
+        and all(
+            axis_type == AxisType.Manual or axis_size == 1
+            for axis_type, axis_size in zip(mesh.axis_types, mesh.axis_sizes, strict=True)
+        )
+        and not (jax.typeof(inputs).vma or jax.typeof(gain).vma)
+    )
+    return per_device_operands and rms_norm_backward_supported(
+        math.prod(inputs.shape[:-1]), inputs.shape[-1], inputs.dtype, jax.devices()[0]
+    )
+
+
+def _rms_normalize_unfused(
     inputs: jax.Array, gain: jax.Array | float, eps: float, stats_name: Optional[str] = None
 ) -> jax.Array:
     fprop_dtype = inputs.dtype
@@ -120,3 +147,45 @@ def rms_normalize(
     outputs = gain * normed_inputs
 
     return outputs.astype(fprop_dtype)
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(2, 3))
+def _rms_normalize_fused(
+    inputs: jax.Array,
+    gain: jax.Array,
+    eps: float,
+    stats_name: Optional[str],
+) -> jax.Array:
+    return _rms_normalize_unfused(inputs, gain, eps, stats_name)
+
+
+def _rms_normalize_fused_fwd(
+    inputs: jax.Array,
+    gain: jax.Array,
+    eps: float,
+    stats_name: Optional[str],
+) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
+    outputs = _rms_normalize_unfused(inputs, gain, eps, stats_name)
+    return outputs, (inputs, gain)
+
+
+def _rms_normalize_fused_bwd(
+    eps: float,
+    stats_name: Optional[str],
+    residuals: tuple[jax.Array, jax.Array],
+    cotangent: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    del stats_name
+    inputs, gain = residuals
+    return rms_norm_backward(cotangent, inputs, gain, eps=eps)
+
+
+_rms_normalize_fused.defvjp(_rms_normalize_fused_fwd, _rms_normalize_fused_bwd)
+
+
+def rms_normalize(
+    inputs: jax.Array, gain: jax.Array | float, eps: float, stats_name: Optional[str] = None
+) -> jax.Array:
+    if _use_fused_backward(inputs, gain):
+        return _rms_normalize_fused(inputs, gain, eps, stats_name)
+    return _rms_normalize_unfused(inputs, gain, eps, stats_name)

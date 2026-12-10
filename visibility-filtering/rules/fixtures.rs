@@ -250,6 +250,14 @@ pub(crate) fn local_laws_withheld(by: &'static str) -> Verdict {
     })
 }
 
+pub(crate) fn trusted_friends_dropped(by: &'static str) -> Verdict {
+    Verdict::Withheld(Decided {
+        value: Withholding::Drop(DropReason::TrustedFriendsTweet),
+        id: id_of(by),
+        by,
+    })
+}
+
 pub(crate) fn dropped(reason: FilteredReason, by: &'static str) -> Verdict {
     Verdict::Withheld(Decided {
         value: Withholding::Drop(DropReason::Legacy(reason)),
@@ -346,6 +354,9 @@ pub(crate) fn builder_call(verdict: &Verdict) -> String {
             )),
             Withholding::Drop(DropReason::LocalLawsWithheld) => {
                 Some(format!("local_laws_withheld({by:?})"))
+            }
+            Withholding::Drop(DropReason::TrustedFriendsTweet) => {
+                Some(format!("trusted_friends_dropped({by:?})"))
             }
             Withholding::Tombstone(reason) => {
                 Some(format!("tombstoned(TombstoneReason::{reason:?}, {by:?})"))

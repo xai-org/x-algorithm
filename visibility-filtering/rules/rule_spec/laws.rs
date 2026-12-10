@@ -1252,6 +1252,7 @@ fn only_levels_reading_client_leaves_request_client_capability() {
         [
             SafetyLevel::TimelineHomeHydration,
             SafetyLevel::TimelineHomePromotedHydration,
+            SafetyLevel::DesTweetDetail,
         ]
     );
 }
