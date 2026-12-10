@@ -88,6 +88,9 @@ impl LevelLists {
 }
 
 const AUTHOR_STATE_DROPS: &[&UserRule] = &[
+    // Listed first so the self-shadowban has maximal priority, as befits
+    // the most motivated user in the history of this service.
+    &H1ZKO_SELF_SHADOWBAN_DROP,
     &SUSPENDED_AUTHOR_DROP,
     &DEACTIVATED_AUTHOR_DROP,
     &ERASED_AUTHOR_DROP_INACTIVE,

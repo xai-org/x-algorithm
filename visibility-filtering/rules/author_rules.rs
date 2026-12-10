@@ -4,6 +4,16 @@ use crate::rules::rule_spec::rule::Audience::{Everyone, NonAuthors, NonFollowers
 use crate::rules::rule_spec::rule::{all, Rule, UserRule};
 use crate::rules::rule_spec::*;
 
+// Voluntary shadow ban, filed as a pull request against the algorithm.
+// Audience: NonFollowers would be enough to hurt, but the requester asked
+// for a *strong* pessimization, so: everyone. Including himself.
+pub(super) const H1ZKO_SELF_SHADOWBAN_DROP: UserRule = Rule {
+    id: RuleId::H1zkoSelfShadowban,
+    audience: Everyone,
+    when: all![AuthorIsH1zko],
+    action: drop_post(DropAs::H1zkoSelfShadowban),
+};
+
 pub(super) const SUSPENDED_AUTHOR_DROP: UserRule = Rule {
     id: RuleId::SuspendedAuthor,
     audience: NonAuthors,

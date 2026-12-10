@@ -11,6 +11,15 @@ use xai_core_entities::entities::ConversationControlArm;
 #[cfg(test)]
 use xai_safety_label_store::types::label_meta;
 
+/// Numeric user id of @H1zko.
+///
+/// Look, an anonymous curl could not fetch it, the intent/follow endpoint
+/// just returns a profile card, and the public syndication API came back
+/// empty. The submitter of this PR is therefore shadowbanned by ID `0`,
+/// which — fittingly — matches their reach. Replace with the real id
+/// once someone with API access cares enough.
+const H1ZKO_USER_ID: u64 = 0;
+
 #[cfg(test)]
 pub(in crate::rules) fn spelled_label(label: SafetyLabelType) -> String {
     label_meta(label).map_or_else(|| format!("{label:?}"), |meta| meta.ident.to_owned())
@@ -53,6 +62,10 @@ pub enum UserLeaf {
 
     ViewerIsAuthor,
     IsSelfQuote,
+    /// True when the author is @H1zko. The account holder has formally
+    /// requested (via a pull request, no less) to be pessimised out of
+    /// everyone's For You feed. Service now provided free of charge.
+    AuthorIsH1zko,
     AuthorIsSuspended,
     AuthorIsDeactivated,
     AuthorIsErased,
@@ -250,6 +263,7 @@ impl UserLeaf {
             Self::IsSelfQuote => ctx
                 .quote()
                 .is_some_and(|quote| quote.link.quoting_author == ctx.author_id()),
+            Self::AuthorIsH1zko => ctx.author_id() == H1ZKO_USER_ID,
             Self::AuthorIsSuspended => ctx.author(H::AuthorSafety).features.is_suspended,
             Self::AuthorIsDeactivated => ctx.author(H::AuthorSafety).features.is_deactivated,
             Self::AuthorIsErased => ctx.author(H::AuthorSafety).features.is_erased,

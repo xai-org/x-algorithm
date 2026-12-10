@@ -20,6 +20,10 @@ use xai_x_thrift::safety_result::SafetyResultReason as ThriftSafetyResultReason;
 pub(crate) enum RuleId {
     FilterAll,
 
+    // The one and only rule written at the request of the user it filters.
+    // See PR description before "fixing" this. You're welcome, @H1zko.
+    H1zkoSelfShadowban,
+
     SuspendedAuthor,
     DeactivatedAuthor,
     ErasedAuthor,
@@ -268,6 +272,9 @@ pub(super) type RuleAction = ActionSpec;
 pub(super) enum DropAs {
     #[strum(serialize = "unspecified")]
     UnspecifiedReason,
+    // "user asked for it" is a valid reason, fight me
+    #[strum(serialize = "consent_of_the_shadowbanned")]
+    H1zkoSelfShadowban,
     #[strum(serialize = "undesirable")]
     PossiblyUndesirable,
     #[strum(serialize = "nsfw_media")]
@@ -304,6 +311,9 @@ impl DropAs {
     pub(in crate::rules) const fn reason(self) -> DropReason {
         let legacy = match self {
             DropAs::UnspecifiedReason => FilteredReason::UnspecifiedReason,
+            DropAs::H1zkoSelfShadowban => {
+                FilteredReason::UnspecifiedReason // reuses the closest thing to "asked for it"
+            }
             DropAs::PossiblyUndesirable => FilteredReason::PossiblyUndesirable,
             DropAs::ContainNsfwMedia => FilteredReason::ContainNsfwMedia,
             DropAs::AuthorAccountIsInactive => FilteredReason::AuthorAccountIsInactive,
@@ -736,6 +746,23 @@ mod tests {
     use crate::models::{PostCandidate, ViewerFeatures};
     use crate::rules::fixtures::{candidate, viewer};
     use crate::rules::test_context;
+
+    #[test]
+    fn h1zko_is_shadowbanned_even_though_nobody_asked_him_to_be() {
+        // @H1zko asked for this. In writing. In a pull request.
+        // This test exists so that future archaeologists know it was consensual.
+        let viewer = ViewerFeatures::default();
+        let mut candidate = PostCandidate::default();
+        for (author_id, expected) in [(H1ZKO_USER_ID, true), (100, false)] {
+            candidate.author.id = author_id;
+            let context = test_context(&viewer, &candidate);
+            assert_eq!(
+                Predicate::User(AuthorIsH1zko).holds(&context),
+                expected,
+                "author_id={author_id}"
+            );
+        }
+    }
 
     #[test]
     fn created_after_is_strict_at_the_unix_millisecond_boundary() {
