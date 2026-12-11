@@ -402,6 +402,13 @@ async fn by_deadline<T>(
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum TwemcacheRead {
+    Hit(vf_pb::SafetyLabelMap),
+    Miss,
+    Failed,
+}
+
 #[async_trait]
 pub(crate) trait RemoteLabels: Send + Sync {
                         async fn get(
@@ -410,6 +417,15 @@ pub(crate) trait RemoteLabels: Send + Sync {
         stale: &StaleEntries,
         answer_by: Option<tokio::time::Instant>,
     ) -> LookupResults;
+
+            async fn read_for_consistency_check(
+        &self,
+        tweet_id: u64,
+        timeout: Duration,
+    ) -> (TwemcacheRead, Option<vf_pb::SafetyLabelMap>) {
+        let _ = (tweet_id, timeout);
+        (TwemcacheRead::Failed, None)
+    }
 
     fn set_policy(&self, policy: LabelCachePolicy);
     fn set_ramp(&self, switches: RampSwitches);
@@ -753,6 +769,43 @@ impl RemoteLabels for RemoteSource {
         results
     }
 
+    async fn read_for_consistency_check(
+        &self,
+        tweet_id: u64,
+        timeout: Duration,
+    ) -> (TwemcacheRead, Option<vf_pb::SafetyLabelMap>) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let twemcache_fut = async {
+            let Some(cache) = &self.twemcache else {
+                return TwemcacheRead::Miss;
+            };
+            let key = cache_key(tweet_id);
+            let Ok(replies) =
+                tokio::time::timeout_at(deadline, cache.multi_get(std::slice::from_ref(&key)))
+                    .await
+            else {
+                return TwemcacheRead::Failed;
+            };
+            match twemcache_read(replies.get(&key)) {
+                Ok(CachedLabels::Found(labels)) => TwemcacheRead::Hit(labels),
+                Ok(CachedLabels::NotFound) => TwemcacheRead::Hit(vf_pb::SafetyLabelMap::default()),
+                Ok(CachedLabels::Miss) => TwemcacheRead::Miss,
+                Err(_) => TwemcacheRead::Failed,
+            }
+        };
+        let manhattan_fut = async {
+            let mut scans = tokio::time::timeout_at(
+                deadline,
+                self.manhattan
+                    .scan_unmetered(std::slice::from_ref(&tweet_id)),
+            )
+            .await
+            .ok()?;
+            scans.remove(&tweet_id)?.ok().map(|scan| scan.labels)
+        };
+        tokio::join!(twemcache_fut, manhattan_fut)
+    }
+
     fn set_policy(&self, policy: LabelCachePolicy) {
         self.policy.store(Arc::new(policy));
     }
@@ -803,12 +856,6 @@ fn twemcache_read(
         Some(bytes) => decode::cached_value(bytes).ok_or(FallbackReason::Decode),
         None => Ok(CachedLabels::Miss),
     }
-}
-
-enum TwemcacheRead {
-    Hit(vf_pb::SafetyLabelMap),
-    Miss,
-    Failed,
 }
 
 async fn read_twemcache(
@@ -876,6 +923,18 @@ pub(crate) struct Scan {
 
 impl ManhattanSource {
     pub(crate) async fn scan(&self, ids: &[u64]) -> FxHashMap<u64, Result<Scan, LookupError>> {
+        self.scan_inner(ids, true).await
+    }
+
+    async fn scan_unmetered(&self, ids: &[u64]) -> FxHashMap<u64, Result<Scan, LookupError>> {
+        self.scan_inner(ids, false).await
+    }
+
+    async fn scan_inner(
+        &self,
+        ids: &[u64],
+        record_metrics: bool,
+    ) -> FxHashMap<u64, Result<Scan, LookupError>> {
         let mut results = FxHashMap::with_capacity_and_hasher(ids.len(), Default::default());
         if ids.is_empty() {
             return results;
@@ -918,13 +977,15 @@ impl ManhattanSource {
                 false
             }
         };
-        self.metrics.source_request(
-            LabelSource::Manhattan,
-            request_outcome,
-            start.elapsed().as_secs_f64() * 1000.0,
-        );
-        self.metrics
-            .manhattan_keys(successes, ids.len() - successes);
+        if record_metrics {
+            self.metrics.source_request(
+                LabelSource::Manhattan,
+                request_outcome,
+                start.elapsed().as_secs_f64() * 1000.0,
+            );
+            self.metrics
+                .manhattan_keys(successes, ids.len() - successes);
+        }
 
         results
     }

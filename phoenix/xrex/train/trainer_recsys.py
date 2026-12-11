@@ -1767,6 +1767,11 @@ class RecsysTrainer(Trainer):
                 )
                 self._reported_unimpressed_drop_totals = (candidates, dropped)
 
+        if isinstance(self.dataset, PhoenixDataset):
+            truncated_rows, truncated_candidates = self.dataset.candidate_truncation_counts.totals
+            metrics["train/loader_truncated_rows"] = truncated_rows
+            metrics["train/loader_truncated_candidates"] = truncated_candidates
+
         self._report_save_timing(metrics)
         self._report_catchup_eta(soft_step, metrics)
 

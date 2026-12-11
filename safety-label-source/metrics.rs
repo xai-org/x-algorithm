@@ -3,6 +3,7 @@ use std::sync::Arc;
 use enum_map::EnumMap;
 use xai_stats_receiver::StatsReceiverExt;
 
+use super::consistency::{ConsistencyClass, L1AgeBucket};
 use super::probe::{StaleAgeCounts, StaleRefetchCounts};
 use super::remote::{FailureKind, FallbackReason, LabelSource};
 
@@ -22,6 +23,10 @@ const OUTAGE_KEYS: &str = "vf_label_source_outage_keys";
 const COALESCE_KEYS: &str = "vf_label_source_coalesce_keys";
 const STALE_AGE_KEYS: &str = "vf_label_source_stale_age_keys";
 const STALE_REFETCH_KEYS: &str = "vf_label_source_stale_refetch_keys";
+const L1_INVALIDATIONS: &str = "vf_label_source_l1_invalidations";
+const CONSISTENCY_CHECK_KEYS: &str = "vf_label_source_consistency_check_keys";
+const CONSISTENCY_CHECK_DROPPED_KEYS: &str = "vf_label_source_consistency_check_dropped_keys";
+const CONSISTENCY_LAG_MS: &str = "vf_label_source_consistency_lag_ms";
 const DELETES: &str = "vf_label_store_deletes";
 
 #[derive(Clone, Copy, strum::IntoStaticStr)]
@@ -308,6 +313,29 @@ impl LabelMetrics {
                 &[("result", "changed"), tweet_age],
                 count.changed,
             );
+        }
+    }
+
+    pub(crate) fn l1_invalidations(&self, received: usize, evicted: usize) {
+        self.incr_result(L1_INVALIDATIONS, "received", received);
+        self.incr_result(L1_INVALIDATIONS, "evicted", evicted);
+    }
+
+    pub(crate) fn consistency_check_key(&self, class: ConsistencyClass, age_bucket: L1AgeBucket) {
+        self.incr(
+            CONSISTENCY_CHECK_KEYS,
+            &[("class", class.into()), ("l1_age", age_bucket.into())],
+            1,
+        );
+    }
+
+    pub(crate) fn consistency_check_dropped(&self, reason: &'static str) {
+        self.incr(CONSISTENCY_CHECK_DROPPED_KEYS, &[("reason", reason)], 1);
+    }
+
+    pub(crate) fn consistency_lag_ms(&self, tier: &'static str, lag_ms: f64) {
+        if let Some(sink) = &self.sink {
+            sink.observe_vm(CONSISTENCY_LAG_MS, &[("tier", tier)], lag_ms);
         }
     }
 }

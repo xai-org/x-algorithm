@@ -66,6 +66,7 @@ from xrex.data.recsys.recsys_batch import (
     CandidateDropCounts,
     CandidateNegativeFilter,
     CandidateNegativeMode,
+    CandidateTruncationCounts,
     EmbeddingType,
     PostEmbeddingTable,
     PostSeq,
@@ -2020,6 +2021,9 @@ class PhoenixDataset(Dataset):
     unimpressed_drop_counts: CandidateDropCounts = dataclasses.field(
         init=False, default_factory=CandidateDropCounts, repr=False, compare=False
     )
+    candidate_truncation_counts: CandidateTruncationCounts = dataclasses.field(
+        init=False, default_factory=CandidateTruncationCounts, repr=False, compare=False
+    )
     read_video_duration: bool = False
     read_ads_engagement_counts: bool = False
     read_ads_ctr_features: bool = False
@@ -2743,6 +2747,7 @@ class PhoenixDataset(Dataset):
                         distill_bad_spans_ms=self.distill_bad_spans_ms,
                         drop_unimpressed_candidates=self.drop_unimpressed_candidates,
                         drop_counts=self.unimpressed_drop_counts,
+                        truncation_counts=self.candidate_truncation_counts,
                         search_distill=self.search_distill,
                         candidate_set_attention=self.candidate_set_attention,
                         teacher_ad_emb_dim=self.teacher_ad_emb_dim,

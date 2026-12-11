@@ -1409,6 +1409,7 @@ class PhoenixKafkaDataset(PhoenixDataset):
             ad_side_fields=self.ad_side_field_names,
             drop_unimpressed_candidates=self.drop_unimpressed_candidates,
             drop_counts=self.unimpressed_drop_counts,
+            truncation_counts=self.candidate_truncation_counts,
             teacher_ad_emb_dim=self.teacher_ad_emb_dim,
             teacher_ad_emb_hist=self.teacher_ad_emb_hist,
             teacher_ad_emb_hist_exact=self.teacher_ad_emb_hist_exact,

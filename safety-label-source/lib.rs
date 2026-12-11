@@ -52,6 +52,7 @@
 )]
 
 mod connect;
+mod consistency;
 mod decode;
 mod dragonfly;
 mod metrics;

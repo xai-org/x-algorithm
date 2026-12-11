@@ -40,7 +40,8 @@ impl TwoPhaseHydrator<ScoredPostsQuery, PostCandidate> for PostEngagersHydrator 
     type Fetched = Vec<Option<Option<Arc<PostEngagers>>>>;
 
     fn enable(&self, query: &ScoredPostsQuery) -> bool {
-        (query.params.get(EnablePostEngagers) || query.is_shadow_traffic) && !query.has_cached_posts
+        (query.params.get(EnablePostEngagers) || query.is_shadow_traffic)
+            && !query.reuses_cached_scores()
     }
 
     async fn fetch(

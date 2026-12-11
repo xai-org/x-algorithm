@@ -130,7 +130,7 @@ impl SideEffect<ScoredPostsQuery, PostCandidate> for TeacherScoreSideEffect {
             && params.get(EnableTeacherScoreSideEffect)
             && params.get(EnablePhoenixRequestCacheSideEffect)
             && !teacher_action_indices(params).is_empty()
-            && (query.has_cached_posts
+            && (query.reuses_cached_scores()
                 || (query.scoring_sequence.is_some()
                     && is_prod_cluster(&PhoenixScorer::resolve_cluster(&query))))
     }
@@ -161,7 +161,7 @@ impl SideEffect<ScoredPostsQuery, PostCandidate> for TeacherScoreSideEffect {
         let key = teacher_cache_key(prediction_request_id);
         let value = encode_cache_value(&entry)?;
         let ttl_seconds = params.get(TeacherTtlSeconds);
-        let written = if query.has_cached_posts {
+        let written = if query.reuses_cached_scores() {
             self.teacher_cache_client
                 .append_if_exists_ex(key, value, ttl_seconds)
                 .await

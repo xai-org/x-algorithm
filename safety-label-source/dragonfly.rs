@@ -11,7 +11,7 @@ pub use invalidator::LabelCacheInvalidator;
 pub use shadow::RampSwitches;
 
 pub(crate) use cache::{DragonflySource, EntryRead, FillJob, FillLabels};
-pub(crate) use envelope::{Fill, ReadContext, millis};
+pub(crate) use envelope::{Fill, ReadContext, is_served_label, millis, serving_labels_equal};
 pub(crate) use shadow::{RAMP_BUCKETS, ShadowComparator, maybe_log_replay};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

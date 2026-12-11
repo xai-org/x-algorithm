@@ -367,22 +367,23 @@ fn as_i64_ms(now_ms: u64) -> i64 {
     i64::try_from(now_ms).unwrap_or(i64::MAX)
 }
 
-fn is_served_label(label_type: i32, label: &vf_pb::SafetyLabel, now_ms: i64) -> bool {
+pub(crate) fn is_served_label(label_type: i32, label: &vf_pb::SafetyLabel, now_ms: i64) -> bool {
     is_twemcache_type(label_type) && label_is_live(label.expires_at_msec, now_ms)
 }
 
-pub(crate) fn labels_equal(
+fn labels_match_by(
     a: &HashMap<i32, vf_pb::SafetyLabel>,
     b: &HashMap<i32, vf_pb::SafetyLabel>,
-    live_at_ms: Option<u64>,
+    now_ms: i64,
+    eq: impl Fn(&vf_pb::SafetyLabel, &vf_pb::SafetyLabel) -> bool,
 ) -> bool {
-    let Some(now_ms) = live_at_ms.map(as_i64_ms) else {
-        return a == b;
-    };
     let mut count_a = 0usize;
     for (&k, v) in a {
         if is_served_label(k, v, now_ms) {
-            if b.get(&k) != Some(v) {
+            if !b
+                .get(&k)
+                .is_some_and(|bv| label_is_live(bv.expires_at_msec, now_ms) && eq(v, bv))
+            {
                 return false;
             }
             count_a += 1;
@@ -395,25 +396,47 @@ pub(crate) fn labels_equal(
     count_a == count_b
 }
 
-fn differs_only_in_created_at(a: &vf_pb::SafetyLabel, b: &vf_pb::SafetyLabel) -> bool {
+pub(crate) fn labels_equal(
+    a: &HashMap<i32, vf_pb::SafetyLabel>,
+    b: &HashMap<i32, vf_pb::SafetyLabel>,
+    live_at_ms: Option<u64>,
+) -> bool {
+    let Some(now_ms) = live_at_ms.map(as_i64_ms) else {
+        return a == b;
+    };
+    labels_match_by(a, b, now_ms, PartialEq::eq)
+}
+
+fn label_serving_equal(a: &vf_pb::SafetyLabel, b: &vf_pb::SafetyLabel) -> bool {
     let vf_pb::SafetyLabel {
         score,
         applicable_users,
         holdback_experiment,
         source,
-        created_at_msec,
+        created_at_msec: _,
         expires_at_msec,
         applicable_countries,
         safety_label_source,
     } = a;
-    created_at_msec != &b.created_at_msec
-        && score == &b.score
+    score == &b.score
         && applicable_users == &b.applicable_users
         && holdback_experiment == &b.holdback_experiment
         && source == &b.source
         && expires_at_msec == &b.expires_at_msec
         && applicable_countries == &b.applicable_countries
         && safety_label_source == &b.safety_label_source
+}
+
+pub(crate) fn serving_labels_equal(
+    a: &HashMap<i32, vf_pb::SafetyLabel>,
+    b: &HashMap<i32, vf_pb::SafetyLabel>,
+    now_ms: i64,
+) -> bool {
+    labels_match_by(a, b, now_ms, label_serving_equal)
+}
+
+fn differs_only_in_created_at(a: &vf_pb::SafetyLabel, b: &vf_pb::SafetyLabel) -> bool {
+    a.created_at_msec != b.created_at_msec && label_serving_equal(a, b)
 }
 
 fn is_twemcache_type(label_type: i32) -> bool {

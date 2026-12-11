@@ -86,7 +86,7 @@ pub(crate) fn is_prod_cluster(cluster: &PhoenixCluster) -> bool {
 #[async_trait]
 impl Scorer<ScoredPostsQuery, PostCandidate> for PhoenixScorer {
     fn enable(&self, query: &ScoredPostsQuery) -> bool {
-        if query.has_cached_posts {
+        if query.reuses_cached_scores() {
             return false;
         }
         let killed = query

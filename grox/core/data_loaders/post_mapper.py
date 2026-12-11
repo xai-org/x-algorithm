@@ -27,6 +27,7 @@ from grox.core.data_loaders.data_types import (
     UnifiedCard,
     Video,
     Image,
+    OwnershipInfo,
     VideoInfo,
     VideoVariant,
     BroadcastMetadata,
@@ -225,11 +226,20 @@ class PostMapper:
                         for variant in media_entity.animatedGifInfo.variants
                     ],
                 )
+            ownership_info = (
+                OwnershipInfo(
+                    userId=media_entity.ownershipInfo.userId,
+                    tweetId=media_entity.ownershipInfo.tweetId,
+                )
+                if media_entity.ownershipInfo
+                else None
+            )
             return Video(
                 id=str(media_entity.mediaId),
                 url=media_entity.url,
                 videoInfo=video_info,
                 animatedGifInfo=animated_gif_info,
+                ownershipInfo=ownership_info,
                 convo_video=None,
             )
         else:
@@ -239,9 +249,18 @@ class PostMapper:
     def _from_strato_media_entity_to_image(
         cls, media_entity: StratoMediaEntity
     ) -> Image:
+        ownership_info = (
+            OwnershipInfo(
+                userId=media_entity.ownershipInfo.userId,
+                tweetId=media_entity.ownershipInfo.tweetId,
+            )
+            if media_entity.ownershipInfo
+            else None
+        )
         return Image(
             id=str(media_entity.mediaId),
             url=media_entity.url,
+            ownershipInfo=ownership_info,
             convo_image=None,
         )
 

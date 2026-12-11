@@ -166,7 +166,7 @@ impl SideEffect<ScoredPostsQuery, PostCandidate> for PhoenixRequestCacheSideEffe
 
         let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
 
-        if !query.has_cached_posts {
+        if !query.reuses_cached_scores() {
             let mut phoenix_request =
                 build_request_without_sequence_and_candidates(query, product_surface(query));
             if let Some(user_context) = phoenix_request.user_context.as_mut() {

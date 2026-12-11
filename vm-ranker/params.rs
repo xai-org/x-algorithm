@@ -1,4 +1,4 @@
-// mirrored from config feature-switch defaults; last sync 2026-12-09T16:00:34Z
+// mirrored from config feature-switch defaults; last sync 2026-12-10T16:00:53Z
 use xai_feature_switches::param;
 
 param!(

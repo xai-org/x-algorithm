@@ -1,5 +1,6 @@
 use super::{
-    get_tweet_fields, BatchOutcome, Compared, Lens, TpResult, TweetypieReference, TWEETYPIE_TIMEOUT,
+    get_tweet_fields, tweetypie_request_params, BatchOutcome, Compared, Lens, TpResult,
+    TweetypieParams, TweetypieReference, TWEETYPIE_TIMEOUT,
 };
 use crate::models::viewer::Client;
 use crate::models::{Placement, RequestViewer, TweetId};
@@ -38,9 +39,7 @@ impl TweetypieReference {
         safety_level: SafetyLevel,
         outcomes: &[PostEvaluation],
     ) {
-        let Some(viewer_id) = viewer.id() else {
-            return;
-        };
+        let viewer_id = viewer.id().unwrap_or(0);
         if !self.sample.selects(viewer_id, outcomes) {
             return;
         }
@@ -55,15 +54,16 @@ impl TweetypieReference {
                 .unwrap_or_else(|| Client::Web.context(None, viewer.country_code()))
         };
         let country_code = viewer.country_code().map(str::to_owned);
-        self.detach(move |reference| async move {
+        self.detach(safety_level, move |reference| async move {
             reference
-                .compare_entries(viewer_id, country_code, client, entries)
+                .compare_entries(safety_level, viewer_id, country_code, client, entries)
                 .await
         });
     }
 
     async fn compare_entries(
         &self,
+        safety_level: SafetyLevel,
         viewer_id: u64,
         country_code: Option<String>,
         client: TwitterContextViewer,
@@ -71,7 +71,7 @@ impl TweetypieReference {
     ) -> BatchOutcome {
         let Ok(tp) = timeout(
             TWEETYPIE_TIMEOUT,
-            get_tweet_fields(&self.tweetypie, &client, &entries.fetched),
+            get_tweet_fields(&self.tweetypie, &client, entries.params, &entries.fetched),
         )
         .await
         else {
@@ -84,6 +84,7 @@ impl TweetypieReference {
             .filter_map(|served| Some((served, served.lens.answer(by_id.get(&served.fetched)?))))
             .collect();
         self.record(answers.iter().map(|(served, tp)| Compared {
+            safety_level,
             lens: served.lens,
             tweet_id: served.outcome.tweet_id,
             viewer_id,
@@ -102,6 +103,7 @@ struct Served {
 }
 
 struct EntryComparisons {
+    params: TweetypieParams,
     fetched: Vec<TweetId>,
     served: Vec<Served>,
 }
@@ -110,18 +112,7 @@ fn entry_comparisons(
     safety_level: SafetyLevel,
     outcomes: &[PostEvaluation],
 ) -> Option<EntryComparisons> {
-    match safety_level {
-        SafetyLevel::TimelineHomeHydration => {}
-        SafetyLevel::FilterAll
-        | SafetyLevel::TimelineHome
-        | SafetyLevel::TimelineHomeRecommendations
-        | SafetyLevel::TimelineHomePromotedHydration
-        | SafetyLevel::DesTweetDetail
-        | SafetyLevel::ImmersiveExpandedRecommendations
-        | SafetyLevel::QuotedTweetRules
-        | SafetyLevel::NotificationsFollow
-        | SafetyLevel::NotificationsWriterV2 => return None,
-    }
+    let params = tweetypie_request_params(safety_level)?;
     let outers: HashSet<TweetId> = outcomes
         .iter()
         .filter_map(|outcome| match outcome.placement {
@@ -160,13 +151,17 @@ fn entry_comparisons(
             outcome: outcome.clone(),
         });
     }
-    (!served.is_empty()).then_some(EntryComparisons { fetched, served })
+    (!served.is_empty()).then_some(EntryComparisons {
+        params,
+        fetched,
+        served,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::tests::{compared, counted, outcome, pair};
-    use super::super::{tp_failed, tp_result, SAFETY_LEVEL};
+    use super::super::{tp_failed, tp_result};
     use super::*;
     use crate::hydration::{Hydrators, Lookup};
     use crate::models::{Decided, DropReason, Evaluation, Verdict, Withholding};
@@ -179,7 +174,9 @@ mod tests {
     use xai_visibility_filtering::models::FilteredReason as VfFilteredReason;
     use xai_x_thrift::get_tweet_fields::{
         GetTweetFieldsResult, TweetFieldsResultFound, TweetFieldsResultState,
+        VISIBILITY_POLICY_NO_FILTERING, VISIBILITY_POLICY_USER_VISIBLE,
     };
+    use xai_x_thrift::safety_level::SafetyLevel as ThriftSafetyLevel;
     use xai_x_thrift::safety_result::FilteredReason;
     use xai_x_thrift::tweet_service::TweetFieldsResultFiltered;
 
@@ -237,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_level_82_request_compares_each_entry_once_in_one_fetch() {
+    fn compared_levels_select_their_tweetypie_params_and_deduplicate_entries() {
         let quoting = |outer| Placement::InnerQuoted {
             outer: TweetId(outer),
         };
@@ -256,35 +253,72 @@ mod tests {
                     .iter()
                     .map(|served| (served.lens, served.fetched.0, served.outcome.tweet_id.0))
                     .collect();
-                (entries.fetched, served)
+                (
+                    entries.params.safety_level,
+                    entries.params.visibility_policy,
+                    entries.fetched,
+                    served,
+                )
             })
         };
-        assert_eq!(
-            selected(SAFETY_LEVEL, &request),
-            Some((
-                vec![TweetId(10), TweetId(3), TweetId(20)],
-                vec![
-                    (Lens::Outer, 10, 10),
-                    (Lens::InnerQuoted, 10, 1),
-                    (Lens::Standalone, 3, 3),
-                    (Lens::InnerQuoted, 20, 2),
-                ]
-            ))
-        );
+        let expected_fetched = vec![TweetId(10), TweetId(3), TweetId(20)];
+        let expected_served = vec![
+            (Lens::Outer, 10, 10),
+            (Lens::InnerQuoted, 10, 1),
+            (Lens::Standalone, 3, 3),
+            (Lens::InnerQuoted, 20, 2),
+        ];
+        let compared_levels = [
+            (
+                SafetyLevel::TimelineHomeHydration,
+                ThriftSafetyLevel::TIMELINE_HOME_HYDRATION,
+                VISIBILITY_POLICY_USER_VISIBLE,
+            ),
+            (
+                SafetyLevel::TimelineHomePromotedHydration,
+                ThriftSafetyLevel::TIMELINE_HOME_PROMOTED_HYDRATION,
+                VISIBILITY_POLICY_NO_FILTERING,
+            ),
+            (
+                SafetyLevel::DesTweetDetail,
+                ThriftSafetyLevel::DES_TWEET_DETAIL,
+                VISIBILITY_POLICY_USER_VISIBLE,
+            ),
+        ];
+        for (level, thrift_level, policy) in compared_levels {
+            assert_eq!(
+                selected(level, &request),
+                Some((
+                    thrift_level,
+                    policy,
+                    expected_fetched.clone(),
+                    expected_served.clone(),
+                )),
+                "{level:?}"
+            );
+        }
         for &level in SafetyLevel::VARIANTS {
-            if level != SAFETY_LEVEL {
+            if !compared_levels
+                .iter()
+                .any(|&(compared_level, _, _)| compared_level == level)
+            {
                 assert!(selected(level, &request).is_none(), "{level:?}");
             }
         }
         assert_eq!(
-            selected(SAFETY_LEVEL, &request[2..3]),
-            Some((vec![TweetId(3)], vec![(Lens::Standalone, 3, 3)]))
+            selected(SafetyLevel::TimelineHomeHydration, &request[2..3]),
+            Some((
+                ThriftSafetyLevel::TIMELINE_HOME_HYDRATION,
+                VISIBILITY_POLICY_USER_VISIBLE,
+                vec![TweetId(3)],
+                vec![(Lens::Standalone, 3, 3)],
+            ))
         );
         request[1].quote_pass = Some(QuotePass {
             outcome: PassOutcome::Passed,
             author_rule: None,
         });
-        let lenses: Vec<_> = entry_comparisons(SAFETY_LEVEL, &request)
+        let lenses: Vec<_> = entry_comparisons(SafetyLevel::DesTweetDetail, &request)
             .unwrap()
             .served
             .iter()

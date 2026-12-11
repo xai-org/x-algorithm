@@ -481,6 +481,37 @@ class CandidateDropCounts:
         return self._totals
 
 
+class CandidateTruncationCounts:
+    def __init__(self) -> None:
+        self._lock: threading.Lock = threading.Lock()
+        self._truncated_rows: int = 0
+        self._truncated_candidates: int = 0
+        self._warned: bool = False
+
+    def __reduce__(self):
+        return CandidateTruncationCounts, ()
+
+    def add(self, truncated_rows: int, truncated_candidates: int, max_candidates: int) -> None:
+        with self._lock:
+            self._truncated_rows += truncated_rows
+            self._truncated_candidates += truncated_candidates
+            if self._warned or not truncated_candidates:
+                return
+            self._warned = True
+        rank_logger.warning(
+            "Candidate truncation: max_candidates=%d truncated_candidates=%d truncated_rows=%d "
+            "in this batch; warned once, later truncations are only counted",
+            max_candidates,
+            truncated_candidates,
+            truncated_rows,
+        )
+
+    @property
+    def totals(self) -> tuple[int, int]:
+        with self._lock:
+            return self._truncated_rows, self._truncated_candidates
+
+
 def empty_page_record_arrays(batch_size: int, seq_len: int) -> dict[str, np.ndarray]:
     arrays = {
         key: np.full((batch_size, seq_len), fill, dtype=dtype)
@@ -1124,6 +1155,7 @@ def from_record_batch(
     distill_bad_spans_ms: tuple[tuple[int, int], ...] = (),
     drop_unimpressed_candidates: bool = False,
     drop_counts: CandidateDropCounts | None = None,
+    truncation_counts: CandidateTruncationCounts | None = None,
     search_distill: bool = False,
     candidate_set_attention: bool = False,
     teacher_ad_emb_dim: int = 0,
@@ -1759,6 +1791,8 @@ def from_record_batch(
         else None
     )
 
+    truncated_rows = 0
+    truncated_candidates = 0
     for user_idx in range(batch_size):
         user_new_event_mask = new_event_mask[user_idx]
         user_padding_mask = padding_mask[user_idx]
@@ -1861,6 +1895,9 @@ def from_record_batch(
             user_candidate_indices = all_candidate_indices
 
         num_candidates = min(len(user_candidate_indices), max_candidate_post_action_pairs)
+        if len(user_candidate_indices) > num_candidates:
+            truncated_rows += 1
+            truncated_candidates += len(user_candidate_indices) - num_candidates
 
         if num_candidates > 0:
             cslice = (user_idx, slice(0, num_candidates))
@@ -1982,6 +2019,9 @@ def from_record_batch(
                 cand_int64_features[*cslice, _slot] = _col_arr[*dslice]
             for _slot, _col_arr in reply_cand_categorical_cols.items():
                 cand_categorical_features[*cslice, _slot] = _col_arr[*dslice]
+
+    if truncation_counts is not None:
+        truncation_counts.add(truncated_rows, truncated_candidates, max_candidate_post_action_pairs)
 
     if offline_embedding_table is not None:
         table_embs, found_mask = offline_embedding_table.lookup(candidate_post_ids)

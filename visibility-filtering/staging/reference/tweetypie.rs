@@ -12,7 +12,7 @@ use crate::result_label::{
     Class, Failure, Label, NONE, evaluate_tweets_label, failed, label, quote_label, renders_alike,
     state_label,
 };
-use crate::rules::SafetyLevel;
+use crate::rules::{QuoteEntries, SafetyLevel};
 use crate::server_deps::{XdsStratoParams, build_xds_strato, init_client_with_retry};
 use crate::treatment;
 use serde_json::{Value, json};
@@ -32,7 +32,8 @@ use xai_twittercontext_proto::TwitterContextViewer;
 use xai_x_rpc::balanced_channel::LbPolicy;
 use xai_x_rpc::retry::RetryConfig;
 use xai_x_thrift::get_tweet_fields::{
-    GetTweetFieldsOptions, GetTweetFieldsResult, VISIBILITY_POLICY_USER_VISIBLE,
+    GetTweetFieldsOptions, GetTweetFieldsResult, VISIBILITY_POLICY_NO_FILTERING,
+    VISIBILITY_POLICY_USER_VISIBLE,
 };
 use xai_x_thrift::safety_level::SafetyLevel as ThriftSafetyLevel;
 
@@ -43,9 +44,28 @@ const TWEETYPIE_MAX_BATCH_SIZE: usize = 250;
 const MAX_IN_FLIGHT: usize = 256;
 const TWEETYPIE_TIMEOUT: Duration = Duration::from_millis(1500);
 const RECORD_LINE_MARKER: &str = "vf_tweetypie_reference_record";
-pub(crate) const SAFETY_LEVEL: SafetyLevel = SafetyLevel::TimelineHomeHydration;
 const RECORD_CAP_PER_MINUTE: u32 = 20;
 const BEST_EFFORT_DEFAULTS: &str = "best_effort_defaults";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TweetypieParams {
+    safety_level: ThriftSafetyLevel,
+    visibility_policy: i32,
+}
+
+fn tweetypie_request_params(safety_level: SafetyLevel) -> Option<TweetypieParams> {
+    let spec = safety_level.spec();
+    let thrift_level = spec.evaluate_tweets_thrift()?;
+    let visibility_policy = match spec.quote_entries() {
+        QuoteEntries::JudgedWithQuotePass { .. } => VISIBILITY_POLICY_USER_VISIBLE,
+        QuoteEntries::Judged => VISIBILITY_POLICY_NO_FILTERING,
+        QuoteEntries::NotJudged => return None,
+    };
+    Some(TweetypieParams {
+        safety_level: thrift_level,
+        visibility_policy,
+    })
+}
 #[derive(Clone, Copy, strum::IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
 enum BatchOutcome {
@@ -82,6 +102,7 @@ enum Lens {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Bucket {
+    safety_level: SafetyLevel,
     lens: Lens,
     tp: Label,
     vf: Label,
@@ -94,7 +115,7 @@ struct Bucket {
 impl Bucket {
     fn counter_values<'a>(&'a self, build_sha: &'a str) -> [&'a str; 11] {
         [
-            SAFETY_LEVEL.into(),
+            self.safety_level.into(),
             self.lens.into(),
             &self.tp.0,
             &self.tp.1,
@@ -205,12 +226,15 @@ pub(super) struct TweetypieReference {
 }
 
 impl TweetypieReference {
-    fn detach<F>(self: &Arc<Self>, comparison: impl FnOnce(Arc<Self>) -> F)
-    where
+    fn detach<F>(
+        self: &Arc<Self>,
+        safety_level: SafetyLevel,
+        comparison: impl FnOnce(Arc<Self>) -> F,
+    ) where
         F: Future<Output = BatchOutcome> + Send + 'static,
     {
         let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
-            self.count(BatchOutcome::Busy);
+            self.count(safety_level, BatchOutcome::Busy);
             return;
         };
         let reference = Arc::clone(self);
@@ -218,7 +242,7 @@ impl TweetypieReference {
         spawn(async move {
             let _permit = permit;
             let outcome = comparison.await;
-            reference.count(outcome);
+            reference.count(safety_level, outcome);
         });
     }
 
@@ -256,25 +280,26 @@ impl TweetypieReference {
         }
     }
 
-    fn count(&self, outcome: BatchOutcome) {
+    fn count(&self, safety_level: SafetyLevel, outcome: BatchOutcome) {
         self.metrics.count(
             &TWEETYPIE_REFERENCE_BATCHES,
-            [SAFETY_LEVEL.into(), outcome.into(), &self.build_sha],
+            [safety_level.into(), outcome.into(), &self.build_sha],
             1,
         );
     }
 }
 
-pub(crate) async fn get_tweet_fields(
+async fn get_tweet_fields(
     tweetypie: &StratoGrpc,
     client: &TwitterContextViewer,
+    params: TweetypieParams,
     tweet_ids: &[TweetId],
 ) -> Vec<TpResult> {
     let view = GetTweetFieldsOptions {
         for_user_id: Some(client.user_id).filter(|&user_id| user_id != 0),
         language_tag: Some("en"),
-        safety_level: ThriftSafetyLevel::TIMELINE_HOME_HYDRATION,
-        visibility_policy: VISIBILITY_POLICY_USER_VISIBLE,
+        safety_level: params.safety_level,
+        visibility_policy: params.visibility_policy,
         ..Default::default()
     };
     let calls = tweet_ids
@@ -302,6 +327,7 @@ pub(crate) async fn get_tweet_fields(
 }
 
 struct Compared<'a> {
+    safety_level: SafetyLevel,
     lens: Lens,
     tweet_id: TweetId,
     viewer_id: u64,
@@ -321,7 +347,7 @@ impl Compared<'_> {
                     },
                 ..
             }) if !fail_open_defaults.is_empty() => label(Class::Failed, BEST_EFFORT_DEFAULTS),
-            Some(outcome) => vf_label(outcome, SAFETY_LEVEL),
+            Some(outcome) => vf_label(outcome, self.safety_level),
         };
         let pass = self.vf.and_then(|outcome| outcome.quote_pass);
         let (vf, quote_pass) = match (self.lens, pass) {
@@ -343,6 +369,7 @@ impl Compared<'_> {
             .unwrap_or(NONE);
         let quoted_tweet_rule = pass.and_then(|pass| pass.author_rule).unwrap_or(NONE);
         Bucket {
+            safety_level: self.safety_level,
             lens: self.lens,
             renders_alike: renders_alike(&vf, &tp),
             tp,
@@ -374,7 +401,7 @@ impl Compared<'_> {
         json!({
             "h": RECORD_LINE_MARKER,
             "v": 1,
-            "level": <&str>::from(SAFETY_LEVEL),
+            "level": <&str>::from(self.safety_level),
             "placement": <&str>::from(self.lens),
             "outer": outer,
             "build": build_sha,
@@ -484,6 +511,7 @@ mod tests {
 
     pub(super) fn compared<'a>(tp: &'a TpResult, vf: Option<&'a PostEvaluation>) -> Compared<'a> {
         Compared {
+            safety_level: SafetyLevel::TimelineHomeHydration,
             lens: Lens::Standalone,
             tweet_id: TweetId(1),
             viewer_id: 2,
@@ -599,6 +627,7 @@ mod tests {
         assert_eq!(
             compared(&allow, Some(&shown)).bucket(),
             Bucket {
+                safety_level: SafetyLevel::TimelineHomeHydration,
                 lens: Lens::Standalone,
                 tp: pair("allow", NONE),
                 vf: pair("allow", NONE),
@@ -718,6 +747,20 @@ mod tests {
                 (Some(name), outer)
             );
         }
+        let des_vf = outcome(allow());
+        let des = Compared {
+            safety_level: SafetyLevel::DesTweetDetail,
+            ..compared(&tp, Some(&des_vf))
+        };
+        let des_bucket = des.bucket();
+        assert_eq!(
+            counted(&des_bucket).label("safety_level"),
+            Some("des_tweet_detail")
+        );
+        assert_eq!(
+            des.to_json(&des_bucket, "sha", None)["level"].as_str(),
+            Some("des_tweet_detail")
+        );
     }
 
     pub(super) fn counted(bucket: &Bucket) -> Recorded {

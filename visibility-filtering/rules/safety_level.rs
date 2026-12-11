@@ -40,7 +40,15 @@ pub enum Rpc {
 }
 
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, strum::EnumString, strum::IntoStaticStr, strum::VariantArray,
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::VariantArray,
 )]
 #[strum(serialize_all = "snake_case")]
 pub enum SafetyLevel {
@@ -331,6 +339,13 @@ impl LevelSpec {
         match self {
             Self::Posts(post) => post.quote_entries,
             Self::QuotePass { .. } | Self::Notifications { .. } => QuoteEntries::NotJudged,
+        }
+    }
+
+    pub(crate) const fn evaluate_tweets_thrift(&self) -> Option<ThriftLevel> {
+        match self {
+            Self::Posts(post) => post.evaluate_tweets,
+            Self::QuotePass { .. } | Self::Notifications { .. } => None,
         }
     }
 }

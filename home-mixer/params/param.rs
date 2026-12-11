@@ -1,4 +1,4 @@
-// mirrored from config feature-switch defaults; last sync 2026-12-09T16:00:34Z
+// mirrored from config feature-switch defaults; last sync 2026-12-10T16:00:53Z
 use xai_feature_switches::param;
 
 param!(
@@ -854,6 +854,12 @@ param!(
     SkipCachedPostsOnExplicitRefresh,
     bool,
     "rust_home_mixer_skip_cached_posts_on_explicit_refresh",
+    false
+);
+param!(
+    RescoreCachedPostsOnExplicitRefresh,
+    bool,
+    "rust_home_mixer_rescore_cached_posts_on_explicit_refresh",
     false
 );
 param!(

@@ -1,6 +1,9 @@
 use crate::models::candidate::PostCandidate;
 use crate::models::query::ScoredPostsQuery;
-use crate::params::{EnableCachedCritic, EnableCachedPosts, SkipCachedPostsOnExplicitRefresh};
+use crate::params::{
+    EnableCachedCritic, EnableCachedPosts, RescoreCachedPostsOnExplicitRefresh,
+    SkipCachedPostsOnExplicitRefresh,
+};
 use crate::scorers::phoenix_scorer::record_ranker_vm_rank;
 use crate::side_effects::redis_post_candidate_cache_side_effect::{
     cached_critic_key, unpack_cached_critic_entry,
@@ -20,15 +23,18 @@ pub struct CachedPostsQueryHydrator {
     pub redis_client: Arc<dyn RedisClient>,
 }
 
+fn is_explicit_refresh(query: &ScoredPostsQuery) -> bool {
+    matches!(
+        RequestContext::parse(&query.request_context),
+        RequestContext::PullToRefresh | RequestContext::ManualRefresh
+    )
+}
+
 #[async_trait]
 impl QueryHydrator<ScoredPostsQuery> for CachedPostsQueryHydrator {
     fn enable(&self, query: &ScoredPostsQuery) -> bool {
         query.params.get(EnableCachedPosts)
-            && !(query.params.get(SkipCachedPostsOnExplicitRefresh)
-                && matches!(
-                    RequestContext::parse(&query.request_context),
-                    RequestContext::PullToRefresh | RequestContext::ManualRefresh
-                ))
+            && !(query.params.get(SkipCachedPostsOnExplicitRefresh) && is_explicit_refresh(query))
     }
 
     async fn hydrate(&self, query: &ScoredPostsQuery) -> Result<ScoredPostsQuery, String> {
@@ -40,7 +46,9 @@ impl QueryHydrator<ScoredPostsQuery> for CachedPostsQueryHydrator {
         );
 
         let start = Instant::now();
-        let fetch_critic = query.params.get(EnableCachedCritic);
+        let rescore =
+            query.params.get(RescoreCachedPostsOnExplicitRefresh) && is_explicit_refresh(query);
+        let fetch_critic = query.params.get(EnableCachedCritic) && !rescore;
         let posts_fut =
             tokio::time::timeout(REDIS_GET_TIMEOUT, self.redis_client.get(cache_key.clone()));
         let critic_fut = async {
@@ -88,8 +96,13 @@ impl QueryHydrator<ScoredPostsQuery> for CachedPostsQueryHydrator {
         }
 
         let decompressed = zstd::decode_all(payload.as_slice()).map_err(|err| err.to_string())?;
-        let cached_posts: Vec<PostCandidate> =
+        let mut cached_posts: Vec<PostCandidate> =
             serde_json::from_slice(&decompressed).map_err(|err| err.to_string())?;
+        if rescore {
+            for post in &mut cached_posts {
+                post.weighted_score = None;
+            }
+        }
 
         let has_cached_posts = cached_posts
             .iter()
@@ -123,6 +136,7 @@ impl QueryHydrator<ScoredPostsQuery> for CachedPostsQueryHydrator {
         Ok(ScoredPostsQuery {
             cached_posts,
             has_cached_posts,
+            rescore_cached_posts: has_cached_posts && rescore,
             cached_critic_blob,
             ..Default::default()
         })
@@ -131,6 +145,7 @@ impl QueryHydrator<ScoredPostsQuery> for CachedPostsQueryHydrator {
     fn update(&self, query: &mut ScoredPostsQuery, hydrated: ScoredPostsQuery) {
         query.cached_posts = hydrated.cached_posts;
         query.has_cached_posts = hydrated.has_cached_posts;
+        query.rescore_cached_posts = hydrated.rescore_cached_posts;
         query.cached_critic_blob = hydrated.cached_critic_blob;
     }
 }

@@ -410,14 +410,14 @@ impl PhoenixExperimentsSideEffect {
 #[async_trait]
 impl SideEffect<ScoredPostsQuery, PostCandidate> for PhoenixExperimentsSideEffect {
     fn enable(&self, query: Arc<ScoredPostsQuery>) -> bool {
-        query.is_shadow_traffic || query.has_cached_posts
+        query.is_shadow_traffic || query.reuses_cached_scores()
     }
 
     async fn side_effect(
         &self,
         input: Arc<SideEffectInput<ScoredPostsQuery, PostCandidate>>,
     ) -> Result<(), String> {
-        if input.query.has_cached_posts {
+        if input.query.reuses_cached_scores() {
             self.publish_stored_scores(&input).await;
         } else if input.query.is_shadow_traffic && input.query.scoring_sequence.is_some() {
             self.shadow_score_fresh_request(&input).await;

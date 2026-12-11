@@ -272,7 +272,7 @@ impl Scorer<ScoredPostsQuery, PostCandidate> for VMRanker {
                 {
                     record_dpp_history_stale_cached();
                 }
-                let want_cached_critic = query.has_cached_posts
+                let want_cached_critic = query.reuses_cached_scores()
                     && query.params.get(EnableRankerVmRank)
                     && query.params.get(EnableCachedCritic)
                     && query.params.get(PageDecodeEta) > 0.0;
@@ -354,7 +354,7 @@ fn slate_contexts(
         .collect();
     served.or_else(|| {
         query
-            .has_cached_posts
+            .reuses_cached_scores()
             .then(|| {
                 candidates
                     .iter()

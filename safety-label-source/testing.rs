@@ -147,22 +147,35 @@ impl ManhattanLabelFetcher for FakeLabels {
 }
 
 #[derive(Default)]
-pub struct RecordedStats(Mutex<HashMap<String, u64>>);
+pub struct RecordedStats {
+    counts: Mutex<HashMap<String, u64>>,
+    vm_observations: Mutex<HashMap<String, Vec<f64>>>,
+}
 
 impl RecordedStats {
     pub fn count(&self, name: &str, labels: &[(&str, &str)]) -> u64 {
-        let counts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
         counts
             .get(&format!("{name}{labels:?}"))
             .copied()
             .unwrap_or(0)
+    }
+
+    pub fn vm_observations(&self, name: &str, labels: &[(&str, &str)]) -> Vec<f64> {
+        let obs = self
+            .vm_observations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        obs.get(&format!("{name}{labels:?}"))
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
 impl StatsReceiverExt for RecordedStats {
     fn incr(&self, name: &str, labels: &[(&str, &str)], value: u64) {
         *self
-            .0
+            .counts
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .entry(format!("{name}{labels:?}"))
@@ -170,7 +183,14 @@ impl StatsReceiverExt for RecordedStats {
     }
     fn observe(&self, _: &str, _: &[(&str, &str)], _: f64, _: HistogramBuckets) {}
     fn observe_expo(&self, _: &str, _: &[(&str, &str)], _: f64) {}
-    fn observe_vm(&self, _: &str, _: &[(&str, &str)], _: f64) {}
+    fn observe_vm(&self, name: &str, labels: &[(&str, &str)], value: f64) {
+        self.vm_observations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(format!("{name}{labels:?}"))
+            .or_default()
+            .push(value);
+    }
     fn gauge(&self, _: &str, _: &[(&str, &str)], _: f64) {}
 }
 

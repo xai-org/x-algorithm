@@ -28,7 +28,7 @@ pub(crate) struct RequestShape {
 impl RequestShape {
     pub(crate) fn from_query(query: &ScoredPostsQuery) -> Self {
         let omit_cached_weighted_score = query.params.get(ValueModelMode) == "multiplicative";
-        let ranker_reads_heads = !query.has_cached_posts
+        let ranker_reads_heads = !query.reuses_cached_scores()
             || query.is_under_the_hood_request
             || omit_cached_weighted_score;
         Self {

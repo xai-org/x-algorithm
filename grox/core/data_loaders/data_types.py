@@ -118,9 +118,19 @@ class User(BaseModel):
         )
 
 
+class OwnershipInfo(BaseModel):
+    userId: int | None = None
+    tweetId: int | None = None
+
+    @classmethod
+    def from_thrift_model(cls, ownership_info: t.OwnershipInfo) -> "OwnershipInfo":
+        return cls(userId=ownership_info.userId, tweetId=ownership_info.tweetId)
+
+
 class Image(BaseModel):
     id: str | None = None
     url: str | None = None
+    ownershipInfo: OwnershipInfo | None = None
     convo_image: ConvoImage | None = None
     dark_mode_image: ConvoImage | None = None
     light_mode_image: ConvoImage | None = None
@@ -128,9 +138,15 @@ class Image(BaseModel):
 
     @classmethod
     def from_thrift_model(cls, media_entity: t.MediaEntity) -> "Image":
+        ownership_info = (
+            OwnershipInfo.from_thrift_model(media_entity.ownershipInfo)
+            if getattr(media_entity, "ownershipInfo", None)
+            else None
+        )
         return cls(
             id=str(media_entity.mediaId) if media_entity.mediaId is not None else None,
             url=media_entity.url,
+            ownershipInfo=ownership_info,
             convo_image=None,
         )
 
@@ -278,6 +294,7 @@ class Video(BaseModel):
     url: str | None = None
     videoInfo: VideoInfo | None = None
     animatedGifInfo: VideoInfo | None = None
+    ownershipInfo: OwnershipInfo | None = None
     convo_video: ConvoVideo | None = None
     crop_seconds: float | None = None
     key_frames_ranking: RankingQuery | None = None
@@ -295,11 +312,17 @@ class Video(BaseModel):
             if media_entity.animatedGifInfo
             else None
         )
+        ownership_info = (
+            OwnershipInfo.from_thrift_model(media_entity.ownershipInfo)
+            if getattr(media_entity, "ownershipInfo", None)
+            else None
+        )
         return cls(
             id=str(media_entity.mediaId) if media_entity.mediaId is not None else None,
             url=media_entity.url,
             videoInfo=videoInfo,
             animatedGifInfo=animatedGifInfo,
+            ownershipInfo=ownership_info,
             convo_video=None,
         )
 
