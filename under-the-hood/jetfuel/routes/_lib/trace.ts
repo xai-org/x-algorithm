@@ -3,11 +3,10 @@ import { postCreatedAt } from "./report";
 
 export type TraceUsage = { limit: number; remaining: number; reset_at: string };
 
-const MIN_ACCOUNT_AGE_DAYS = 365;
 const DAY_MS = 86_400_000;
 
-export const oldEnough = (userId: string | undefined) =>
-	!userId || Date.now() - postCreatedAt(userId).getTime() >= MIN_ACCOUNT_AGE_DAYS * DAY_MS;
+export const oldEnough = (userId: string | undefined, minDays: number) =>
+	!userId || Date.now() - postCreatedAt(userId).getTime() >= minDays * DAY_MS;
 
 export async function readEnabled(ctx: Context): Promise<boolean | undefined> {
 	try {

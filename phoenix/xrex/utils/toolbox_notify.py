@@ -18,18 +18,24 @@ _API_BASE = settings.RUN_TRACKER_URL
 
 _CLIENT_ID = "xrex-run-notify"
 _CHECKPOINT_PATH_PREFIX = settings.CHECKPOINT_PATH_PREFIX
+_O2_SCHEME = "o2://"
+
+
+def _is_reportable_path(path: str, required_prefix: str) -> bool:
+    return path.startswith(_O2_SCHEME) or path.startswith(required_prefix)
 
 
 def _post(kind: str, body_key: str, path: str, required_prefix: str) -> None:
     if not _API_BASE:
         return
-    if not str(path).startswith(required_prefix):
+    path_str = str(path)
+    if not _is_reportable_path(path_str, required_prefix):
         return
     cluster = cluster_identity.get_cluster()
     if not cluster:
         return
     url = f"{_API_BASE}/api/training-runs/notify/{kind}?cluster={urllib.parse.quote(cluster)}"
-    data = json.dumps({body_key: str(path)}).encode()
+    data = json.dumps({body_key: path_str}).encode()
 
     def _fire() -> None:
         try:

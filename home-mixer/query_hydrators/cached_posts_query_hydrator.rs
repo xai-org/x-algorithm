@@ -1,7 +1,7 @@
 use crate::models::candidate::PostCandidate;
 use crate::models::query::ScoredPostsQuery;
 use crate::params::{
-    EnableCachedCritic, EnableCachedPosts, RescoreCachedPostsOnExplicitRefresh,
+    EnableCachedCritic, EnableCachedPosts, RescoreCachedPostsAlways,
     SkipCachedPostsOnExplicitRefresh,
 };
 use crate::scorers::phoenix_scorer::record_ranker_vm_rank;
@@ -46,8 +46,7 @@ impl QueryHydrator<ScoredPostsQuery> for CachedPostsQueryHydrator {
         );
 
         let start = Instant::now();
-        let rescore =
-            query.params.get(RescoreCachedPostsOnExplicitRefresh) && is_explicit_refresh(query);
+        let rescore = query.params.get(RescoreCachedPostsAlways);
         let fetch_critic = query.params.get(EnableCachedCritic) && !rescore;
         let posts_fut =
             tokio::time::timeout(REDIS_GET_TIMEOUT, self.redis_client.get(cache_key.clone()));

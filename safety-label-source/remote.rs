@@ -378,7 +378,7 @@ impl LookupError {
 
 pub(crate) type LookupResults = FxHashMap<u64, Result<vf_pb::SafetyLabelMap, LookupError>>;
 
-pub(crate) type StaleEntries = FxHashMap<u64, Arc<vf_pb::SafetyLabelMap>>;
+pub(crate) type StaleIds = FxHashSet<u64>;
 
 fn label_cache_unavailable() -> LookupError {
     LookupError::new(
@@ -414,7 +414,7 @@ pub(crate) trait RemoteLabels: Send + Sync {
                         async fn get(
         &self,
         ids: &[u64],
-        stale: &StaleEntries,
+        stale: &StaleIds,
         answer_by: Option<tokio::time::Instant>,
     ) -> LookupResults;
 
@@ -542,14 +542,14 @@ impl RemoteSource {
         &self,
         tweet_id: u64,
         past_deadline: bool,
-        stale: &StaleEntries,
+        stale: &StaleIds,
         outage_ids: &mut FxHashSet<u64>,
         fallback_ids: &mut Vec<u64>,
         results: &mut LookupResults,
     ) {
-        if past_deadline && !stale.contains_key(&tweet_id) {
+        if past_deadline && !stale.contains(&tweet_id) {
             results.insert(tweet_id, Err(missed_deadline()));
-        } else if !stale.contains_key(&tweet_id) && self.admit_outage_read() {
+        } else if !stale.contains(&tweet_id) && self.admit_outage_read() {
             outage_ids.insert(tweet_id);
             fallback_ids.push(tweet_id);
         } else {
@@ -595,7 +595,7 @@ impl RemoteLabels for RemoteSource {
     async fn get(
         &self,
         ids: &[u64],
-        stale: &StaleEntries,
+        stale: &StaleIds,
         answer_by: Option<tokio::time::Instant>,
     ) -> LookupResults {
         let context = ReadContext {
@@ -1091,7 +1091,7 @@ mod tests {
             LabelMetrics::default(),
         );
 
-        let results = source.get(&[42, 42], &StaleEntries::default(), None).await;
+        let results = source.get(&[42, 42], &StaleIds::default(), None).await;
 
         assert!(results.get(&42).unwrap().is_ok());
         assert_eq!(fetcher.calls(), vec![vec![42]]);
@@ -1115,7 +1115,7 @@ mod tests {
         );
 
         let results = source
-            .get(&[1, 2, 3, 4, 5], &StaleEntries::default(), None)
+            .get(&[1, 2, 3, 4, 5], &StaleIds::default(), None)
             .await;
 
         assert_eq!(results.len(), 5);
@@ -1146,7 +1146,7 @@ mod tests {
             LabelMetrics::default(),
         );
 
-        let results = source.get(&[42], &StaleEntries::default(), None).await;
+        let results = source.get(&[42], &StaleIds::default(), None).await;
 
         assert!(matches!(
             results.get(&42),
@@ -1167,7 +1167,7 @@ mod tests {
 
         let answer_by = tokio::time::Instant::now();
         let results = source
-            .get(&[42], &StaleEntries::default(), Some(answer_by))
+            .get(&[42], &StaleIds::default(), Some(answer_by))
             .await;
 
         assert!(matches!(
@@ -1191,7 +1191,7 @@ mod tests {
 
         let answer_by = tokio::time::Instant::now();
         let results = source
-            .get(&[1, 2], &StaleEntries::default(), Some(answer_by))
+            .get(&[1, 2], &StaleIds::default(), Some(answer_by))
             .await;
 
         for id in [1, 2] {
@@ -1229,7 +1229,7 @@ mod tests {
             metrics,
         );
 
-        let results = source.get(&[42], &StaleEntries::default(), None).await;
+        let results = source.get(&[42], &StaleIds::default(), None).await;
 
         assert!(results.get(&42).unwrap().is_ok());
         assert_eq!(fetcher.calls(), vec![vec![42]]);
@@ -1687,7 +1687,7 @@ mod tests {
         )
         .with_outage_budget(2);
         let dup_answers = dup_remote
-            .get(&[1, 1, 1, 2], &StaleEntries::default(), None)
+            .get(&[1, 1, 1, 2], &StaleIds::default(), None)
             .await;
         assert!(dup_answers[&1].is_ok());
         assert!(dup_answers[&2].is_ok());
@@ -1701,7 +1701,7 @@ mod tests {
             LabelMetrics::default(),
         )
         .with_outage_budget(0);
-        let zero_answers = zero_remote.get(&[1], &StaleEntries::default(), None).await;
+        let zero_answers = zero_remote.get(&[1], &StaleIds::default(), None).await;
         assert!(matches!(
             zero_answers.get(&1),
             Some(Err(err)) if err.kind == FailureKind::LabelCacheUnavailable
@@ -1755,8 +1755,8 @@ mod tests {
         .with_outage_budget(1)
         .with_dragonfly(Arc::new(HangingCache), ServingMode::Ramp(ramp));
 
-        let mut stale = StaleEntries::default();
-        stale.insert(stale_id, Arc::new(vf_pb::SafetyLabelMap::default()));
+        let mut stale = StaleIds::default();
+        stale.insert(stale_id);
 
         let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
         let first = remote
@@ -1772,9 +1772,7 @@ mod tests {
         ));
         assert!(fetcher.calls().is_empty());
 
-        let second = remote
-            .get(&[later_id], &StaleEntries::default(), None)
-            .await;
+        let second = remote.get(&[later_id], &StaleIds::default(), None).await;
         assert!(
             second[&later_id].is_ok(),
             "past-deadline failure must not spend the outage budget"

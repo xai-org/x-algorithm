@@ -23,6 +23,7 @@ pub struct VMRankerServiceImpl {
     request_semaphore: Arc<Semaphore>,
     dpp: Option<DppContext>,
     user_debias: Option<Arc<UserDebiasStore>>,
+    user_debias_alt: Option<Arc<UserDebiasStore>>,
     config: Option<Arc<RankingConfig>>,
     carousel_models: Option<Arc<CarouselModelStore>>,
 }
@@ -46,9 +47,15 @@ impl VMRankerServiceImpl {
             request_semaphore: Arc::new(Semaphore::new(max_concurrent_requests)),
             dpp,
             user_debias,
+            user_debias_alt: None,
             config,
             carousel_models: None,
         }
+    }
+
+    pub fn with_user_debias_alt(mut self, store: Option<Arc<UserDebiasStore>>) -> Self {
+        self.user_debias_alt = store;
+        self
     }
 
     pub fn with_carousel_models(mut self, store: Option<Arc<CarouselModelStore>>) -> Self {
@@ -112,6 +119,10 @@ impl VmRankerService for VMRankerServiceImpl {
             dpp: self.dpp.clone(),
             debias: DebiasModels {
                 user: self.user_debias.as_ref().and_then(|store| store.model()),
+                user_alt: self
+                    .user_debias_alt
+                    .as_ref()
+                    .and_then(|store| store.model()),
                 user_changed_at_ms: self
                     .user_debias
                     .as_ref()

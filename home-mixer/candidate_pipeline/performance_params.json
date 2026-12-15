@@ -1,6 +1,7 @@
 {
   "rust_home_mixer_ads_blender": "",
   "rust_home_mixer_ads_bs_author_fallback_enabled": false,
+  "rust_home_mixer_ads_bs_sfa_score_enabled": false,
   "rust_home_mixer_ads_bs_v2_exp_enabled": false,
   "rust_home_mixer_ads_time_gap_clamp_hi": 0,
   "rust_home_mixer_ads_time_gap_clamp_lo": 0,

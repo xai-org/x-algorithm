@@ -605,9 +605,19 @@ MODEL_CFGS = {
     "home_direct_packed": _make_cfg(
         {
             **_home_direct_packed_base(),
+            "history_seq_len": 2046,
+            "seqpack_distribution": BetaLengthDistribution(
+                min_len=254,
+                max_len=2046,
+                mean_len=510,
+                block_size=128,
+                full_len_prob=0.14,
+            ),
+            "seqpack_keep_all_not_interested_history": True,
+            "metrics_per_user_ndcg": True,
             "ep": 64,
             "bs_per_device": 1024,
-            "num_microbatch": 8,
+            "num_microbatch": 16,
             "remat_policy": RematType.SAVE_H100_RECSYS,
             "optim_config": replace(
                 _home_direct_packed_base()["optim_config"], muon_ns_shard_group_size=8
@@ -923,6 +933,7 @@ def make_trainer(config_name: str, mparams: dict, dataset_type: str) -> RecsysTr
             metric_mask_keys=mparams.get("metric_mask_keys"),
             metric_own_slice=mparams.get("metric_own_slice", False),
             metrics_ndcg_shared_sorts=mparams.get("metrics_ndcg_shared_sorts", False),
+            metrics_per_user_ndcg=mparams.get("metrics_per_user_ndcg", False),
             conversion_delay_slice_thresholds_s=tuple(
                 mparams.get("conversion_delay_slice_thresholds_s", ())
             ),
@@ -1155,6 +1166,9 @@ def make_trainer(config_name: str, mparams: dict, dataset_type: str) -> RecsysTr
         seqpack_candidate_packing=mparams.get("seqpack_candidate_packing", False),
         seqpack_candidate_count=mparams.get("seqpack_candidate_count", []),
         seqpack_distribution=seqpack_distribution,
+        seqpack_keep_all_not_interested_history=mparams.get(
+            "seqpack_keep_all_not_interested_history", False
+        ),
         dataset=dataset,
         parallel_config=ParallelConfig(
             ep=mparams["ep"],

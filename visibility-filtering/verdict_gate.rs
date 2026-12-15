@@ -269,6 +269,10 @@ impl Case {
                         tweet_ids: vec![self.post_id],
                     });
                     request.set_timeout(Duration::from_millis(CALL_TIMEOUT_MS));
+                    #[expect(
+                        deprecated,
+                        reason = "verdict gate still exercises VF GetSafetyLabels until route removal"
+                    )]
                     let response = VisibilityFilteringServiceClient::new(channel.clone())
                         .get_safety_labels(request)
                         .await?;

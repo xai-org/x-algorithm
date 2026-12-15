@@ -12,10 +12,11 @@ from pydantic import Field, BaseModel
 from av.stream import Stream
 from av.container import InputContainer
 
+from video_tools.general_overlay import build_general_overlay_exhibits
 from video_tools.image import (
-    resize_tile,
-    enhance_image_with_clahe,
     build_motion_reveal_images,
+    enhance_image_with_clahe,
+    resize_tile,
 )
 
 logger = logging.getLogger(__name__)
@@ -37,7 +38,10 @@ class VideoData(BaseModel):
     combined_bytes: bytes | None = None
     total_duration: float | None = None
     motion_reveal_frames: list[bytes] = Field(default_factory=list)
+    general_overlay_frames: list[bytes] = Field(default_factory=list)
+    general_overlay_labels: list[str] = Field(default_factory=list)
     sharp_frames: list[VideoFrame] = Field(default_factory=list)
+    sharp_frames_extra: list[int] = Field(default_factory=list)
 
 
 class VideoFramesExtractor:
@@ -50,9 +54,12 @@ class VideoFramesExtractor:
         enable_clahe: bool = False,
         include_combined_video_bytes: bool = True,
         enable_motion_reveal: bool = False,
+        enable_general_overlay: bool = False,
         max_duration: float | None = None,
         sharp_frames: bool = False,
         even_sampling: bool = False,
+        sharp_extra_frame_seconds: float | None = None,
+        sharp_max_frames: int = 0,
     ) -> VideoData:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
@@ -64,9 +71,12 @@ class VideoFramesExtractor:
             enable_clahe,
             include_combined_video_bytes,
             enable_motion_reveal,
+            enable_general_overlay,
             max_duration,
             sharp_frames,
             even_sampling,
+            sharp_extra_frame_seconds,
+            sharp_max_frames,
         )
 
     @classmethod
@@ -78,9 +88,12 @@ class VideoFramesExtractor:
         enable_clahe: bool = False,
         include_combined_video_bytes: bool = True,
         enable_motion_reveal: bool = False,
+        enable_general_overlay: bool = False,
         max_duration: float | None = None,
         sharp_frames: bool = False,
         even_sampling: bool = False,
+        sharp_extra_frame_seconds: float | None = None,
+        sharp_max_frames: int = 0,
     ) -> VideoData:
         logger.info(f"Extracting maximum {max_frames} frames from video")
 
@@ -101,10 +114,18 @@ class VideoFramesExtractor:
             )
             frames = cls._extract_frames_at_times(container, sample_times)
             sharp: list[VideoFrame] = []
+            sharp_extra: list[int] = []
             if sharp_frames:
+                extra = cls._sharp_extra(
+                    total_duration,
+                    len(sample_times),
+                    max_frames,
+                    sharp_extra_frame_seconds,
+                    sharp_max_frames,
+                )
                 try:
-                    sharp = cls._extract_sharpest_frames(
-                        container, total_duration, len(sample_times)
+                    sharp, sharp_extra = cls._extract_sharpest_frames(
+                        container, total_duration, len(sample_times), extra
                     )
                 except Exception:
                     logger.warning(
@@ -113,7 +134,11 @@ class VideoFramesExtractor:
                     )
 
             reveal_input = frames
-            if enable_motion_reveal and frames and total_duration > 0:
+            if (
+                (enable_motion_reveal or enable_general_overlay)
+                and frames
+                and total_duration > 0
+            ):
                 dense_times = [
                     i * total_duration / _MOTION_REVEAL_DENSE_SAMPLES
                     for i in range(_MOTION_REVEAL_DENSE_SAMPLES)
@@ -140,6 +165,13 @@ class VideoFramesExtractor:
                     exc_info=True,
                 )
 
+        general_overlay_frames: list[bytes] = []
+        general_overlay_labels: list[str] = []
+        if enable_general_overlay:
+            general_overlay_frames, general_overlay_labels = (
+                build_general_overlay_exhibits([frame.frame for frame in reveal_input])
+            )
+
         for frame in frames:
             frame.frame = cls._process_frame(frame.frame, tile_size, enable_clahe)
         for frame in sharp:
@@ -155,7 +187,10 @@ class VideoFramesExtractor:
             combined_bytes=combined_bytes,
             total_duration=total_duration,
             motion_reveal_frames=motion_reveal_frames,
+            general_overlay_frames=general_overlay_frames,
+            general_overlay_labels=general_overlay_labels,
             sharp_frames=sharp,
+            sharp_frames_extra=sharp_extra,
         )
 
     @classmethod
@@ -192,22 +227,52 @@ class VideoFramesExtractor:
         return times
 
     @classmethod
+    def _sharp_extra(
+        cls,
+        total_duration: float,
+        sampled: int,
+        max_frames: int,
+        extra_frame_seconds: float | None,
+        most: int,
+    ) -> int:
+        if not extra_frame_seconds or sampled < max_frames:
+            return 0
+        wanted = math.ceil(
+            max(total_duration - (max_frames - 1), 0.0) / extra_frame_seconds
+        )
+        return max(0, min(wanted, sampled - 1, most - sampled))
+
+    @classmethod
     def _extract_sharpest_frames(
-        cls, container: InputContainer, total_duration: float, count: int
-    ) -> list[VideoFrame]:
-        span = max(total_duration - _SHARP_WINDOW_SEC, 0.0)
-        starts = [0.0] if count == 1 else [i * span / (count - 1) for i in range(count)]
+        cls,
+        container: InputContainer,
+        total_duration: float,
+        count: int,
+        extra: int = 0,
+    ) -> tuple[list[VideoFrame], list[int]]:
+        window = (
+            min(_SHARP_WINDOW_SEC, total_duration / count)
+            if count
+            else _SHARP_WINDOW_SEC
+        )
+        span = max(total_duration - window, 0.0)
+        step = span / (count - 1) if count > 1 else 0.0
+        starts = [(i * step, False) for i in range(count)]
+        starts += [
+            ((int((k + 0.5) * (count - 1) / extra) + 0.5) * step, True)
+            for k in range(extra)
+        ]
         video_stream = next(s for s in container.streams if s.type == "video")
         time_base = cls._get_video_time_base(container, video_stream)
-        out = []
-        for start in starts:
+        out, extra_indices = [], []
+        for start, is_extra in sorted(starts):
             container.seek(int(start / time_base), stream=video_stream)
             best, best_score, best_time, scored = None, -1.0, start, 0
             for frame in container.decode(video=0):
                 if frame.pts is None or frame.pts * time_base < start:
                     continue
                 if best is not None and (
-                    frame.pts * time_base >= start + _SHARP_WINDOW_SEC
+                    frame.pts * time_base >= start + window
                     or scored == _SHARP_MAX_FRAMES_PER_WINDOW
                 ):
                     break
@@ -233,8 +298,10 @@ class VideoFramesExtractor:
                 else (False, None)
             )
             if ret:
+                if is_extra:
+                    extra_indices.append(len(out))
                 out.append(VideoFrame(time_sec=best_time, frame=jpeg.tobytes()))
-        return out
+        return out, extra_indices
 
     @classmethod
     def _extract_frames_at_times(

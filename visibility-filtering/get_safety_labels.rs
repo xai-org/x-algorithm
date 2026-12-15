@@ -56,7 +56,7 @@ impl GetSafetyLabelsEndpoint {
         metrics.count(
             &LABEL_LOOKUP_TWEETS,
             ["success"],
-            response.results().len() as u64,
+            response.results_len() as u64,
         );
         metrics.count(
             &LABEL_LOOKUP_TWEETS,
@@ -132,14 +132,7 @@ mod tests {
 
         let response = handle_with_100ms_timeout(labels, vec![1, 2]).await;
 
-        assert_eq!(
-            response
-                .results()
-                .iter()
-                .map(|(id, _)| *id)
-                .collect::<Vec<_>>(),
-            vec![1]
-        );
+        assert_eq!(response.result_ids().collect::<Vec<_>>(), vec![1]);
         assert_eq!(response.failed_ids(), &[2]);
     }
 
@@ -148,7 +141,7 @@ mod tests {
         let response =
             handle_with_100ms_timeout(FakeLabels::default().cache_hanging(1), vec![1]).await;
 
-        assert!(response.results().is_empty());
+        assert_eq!(response.results_len(), 0);
         assert_eq!(response.failed_ids(), &[1]);
     }
 }

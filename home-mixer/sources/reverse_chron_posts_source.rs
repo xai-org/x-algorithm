@@ -77,6 +77,7 @@ fn post_candidate_to_scored_post(candidate: &PostCandidate) -> ScoredPost {
         brand_safety_verdict: candidate
             .brand_safety_verdict
             .unwrap_or(BrandSafetyVerdict::MediumRisk) as i32,
+        sfa_score: candidate.sfa_score,
         tweet_text: candidate.tweet_text.clone(),
         ..Default::default()
     }

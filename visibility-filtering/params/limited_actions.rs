@@ -224,6 +224,7 @@ impl LimitedActionsPolicies {
         viewer: &RequestViewer,
         reasons: impl IntoIterator<Item = LimitedEngagementReason>,
         metrics: &Metrics,
+        logs_impressions: bool,
     ) -> Self {
         let language = viewer
             .context()
@@ -249,9 +250,16 @@ impl LimitedActionsPolicies {
             });
             reason_recipient.set_reason(reason);
             let results = feature_switches.match_recipient(reason_recipient);
-            let names = results
-                .get_array_no_impression(LIMITED_ACTIONS_KEY)
-                .map_or(&[][..], Vec::as_slice);
+            let names = if logs_impressions
+                && results
+                    .matched_experiments_for_param(LIMITED_ACTIONS_KEY)
+                    .is_some()
+            {
+                results.get_array(LIMITED_ACTIONS_KEY)
+            } else {
+                results.get_array_no_impression(LIMITED_ACTIONS_KEY)
+            }
+            .map_or(&[][..], Vec::as_slice);
             let mut action_types = names
                 .iter()
                 .filter_map(|name| LimitedActionType::from_snake(name.as_str()?))

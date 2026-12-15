@@ -233,6 +233,23 @@ impl ClientSwitches {
             viewer,
             reasons,
             metrics,
+            false,
+        )
+    }
+
+    pub fn served_limited_actions_policies(
+        &self,
+        viewer: &RequestViewer,
+        reasons: impl IntoIterator<Item = LimitedEngagementReason>,
+        metrics: &Metrics,
+    ) -> LimitedActionsPolicies {
+        LimitedActionsPolicies::resolve(
+            &self.feature_switches.load().limited_actions,
+            &self.copy,
+            viewer,
+            reasons,
+            metrics,
+            true,
         )
     }
 

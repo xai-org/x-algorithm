@@ -10,8 +10,13 @@ import threading
 import time
 
 import jax
-import orbax.checkpoint as ocp
 import tensorstore as ts
+
+from xai_checkpointing import fix_jax, o2_kvstore
+from xai_checkpointing import save as checkpointing_save
+from xai_checkpointing.encrypted_kvstore import at_dir, encrypted_kvstore, use_encrypted_kvstore
+
+import orbax.checkpoint as ocp
 from orbax.checkpoint._src.handlers import pytree_checkpoint_handler as _pytree
 from orbax.checkpoint._src.handlers.base_pytree_checkpoint_handler import (
     BasePyTreeCheckpointHandler,
@@ -20,9 +25,6 @@ from orbax.checkpoint._src.metadata import checkpoint as _step_metadata
 from orbax.checkpoint._src.metadata import sharding as sharding_metadata
 from orbax.checkpoint._src.multihost import multihost
 
-from xai_checkpointing import save as checkpointing_save
-from xai_checkpointing.encrypted_kvstore import at_dir, encrypted_kvstore, use_encrypted_kvstore
-
 rank_logger = logging.getLogger("rank")
 
 _ENVELOPE_MAGIC = b"XAIENC01"
@@ -30,13 +32,18 @@ _SPECIAL_CASE_NAMES = ("_DEK", "_DEK.claim")
 _SWEEP_THREADS = 64
 
 
+def _dir_ref(directory) -> pathlib.Path | str:
+    s = str(directory)
+    return s if o2_kvstore.is_object_store_uri(s) else pathlib.Path(s)
+
+
 def encrypt_write(base, directory, name: str, data: bytes) -> None:
-    kv = ts.KvStore.open(at_dir(base, pathlib.Path(str(directory)))).result()
+    kv = ts.KvStore.open(at_dir(base, _dir_ref(directory))).result()
     kv.write(name, data).result()
 
 
 def decrypt_read(base, directory, name: str) -> bytes:
-    kv = ts.KvStore.open(at_dir(base, pathlib.Path(str(directory)))).result()
+    kv = ts.KvStore.open(at_dir(base, _dir_ref(directory))).result()
     result = kv.read(name).result()
     if result.state == "missing":
         raise FileNotFoundError(f"{name} does not exist at {directory}")
@@ -70,8 +77,11 @@ class EncryptedPyTreeCheckpointHandler(BasePyTreeCheckpointHandler):
             key = str(directory)
             if self._base_dir != key:
                 self._base_dir = key
+                target: pathlib.Path | str = (
+                    key if o2_kvstore.is_object_store_uri(key) else pathlib.Path(key)
+                )
                 self._base = encrypted_kvstore(
-                    pathlib.Path(key), self._kms_client, self._encryption_chunk_size
+                    target, self._kms_client, self._encryption_chunk_size
                 )
             return self._base
 
@@ -100,7 +110,7 @@ class EncryptedPyTreeCheckpointHandler(BasePyTreeCheckpointHandler):
         )
 
     def finalize(self, directory):
-        path = pathlib.Path(str(directory))
+        path = _dir_ref(directory)
         start = time.monotonic()
         checkpointing_save.finalize_ts(
             path,
@@ -130,7 +140,7 @@ class EncryptedCheckpointMetadataStore:
         checkpoint_path: str | os.PathLike,
         checkpoint_metadata: _step_metadata.StepMetadata,
     ) -> None:
-        directory = pathlib.Path(str(checkpoint_path))
+        directory = _dir_ref(checkpoint_path)
         encrypt_write(
             self._base_for(directory),
             directory,
@@ -139,7 +149,7 @@ class EncryptedCheckpointMetadataStore:
         )
 
     def read(self, checkpoint_path: str | os.PathLike) -> _step_metadata.StepMetadata | None:
-        directory = pathlib.Path(str(checkpoint_path))
+        directory = _dir_ref(checkpoint_path)
         kv = ts.KvStore.open(at_dir(self._base_for(directory), directory)).result()
         result = kv.read("_CHECKPOINT_METADATA").result()
         if result.state == "missing":
@@ -359,10 +369,35 @@ def _is_enveloped(file: str) -> bool:
         return fh.read(8) == _ENVELOPE_MAGIC
 
 
-def assert_all_enveloped(path: pathlib.Path) -> None:
-    if not (path / "_DEK").is_file():
-        raise RuntimeError(f"encrypted save left no master _DEK at {path}; not committing")
-    with os.scandir(path) as scan:
+def _is_o2_enveloped(uri: str, key: str) -> bool:
+    return o2_kvstore.kv_read_prefix(uri, key, len(_ENVELOPE_MAGIC)) == _ENVELOPE_MAGIC
+
+
+def assert_all_enveloped(path: pathlib.Path | str) -> None:
+    if o2_kvstore.is_object_store_uri(path):
+        uri = str(path)
+        if not o2_kvstore.kv_exists(uri, "_DEK"):
+            raise RuntimeError(f"encrypted save left no master _DEK at {uri}; not committing")
+        keys = [
+            key
+            for key in o2_kvstore.kv_list(uri)
+            if os.path.basename(key) not in _SPECIAL_CASE_NAMES and not key.startswith("_o2/")
+        ]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=_SWEEP_THREADS) as pool:
+            enveloped = list(pool.map(lambda k: _is_o2_enveloped(uri, k), keys))
+        offenders = sorted(
+            o2_kvstore.join_uri(uri, key) for key, ok in zip(keys, enveloped, strict=True) if not ok
+        )
+        if offenders:
+            raise RuntimeError(
+                f"encrypted save left plaintext at rest; not committing: {offenders}"
+            )
+        return
+
+    local_path = pathlib.Path(path)
+    if not (local_path / "_DEK").is_file():
+        raise RuntimeError(f"encrypted save left no master _DEK at {local_path}; not committing")
+    with os.scandir(local_path) as scan:
         top_level = list(scan)
     files = [entry.path for entry in top_level if not entry.is_dir()]
     subdirs = [entry.path for entry in top_level if entry.is_dir() and not entry.is_symlink()]

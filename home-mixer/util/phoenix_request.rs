@@ -1,8 +1,9 @@
 use crate::models::candidate::{CandidateHelpers, PostCandidate, RetrievalSource};
 use crate::models::query::ScoredPostsQuery;
 use crate::params::{
-    EnableUserSignupTime, PhoenixExperimentOverrides, PhoenixRankerFollowedUsersSize,
-    PhoenixRequestCacheFollowedUsersSize, PhoenixScoresResultSize, RerankerHeadTag,
+    EnableUserSignupTime, PhoenixAuthorCountsClusters, PhoenixExperimentOverrides,
+    PhoenixRankerFollowedUsersSize, PhoenixRequestCacheFollowedUsersSize, PhoenixScoresResultSize,
+    RerankerHeadTag,
 };
 use crate::util::post_engagers::set_post_engagers;
 use crate::util::shadow::shadow_followed_users_size_for_cluster;
@@ -28,6 +29,7 @@ use xai_stats_receiver::global_stats_receiver;
 
 const PHOENIX_CLIENT_MAX_CANDIDATES: usize = 2800;
 const RETRIEVAL_VALUE_MODEL_WEIGHTS_METRIC: &str = "PhoenixRetrieval.ValueModelWeights";
+const COUNT_INPUTS_METRIC: &str = "PhoenixRequest.count_inputs";
 const MAX_CACHED_VALUE_MODEL_WEIGHTS: usize = 64;
 
 type ParsedValueModelWeights = Option<Arc<HashMap<String, f32>>>;
@@ -254,6 +256,24 @@ pub fn set_shadow_followed_users(
     }
 }
 
+pub fn author_counts_for(query: &ScoredPostsQuery, cluster: PhoenixCluster) -> bool {
+    let name: &'static str = cluster.into();
+    let sent = query
+        .params
+        .get(PhoenixAuthorCountsClusters)
+        .iter()
+        .any(|c| c.trim() == name);
+    if let Some(receiver) = global_stats_receiver() {
+        let author = if sent { "sent" } else { "omitted" };
+        receiver.incr(
+            COUNT_INPUTS_METRIC,
+            &[("phoenix_cluster", name), ("author", author)],
+            1,
+        );
+    }
+    sent
+}
+
 fn followed_users_of_size(query: &ScoredPostsQuery, size: usize) -> Option<FollowedUsers> {
     let followed = &query.user_features.followed_user_ids;
     let known = query.followed_user_ids_hydrated || !followed.is_empty();
@@ -272,10 +292,11 @@ fn candidate_to_tweet_info(
     query: &ScoredPostsQuery,
     followed_ids: &FxHashSet<u64>,
     serve_time_ms: i64,
+    author_counts: bool,
 ) -> xai_recsys_proto::TweetInfo {
     let is_followed = followed_ids.contains(&c.get_original_author_id())
         || c.get_original_author_id() == query.user_id;
-    let mut tweet_info = c.as_tweet_info(is_followed);
+    let mut tweet_info = c.as_tweet_info(is_followed, author_counts);
     if let Some(record) = &c.post_engagers {
         set_post_engagers(&mut tweet_info, record, query.user_id, serve_time_ms);
     }
@@ -290,12 +311,13 @@ pub fn build_tweet_infos(
     query: &ScoredPostsQuery,
     candidates: &[PostCandidate],
     serve_time_ms: i64,
+    author_counts: bool,
 ) -> Vec<xai_recsys_proto::TweetInfo> {
     let followed_ids = followed_user_ids(query);
     candidates
         .iter()
         .take(max_request_candidates(query))
-        .map(|c| candidate_to_tweet_info(c, query, &followed_ids, serve_time_ms))
+        .map(|c| candidate_to_tweet_info(c, query, &followed_ids, serve_time_ms, author_counts))
         .collect()
 }
 
@@ -400,13 +422,15 @@ pub fn build_prediction_request(
     candidates: &[PostCandidate],
     product_surface: ProductSurface,
     serve_time_ms: i64,
+    author_counts: bool,
 ) -> PredictNextActionsRequest {
     let mut request = build_request_without_sequence_and_candidates(query, product_surface);
     request.return_candidate_tweet_id_only = true;
     if let Some(user_context) = request.user_context.as_mut() {
         user_context.followed_users = ranker_followed_users(query);
     }
-    request.candidate_sets[0].candidates = build_tweet_infos(query, candidates, serve_time_ms);
+    request.candidate_sets[0].candidates =
+        build_tweet_infos(query, candidates, serve_time_ms, author_counts);
     let mut sequence = query.scoring_sequence.clone().unwrap_or_default();
     sequence.reranker_head_tag = Some(query.params.get(RerankerHeadTag) as u32);
     request.sequences = vec![sequence];
@@ -426,8 +450,13 @@ pub fn build_immersive_prediction_request(
     request.candidate_sets[0].candidates = candidates
         .iter()
         .map(|candidate| {
-            let tweet_info =
-                candidate_to_tweet_info(candidate, query, &followed_ids, query.request_time_ms);
+            let tweet_info = candidate_to_tweet_info(
+                candidate,
+                query,
+                &followed_ids,
+                query.request_time_ms,
+                true,
+            );
             TweetInfo {
                 first_video_duration_ms: tweet_info.min_video_duration_ms,
                 ..tweet_info
@@ -469,6 +498,7 @@ mod tests {
             &[candidate(1)],
             ProductSurface::HomeTimelineRanking,
             0,
+            true,
         );
         assert!(request.return_candidate_tweet_id_only);
     }
@@ -489,8 +519,14 @@ mod tests {
 
     fn sent_candidates(query: &ScoredPostsQuery, pool: u64) -> usize {
         let candidates: Vec<PostCandidate> = (1..=pool).map(candidate).collect();
-        build_prediction_request(query, &candidates, ProductSurface::HomeTimelineRanking, 0)
-            .candidate_sets[0]
+        build_prediction_request(
+            query,
+            &candidates,
+            ProductSurface::HomeTimelineRanking,
+            0,
+            true,
+        )
+        .candidate_sets[0]
             .candidates
             .len()
     }
@@ -540,6 +576,7 @@ mod tests {
                 &[candidate(1)],
                 ProductSurface::HomeTimelineRanking,
                 0,
+                true,
             );
             let sent = request.user_context.unwrap().user_account_age_secs;
             assert_eq!(sent, expected, "switch {flag}, created {created:?}");
@@ -685,6 +722,7 @@ mod tests {
                 &[candidate(1)],
                 ProductSurface::HomeTimelineRanking,
                 0,
+                true,
             )
             .user_context
             .unwrap()
@@ -735,6 +773,7 @@ mod tests {
                 &[candidate(1)],
                 ProductSurface::HomeTimelineRanking,
                 0,
+                true,
             );
             set_shadow_followed_users(&mut request, &query, cluster);
             request.user_context.unwrap().followed_users
@@ -744,6 +783,53 @@ mod tests {
             Some(sample_followed_users([7, 8, 9], 2, 42))
         );
         assert_eq!(sent(PhoenixCluster::Experiment28Fou), None);
+    }
+
+    #[test]
+    fn author_counts_reach_only_the_clusters_listed_for_them() {
+        let fs = xai_feature_switches::FeatureSwitches::new(vec![]).unwrap();
+        let mut results =
+            fs.match_recipient(&xai_feature_switches::RecipientBuilder::new().build());
+        results.override_fs(
+            "rust_home_mixer_phoenix_author_counts_clusters".to_string(),
+            r#"["Experiment12Fou", "Experiment5Fou"]"#,
+        );
+        let query = ScoredPostsQuery {
+            params: results.into(),
+            ..query()
+        };
+        let counted = PostCandidate {
+            fav_count: Some(2),
+            post_engagement_counts: Some(Arc::new(
+                crate::models::candidate::PostEngagementCounts {
+                    linger_lt10s_count: 3,
+                    ..Default::default()
+                },
+            )),
+            author_engagement_counts: Some(Arc::new(xai_recsys_proto::EngagementCounts {
+                present: true,
+                ..Default::default()
+            })),
+            ..candidate(1)
+        };
+        let sent = |cluster| {
+            let request = build_prediction_request(
+                &query,
+                std::slice::from_ref(&counted),
+                ProductSurface::HomeTimelineRanking,
+                0,
+                author_counts_for(&query, cluster),
+            );
+            let info = &request.candidate_sets[0].candidates[0];
+            (
+                info.fav_count,
+                info.linger_lt10s_count,
+                info.author_engagement_counts.is_some(),
+            )
+        };
+        assert_eq!(sent(PhoenixCluster::Experiment12Fou), (2, 3, true));
+        assert_eq!(sent(PhoenixCluster::Experiment5Fou), (2, 3, true));
+        assert_eq!(sent(PhoenixCluster::Experiment1Fou), (2, 3, false));
     }
 
     #[test]

@@ -330,7 +330,7 @@ mod tests {
             let values = h.fetch_values(&q, &[&candidate]).await;
             let mut hydrated = [candidate.clone()];
             h.apply(&q, &mut hydrated, values);
-            let info = hydrated[0].as_tweet_info(false);
+            let info = hydrated[0].as_tweet_info(false, true);
             let sent = [
                 info.not_interested_count,
                 info.linger_lt10s_count,

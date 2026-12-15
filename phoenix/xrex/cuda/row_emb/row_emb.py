@@ -64,6 +64,9 @@ except AttributeError as e:
     ) from e
 
 
+UNIQUE_CAPACITY = bool(getattr(row_emb_api, "UNIQUE_CAPACITY", False))
+
+
 class RowEmbContextHandle(NamedTuple):
     context_id: int
     group_size: int
@@ -76,9 +79,10 @@ class RowEmbContextHandle(NamedTuple):
     mesh: jax.sharding.Mesh
     table_axis: tuple[str, ...]
     data_axis: tuple[str, ...]
+    unique_capacity: int = 0
 
     def attrs(self) -> dict:
-        return dict(
+        attrs = dict(
             context_id=self.context_id,
             group_size=self.group_size,
             flatten_replicas=np.asarray(self.flatten_replicas, dtype=np.int64),
@@ -88,6 +92,9 @@ class RowEmbContextHandle(NamedTuple):
             recv_capacity=self.recv_capacity,
             num_devices_per_node=self.num_devices_per_node,
         )
+        if 0 < self.unique_capacity < self.tokens_per_rank:
+            attrs["unique_capacity"] = self.unique_capacity
+        return attrs
 
 
 def make_context_handle(
@@ -100,6 +107,7 @@ def make_context_handle(
     vocab_rows: int,
     recv_factor: float,
     num_devices_per_node: int,
+    unique_factor: float = 1.0,
 ) -> RowEmbContextHandle:
     for axis in dict.fromkeys((*table_axis, *data_axis)):
         if axis not in mesh.shape:
@@ -134,11 +142,20 @@ def make_context_handle(
         raise ValueError(f"row_emb emb_width={emb_width} must be a multiple of 8")
     if recv_factor <= 0:
         raise ValueError(f"row_emb recv_factor={recv_factor} must be positive")
+    if not (0 < unique_factor <= 1.0):
+        raise ValueError(f"row_emb unique_factor={unique_factor} must be in (0, 1]")
     tokens_per_rank = tokens_per_batch // group_size
+    unique_capacity = min(int(math.ceil(tokens_per_rank * unique_factor)), tokens_per_rank)
+    if unique_capacity < tokens_per_rank and not UNIQUE_CAPACITY:
+        raise RuntimeError(
+            "stale xrex-cuda-kernels build: row_emb has no unique_capacity support "
+            "(row_emb_unique_factor < 1.0)"
+        )
     recv_capacity = min(int(math.ceil(tokens_per_rank * recv_factor)), tokens_per_rank * group_size)
     device_ids = [d.id for d in mesh.devices.flatten()]
     flatten_replicas = tuple(device_ids[pos] for pos in flatten_replicas)
     group_key = get_context_id(group_size, flatten_replicas)
+    extra_key = (unique_capacity,) if unique_capacity < tokens_per_rank else ()
     context_id = get_context_id(
         group_key,
         (
@@ -148,6 +165,7 @@ def make_context_handle(
             recv_capacity,
             num_devices_per_node,
             7,
+            *extra_key,
         ),
     )
     return RowEmbContextHandle(
@@ -162,6 +180,7 @@ def make_context_handle(
         mesh=mesh,
         table_axis=tuple(table_axis),
         data_axis=tuple(data_axis),
+        unique_capacity=unique_capacity,
     )
 
 

@@ -6,8 +6,8 @@ use log::warn;
 use prost::Message;
 use xai_feature_switches::{AuthorRulesEvaluator, Params};
 use xai_value_model::{
-    compute_value_scores, set_user_video_continuation, weighted_terms, CandidateScoringInputs,
-    ClassFactors, PhoenixScores, QueryScoringContext, ValueModelWeights, ValueScores,
+    CandidateScoringInputs, ClassFactors, PhoenixScores, QueryScoringContext, ValueModelWeights,
+    ValueScores, compute_value_scores, set_user_video_continuation, weighted_terms,
 };
 use xai_vm_ranker_proto::experiment::CandidatePayload;
 use xai_vm_ranker_proto::{HeadContribution, RankCandidate, RankRequest};
@@ -19,7 +19,7 @@ use crate::metrics::{
 };
 use crate::params::*;
 use crate::ranking_config::snowflake_creation_ms;
-use crate::scoring::{debias, DebiasModels};
+use crate::scoring::{DebiasModels, debias};
 
 const NEW_USER_MIN_FOLLOWING: u32 = 5;
 const FALLBACK_WARN_INTERVAL_MS: u64 = 10_000;
@@ -288,12 +288,12 @@ fn compute_or_fallback(
         });
     }
 
-    let recentered = debias::recenter(req, params, debias.user.as_deref(), &inputs);
+    let recentered = debias::recenter(req, params, debias, &inputs);
     let scored_inputs = recentered.as_deref().unwrap_or(&inputs);
     let top_heads = req.include_top_heads.then(|| {
         scored_inputs
             .iter()
-            .map(|c| top_heads(&weights, c))
+            .map(|c| top_heads(&weights, c, req.include_all_heads))
             .collect()
     });
     if cached_weighted || recentered.is_none() {
@@ -319,20 +319,32 @@ const MIN_HEAD_SHARE: f64 = 0.10;
 fn top_heads(
     weights: &ValueModelWeights,
     candidate: &CandidateScoringInputs,
+    all: bool,
 ) -> Vec<HeadContribution> {
     let mut terms = weighted_terms(weights, candidate);
     let total: f64 = terms.iter().map(|(_, c)| c.abs()).sum();
     terms.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
-    terms
+    let to_head = |&(head, contribution): &(&str, f64)| HeadContribution {
+        head: head.to_string(),
+        contribution,
+        share: contribution.abs() / total,
+    };
+    if all {
+        return terms.iter().map(to_head).collect();
+    }
+    let mut top: Vec<_> = terms
         .iter()
         .take(TOP_HEADS)
-        .map(|&(head, contribution)| HeadContribution {
-            head: head.to_string(),
-            contribution,
-            share: contribution.abs() / total,
-        })
-        .take_while(|h| h.share >= MIN_HEAD_SHARE)
-        .collect()
+        .take_while(|(_, c)| c.abs() / total >= MIN_HEAD_SHARE)
+        .collect();
+    if !top.iter().any(|(_, c)| *c > 0.0)
+        && let Some(positive) = terms.iter().find(|(_, c)| *c > 0.0)
+    {
+        top.truncate(TOP_HEADS - 1);
+        top.push(positive);
+    }
+    top.sort_by_key(|(_, c)| *c <= 0.0);
+    top.into_iter().map(to_head).collect()
 }
 
 fn set_author_exploration_bonuses(

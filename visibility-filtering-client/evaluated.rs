@@ -26,21 +26,6 @@ impl EvaluationResult {
             None => bail!("missing VF outcome"),
         })
     }
-
-    pub fn into_result_state(
-        self,
-        fetched: TweetFieldsResultState,
-    ) -> Option<TweetFieldsResultState> {
-        match fetched {
-            TweetFieldsResultState::Found(_) => match self {
-                Self::Evaluated(state) => Some(*state),
-                Self::NotEvaluated | Self::Failed => None,
-            },
-            kept @ (TweetFieldsResultState::Filtered(_)
-            | TweetFieldsResultState::NotFound(_)
-            | TweetFieldsResultState::Failed(_)) => Some(kept),
-        }
-    }
 }
 
 fn decode_result_state(bytes: &[u8]) -> Result<TweetFieldsResultState> {

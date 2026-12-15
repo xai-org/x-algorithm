@@ -17,7 +17,7 @@ fn via_jetfuel(frame: &FrameDef) -> bool {
     matches!(frame.fetch, Fetch::Jetfuel { .. })
 }
 
-fn view(query: &ScoredPostsQuery) -> JetfuelView {
+pub(crate) fn view(query: &ScoredPostsQuery) -> JetfuelView {
     JetfuelView {
         client_app_id: i64::from(query.client_app_id),
         client_version: query.client_version.clone(),

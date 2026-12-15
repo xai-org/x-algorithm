@@ -711,6 +711,7 @@ enum ActionName {
   ADS_LONG_DWELL_LATE_WINDOW = 113;
   DISTILLED_FEEDBACK_RELEVANT_TO_SEARCH = 114;
   CLIENT_TWEET_SWIPE_TO_PROFILE = 115;
+  CLIENT_TWEET_DISPLAY_SESSION = 116;
 
   ADS_WEB_CONVERSION = 128;
   ADS_VIDEO_VIEW = 129;
@@ -2187,6 +2188,11 @@ message UserActionAggregationResponse {
   repeated UserActionAggregationType aggregation_types = 3;
   repeated bytes columnar_sequences = 4;
   repeated RawHistoryInfo raw_histories = 5;
+  repeated ViewedPosts viewed_posts = 6;
+}
+
+message ViewedPosts {
+  repeated fixed64 post_ids = 1;
 }
 
 message RawHistoryInfo {

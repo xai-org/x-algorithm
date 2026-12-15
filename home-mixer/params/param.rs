@@ -1,4 +1,4 @@
-// mirrored from config feature-switch defaults; last sync 2026-12-10T16:00:53Z
+// mirrored from config feature-switch defaults; last sync 2026-12-14T16:00:36Z
 use xai_feature_switches::param;
 
 param!(
@@ -102,6 +102,7 @@ param!(
         "Experiment12Fou:0.3".to_string(),
         "Experiment18Fou:0.3".to_string(),
         "Experiment19Fou:0".to_string(),
+        "Experiment9Fou:0".to_string(),
         "Experiment22Fou:0.3".to_string(),
         "Experiment23Fou:0.3".to_string(),
         "Experiment24Fou:0.3".to_string(),
@@ -548,7 +549,7 @@ param!(
     20.0
 );
 param!(DwellWeight, f64, "rust_home_mixer_dwell_weight", 0.05);
-param!(QuoteWeight, f64, "rust_home_mixer_quote_weight", 5.0);
+param!(QuoteWeight, f64, "rust_home_mixer_quote_weight", 7.0);
 param!(
     QuotedClickWeight,
     f64,
@@ -577,7 +578,7 @@ param!(
     PostVideoWeight,
     f64,
     "rust_home_mixer_post_video_weight",
-    0.0
+    25.0
 );
 param!(
     GrokAnalyzeWeight,
@@ -608,7 +609,7 @@ param!(
     NotInterestedWeight,
     f64,
     "rust_home_mixer_not_interested_weight",
-    -55.72
+    -61.8
 );
 param!(
     BlockAuthorWeight,
@@ -857,9 +858,9 @@ param!(
     false
 );
 param!(
-    RescoreCachedPostsOnExplicitRefresh,
+    RescoreCachedPostsAlways,
     bool,
-    "rust_home_mixer_rescore_cached_posts_on_explicit_refresh",
+    "rust_home_mixer_rescore_cached_posts_always",
     false
 );
 param!(
@@ -884,6 +885,18 @@ param!(
     EnableUnderTheHoodLimit,
     bool,
     "rust_home_mixer_enable_under_the_hood_limit",
+    false
+);
+param!(
+    EnablePostHeadsCard,
+    bool,
+    "rust_home_mixer_enable_post_heads_card",
+    false
+);
+param!(
+    EnableExactPostHeads,
+    bool,
+    "rust_home_mixer_enable_exact_post_heads",
     false
 );
 param!(
@@ -1160,6 +1173,12 @@ param!(
     true
 );
 param!(
+    PhoenixAuthorCountsClusters,
+    Vec<String>,
+    "rust_home_mixer_phoenix_author_counts_clusters",
+    vec!["Experiment12Fou".to_string(), "Experiment5Fou".to_string()]
+);
+param!(
     EnableSemanticIdHydration,
     bool,
     "rust_home_mixer_enable_semantic_id_hydration",
@@ -1231,6 +1250,12 @@ param!(
     bool,
     "rust_home_mixer_ads_bs_author_fallback_enabled",
     true
+);
+param!(
+    EnableAdsBrandSafetySfaScore,
+    bool,
+    "rust_home_mixer_ads_bs_sfa_score_enabled",
+    false
 );
 param!(
     AdsTimeGapTSec,
@@ -1344,7 +1369,7 @@ param!(
     MaxSeqLengthScoring,
     u32,
     "rust_home_mixer_max_seq_length_scoring",
-    1024
+    2048
 );
 param!(
     MaxSeqLengthRetrieval,

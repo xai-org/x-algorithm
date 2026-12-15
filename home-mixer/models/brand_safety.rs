@@ -130,6 +130,27 @@ pub fn compute_verdict(
     BrandSafetyVerdict::Safe
 }
 
+pub(crate) fn sfa_score<'a>(
+    verdict: BrandSafetyVerdict,
+    posts: impl IntoIterator<Item = &'a HashMap<SafetyLabelType, SafetyLabel>>,
+) -> f64 {
+    if verdict != BrandSafetyVerdict::Safe {
+        return 0.0;
+    }
+    posts
+        .into_iter()
+        .map(|labels| {
+            labels
+                .get(&SafetyLabelType::GROK_SFA)
+                .and_then(|label| label.score)
+                .map(|score| score.into_inner())
+                .filter(|score| score.is_finite())
+                .unwrap_or(0.0)
+        })
+        .reduce(f64::min)
+        .unwrap_or(0.0)
+}
+
 pub(crate) const MEDIUM_RISK_LABELS_V2: &[SafetyLabelType] = &[
     SafetyLabelType::NSFA_KEYWORDS_HIGH_PRECISION,
     SafetyLabelType::NSFW_REPORTED_HEURISTICS,
@@ -493,6 +514,42 @@ mod tests {
             .chain([SafetyLabelType::GROK_NSFA_LIMITED_V2])
             .collect();
         assert_eq!(low_v2, expected_low_v2);
+    }
+
+    #[test]
+    fn sfa_score_is_the_lowest_score_of_a_safe_unit() {
+        let scored = HashMap::from([(
+            SafetyLabelType::GROK_SFA,
+            SafetyLabel {
+                score: Some(1.0.into()),
+                ..Default::default()
+            },
+        )]);
+        let unscored = labels_with(&[SafetyLabelType::GROK_SFA]);
+
+        assert_eq!(
+            sfa_score(BrandSafetyVerdict::Safe, [&unscored, &scored]),
+            0.0
+        );
+        assert_eq!(
+            sfa_score(BrandSafetyVerdict::Safe, [&scored, &scored, &scored]),
+            1.0
+        );
+        assert_eq!(
+            sfa_score(BrandSafetyVerdict::LowRisk, [&scored, &scored]),
+            0.0
+        );
+        let not_finite = HashMap::from([(
+            SafetyLabelType::GROK_SFA,
+            SafetyLabel {
+                score: Some(f64::NAN.into()),
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(
+            sfa_score(BrandSafetyVerdict::Safe, [&scored, &not_finite]),
+            0.0
+        );
     }
 
     #[test]

@@ -10,7 +10,7 @@ use crate::models::query::ScoredPostsQuery;
 use crate::params::{
     EnableUnderTheHood, EnableUnderTheHoodFrame, EnableUnderTheHoodLimit, EnableUnderTheHoodSetting,
 };
-use crate::util::under_the_hood;
+use crate::util::{heads_card, under_the_hood};
 
 pub struct UnderTheHoodSettingQueryHydrator {
     pub strato_client: Arc<dyn StratoClient + Send + Sync>,
@@ -21,12 +21,11 @@ impl QueryHydrator<ScoredPostsQuery> for UnderTheHoodSettingQueryHydrator {
     fn enable(&self, query: &ScoredPostsQuery) -> bool {
         query.params.get(EnableUnderTheHood)
             && query.params.get(EnableUnderTheHoodSetting)
-            && query.params.get(EnableUnderTheHoodFrame)
-            && under_the_hood::is_viewer_visible_request(query)
+            && (may_show_trace_frame(query) || heads_card::eligible(query))
     }
 
     async fn hydrate(&self, query: &ScoredPostsQuery) -> Result<ScoredPostsQuery, String> {
-        if is_prod() && query.params.get(EnableUnderTheHoodLimit) {
+        if is_prod() && query.params.get(EnableUnderTheHoodLimit) && may_show_trace_frame(query) {
             match self
                 .strato_client
                 .get_under_the_hood_trace_gate(query.user_id)
@@ -61,4 +60,8 @@ impl QueryHydrator<ScoredPostsQuery> for UnderTheHoodSettingQueryHydrator {
         query.under_the_hood_setting_enabled = hydrated.under_the_hood_setting_enabled;
         query.under_the_hood_trace_limited = hydrated.under_the_hood_trace_limited;
     }
+}
+
+fn may_show_trace_frame(query: &ScoredPostsQuery) -> bool {
+    query.params.get(EnableUnderTheHoodFrame) && under_the_hood::is_viewer_visible_request(query)
 }

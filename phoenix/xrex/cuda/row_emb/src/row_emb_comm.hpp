@@ -24,6 +24,7 @@ struct PipelineSpec {
   int64_t emb_width = 0;
   int64_t rows_per_rank = 0;
   int64_t recv_capacity = 0;
+  int64_t unique_capacity = 0;
 };
 
 struct LookupSlot {
@@ -193,7 +194,7 @@ class RowEmbContext : public common::CommContext {
   const PipelineState& pipeline(Operation operation) const;
   void bindTable(Operation operation, const void* table);
 
-  void enqueueLookupTail(LookupSlot& slot, const LookupJob& job);
+  void enqueueLookupTail(LookupSlot& slot, const LookupJob& job, uint64_t step);
   void enqueueUpdate(int slot_index, const UpdateJob& job, const ApplyUpdateRule& apply);
   void exchange(
       const void* send,

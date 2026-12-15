@@ -5,7 +5,9 @@ use tracing::debug;
 use xai_safety_label_store::mval_safety_label_map::{decode_mval, BinaryReader};
 use xai_safety_label_store::types::{decode_lkey_bytes, SafetyLabelMap};
 use xai_visibility_filtering_proto as vf_pb;
-use xai_x_thrift::servo_repo::{CachedValue, CachedValueStatus};
+#[cfg(test)]
+use xai_x_thrift::servo_repo::CachedValue;
+use xai_x_thrift::servo_repo::CachedValueStatus;
 use xai_x_thrift::tweet_safety_label::{
     SafetyLabel, SafetyLabelMetadata, SafetyLabelSource, SafetyLabelType,
 };
@@ -23,19 +25,44 @@ pub(crate) struct RawSafetyLabel {
     pub(crate) mval: Vec<u8>,
 }
 
+struct CachedValueSlice<'a> {
+    value: Option<&'a [u8]>,
+    status: Option<CachedValueStatus>,
+}
+
+fn read_cached_value(bytes: &[u8]) -> Option<CachedValueSlice<'_>> {
+    let mut reader = BinaryReader::new(bytes);
+    let mut value = None;
+    let mut status = None;
+    reader.read_struct(|r, id| {
+        match id {
+            1 => value = Some(r.bytes()?),
+            2 => status = Some(CachedValueStatus(r.i32()?)),
+            3..=6 => {
+                r.i64()?;
+            }
+            7 => {
+                r.i16()?;
+            }
+            _ => return Some(false),
+        }
+        Some(true)
+    })?;
+    Some(CachedValueSlice { value, status })
+}
+
 pub(crate) fn cached_value(bytes: &[u8]) -> Option<CachedLabels> {
     contain_decode_panic(|| cached_value_inner(bytes)).flatten()
 }
 
 fn cached_value_inner(bytes: &[u8]) -> Option<CachedLabels> {
-    let cv: CachedValue = xai_x_thrift::deserialize_binary(bytes).ok()?;
+    let cv = read_cached_value(bytes)?;
     match cv.status {
         Some(s) if s == CachedValueStatus::NOT_FOUND || s == CachedValueStatus::DELETED => {
             Some(CachedLabels::NotFound)
         }
         Some(s) if s == CachedValueStatus::FOUND => cv
             .value
-            .as_deref()
             .and_then(decode_mval)
             .map(|labels| CachedLabels::Found(label_map_to_proto(labels))),
         _ => Some(CachedLabels::Miss),
@@ -425,6 +452,40 @@ pub(crate) mod tests {
             (cached_value_blob(CachedValueStatus::FOUND, None), None),
         ] {
             assert_eq!(cached_value(&blob), expected);
+        }
+    }
+
+    #[test]
+    fn read_cached_value_matches_thrift_deserializer_across_fields_and_truncations() {
+        let mut full = Vec::new();
+        CachedValue::new(
+            Some(vec![1, 2, 3, 4]),
+            Some(CachedValueStatus::FOUND),
+            Some(1_700_000_000_001),
+            Some(1_700_000_000_002),
+            Some(1_700_000_000_003),
+            Some(1_700_000_000_004),
+            Some(7),
+        )
+        .write_to_out_protocol(&mut TBinaryOutputProtocol::new(&mut full, false))
+        .unwrap();
+
+        let mut with_unknown = full[..full.len() - 1].to_vec();
+        with_unknown.extend_from_slice(&[0x0b, 0x00, 99, 0, 0, 0, 6]);
+        with_unknown.extend_from_slice(b"future");
+        with_unknown.push(0x00);
+
+        for blob in [full.as_slice(), with_unknown.as_slice()] {
+            for end in 0..=blob.len() {
+                let slice = &blob[..end];
+                let expected = xai_x_thrift::deserialize_binary::<CachedValue>(slice).ok();
+                let actual = read_cached_value(slice);
+                assert_eq!(
+                    actual.as_ref().map(|c| (c.value, c.status)),
+                    expected.as_ref().map(|c| (c.value.as_deref(), c.status)),
+                    "mismatch at prefix len {end}"
+                );
+            }
         }
     }
 

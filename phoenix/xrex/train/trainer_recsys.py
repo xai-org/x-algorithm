@@ -136,7 +136,14 @@ from xrex.train.trainer import (
 from xrex.utils import recsys_async_emb
 from xrex.utils.aot import JittedOrCompiled
 from xrex.utils.checkpointing import wait_until_finished
-from xrex.utils.coalesced_device_put import device_put_coalesced, precompile_device_put_coalesced
+from xrex.utils.coalesced_device_put import (
+    PackedHostBuffer,
+    device_put_coalesced,
+    pack_stacked_for_device_put,
+    precompile_device_put_coalesced,
+    precompile_stacked_device_put_coalesced,
+    transfer_packed_to_device,
+)
 from xrex.utils.gpu import peak_tflops
 from xrex.utils.metrics import norm_metrics
 from xrex.utils.utils import (
@@ -227,9 +234,16 @@ class FetchedBatch:
 
 
 @dataclass
+class HostStepBatch:
+    packed: PackedHostBuffer | None
+    lookup_hashes: RecsysFeaturesBatch
+
+
+@dataclass
 class BatchPipelineState:
     current: FetchedBatch | None = None
     reserve: FetchedBatch | None = None
+    reserve_hashes_gpu: typing.Any = None
     exhausted: bool = False
 
 
@@ -723,21 +737,37 @@ def _device_zeros(num_bytes: int, device: jax.Device) -> jax.Array:
     return zeros().block_until_ready()
 
 
+def _read_checkpoint_sidecar_json(ctx, filename: str) -> dict | None:
+    if ctx.checkpoint is None:
+        return None
+    from xai_checkpointing import o2_kvstore
+
+    for uri in (ctx.checkpoint.source, ctx.checkpoint.path):
+        if o2_kvstore.is_object_store_uri(uri):
+            try:
+                return json.loads(o2_kvstore.kv_read_bytes(uri, filename).decode())
+            except FileNotFoundError:
+                return None
+    local_path = os.path.join(ctx.checkpoint.path, filename)
+    if os.path.isfile(local_path):
+        with open(local_path) as f:
+            return json.load(f)
+    return None
+
+
 def _read_checkpoint_kafka_config(ctx) -> tuple[str | None, int | None]:
     if ctx.checkpoint is None:
         return None, None
-    config_path = os.path.join(ctx.checkpoint.path, _CONFIG_FILENAME)
-    if not os.path.isfile(config_path):
-        return None, None
     try:
-        with open(config_path) as f:
-            config = json.load(f)
+        config = _read_checkpoint_sidecar_json(ctx, _CONFIG_FILENAME)
+        if config is None:
+            return None, None
         dataset_config = config.get("dataset", config)
         topic = dataset_config.get("topic_name")
         partitions = dataset_config.get("num_kafka_partitions")
         return topic, partitions
     except (json.JSONDecodeError, OSError) as e:
-        rank_logger.warning("Failed to read kafka config from %s: %s", config_path, e)
+        rank_logger.warning("Failed to read kafka config from %s: %s", ctx.checkpoint.path, e)
         return None, None
 
 
@@ -783,6 +813,7 @@ class RecsysTrainer(Trainer):
 
     seqpack_empty_history_min_slot: bool = False
     seqpack_fixed_length: bool = False
+    seqpack_keep_all_not_interested_history: bool = False
     seqpack_candidate_packing: bool = False
     seqpack_candidate_count: list[int] = field(default_factory=list)
 
@@ -790,6 +821,9 @@ class RecsysTrainer(Trainer):
 
     use_row_emb: bool = False
     row_emb_recv_factor: float = 2.0
+    row_emb_unique_factor: float = 1.0
+    host_stage_batches: bool = False
+    batch_transfer_pinned: bool = False
 
     num_microbatch: int = 1
 
@@ -819,6 +853,7 @@ class RecsysTrainer(Trainer):
     )
 
     _alloc: ArrayAllocator = field(default_factory=ArrayAllocator, init=False, repr=False)
+    _transfer_alloc: ArrayAllocator | None = field(default=None, init=False, repr=False)
     _data_position: DataPosition | None = field(default=None, init=False, repr=False)
     _seqpack_rng: np.random.Generator | None = field(default=None, init=False, repr=False)
     _history_user_dropout_rng: np.random.Generator | None = field(
@@ -903,6 +938,12 @@ class RecsysTrainer(Trainer):
             raise ValueError(
                 "forward_only runs the synchronous step: set use_async_emb=False, "
                 "use_row_emb=False and num_microbatch=1"
+            )
+        if self.host_stage_batches and not self.use_async_emb:
+            raise ValueError("host_stage_batches requires use_async_emb=True")
+        if self.host_stage_batches and self.empty_history_augmentation_rate > 0.0:
+            raise ValueError(
+                "host_stage_batches does not support empty_history_augmentation_rate > 0"
             )
 
     state: RecsysTrainingState = field(init=False, repr=False, compare=False)
@@ -1047,6 +1088,7 @@ class RecsysTrainer(Trainer):
             min_packed_history_len=self.min_packed_history_len if dist is not None else None,
             candidate_tokens_per_user=candidate_tokens_per_user,
             empty_history_min_slot=self.seqpack_empty_history_min_slot,
+            keep_all_not_interested_history=self.seqpack_keep_all_not_interested_history,
             alloc=self._alloc,
         )
         if self.using_fa4:
@@ -1493,6 +1535,13 @@ class RecsysTrainer(Trainer):
                     arr[users[:, None], cols] = moved
         return window_rows, int(drop.sum())
 
+    def _transfer_host_empty(self):
+        if self.batch_transfer_pinned:
+            if self._transfer_alloc is None:
+                self._transfer_alloc = ArrayAllocator(pin=True)
+            return self._transfer_alloc.empty
+        return self._alloc.empty
+
     def _precompile_batch_transfer(self) -> None:
         if len(self.mesh.local_devices) != 1:
             return
@@ -1500,9 +1549,17 @@ class RecsysTrainer(Trainer):
         candidate_sizes = self.seqpack_candidate_count if self.seqpack_candidate_packing else [None]
         for candidate_tokens_per_user in candidate_sizes:
             microbatch = self.example_data(microbatch_size, candidate_tokens_per_user)
-            precompile_device_put_coalesced(
-                [microbatch] * self.num_microbatch, self.mesh.local_devices[0]
-            )
+            if self.host_stage_batches:
+                microbatch.pop("datasets", None)
+                if "mask" in microbatch:
+                    microbatch["mask"] = np.asarray(microbatch["mask"], dtype=np.bool_)
+                precompile_stacked_device_put_coalesced(
+                    microbatch, self.num_microbatch, self.mesh.local_devices[0]
+                )
+            else:
+                precompile_device_put_coalesced(
+                    [microbatch] * self.num_microbatch, self.mesh.local_devices[0]
+                )
 
     def dataset_with_prepare(
         self,
@@ -1540,11 +1597,27 @@ class RecsysTrainer(Trainer):
                     self.transform_batch(microbatch, candidate_tokens_per_user)
                     for microbatch, _ in microbatches
                 ]
+                if self.host_stage_batches:
+                    assert len(self.mesh.local_devices) == 1
+                    for packed in packed_batches:
+                        packed.pop("datasets", None)
+                        if "mask" in packed:
+                            packed["mask"] = np.asarray(packed["mask"], dtype=np.bool_)
+                    host_packed = pack_stacked_for_device_put(
+                        packed_batches, self._transfer_host_empty()
+                    )
+                    lookup_hashes = self._host_lookup_hash_fields(packed_batches)
+                    yield (
+                        HostStepBatch(packed=host_packed, lookup_hashes=lookup_hashes),
+                        microbatches[-1][1],
+                    )
+                    microbatches = []
+                    continue
                 if len(self.mesh.local_devices) == 1 and all(
                     isinstance(leaf, np.ndarray) for leaf in jax.tree.leaves(packed_batches)
                 ):
                     packed_batches = device_put_coalesced(
-                        packed_batches, self.mesh.local_devices[0], self._alloc.empty
+                        packed_batches, self.mesh.local_devices[0], self._transfer_host_empty()
                     )
                 for packed, (_, packed_offsets) in zip(packed_batches, microbatches, strict=True):
                     yield self.local_global_hack(super().prepare_data(packed)), packed_offsets
@@ -1587,7 +1660,7 @@ class RecsysTrainer(Trainer):
         assert isinstance(self.dataset, PhoenixDataset)
         if prepare_data:
             it = self.dataset_with_prepare(dataset)
-            if self.use_async_emb:
+            if self.use_async_emb and not self.host_stage_batches:
                 it = (
                     (tuple(batch for batch, _ in group), group[-1][1])
                     for group in itertools.batched(it, self.num_microbatch, strict=False)
@@ -2495,6 +2568,8 @@ class RecsysTrainer(Trainer):
         metrics["emb_grad_norm"] = emb_grad_norm
         metrics["emb_valid_step"] = emb_valid_step
         metrics.update(emb_optim_metrics)
+        if self.track_norm_metrics:
+            metrics["emb_table_norm"] = jnp.linalg.norm(new_emb_table.x.astype(jnp.float32))
 
         new_state = RecsysTrainingState(
             params=new_params,
@@ -2731,6 +2806,12 @@ class RecsysTrainer(Trainer):
             )
 
         emb_table = state.emb_table
+        stacked_batches = data if self.host_stage_batches else None
+        if self.host_stage_batches:
+            data = tuple(
+                jax.tree.map(operator.itemgetter(k), stacked_batches)
+                for k in range(self.num_microbatch)
+            )
         token_ids = _step_token_ids([self.get_flattened_token_ids(b) for b in data], ctx.data_axis)
         prefetched_embeddings = recsys_async_emb.lookup_done(
             ctx, prev_step_lookup_pin, token_ids.shape
@@ -2764,7 +2845,11 @@ class RecsysTrainer(Trainer):
             candidate_inputs, loss_normalizers = loss_inputs_fn(
                 {}, None, data, self.num_microbatch * data_shards
             )
-            batches = jax.tree.map(lambda *x: jnp.stack(x), *data)
+            batches = (
+                stacked_batches
+                if self.host_stage_batches
+                else jax.tree.map(lambda *x: jnp.stack(x), *data)
+            )
             gate = recsys_async_emb.depend(
                 ctx, gate, jnp.stack(jax.tree.leaves(loss_normalizers)).sum(), on_sharded=False
             )
@@ -2789,8 +2874,16 @@ class RecsysTrainer(Trainer):
         embeddings, _ = self._emb_optim.transform_embeddings(
             embeddings, token_ids, state.emb_table_state
         )
+        next_data = (
+            tuple(
+                jax.tree.map(operator.itemgetter(k), next_step_data)
+                for k in range(self.num_microbatch)
+            )
+            if self.host_stage_batches
+            else next_step_data
+        )
         next_step_token_ids = _step_token_ids(
-            [self.get_flattened_token_ids(b) for b in next_step_data], ctx.data_axis
+            [self.get_flattened_token_ids(b) for b in next_data], ctx.data_axis
         ).astype(jnp.int32)
 
         if self.num_microbatch == 1:
@@ -2924,6 +3017,16 @@ class RecsysTrainer(Trainer):
         metrics.update(emb_optim_metrics)
         if self.track_norm_metrics:
             metrics.update(norm_metrics(new_params, new_opt_state, gradients, updates))
+            zero_after_update = recsys_async_emb.depend(
+                ctx,
+                jnp.zeros((), new_emb_table.dtype),
+                grad_update_done_pin,
+                x_sharded=False,
+                on_sharded=False,
+            )
+            metrics["emb_table_norm"] = jnp.linalg.norm(
+                (new_emb_table + zero_after_update).astype(jnp.float32)
+            )
 
         new_rce_ema = stats.pop("_rce_ema", state.rce_ema)
         new_calib_ema = stats.pop("_calib_ema", state.calib_ema)
@@ -2967,22 +3070,32 @@ class RecsysTrainer(Trainer):
     def async_emb_update(
         self,
         state: RecsysTrainingState,
-        data: tuple[RecsysFeaturesBatch, ...],
+        data: typing.Any,
         lr: float,
     ):
         assert self._batch_pipeline.reserve is not None
         try:
             if self._async_emb_lookup_pin is None:
+                first_lookup_data = (
+                    self._lookup_hash_fields_stacked(data)
+                    if self.host_stage_batches
+                    else self._lookup_hash_fields(data)
+                )
                 state, self._async_emb_lookup_pin = self._first_step_embedding_lookup_start_jit(
-                    state, self._lookup_hash_fields(data)
+                    state, first_lookup_data
                 )
 
             step_jit = self._async_emb_step_jits[self._candidate_region_len(data)]
+            next_lookup_data = (
+                self._batch_pipeline.reserve_hashes_gpu
+                if self.host_stage_batches
+                else self._lookup_hash_fields(self._batch_pipeline.reserve.batch)
+            )
             state, metrics, extras, self._async_emb_lookup_pin = step_jit(
                 state,
                 data,
                 lr,
-                self._lookup_hash_fields(self._batch_pipeline.reserve.batch),
+                next_lookup_data,
                 self._async_emb_lookup_pin,
             )
         except Exception:
@@ -3097,10 +3210,87 @@ class RecsysTrainer(Trainer):
             "train/seqpack_dropped_candidate_slots": jnp.sum(dropped),
         }
 
-    def _candidate_region_len(self, data: tuple[RecsysFeaturesBatch, ...]) -> int:
+    def _wrap_stacked_step_batch(self, stacked: RecsysFeaturesBatch) -> RecsysFeaturesBatch:
+        data_axis = ("stage", *self.model_config.model_config.data_axis)
+        return multihost_utils.host_local_array_to_global_array(
+            stacked, self.mesh, P(None, data_axis)
+        )
+
+    def _host_lookup_hash_fields(
+        self, packed_batches: list[RecsysFeaturesBatch]
+    ) -> RecsysFeaturesBatch:
+        def pad_history_np(x: np.ndarray, users_per_device: int) -> np.ndarray:
+            length = self._history_lookup_len(x.shape[-1])
+            if length is None or x.shape[1] * x.shape[-1] == users_per_device * length:
+                return x
+            per_user = x.reshape(x.shape[0], users_per_device, -1)
+            pad = [(0, 0)] * per_user.ndim
+            pad[2] = (0, length - per_user.shape[2])
+            return np.pad(per_user, pad).reshape(x.shape[0], -1, x.shape[-1])
+
+        def stack_opt(arrays: list[np.ndarray | None]) -> np.ndarray | None:
+            if arrays[0] is None:
+                return None
+            return np.stack([a for a in arrays if a is not None], axis=0)
+
+        return typing.cast(
+            RecsysFeaturesBatch,
+            {
+                "user_hashes": np.stack([b["user_hashes"] for b in packed_batches], axis=0),
+                "user_ip_hashes": stack_opt([b.get("user_ip_hashes") for b in packed_batches]),
+                "history_seq": {
+                    k: np.stack(
+                        [
+                            pad_history_np(b["history_seq"][k], b["user_hashes"].shape[1])
+                            for b in packed_batches
+                        ],
+                        axis=0,
+                    )
+                    for k in ("post_hashes", "auth_hashes")
+                },
+                "candidate_seq": {
+                    k: np.stack([b["candidate_seq"][k] for b in packed_batches], axis=0)
+                    for k in ("post_hashes", "auth_hashes")
+                },
+            },
+        )
+
+    def _lookup_hash_fields_stacked(self, stacked: RecsysFeaturesBatch) -> RecsysFeaturesBatch:
+        def pad_history(x, users_per_device: int):
+            length = self._history_lookup_len(x.shape[-1])
+            if length is None or x.shape[2] * x.shape[-1] == users_per_device * length:
+                return x
+            if isinstance(x, jax.ShapeDtypeStruct):
+                new_shape = (
+                    x.shape[0],
+                    x.shape[1],
+                    users_per_device * length // x.shape[-1],
+                    x.shape[-1],
+                )
+                return jax.ShapeDtypeStruct(new_shape, x.dtype, sharding=x.sharding)
+            per_user = _pad_axis(x.reshape(x.shape[0], x.shape[1], users_per_device, -1), 3, length)
+            return per_user.reshape(x.shape[0], x.shape[1], -1, x.shape[-1])
+
+        return typing.cast(
+            RecsysFeaturesBatch,
+            {
+                "user_hashes": stacked["user_hashes"],
+                "user_ip_hashes": stacked.get("user_ip_hashes"),
+                "history_seq": {
+                    k: pad_history(stacked["history_seq"][k], stacked["user_hashes"].shape[2])
+                    for k in ("post_hashes", "auth_hashes")
+                },
+                "candidate_seq": {
+                    k: stacked["candidate_seq"][k] for k in ("post_hashes", "auth_hashes")
+                },
+            },
+        )
+
+    def _candidate_region_len(self, data: typing.Any) -> int:
         if not self.seqpack_candidate_packing:
             return 0
-        layout = data[0]["packing_layout"]
+        batch0 = data if isinstance(data, dict) else data[0]
+        layout = batch0["packing_layout"]
         assert layout is not None and layout.candidate_token_to_slot is not None
         return layout.candidate_token_to_slot.shape[-1]
 
@@ -3235,6 +3425,7 @@ class RecsysTrainer(Trainer):
                 vocab_rows=self.state_shape.emb_table.x.shape[0],
                 recv_factor=self.row_emb_recv_factor,
                 num_devices_per_node=self.parallel_config.num_devices_per_node,
+                unique_factor=self.row_emb_unique_factor,
             )
         else:
             self._async_emb_context = async_emb.make_context_handle(
@@ -3248,10 +3439,34 @@ class RecsysTrainer(Trainer):
             )
 
         row_sharding = NamedSharding(self.mesh, P(data_axis, None))
+        step_data_sharding = (
+            NamedSharding(self.mesh, P(None, data_axis))
+            if self.host_stage_batches
+            else self.data_sharding
+        )
+
+        def make_step_data_shape(batch_shape):
+            if not self.host_stage_batches:
+                return (batch_shape,) * self.num_microbatch
+            return jax.tree.map(
+                lambda x: jax.ShapeDtypeStruct(
+                    (self.num_microbatch, *x.shape),
+                    jax.dtypes.canonicalize_dtype(x.dtype),
+                    sharding=step_data_sharding,
+                ),
+                batch_shape,
+            )
 
         def first_step_embedding_lookup_start(state, data):
+            microbatches = (
+                tuple(
+                    jax.tree.map(operator.itemgetter(k), data) for k in range(self.num_microbatch)
+                )
+                if self.host_stage_batches
+                else data
+            )
             token_ids = _step_token_ids(
-                [self.get_flattened_token_ids(b) for b in data], data_axis
+                [self.get_flattened_token_ids(b) for b in microbatches], data_axis
             ).astype(jnp.int32)
             emb_table, lookup_pin = recsys_async_emb.lookup_start(
                 self._async_emb_context,
@@ -3262,12 +3477,16 @@ class RecsysTrainer(Trainer):
             return (state._replace(emb_table=replace(state.emb_table, x=emb_table)), lookup_pin)
 
         lookup_pin_shape = jax.ShapeDtypeStruct((data_shards, 1), jnp.float32)
-        lookup_data = self._lookup_hash_fields((init_data,) * self.num_microbatch)
+        lookup_data = (
+            self._lookup_hash_fields_stacked(make_step_data_shape(init_data))
+            if self.host_stage_batches
+            else self._lookup_hash_fields((init_data,) * self.num_microbatch)
+        )
 
         self._first_step_embedding_lookup_start_jit = JittedOrCompiled(
             jax.jit(
                 first_step_embedding_lookup_start,
-                in_shardings=(self.state_sharding, self.data_sharding),
+                in_shardings=(self.state_sharding, step_data_sharding),
                 out_shardings=(self.state_sharding, row_sharding),
                 donate_argnums=(0,),
             )
@@ -3304,15 +3523,15 @@ class RecsysTrainer(Trainer):
                         )
                     ),
                 )
-            step_data = (data,) * self.num_microbatch
+            step_data = make_step_data_shape(data)
             step_jit = JittedOrCompiled(
                 jax.jit(
                     self.async_emb_step,
                     in_shardings=(
                         self.state_sharding,
-                        self.data_sharding,
+                        step_data_sharding,
                         None,
-                        self.data_sharding,
+                        step_data_sharding,
                         row_sharding,
                     ),
                     out_shardings=(self.state_sharding, metrics_sharding, None, row_sharding),
@@ -3374,6 +3593,18 @@ class RecsysTrainer(Trainer):
                 self.microbatch_iteration,
                 type(self).microbatch_iteration,
             )
+        if self.seqpack_keep_all_not_interested_history and not self.using_seqpack:
+            raise ValueError("seqpack_keep_all_not_interested_history requires use_seqpack=True")
+        if getattr(self.seqpack_distribution, "full_len_prob", 0.0) > 0.0:
+            if self.min_packed_history_len is not None:
+                raise ValueError(
+                    "seqpack_distribution.full_len_prob does not support min_packed_history_len"
+                )
+            if self.seqpack_candidate_packing and len(self.seqpack_candidate_count) > 1:
+                raise ValueError(
+                    "seqpack_distribution.full_len_prob supports seqpack_candidate_packing with "
+                    "one seqpack_candidate_count size"
+                )
         if self.seqpack_candidate_packing:
             if not isinstance(self.model_config, RecsysAggregatedModelConfig):
                 raise ValueError("seqpack_candidate_packing supports only the ranker")
@@ -3862,21 +4093,25 @@ class RecsysTrainer(Trainer):
     ) -> tuple[bool, int, int]:
         self._data_position = None
         if res[0] and ctx.checkpoint is not None:
-            ckpt_path = ctx.checkpoint.path
-            pos_path = os.path.join(ckpt_path, _DATA_POSITION_FILENAME)
-            rank_logger.info("Looking for data position at %s", pos_path)
-            if os.path.isfile(pos_path):
-                with open(pos_path) as f:
-                    self._data_position = json.loads(f.read())
+            ckpt_label = (
+                ctx.checkpoint.source
+                if ctx.checkpoint.source and ctx.checkpoint.source != "filesystem"
+                else ctx.checkpoint.path
+            )
+            rank_logger.info("Looking for %s at %s", _DATA_POSITION_FILENAME, ckpt_label)
+            data_pos = _read_checkpoint_sidecar_json(ctx, _DATA_POSITION_FILENAME)
+            if data_pos is not None:
+                self._data_position = data_pos
                 rank_logger.info(
-                    "Restored data position from filesystem checkpoint: %s, "
+                    "Restored data position from checkpoint %s: %s, "
                     "current read_bsz_per_process=%d, data_world_size=%d",
+                    ckpt_label,
                     self._data_position,
                     self.read_bsz_per_process,
                     self.data_world_size,
                 )
             else:
-                rank_logger.info("No data_position.json found at %s", pos_path)
+                rank_logger.info("No %s found at %s", _DATA_POSITION_FILENAME, ckpt_label)
 
         assert isinstance(self.state, RecsysTrainingState)
         if self.state.offset_keys is not None:
@@ -4025,14 +4260,54 @@ class RecsysTrainer(Trainer):
         )
         assert isinstance(self.dataset, PhoenixDataset)
 
-        if self.store_load:
-            raise ValueError(
-                f"store_load={self.store_load!r} is not supported by the trainer; "
-                "restore from a filesystem checkpoint with load=."
+        load_ctx = ctx
+        if self.store_load and ctx.checkpoint is None:
+            from xai_checkpointing import o2_kvstore
+            from xrex.utils.metadata import PATH1_RE, CheckpointMeta, LoadType
+
+            if not o2_kvstore.is_object_store_uri(self.store_load):
+                raise ValueError(
+                    f"store_load={self.store_load!r} must be an o2://, s3://, or s3-o2:// URI"
+                )
+            uri = self.store_load.rstrip("/")
+            elapsed_samples = 0
+            elapsed_tokens = 0
+            ckpt_index = None
+            run_id = uri.rsplit("/", 1)[-1]
+            for seg in reversed(uri.split("/")):
+                m = PATH1_RE.fullmatch(seg)
+                if m:
+                    elapsed_samples = int(m["samples"])
+                    break
+            try:
+                meta = json.loads(o2_kvstore.kv_read_bytes(uri, "metadata.json").decode())
+                elapsed_samples = int(meta.get("elapsed_samples", elapsed_samples))
+                elapsed_tokens = int(meta.get("elapsed_tokens") or 0)
+                ckpt_index = meta.get("checkpoint_index")
+            except FileNotFoundError:
+                pass
+            load_ctx = replace(
+                ctx,
+                checkpoint=CheckpointMeta(
+                    run_id=run_id,
+                    elapsed_samples=elapsed_samples,
+                    checkpoint_index=ckpt_index,
+                    path=uri,
+                    load_type=LoadType.MANUAL_LOAD,
+                    source=uri,
+                    format="orbax",
+                    elapsed_tokens=elapsed_tokens,
+                ),
             )
 
-        res = super().maybe_load_checkpoint(ctx, tag)
-        return self._finalize_checkpoint_load(ctx, res)
+        prev_from_ckpt = self.checkpoint_config.from_checkpoint
+        if load_ctx is not ctx and not prev_from_ckpt:
+            self.checkpoint_config.from_checkpoint = True
+        try:
+            res = super().maybe_load_checkpoint(load_ctx, tag)
+        finally:
+            self.checkpoint_config.from_checkpoint = prev_from_ckpt
+        return self._finalize_checkpoint_load(load_ctx, res)
 
     def next_data_batch(self):
         if self._shmem_write_future is not None and self._shmem_write_future.done():
@@ -4058,7 +4333,14 @@ class RecsysTrainer(Trainer):
                     self._reserve_small_buffer_region()
             self._batch_pipeline.reserve = fetch()
 
-        self._batch_pipeline.current = self._batch_pipeline.reserve
+        current = self._batch_pipeline.reserve
+        if self.host_stage_batches:
+            self._batch_pipeline.reserve_hashes_gpu = None
+            self._batch_pipeline.current = FetchedBatch(
+                None, current.offsets, current.data_position
+            )
+        else:
+            self._batch_pipeline.current = current
 
         try:
             self._batch_pipeline.reserve = fetch()
@@ -4072,7 +4354,21 @@ class RecsysTrainer(Trainer):
             self._async_emb_context.context_id
         )
         assert ready_step != 0 or self._async_emb_lookup_pin is None
-        return self._batch_pipeline.current.batch
+        if not self.host_stage_batches:
+            return self._batch_pipeline.current.batch
+
+        device = self.mesh.local_devices[0]
+        host_current: HostStepBatch = current.batch
+        assert host_current.packed is not None
+        stacked_gpu = transfer_packed_to_device(host_current.packed, device)
+        host_current.packed = None
+        stacked_gpu = self._wrap_stacked_step_batch(stacked_gpu)
+
+        host_reserve: HostStepBatch = self._batch_pipeline.reserve.batch
+        self._batch_pipeline.reserve_hashes_gpu = self._wrap_stacked_step_batch(
+            jax.device_put(host_reserve.lookup_hashes, device)
+        )
+        return stacked_gpu
 
     def _checkpoint_data_position(self) -> DataPosition | None:
         assert isinstance(self.dataset, PhoenixDataset)
@@ -4529,7 +4825,7 @@ class RecsysTrainer(Trainer):
             return None
 
         data_pos = self._checkpoint_data_position()
-        if data_pos is not None:
+        if data_pos is not None and jax.process_index() == 0:
             ckpt_path = self.get_checkpoint_path(self.ctx)
             pos_path = os.path.join(ckpt_path, _DATA_POSITION_FILENAME)
             os.makedirs(ckpt_path, exist_ok=True)

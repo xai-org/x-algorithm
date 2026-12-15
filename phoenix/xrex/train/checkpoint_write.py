@@ -50,6 +50,17 @@ def barrier(self, name: str) -> None:
 
 
 def get_checkpoint_path(self, ctx) -> str:
+    if (
+        checkpoint_o2.is_nfs_free_o2(self.checkpoint_config.checkpoint_dir)
+        and not self.checkpoint_config.encrypt
+    ):
+        return checkpoint_o2.local_scratch_checkpoint_path(
+            self.checkpoint_config.checkpoint_dir,
+            ctx.run.name,
+            self.elapsed_samples,
+            ctx.run.run_id,
+            process_index=jax.process_index(),
+        )
     return ctx.run.checkpoint_path(self.checkpoint_config.checkpoint_dir, self.elapsed_samples)
 
 
@@ -81,11 +92,15 @@ def save_checkpoint(
         jax._src.config.enable_memories = _FakeState(value=True)
 
     path = self.get_checkpoint_path(self.ctx)
+    encrypt_checkpoint = self.checkpoint_config.encrypt
+    nfs_free_o2 = (
+        checkpoint_o2.is_nfs_free_o2(self.checkpoint_config.checkpoint_dir)
+        and not encrypt_checkpoint
+    )
     o2_url = None
     if checkpoint_o2.o2_root(self.checkpoint_config.checkpoint_dir) is not None:
         o2_url = checkpoint_o2.checkpoint_url(self.checkpoint_config.checkpoint_dir, path)
 
-    encrypt_checkpoint = self.checkpoint_config.encrypt
     if getattr(self, "_restored_encrypted", False) and not encrypt_checkpoint:
         raise ValueError(
             "restored from an ENCRYPTED checkpoint but checkpoint_config.encrypt is "
@@ -108,7 +123,8 @@ def save_checkpoint(
         import xai_kms
 
         encryption_context = dict(self.checkpoint_config.encryption_context)
-        encryption_context["mint_nonce"] = hashlib.sha256(os.fsencode(path)).hexdigest()
+        nonce_dest = o2_url if o2_url is not None else path
+        encryption_context["mint_nonce"] = hashlib.sha256(os.fsencode(nonce_dest)).hexdigest()
         kms_client = xai_kms.KmsClient.from_cluster_env(
             key_id=self.checkpoint_config.encryption_key_id,
             encryption_context=encryption_context,
@@ -129,25 +145,28 @@ def save_checkpoint(
                         f.name,
                     )
 
+    checkpointing.wait_until_finished()
+    next_ckpt_index = (
+        checkpoint_index if checkpoint_index is not None else self.current_ckpt_index + 1
+    )
+
     def _callback(
         elapsed_samples: int = self.elapsed_samples,
         elapsed_tokens: int = self.elapsed_tokens,
         trainer_step: int = self.step,
     ) -> None:
-        if checkpoint_index is not None:
-            self.current_ckpt_index = checkpoint_index
-        else:
-            self.current_ckpt_index += 1
+        self.current_ckpt_index = next_ckpt_index
         metrics_utils.addto("checkpoints_done", ((elapsed_samples, self.current_ckpt_index),), ())
 
-        self.ctx.meta.record_completed_checkpoint(
-            self.checkpoint_config.checkpoint_dir,
-            elapsed_samples,
-            self.current_ckpt_index,
-            elapsed_tokens,
-            trainer_step,
-            self.checkpoint_config.checkpoint_ttl,
-        )
+        if not nfs_free_o2:
+            self.ctx.meta.record_completed_checkpoint(
+                self.checkpoint_config.checkpoint_dir,
+                elapsed_samples,
+                self.current_ckpt_index,
+                elapsed_tokens,
+                trainer_step,
+                self.checkpoint_config.checkpoint_ttl,
+            )
 
         if callback is not None:
             callback(self.elapsed_samples, path)
@@ -178,13 +197,52 @@ def save_checkpoint(
         save_concurrent_gb=self.checkpoint_config.save_concurrent_gb,
         kms_client=kms_client,
         encryption_chunk_size=self.checkpoint_config.encryption_chunk_size_bytes,
+        local_scratch_only=nfs_free_o2 and kms_client is None,
     )
-    if o2_url is not None and not blocking:
+    if o2_url is not None and (not blocking or nfs_free_o2):
         nonce = multihost_utils.broadcast_one_to_all(
             np.frombuffer(secrets.token_bytes(8), dtype=np.int32)
         )
         attempt = np.asarray(nonce, dtype=np.int32).tobytes().hex()
-        _o2_uploader(self).submit(path, o2_url, tag or "orbax-ckpt", attempt)
+        finalize_on_o2 = nfs_free_o2 and kms_client is None
+        on_before_commit = None
+        if finalize_on_o2 and jax.process_index() == 0:
+            saved_elapsed = self.elapsed_samples
+            saved_tokens = self.elapsed_tokens
+            saved_step = self.step
+            saved_index = next_ckpt_index
+            saved_ttl = self.checkpoint_config.checkpoint_ttl
+            saved_run = self.ctx.run
+            saved_cfg = self
+
+            def on_before_commit() -> None:
+                checkpoint_o2.write_checkpoint_records(
+                    o2_url,
+                    saved_run,
+                    saved_cfg,
+                    elapsed_samples=saved_elapsed,
+                    checkpoint_index=saved_index,
+                    checkpoint_ttl=saved_ttl,
+                    elapsed_tokens=saved_tokens,
+                    step=saved_step,
+                    notify=False,
+                )
+
+        upload = _o2_uploader(self).submit(
+            path,
+            o2_url,
+            tag or "orbax-ckpt",
+            attempt,
+            finalize_on_o2=finalize_on_o2,
+            on_before_commit=on_before_commit,
+        )
+        if blocking and nfs_free_o2:
+            ok = upload.wait(timeout=checkpoint_o2.UPLOAD_TIMEOUT_SECS)
+            all_ok = multihost_utils.process_allgather(np.array([int(ok)], dtype=np.int32))
+            if not np.all(all_ok):
+                raise checkpoint_o2.CheckpointUploadError(
+                    f"blocking NFS-free O2 upload failed on one or more ranks for {o2_url}"
+                )
 
 
 def install(trainer_cls) -> None:

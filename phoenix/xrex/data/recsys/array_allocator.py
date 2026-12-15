@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 X.AI Corp.
+import ctypes
 import math
 import mmap
 import threading
@@ -14,15 +15,16 @@ ARRAY_ALIGNMENT_BYTES = 64
 
 
 class ArrayAllocator:
-    def __init__(self, block_bytes: int = ALLOCATOR_BLOCK_BYTES):
+    def __init__(self, block_bytes: int = ALLOCATOR_BLOCK_BYTES, pin: bool = False):
         self._block_bytes: int = block_bytes
+        self._pin: bool = pin
         self._free_blocks: defaultdict[int, list[mmap.mmap]] = defaultdict(list)
         self._current_block: Lease | None = None
         self._bytes_used: int = 0
         self._lock: threading.RLock = threading.RLock()
 
     def __reduce__(self):
-        return ArrayAllocator, (self._block_bytes,)
+        return ArrayAllocator, (self._block_bytes, self._pin)
 
     def empty(self, shape: tuple[int, ...], dtype: npt.DTypeLike) -> np.ndarray:
         dtype = np.dtype(dtype)
@@ -62,10 +64,10 @@ class ArrayAllocator:
 
     def _take_block(self, nbytes: int) -> "Lease":
         free = self._free_blocks[nbytes]
-        return Lease(free.pop() if free else self._map_block(nbytes), free, self._lock)
+        return Lease(free.pop() if free else self._map_block(nbytes, self._pin), free, self._lock)
 
     @staticmethod
-    def _map_block(nbytes: int) -> mmap.mmap:
+    def _map_block(nbytes: int, pin: bool = False) -> mmap.mmap:
         mem = mmap.mmap(-1, nbytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
 
         try:
@@ -73,6 +75,13 @@ class ArrayAllocator:
         except OSError:
             np.frombuffer(mem, np.uint8)[:: mmap.PAGESIZE] = 0
 
+        if pin:
+            from cuda.bindings import runtime
+
+            address = ctypes.addressof(ctypes.c_char.from_buffer(mem))
+            (err,) = runtime.cudaHostRegister(address, nbytes, runtime.cudaHostRegisterPortable)
+            if err != runtime.cudaError_t.cudaSuccess:
+                raise RuntimeError(f"cudaHostRegister of a {nbytes}-byte block failed: {err}")
         return mem
 
 

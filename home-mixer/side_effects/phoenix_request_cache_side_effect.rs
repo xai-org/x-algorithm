@@ -179,8 +179,12 @@ impl SideEffect<ScoredPostsQuery, PostCandidate> for PhoenixRequestCacheSideEffe
         }
 
         let log_slate_context = query.params.get(LogSlateContext);
-        let mut tweet_infos =
-            build_tweet_infos(query, &input.selected_candidates, query.request_time_ms);
+        let mut tweet_infos = build_tweet_infos(
+            query,
+            &input.selected_candidates,
+            query.request_time_ms,
+            true,
+        );
         tweet_infos.iter_mut().for_each(clear_post_engagers);
         if log_slate_context {
             for (info, candidate) in tweet_infos.iter_mut().zip(input.selected_candidates.iter()) {

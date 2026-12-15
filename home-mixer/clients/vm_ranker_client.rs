@@ -21,6 +21,7 @@ use super::rotating_channel::RotatingChannel;
 pub const TIMEOUT_MS: u64 = 400;
 const METRIC_NAME: &str = "VMRankerClient.rank";
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+const MAX_RANK_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 const XDS_METRIC_NAME: &str = "VMRankerClient.xds";
 const XDS_BUILD_METRIC_NAME: &str = "VMRankerClient.xds_build";
@@ -130,6 +131,7 @@ impl VMRankerClient for ProdVMRankerClient {
 
         let start = Instant::now();
         let result = VmRankerServiceClient::new((*channel).clone())
+            .max_decoding_message_size(MAX_RANK_RESPONSE_BYTES)
             .rank(request)
             .await
             .map(|r| r.into_inner());
@@ -251,7 +253,8 @@ impl XdsVMRankerClient {
                     Ok::<_, Status>(
                         VmRankerServiceClient::new(channel)
                             .send_compressed(CompressionEncoding::Zstd)
-                            .accept_compressed(CompressionEncoding::Zstd),
+                            .accept_compressed(CompressionEncoding::Zstd)
+                            .max_decoding_message_size(MAX_RANK_RESPONSE_BYTES),
                     )
                 };
                 let outcome = tokio::time::timeout(XDS_BUILD_TIMEOUT, build).await;

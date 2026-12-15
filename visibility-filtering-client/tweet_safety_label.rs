@@ -73,6 +73,10 @@ impl SafetyLabelsRpc {
         request: tonic::Request<vf_pb::GetSafetyLabelsRequest>,
     ) -> Result<tonic::Response<vf_pb::GetSafetyLabelsResponse>, Status> {
         match self {
+            #[expect(
+                deprecated,
+                reason = "VF GetSafetyLabels rollback path until route removal"
+            )]
             Self::Vf(c) => c.get_safety_labels(request).await,
             Self::Store(c) => c.get_safety_labels(request).await,
         }
@@ -93,31 +97,23 @@ pub(crate) fn channel_params(
         .map(|v| v.trim().to_ascii_lowercase())
         .as_deref()
     {
-        None | Some("" | "vf") => SafetyLabelsBackend::Vf,
-        Some("store") => SafetyLabelsBackend::Store,
+        None | Some("" | "store") => SafetyLabelsBackend::Store,
+        Some("vf") => SafetyLabelsBackend::Vf,
         Some(other) => {
             return Err(VfChannelError::Config(anyhow!(
-                "unknown {VF_SAFETY_LABELS_BACKEND_ENV} value {other:?}; expected vf or store"
+                "unknown {VF_SAFETY_LABELS_BACKEND_ENV} value {other:?}; expected store or vf"
             )));
         }
     };
-    let discovery_env = env(VF_SAFETY_LABELS_DISCOVERY_ENV);
-    let discovery_or = |default| {
-        VfDiscovery::parse(
-            VF_SAFETY_LABELS_DISCOVERY_ENV,
-            discovery_env.as_deref(),
-            default,
-        )
-    };
+    let discovery = VfDiscovery::parse(
+        VF_SAFETY_LABELS_DISCOVERY_ENV,
+        env(VF_SAFETY_LABELS_DISCOVERY_ENV).as_deref(),
+        VfDiscovery::Xds,
+    );
     let params = match backend {
-        SafetyLabelsBackend::Vf => VfChannelParams::vf(
-            "vf-safety-labels",
-            dc,
-            discovery_or(VfDiscovery::Wily),
-            &env,
-        ),
+        SafetyLabelsBackend::Vf => VfChannelParams::vf("vf-safety-labels", dc, discovery, &env),
         SafetyLabelsBackend::Store => {
-            if discovery_or(VfDiscovery::Xds) == VfDiscovery::Wily {
+            if discovery == VfDiscovery::Wily {
                 return Err(VfChannelError::Config(anyhow!(
                     "{VF_SAFETY_LABELS_BACKEND_ENV}=store is reached only over xDS; \
                      unset {VF_SAFETY_LABELS_DISCOVERY_ENV} or set it to xds"
@@ -431,19 +427,29 @@ mod tests {
     fn channel_params_pick_the_backend_discovery_and_target_from_env() {
         let vf_listener = "xai-vf-service.prod.visibility:grpc";
         let vf_tls = "visibility.visibility-filtering-service.prod.atla.s2s.twttr.net";
-        for vars in [&[][..], &[("VF_SAFETY_LABELS_BACKEND", " VF ")][..]] {
+        for vars in [
+            &[("VF_SAFETY_LABELS_BACKEND", "vf")][..],
+            &[("VF_SAFETY_LABELS_BACKEND", " VF ")][..],
+        ] {
             let (backend, params) = channel_params("atla", env_of(vars)).unwrap();
             assert_eq!(backend, SafetyLabelsBackend::Vf);
             assert_eq!(params.name, "vf-safety-labels");
-            assert_eq!(params.discovery, VfDiscovery::Wily);
+            assert_eq!(params.discovery, VfDiscovery::Xds);
             assert_eq!(params.listener, vf_listener);
             assert_eq!(params.tls_domain, vf_tls);
         }
-        let (_, params) =
-            channel_params("atla", env_of(&[("VF_SAFETY_LABELS_DISCOVERY", "xds")])).unwrap();
-        assert_eq!(params.discovery, VfDiscovery::Xds);
+        let (_, params) = channel_params(
+            "atla",
+            env_of(&[
+                ("VF_SAFETY_LABELS_BACKEND", "vf"),
+                ("VF_SAFETY_LABELS_DISCOVERY", "wily"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(params.discovery, VfDiscovery::Wily);
 
         for vars in [
+            &[][..],
             &[("VF_SAFETY_LABELS_BACKEND", "store")][..],
             &[
                 ("VF_SAFETY_LABELS_BACKEND", "store"),
@@ -472,7 +478,6 @@ mod tests {
         let (_, params) = channel_params(
             "atla",
             env_of(&[
-                ("VF_SAFETY_LABELS_BACKEND", "store"),
                 ("SAFETY_LABEL_STORE_CLIENT_XDS_LISTENER", store_listener),
                 ("SAFETY_LABEL_STORE_CLIENT_TLS_NAME", store_tls),
             ]),
@@ -490,16 +495,18 @@ mod tests {
         assert!(message.contains("VF_SAFETY_LABELS_BACKEND"), "{message}");
         assert!(message.contains("stroe"), "{message}");
 
-        let Err(VfChannelError::Config(e)) = channel_params(
-            "atla",
-            env_of(&[
+        for vars in [
+            &[("VF_SAFETY_LABELS_DISCOVERY", "wily")][..],
+            &[
                 ("VF_SAFETY_LABELS_BACKEND", "store"),
                 ("VF_SAFETY_LABELS_DISCOVERY", "wily"),
-            ]),
-        ) else {
-            panic!("the store is reached only over xDS");
-        };
-        assert!(format!("{e:#}").contains("xDS"), "{e:#}");
+            ][..],
+        ] {
+            let Err(VfChannelError::Config(e)) = channel_params("atla", env_of(vars)) else {
+                panic!("the store is reached only over xDS");
+            };
+            assert!(format!("{e:#}").contains("xDS"), "{e:#}");
+        }
     }
 
     #[tokio::test]

@@ -90,6 +90,7 @@ pub struct LabelClients {
     twemcache: Option<Arc<CacheClient>>,
     dragonfly: Option<Arc<CacheClient>>,
     cache_capacity: Option<usize>,
+    encoded_l1: bool,
     outage_manhattan_keys_per_sec: Option<u32>,
     metrics: LabelMetrics,
 }
@@ -147,6 +148,7 @@ impl LabelClients {
                 twemcache,
                 dragonfly,
                 cache_capacity,
+                encoded_l1: false,
                 outage_manhattan_keys_per_sec,
                 metrics: LabelMetrics::new(stats),
             }),
@@ -159,6 +161,12 @@ impl LabelClients {
         }
     }
 
+    #[must_use]
+    pub fn with_encoded_l1(mut self) -> Self {
+        self.encoded_l1 = true;
+        self
+    }
+
     pub fn into_source(
         self,
         warm_fetcher: Option<Arc<dyn WarmFetcher>>,
@@ -169,6 +177,7 @@ impl LabelClients {
             twemcache,
             dragonfly,
             cache_capacity,
+            encoded_l1,
             outage_manhattan_keys_per_sec,
             metrics,
         } = self;
@@ -184,7 +193,11 @@ impl LabelClients {
         if let Some(dragonfly) = dragonfly {
             remote = remote.with_dragonfly(dragonfly, serving_mode);
         }
-        SafetyLabelSource::new(Arc::new(remote), cache_capacity, metrics)
+        if encoded_l1 {
+            SafetyLabelSource::new_encoded(Arc::new(remote), cache_capacity, metrics)
+        } else {
+            SafetyLabelSource::new(Arc::new(remote), cache_capacity, metrics)
+        }
     }
 }
 

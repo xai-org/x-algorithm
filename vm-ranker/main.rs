@@ -69,6 +69,11 @@ async fn main() -> Result<()> {
         store.spawn_reloader(Duration::from_secs(args.user_debias_reload_secs.max(1)));
         store
     });
+    let user_debias_alt = args.user_debias_alt_artifact_path.clone().map(|path| {
+        let store = UserDebiasStore::load_alt(path);
+        store.spawn_reloader(Duration::from_secs(args.user_debias_reload_secs.max(1)));
+        store
+    });
 
     let process_overrides = xai_feature_switches::parse_fs_overrides(
         &std::env::var("XAI_FS_OVERRIDES").unwrap_or_default(),
@@ -121,6 +126,7 @@ async fn main() -> Result<()> {
         user_debias,
         ranking_config,
     )
+    .with_user_debias_alt(user_debias_alt)
     .with_carousel_models(carousel_models);
     info!(
         "Initialized VMRankerService with max_concurrent_requests={}",

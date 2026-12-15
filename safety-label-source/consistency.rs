@@ -4,11 +4,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::warn;
 use xai_visibility_filtering_proto as vf_pb;
 
 use super::dragonfly::{is_served_label, millis, serving_labels_equal};
+use super::encoded::EncodedLabelMap;
 use super::metrics::LabelMetrics;
 use super::remote::{RemoteLabels, TwemcacheRead};
 use super::source::label_is_live;
@@ -110,12 +111,7 @@ impl ConsistencyChecker {
         })
     }
 
-    pub(crate) fn maybe_sample(
-        &self,
-        tweet_id: u64,
-        served: &Arc<vf_pb::SafetyLabelMap>,
-        l1_age: Duration,
-    ) {
+    fn try_admit(&self) -> Option<OwnedSemaphorePermit> {
         thread_local! {
             static SAMPLE_COUNTER: Cell<u64> = const { Cell::new(0) };
         }
@@ -125,23 +121,61 @@ impl ConsistencyChecker {
             next.is_multiple_of(self.sample_one_in.get())
         });
         if !sampled {
-            return;
+            return None;
         }
         if self.rate_limiter.check().is_err() {
             self.metrics.consistency_check_dropped("rate_limited");
-            return;
+            return None;
         }
         let Ok(permit) = Arc::clone(&self.in_flight).try_acquire_owned() else {
             self.metrics.consistency_check_dropped("in_flight_full");
+            return None;
+        };
+        Some(permit)
+    }
+
+    pub(crate) fn maybe_sample(
+        &self,
+        tweet_id: u64,
+        served: &Arc<vf_pb::SafetyLabelMap>,
+        l1_age: Duration,
+    ) {
+        let Some(permit) = self.try_admit() else {
             return;
         };
         let served = Arc::clone(served);
+        self.spawn_check(permit, tweet_id, l1_age, move || served);
+    }
+
+    pub(crate) fn maybe_sample_encoded(
+        &self,
+        tweet_id: u64,
+        served: Option<&EncodedLabelMap>,
+        l1_age: Duration,
+    ) {
+        let Some(permit) = self.try_admit() else {
+            return;
+        };
+        let served = served.cloned();
+        self.spawn_check(permit, tweet_id, l1_age, move || {
+            Arc::new(served.map_or_else(vf_pb::SafetyLabelMap::default, |e| e.decode_proto()))
+        });
+    }
+
+    fn spawn_check(
+        &self,
+        permit: OwnedSemaphorePermit,
+        tweet_id: u64,
+        l1_age: Duration,
+        materialize: impl FnOnce() -> Arc<vf_pb::SafetyLabelMap> + Send + 'static,
+    ) {
         let remote = Arc::clone(&self.remote);
         let now_ms = Arc::clone(&self.now_ms);
         let metrics = self.metrics.clone();
         let log_limiter = Arc::clone(&self.log_limiter);
         tokio::spawn(async move {
             let _permit = permit;
+            let served = materialize();
             let (twemcache, manhattan) = remote
                 .read_for_consistency_check(tweet_id, CHECK_TIMEOUT)
                 .await;
@@ -715,6 +749,81 @@ mod tests {
                 &[("reason", "rate_limited")]
             ),
             10
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn encoded_l1_consistency_check_samples_and_classifies_mismatches() {
+        let now_ms = 100_000i64;
+        let (clock, mock) = Clock::mock();
+        let stats = Arc::new(RecordedStats::default());
+        let metrics = LabelMetrics::new(Some(Arc::<RecordedStats>::clone(&stats) as _));
+        let b = Arc::new(FakeBackends::default());
+        let remote = RemoteSource::new(
+            Some(Arc::<FakeBackends>::clone(&b) as _),
+            None,
+            Arc::<FakeBackends>::clone(&b) as _,
+            metrics.clone(),
+        );
+        let source = SafetyLabelSource::with_clocks_encoded(
+            Arc::new(remote),
+            Some(64),
+            clock,
+            Arc::new(move || now_ms),
+            metrics,
+        )
+        .with_invalidation_ttl(Some(Duration::from_secs(3600)))
+        .with_consistency_check(1);
+        source.set_invalidation_healthy(true);
+
+        b.cache
+            .lock()
+            .unwrap()
+            .insert(cache_key(1), Ok(Some(cached_value_not_found().unwrap())));
+        crate::response::GetSafetyLabelsBatch::fetch_unique(&source, &[1], None)
+            .await
+            .unwrap();
+        settle().await;
+
+        mock.increment(Duration::from_secs(10));
+        crate::response::GetSafetyLabelsBatch::fetch_unique(&source, &[1], None)
+            .await
+            .unwrap();
+        settle().await;
+        assert_eq!(
+            stats.count(
+                "vf_label_source_consistency_check_keys",
+                &[("class", "all_equal"), ("l1_age", "le_30s")]
+            ),
+            1
+        );
+
+        b.cache
+            .lock()
+            .unwrap()
+            .insert(cache_key(1), Ok(Some(cached_value_found_mval())));
+        b.mh.lock().unwrap().insert(
+            1,
+            Ok(vec![raw_label(
+                SafetyLabelType::NSFA_HIGH_PRECISION,
+                mval(&SafetyLabel {
+                    created_at_msec: Some(now_ms - 1_500),
+                    ..SafetyLabel::default()
+                })
+                .unwrap(),
+            )]),
+        );
+        mock.increment(Duration::from_secs(50));
+        crate::response::GetSafetyLabelsBatch::fetch_unique(&source, &[1], None)
+            .await
+            .unwrap();
+        settle().await;
+        assert_eq!(
+            stats.count(
+                "vf_label_source_consistency_check_keys",
+                &[("class", "l1_differs"), ("l1_age", "30s_300s")]
+            ),
+            1
         );
     }
 }

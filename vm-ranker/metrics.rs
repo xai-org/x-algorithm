@@ -42,9 +42,17 @@ lazy_static! {
     pub static ref USER_DEBIAS_REQUESTS: IntCounterVec = register_int_counter_vec!(
         Opts::new(
             "vm_ranker_user_debias_requests_total",
-            "User-debias requests by outcome: applied with Phoenix scores from this request (fresh), from the post cache (cached) or without a scoring time (no_hint); skipped because of model_not_loaded, stale_artifact, no_sequence, invalid_params, sequence_error or feature_mismatch"
+            "User-debias requests by outcome: applied with Phoenix scores from this request (fresh), from the post cache (cached) or without a scoring time (no_hint); skipped because of model_not_loaded, stale_artifact, no_sequence, invalid_params, sequence_error or feature_mismatch. artifact is the model used: prod, alt, or alt_fallback (alt requested but missing or stale, prod used)"
         ),
-        &["path"]
+        &["path", "artifact"]
+    )
+    .unwrap();
+    pub static ref USER_DEBIAS_ALT_FALLBACK: IntCounterVec = register_int_counter_vec!(
+        Opts::new(
+            "vm_ranker_user_debias_alt_fallback_total",
+            "Requests that asked for the alt user-debias model but used the prod model, by reason: alt_not_loaded or alt_stale"
+        ),
+        &["reason"]
     )
     .unwrap();
     pub static ref USER_DEBIAS_PREDICT_DURATION: Histogram = register_histogram!(
@@ -74,6 +82,29 @@ lazy_static! {
         Opts::new(
             "vm_ranker_user_debias_model_reloads_total",
             "User-debias model reload attempts by outcome"
+        ),
+        &["outcome"]
+    )
+    .unwrap();
+    pub static ref USER_DEBIAS_ALT_MODEL_LOADED: IntGauge = register_int_gauge!(
+        "vm_ranker_user_debias_alt_model_loaded",
+        "1 when the alt user-debias model is loaded, else 0"
+    )
+    .unwrap();
+    pub static ref USER_DEBIAS_ALT_MODEL_TRAINED_AT_MS: IntGauge = register_int_gauge!(
+        "vm_ranker_user_debias_alt_model_trained_at_ms",
+        "trained_at_ms of the loaded alt user-debias model"
+    )
+    .unwrap();
+    pub static ref USER_DEBIAS_ALT_MODEL_TRAIN_RECORDS: IntGauge = register_int_gauge!(
+        "vm_ranker_user_debias_alt_model_train_records",
+        "train_records of the loaded alt user-debias model"
+    )
+    .unwrap();
+    pub static ref USER_DEBIAS_ALT_MODEL_RELOADS: CounterVec = register_counter_vec!(
+        Opts::new(
+            "vm_ranker_user_debias_alt_model_reloads_total",
+            "Alt user-debias model reload attempts by outcome"
         ),
         &["outcome"]
     )

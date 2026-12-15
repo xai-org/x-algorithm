@@ -135,6 +135,7 @@ fn candidates_to_scored_posts(
                     .brand_safety_verdict
                     .unwrap_or(BrandSafetyVerdict::MediumRisk)
                     as i32,
+                sfa_score: candidate.sfa_score,
                 safety_label_types: candidate
                     .safety_labels
                     .iter()
@@ -150,8 +151,7 @@ fn candidates_to_scored_posts(
                 topic_feedback_topic_id: candidate.topic_feedback_topic_id.clone(),
                 ai_trend_name: candidate.ai_trend_name.clone(),
                 ai_trend_id: candidate.ai_trend_id.clone(),
-                under_the_hood: query
-                    .is_under_the_hood_request
+                under_the_hood: under_the_hood::includes_top_heads(query)
                     .then(|| under_the_hood::post_scores(query, candidate)),
                 nsfw_author_ads: candidate.nsfw_author_ads.unwrap_or(false),
             }

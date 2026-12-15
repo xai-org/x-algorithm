@@ -813,7 +813,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn direct_remote_get_spends_one_outage_token_per_distinct_post() {
-        use crate::remote::{RemoteLabels, RemoteSource, StaleEntries};
+        use crate::remote::{RemoteLabels, RemoteSource, StaleIds};
 
         let built = build(
             LabelCachePolicy::default(),
@@ -840,7 +840,7 @@ mod tests {
         );
         let mut ids = vec![1u64; DEFAULT_OUTAGE_MANHATTAN_KEYS_PER_SEC as usize + 1];
         ids.push(2);
-        let answers = remote.get(&ids, &StaleEntries::default(), None).await;
+        let answers = remote.get(&ids, &StaleIds::default(), None).await;
         assert_eq!(answers[&1].as_ref().unwrap(), &spam(0.5));
         assert_eq!(answers[&2].as_ref().unwrap(), &spam(0.9));
     }

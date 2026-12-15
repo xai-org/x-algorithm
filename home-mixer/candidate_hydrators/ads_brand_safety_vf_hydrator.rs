@@ -1,12 +1,14 @@
 use crate::clients::author_brand_safety_client::AuthorBrandSafetyClient;
 use crate::models::brand_safety::{
     botmaker_rule_category, botmaker_rule_id_from, compute_verdict, compute_verdict_v2,
-    has_grok_label, truncate_description, with_author_fallback, worst_verdict,
+    has_grok_label, sfa_score, truncate_description, with_author_fallback, worst_verdict,
     AuthorBrandSafetyFallback, BrandSafetyVerdict,
 };
 use crate::models::candidate::{CandidateHelpers, PostCandidate, SafetyLabelInfo};
 use crate::models::query::ScoredPostsQuery;
-use crate::params::{EnableAdsAuthorBrandSafetyFallback, EnableAdsBrandSafetyVerdictV2};
+use crate::params::{
+    EnableAdsAuthorBrandSafetyFallback, EnableAdsBrandSafetySfaScore, EnableAdsBrandSafetyVerdictV2,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tonic::async_trait;
@@ -18,6 +20,7 @@ use xai_x_thrift::tweet_safety_label::SafetyLabelType;
 
 const NSFW_AUTHOR_METRIC: &str = "AdsBrandSafetyVf.nsfw_author";
 const UNSCORED_AUTHOR_FALLBACK_METRIC: &str = "AdsBrandSafetyVf.unscored_author_fallback";
+const SFA_SCORE_METRIC: &str = "AdsBrandSafetyVf.sfa_score";
 
 pub struct AdsBrandSafetyVfHydrator {
     pub client: Arc<dyn TweetSafetyLabelClient>,
@@ -108,6 +111,7 @@ impl Hydrator<ScoredPostsQuery, PostCandidate> for AdsBrandSafetyVfHydrator {
             .await;
 
         let v2 = query.params.get(EnableAdsBrandSafetyVerdictV2);
+        let sfa_score_enabled = query.params.get(EnableAdsBrandSafetySfaScore);
         let require_ptos_review = author_fallbacks.is_none();
         let compute = |labels: &SafetyLabelMap, tweet_id: u64| {
             if v2 {
@@ -121,6 +125,7 @@ impl Hydrator<ScoredPostsQuery, PostCandidate> for AdsBrandSafetyVfHydrator {
         let mut nsfw_author_dropped: u64 = 0;
         let mut unscored_by_fallback: HashMap<(&'static str, &'static str, bool), u64> =
             HashMap::new();
+        let mut sfa_score_levels: [u64; 2] = [0, 0];
 
         let results: Vec<Result<PostCandidate, String>> = candidates
             .iter()
@@ -189,8 +194,20 @@ impl Hydrator<ScoredPostsQuery, PostCandidate> for AdsBrandSafetyVfHydrator {
                 safety_labels.sort_unstable_by_key(|l| i32::from(l.label_type));
                 safety_labels.dedup_by(|a, b| a.label_type == b.label_type);
 
+                let score = sfa_score_enabled.then(|| {
+                    let unit = std::iter::once(primary_id)
+                        .chain(c.quoted_tweet_id)
+                        .chain(c.ancestors.iter().copied())
+                        .map(|id| label_map.get(&id).unwrap_or(&empty));
+                    sfa_score(verdict, unit)
+                });
+                if let Some(score) = score {
+                    sfa_score_levels[usize::from(score >= 1.0)] += 1;
+                }
+
                 Ok(PostCandidate {
                     brand_safety_verdict: Some(verdict),
+                    sfa_score: score,
                     safety_labels,
                     ..Default::default()
                 })
@@ -220,6 +237,11 @@ impl Hydrator<ScoredPostsQuery, PostCandidate> for AdsBrandSafetyVfHydrator {
                     count,
                 );
             }
+            for (level, count) in ["0", "1"].into_iter().zip(sfa_score_levels) {
+                if count > 0 {
+                    receiver.incr(SFA_SCORE_METRIC, &[("level", level)], count);
+                }
+            }
         }
 
         results
@@ -227,6 +249,7 @@ impl Hydrator<ScoredPostsQuery, PostCandidate> for AdsBrandSafetyVfHydrator {
 
     fn update(&self, candidate: &mut PostCandidate, hydrated: PostCandidate) {
         candidate.brand_safety_verdict = hydrated.brand_safety_verdict;
+        candidate.sfa_score = hydrated.sfa_score;
         candidate.safety_labels = hydrated.safety_labels;
     }
 }

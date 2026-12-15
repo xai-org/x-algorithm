@@ -13,7 +13,7 @@ use crate::scorers::page_decode_rerank_scorer::{
     page_decode_params, record_decode_picks_returned, record_decode_request_sent,
 };
 use crate::util::egress::PredictionDispatch;
-use crate::util::phoenix_request::build_prediction_request;
+use crate::util::phoenix_request::{author_counts_for, build_prediction_request};
 use crate::util::post_engagers::record_sent_post_engagers;
 use prost::Message;
 use std::collections::{BTreeMap, HashMap};
@@ -114,8 +114,13 @@ impl Scorer<ScoredPostsQuery, PostCandidate> for PhoenixScorer {
 
         let cluster = Self::resolve_cluster(query);
         let serve_time_ms = last_scored_at_ms.map_or(query.request_time_ms, |ms| ms as i64);
-        let mut request =
-            build_prediction_request(query, candidates, product_surface, serve_time_ms);
+        let mut request = build_prediction_request(
+            query,
+            candidates,
+            product_surface,
+            serve_time_ms,
+            author_counts_for(query, cluster),
+        );
         record_sent_post_engagers(candidates, &request.candidate_sets[0].candidates);
         if query.params.get(PhoenixRankerFollowedUsersSize) > 0 {
             let followed_users = request

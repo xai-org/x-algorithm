@@ -1207,6 +1207,7 @@ def build_bundle(
     *,
     mesh_devices: int = 1,
     dataset_capacities: Mapping[str, int] | None = None,
+    input_files: list[dict[str, Any]] | None = None,
 ) -> list[BundleFile]:
     import flatbuffers
     from jax import export as jax_export
@@ -1532,6 +1533,7 @@ def build_bundle(
         retrieval=retrieval,
         mesh=_mesh_block(mesh, use_shardy) if mesh_export else None,
         decode_programs=decode_programs,
+        input_files=input_files,
     )
     files.insert(0, BundleFile(MANIFEST_NAME, json.dumps(manifest, indent=2).encode()))
     return files
@@ -1646,6 +1648,31 @@ def _emb_table_geometry(trainer: RecsysTrainer) -> tuple[int, int]:
     return int(trainer.dataset.input_vocab_size), ep
 
 
+def _absolute_paths(value: Any) -> set[str]:
+    if isinstance(value, dict):
+        value = list(value.values())
+    if isinstance(value, list | tuple):
+        return set().union(*map(_absolute_paths, value))
+    return {value} if isinstance(value, str) and os.path.isabs(value) else set()
+
+
+def list_input_files(value: Any) -> list[dict[str, Any]]:
+    files = []
+    for path in sorted(filter(os.path.isfile, _absolute_paths(value))):
+        stat = os.stat(path)
+        files.append({"path": path, "size": stat.st_size, "mtime_ns": stat.st_mtime_ns})
+    return files
+
+
+def _manifest_input_files(
+    model_config: dict[str, Any], listed: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    named = _absolute_paths(model_config)
+    files = {file["path"]: file for file in list_input_files(model_config)}
+    files.update((file["path"], file) for file in listed if file["path"] in named)
+    return [files[path] for path in sorted(files)]
+
+
 def _build_manifest(
     trainer: RecsysTrainer,
     export_cfg: Any,
@@ -1660,6 +1687,7 @@ def _build_manifest(
     retrieval: RetrievalExport | None = None,
     mesh: dict[str, Any] | None = None,
     decode_programs: dict[str, Any] | None = None,
+    input_files: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     import jaxlib
 
@@ -1684,6 +1712,7 @@ def _build_manifest(
         "device_kind": str(device.device_kind),
         "compute_capability": str(getattr(device, "compute_capability", "")),
         "custom_call_targets": custom_call_targets,
+        "input_files": _manifest_input_files(model_config.to_dict(), input_files or []),
         "history_seq_len": history_seq_len,
         "candidate_seq_len": candidate_seq_len,
         "output_vocab_size": int(dataset.output_vocab_size),

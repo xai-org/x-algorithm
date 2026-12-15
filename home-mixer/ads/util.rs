@@ -94,6 +94,14 @@ pub(crate) fn is_bsr_high_ad(ad: &AdIndexInfo) -> bool {
         == BrandSafetyRiskLevel::BsrHigh
 }
 
+fn is_bsr_ias_ad(ad: &AdIndexInfo) -> bool {
+    ad.ad_adjacency_control
+        .as_ref()
+        .map(|c| c.brand_safety_risk())
+        .unwrap_or(BrandSafetyRiskLevel::BsrUnknown)
+        == BrandSafetyRiskLevel::BsrIas
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BlockReason {
     LowRiskNeighbour,
@@ -117,10 +125,14 @@ pub(crate) fn low_risk_block(
     if !is_bsr_low_ad(ad) {
         return None;
     }
+    let needs_sfa_score = is_bsr_ias_ad(ad);
     [above, below]
         .into_iter()
         .flatten()
-        .find(|p| p.brand_safety_verdict() == BrandSafetyVerdict::LowRisk)
+        .find(|p| {
+            p.brand_safety_verdict() == BrandSafetyVerdict::LowRisk
+                || (needs_sfa_score && !p.sfa_score.is_none_or(|score| score >= 1.0))
+        })
         .map(|post| Block {
             tweet_id: post.tweet_id,
             reason: BlockReason::LowRiskNeighbour,

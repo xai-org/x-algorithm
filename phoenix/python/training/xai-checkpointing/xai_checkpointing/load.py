@@ -23,6 +23,7 @@ from jax.experimental.shard_map import shard_map
 from xai_checkpointing import (
     common,
     fix_jax,
+    o2_kvstore,
 )
 from xai_checkpointing.dek import adopt_tree_dek
 from xai_checkpointing.encrypted_kvstore import at_dir, use_encrypted_kvstore
@@ -38,11 +39,20 @@ PyTree = common.PyTree
 _NODE_SERIALIZE_ENV = "XAI_RESTORE_NODE_SERIALIZE"
 _NODE_LOCK_FILE_ENV = "XAI_RESTORE_NODE_LOCK_FILE"
 _ENCRYPTION_MAGIC = b"XAIENC01"
+_SUPPORTS_O2_ENCRYPTED_RESTORE = True
 
 
-def _is_encrypted_tree(tree: pathlib.Path) -> bool:
+def _is_encrypted_tree(tree: pathlib.Path | str) -> bool:
+    if o2_kvstore.is_object_store_uri(tree):
+        try:
+            return (
+                o2_kvstore.kv_read_prefix(str(tree), "_METADATA", len(_ENCRYPTION_MAGIC))
+                == _ENCRYPTION_MAGIC
+            )
+        except FileNotFoundError:
+            return False
     try:
-        with (tree / "_METADATA").open("rb") as f:
+        with (pathlib.Path(tree) / "_METADATA").open("rb") as f:
             return f.read(len(_ENCRYPTION_MAGIC)) == _ENCRYPTION_MAGIC
     except FileNotFoundError:
         return False
@@ -71,8 +81,9 @@ def _encrypted_tspec_transform(kvstore_base: dict[str, Any]) -> Callable:
 
 
 def _prepare_checkpoint_read(
-    path: pathlib.Path, kms_client: object | None
+    path: pathlib.Path | str, kms_client: object | None
 ) -> tuple[dict[str, Any] | None, dict[str, Any], list[str], ts.Context]:
+    is_o2 = o2_kvstore.is_object_store_uri(path)
     ts_context = ts.Context(
         {
             "file_io_concurrency": {"limit": 128},
@@ -80,22 +91,38 @@ def _prepare_checkpoint_read(
         }
     )
     if not _is_encrypted_tree(path):
-        with (path / "_METADATA").open() as f:
+        if is_o2:
+            raw_meta = o2_kvstore.kv_read_bytes(str(path), "_METADATA", ts_context=ts_context)
+            metadata_json = json.loads(raw_meta.decode())
+            return None, metadata_json, _names_from_tree_metadata(metadata_json), ts_context
+        local_path = pathlib.Path(path)
+        with (local_path / "_METADATA").open() as f:
             metadata_json = json.load(f)
         checkpoint_names = list(
-            tree_to_dict(ocp.StandardCheckpointer().metadata(path), keep_none=False).keys()
+            tree_to_dict(ocp.StandardCheckpointer().metadata(local_path), keep_none=False).keys()
         )
         return None, metadata_json, checkpoint_names, ts_context
 
     if kms_client is None:
         kms_client = shared_decrypt_client()
     raw = adopt_tree_dek(path, kms_client)
+    inner_base = (
+        o2_kvstore.s3_kvstore_spec(str(path))
+        if is_o2
+        else {"driver": "file", "path": pathlib.Path(path).as_posix() + "/"}
+    )
     kvstore_base = {
         "driver": "xai_encrypted",
-        "base": {"driver": "file", "path": path.as_posix() + "/"},
+        "base": inner_base,
         "dek_b64": base64.b64encode(raw).decode(),
     }
-    metadata_json = json.loads(_read_encrypted_file(path, "_METADATA", kvstore_base, ts_context))
+    if is_o2:
+        kv = ts.KvStore.open(kvstore_base, context=ts_context).result()
+        metadata_json = json.loads(kv.read("_METADATA").result().value)
+    else:
+        metadata_json = json.loads(
+            _read_encrypted_file(pathlib.Path(path), "_METADATA", kvstore_base, ts_context)
+        )
     return kvstore_base, metadata_json, _names_from_tree_metadata(metadata_json), ts_context
 
 
@@ -215,23 +242,33 @@ def _convert_domains(domains: dict[str, Any], host_state: dict[str, jax.Array]) 
 
 def _open_tensors(
     plan: list[tuple[str, str, list[bool], int]],
-    path: pathlib.Path,
+    path: pathlib.Path | str,
     use_zarr3: bool,
     ts_context: ts.Context,
     arrays: dict[str, jax.Array],
     domains: dict[str, Any],
     tspec_transform: Callable[[dict[str, Any]], dict[str, Any]] | None,
 ) -> dict[str, ts.TensorStore]:
+    is_o2 = o2_kvstore.is_object_store_uri(path)
     futures = {}
     for checkpoint_name, _, _, _ in plan:
-        info = ocp.type_handlers.ParamInfo(
-            name=checkpoint_name,
-            path=path / checkpoint_name,
-            parent_dir=path,
-            is_ocdbt_checkpoint=True,
-            use_zarr3=use_zarr3,
-        )
-        tspec = ocp.type_handlers.get_json_tspec_read(info, use_ocdbt=True)
+        if is_o2:
+            ocdbt_kv = o2_kvstore.ocdbt_kvstore_spec(str(path))
+            ocdbt_kv["path"] = checkpoint_name
+            tspec: dict[str, Any] = {
+                "driver": "zarr3" if use_zarr3 else "zarr",
+                "kvstore": ocdbt_kv,
+            }
+        else:
+            local_path = pathlib.Path(path)
+            info = ocp.type_handlers.ParamInfo(
+                name=checkpoint_name,
+                path=local_path / checkpoint_name,
+                parent_dir=local_path,
+                is_ocdbt_checkpoint=True,
+                use_zarr3=use_zarr3,
+            )
+            tspec = ocp.type_handlers.get_json_tspec_read(info, use_ocdbt=True)
         if tspec_transform is not None:
             tspec = tspec_transform(tspec)
         futures[checkpoint_name] = ts.open(ts.Spec(tspec), open=True, context=ts_context)
@@ -342,10 +379,14 @@ def load_checkpoint(
     start = time.time()
     rank_logger.info("Restoring checkpoint from %s", path)
 
-    path = pathlib.Path(path) / tag
+    tree_path: pathlib.Path | str = (
+        o2_kvstore.join_uri(str(path), tag)
+        if o2_kvstore.is_object_store_uri(path)
+        else pathlib.Path(path) / tag
+    )
 
     kvstore_base, metadata_json, checkpoint_names, ts_context = _prepare_checkpoint_read(
-        path, kms_client
+        tree_path, kms_client
     )
     use_zarr3 = metadata_json["use_zarr3"]
 
@@ -405,7 +446,7 @@ def load_checkpoint(
             tspec_transform = _encrypted_tspec_transform(kvstore_base)
 
         stores = _open_tensors(
-            plan, path, use_zarr3, ts_context, host_state, domains, tspec_transform
+            plan, tree_path, use_zarr3, ts_context, host_state, domains, tspec_transform
         )
         for batch_index, batch in enumerate(batches, start=1):
             with node_lock if node_lock is not None else contextlib.nullcontext():
@@ -423,7 +464,7 @@ def load_checkpoint(
                     inflight_bytes / (1 << 30),
                     len(futures),
                 )
-                _drain_read_futures(futures, host_state, path, timeout, log_loaded=True)
+                _drain_read_futures(futures, host_state, tree_path, timeout, log_loaded=True)
             _release_batch_memory()
 
     rank_logger.info("Loading checkpoint took %.2f sec", time.time() - start)
@@ -487,9 +528,13 @@ def load_checkpoint_streamed(
     src_path = path
     start = time.time()
 
-    path = pathlib.Path(path) / tag
+    tree_path: pathlib.Path | str = (
+        o2_kvstore.join_uri(str(path), tag)
+        if o2_kvstore.is_object_store_uri(path)
+        else pathlib.Path(path) / tag
+    )
     kvstore_base, metadata_json, checkpoint_names, ts_context = _prepare_checkpoint_read(
-        path, kms_client
+        tree_path, kms_client
     )
     use_zarr3 = metadata_json["use_zarr3"]
 
@@ -552,7 +597,7 @@ def load_checkpoint_streamed(
             stack.callback(node_lock.close)
         tspec_transform = None if kvstore_base is None else _encrypted_tspec_transform(kvstore_base)
         stores = _open_tensors(
-            plan, path, use_zarr3, ts_context, device_state, domains, tspec_transform
+            plan, tree_path, use_zarr3, ts_context, device_state, domains, tspec_transform
         )
 
         for batch in batches:
@@ -566,7 +611,7 @@ def load_checkpoint_streamed(
                     ):
                         futures[future] = (checkpoint_name, name, s)
 
-                _drain_read_futures(futures, staging, path, timeout)
+                _drain_read_futures(futures, staging, tree_path, timeout)
 
                 new_arrays = {
                     name: jax.device_put(staging[name], device_state[name].sharding)

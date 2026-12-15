@@ -212,6 +212,8 @@ pub struct PostCandidate {
     pub author_follows_viewer: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brand_safety_verdict: Option<BrandSafetyVerdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sfa_score: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nsfw_author: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -384,7 +386,11 @@ pub trait CandidateHelpers {
     fn get_original_tweet_id(&self) -> u64;
     fn get_original_author_id(&self) -> u64;
     fn semantic_id_prefix(&self, levels: usize) -> Option<&[i32]>;
-    fn as_tweet_info(&self, is_followed_by_viewer: bool) -> xai_recsys_proto::TweetInfo;
+    fn as_tweet_info(
+        &self,
+        is_followed_by_viewer: bool,
+        author_counts: bool,
+    ) -> xai_recsys_proto::TweetInfo;
     fn as_score_info_no_prediction_scores(&self) -> xai_recsys_proto::ScoreInfo;
 }
 
@@ -453,7 +459,11 @@ impl CandidateHelpers for PostCandidate {
         }
     }
 
-    fn as_tweet_info(&self, is_followed_by_viewer: bool) -> xai_recsys_proto::TweetInfo {
+    fn as_tweet_info(
+        &self,
+        is_followed_by_viewer: bool,
+        author_counts: bool,
+    ) -> xai_recsys_proto::TweetInfo {
         let counts = self.post_engagement_counts.as_deref();
         xai_recsys_proto::TweetInfo {
             tweet_id: self.get_original_tweet_id(),
@@ -486,7 +496,11 @@ impl CandidateHelpers for PostCandidate {
             reply_count: self.reply_count.unwrap_or(0) as u64,
             view_count: self.view_count.unwrap_or(0),
             bookmark_count: self.bookmark_count.unwrap_or(0) as u64,
-            author_engagement_counts: self.author_engagement_counts.as_deref().cloned(),
+            author_engagement_counts: self
+                .author_engagement_counts
+                .as_deref()
+                .filter(|_| author_counts)
+                .cloned(),
             not_interested_count: counts.map_or(0, |c| c.not_interested_count),
             linger_lt10s_count: counts.map_or(0, |c| c.linger_lt10s_count),
             linger_10_30s_count: counts.map_or(0, |c| c.linger_10_30s_count),

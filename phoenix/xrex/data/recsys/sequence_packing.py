@@ -10,7 +10,10 @@ import numpy as np
 from xai_configlib import Config, configclass
 from xrex.data.recsys import long_term_author_profile
 from xrex.data.recsys.array_allocator import ArrayAllocator
+from xrex.data.recsys.constants import action_type_map
 from xrex.data.recsys.recsys_batch import PostSeq, RecsysFeaturesBatch
+
+NOT_INTERESTED_ACTION = action_type_map["ClientTweetNotInterestedIn"]
 
 
 @configclass
@@ -38,12 +41,14 @@ class BetaLengthDistribution(LengthDistribution):
     block_size: int
     alpha: float = 1.0
     beta: float = 1.0
+    full_len_prob: float = 0.0
 
     def __post_init__(self):
         assert self.min_len <= self.mean_len <= self.max_len
         assert self.alpha > 0
         assert self.beta > 0
         assert self.block_size > 0
+        assert 0.0 <= self.full_len_prob <= 1.0
 
     def sample(
         self,
@@ -53,14 +58,8 @@ class BetaLengthDistribution(LengthDistribution):
         num_user_prefix_tokens: int,
         transformer_candidate_seq_len: int,
     ) -> np.ndarray:
-        samples = rng.beta(self.alpha, self.beta, size=bs_per_device * num_devices_per_process)
-        lengths = self.min_len + np.floor((self.max_len - self.min_len + 1) * samples)
-        lengths = np.clip(lengths, self.min_len, self.max_len).astype(np.int32)
-        lengths = lengths.reshape(num_devices_per_process, bs_per_device)
-
         bs = self.block_size
         off = num_user_prefix_tokens + transformer_candidate_seq_len
-        block_counts = (lengths + off + bs - 1) // bs
         min_blocks = (self.min_len + off + bs - 1) // bs
         max_blocks = (self.max_len + off + bs - 1) // bs
         total_tokens = bs_per_device * (self.mean_len + off)
@@ -69,7 +68,26 @@ class BetaLengthDistribution(LengthDistribution):
             f"{bs_per_device} * ({self.mean_len} + {off}) = {total_tokens} "
             f"must be a multiple of block_size={bs}"
         )
-        block_counts = fit_sample_budget(block_counts, total_tokens // bs, min_blocks, max_blocks)
+        target_blocks = total_tokens // bs
+        if self.full_len_prob > 0.0:
+            block_counts = _stratified_block_counts(
+                bs_per_device,
+                num_devices_per_process,
+                min_blocks,
+                max_blocks,
+                target_blocks,
+                self.full_len_prob,
+                rng,
+            )
+            return (block_counts * bs - off).astype(np.int32, copy=False)
+
+        samples = rng.beta(self.alpha, self.beta, size=bs_per_device * num_devices_per_process)
+        lengths = self.min_len + np.floor((self.max_len - self.min_len + 1) * samples)
+        lengths = np.clip(lengths, self.min_len, self.max_len).astype(np.int32)
+        lengths = lengths.reshape(num_devices_per_process, bs_per_device)
+
+        block_counts = (lengths + off + bs - 1) // bs
+        block_counts = fit_sample_budget(block_counts, target_blocks, min_blocks, max_blocks)
         return (block_counts * bs - off).astype(np.int32, copy=False)
 
 
@@ -92,6 +110,117 @@ class FixedLengthDistribution(LengthDistribution):
     ) -> np.ndarray:
         del rng, num_user_prefix_tokens, transformer_candidate_seq_len
         return np.full((num_devices_per_process, bs_per_device), self.mean_len, dtype=np.int32)
+
+
+def _maxent_block_probs(ks: np.ndarray, target_mean: float) -> np.ndarray:
+    if ks.size == 1:
+        return np.ones(1, dtype=np.float64)
+    lo, hi = -20.0, 20.0
+    ks_f = ks.astype(np.float64)
+    shifted = ks_f - ks_f[0]
+    for _ in range(64):
+        mid = 0.5 * (lo + hi)
+        z = mid * shifted
+        w = np.exp(z - z.max())
+        p = w / w.sum()
+        if float((p * ks_f).sum()) < target_mean:
+            lo = mid
+        else:
+            hi = mid
+    return p
+
+
+def _stratified_block_counts(
+    bs_per_device: int,
+    num_devices_per_process: int,
+    min_blocks: int,
+    max_blocks: int,
+    target_blocks: int,
+    full_len_prob: float,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    if min_blocks == max_blocks:
+        assert target_blocks == bs_per_device * min_blocks
+        return np.full((num_devices_per_process, bs_per_device), min_blocks, dtype=np.int32)
+
+    def _feasible(n_full: int) -> bool:
+        if n_full < 0 or n_full > bs_per_device:
+            return False
+        n_rest = bs_per_device - n_full
+        rem = target_blocks - n_full * max_blocks
+        return n_rest * min_blocks <= rem <= n_rest * (max_blocks - 1)
+
+    expected_full = bs_per_device * full_len_prob
+    n_lo = int(np.floor(expected_full))
+    n_hi = int(np.ceil(expected_full))
+    frac = expected_full - n_lo
+    lo_ok = _feasible(n_lo)
+    hi_ok = _feasible(n_hi)
+    if not lo_ok and not hi_ok:
+        raise ValueError(
+            f"full_len_prob={full_len_prob} is infeasible for blocks [{min_blocks}, {max_blocks}] "
+            f"and target_blocks={target_blocks} across bs_per_device={bs_per_device}"
+        )
+
+    ks_rest = np.arange(min_blocks, max_blocks, dtype=np.int32)
+    rows = np.empty((num_devices_per_process, bs_per_device), dtype=np.int32)
+    for d in range(num_devices_per_process):
+        if lo_ok and hi_ok:
+            n_full = n_hi if rng.random() < frac else n_lo
+        else:
+            n_full = n_lo if lo_ok else n_hi
+        n_rest = bs_per_device - n_full
+        rem = target_blocks - n_full * max_blocks
+        if n_rest == 0:
+            row = np.full(bs_per_device, max_blocks, dtype=np.int32)
+        else:
+            probs = _maxent_block_probs(ks_rest, rem / n_rest)
+            raw_counts = n_rest * probs
+            counts = np.floor(raw_counts).astype(np.int32)
+            short = n_rest - int(counts.sum())
+            if short > 0:
+                order = np.argsort(-(raw_counts - counts), kind="stable")
+                counts[order[:short]] += 1
+            rest = np.repeat(ks_rest, counts)
+            diff = rem - int(rest.sum())
+            while diff > 0:
+                elig = np.flatnonzero(rest < max_blocks - 1)
+                take = min(diff, elig.size)
+                idx = rng.choice(elig, size=take, replace=False) if take < elig.size else elig
+                rest[idx] += 1
+                diff -= take
+            while diff < 0:
+                elig = np.flatnonzero(rest > min_blocks)
+                take = min(-diff, elig.size)
+                idx = rng.choice(elig, size=take, replace=False) if take < elig.size else elig
+                rest[idx] -= 1
+                diff += take
+            if n_full > 0:
+                row = np.concatenate([rest, np.full(n_full, max_blocks, dtype=np.int32)])
+            else:
+                row = rest
+        rows[d] = rng.permutation(row)
+    return rows
+
+
+def keep_all_not_interested_history_offsets(
+    actions: np.ndarray,
+    real_history_len: np.ndarray,
+    history_real_to_use: np.ndarray,
+) -> np.ndarray:
+    real_len = real_history_len.reshape(-1).astype(np.intp, copy=False)
+    keep = history_real_to_use.reshape(-1).astype(np.intp, copy=False)
+    index = np.arange(actions.shape[1], dtype=np.intp)[None, :]
+    valid = index < real_len[:, None]
+    not_interested = actions[:, :, NOT_INTERESTED_ACTION].astype(bool) & valid
+    ni_rank_from_right = np.cumsum(not_interested[:, ::-1], axis=1)[:, ::-1]
+    ni_budget = np.maximum(keep // 2, keep - 126)
+    kept_ni = not_interested & (ni_rank_from_right <= ni_budget[:, None])
+    remaining = keep - kept_ni.sum(axis=1)
+    other = valid & ~kept_ni
+    other_rank_from_right = np.cumsum(other[:, ::-1], axis=1)[:, ::-1]
+    kept = kept_ni | (other & (other_rank_from_right <= remaining[:, None]))
+    return np.nonzero(kept)[1].astype(np.intp, copy=False)
 
 
 def fit_sample_budget(lengths: np.ndarray, target_sum: int, lo: int, hi: int) -> np.ndarray:
@@ -324,6 +453,7 @@ def pack_batch(
     candidate_tokens_per_user: int | None = None,
     min_packed_history_len: int | None = None,
     empty_history_min_slot: bool = False,
+    keep_all_not_interested_history: bool = False,
     *,
     alloc: ArrayAllocator,
 ) -> RecsysFeaturesBatch:
@@ -553,11 +683,18 @@ def pack_batch(
     packed_pos_flat = history_start_by_token + history_offsets_flat
     history_src_start_flat = history_src_start.reshape(-1).astype(np.intp, copy=False)
     history_src_start_by_token = np.repeat(history_src_start_flat, real_len_flat)
+    history_src_offset_flat = history_src_start_by_token + real_offsets_flat
+    if keep_all_not_interested_history and dist is not None:
+        history_actions = batch["history_seq"]["actions"]
+        if history_actions is None:
+            raise ValueError("keep_all_not_interested_history needs history_seq actions")
+        history_src_offset_flat = keep_all_not_interested_history_offsets(
+            history_actions, real_history_len, history_real_to_use
+        )
     src_history_idx = (
         device_id_by_token * (bs_per_device * history_seq_len)
         + history_user_idx_flat * history_seq_len
-        + history_src_start_by_token
-        + real_offsets_flat
+        + history_src_offset_flat
     )
     dst_history_idx = device_id_by_token * packed_history_len + packed_pos_flat
     packed_history_seq = _gather_scatter_sequence(
@@ -642,9 +779,12 @@ def pack_batch(
         positions[device_idx, candidate_positions, 0] = float(
             num_user_prefix_tokens + history_seq_len
         )
-    history_len_by_token = np.repeat(history_len.reshape(-1), real_len_flat)
+    real_history_len_by_token = np.repeat(real_history_len.reshape(-1), real_len_flat)
     positions.reshape(-1, 3)[device_id_by_token * packed_seq_len + history_positions_flat, 0] = (
-        num_user_prefix_tokens + history_seq_len - history_len_by_token + history_offsets_flat
+        num_user_prefix_tokens
+        + history_seq_len
+        - real_history_len_by_token
+        + history_src_offset_flat
     ).astype(np.float32, copy=False)
 
     layout = SequencePackedLayout(

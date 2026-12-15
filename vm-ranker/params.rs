@@ -1,4 +1,4 @@
-// mirrored from config feature-switch defaults; last sync 2026-12-10T16:00:53Z
+// mirrored from config feature-switch defaults; last sync 2026-12-14T16:00:36Z
 use xai_feature_switches::param;
 
 param!(
@@ -44,7 +44,7 @@ param!(
     20.0
 );
 param!(DwellWeight, f64, "rust_home_mixer_dwell_weight", 0.05);
-param!(QuoteWeight, f64, "rust_home_mixer_quote_weight", 5.0);
+param!(QuoteWeight, f64, "rust_home_mixer_quote_weight", 7.0);
 param!(
     QuotedClickWeight,
     f64,
@@ -109,7 +109,7 @@ param!(
     PostVideoWeight,
     f64,
     "rust_home_mixer_post_video_weight",
-    0.0
+    25.0
 );
 param!(
     GrokAnalyzeWeight,
@@ -133,7 +133,7 @@ param!(
     NotInterestedWeight,
     f64,
     "rust_home_mixer_not_interested_weight",
-    -55.72
+    -61.8
 );
 param!(
     BlockAuthorWeight,
@@ -401,6 +401,12 @@ param!(
     f64,
     "rust_home_mixer_vm_ranker_user_debias_max_artifact_age_secs",
     86400.0
+);
+param!(
+    UserDebiasUseAltArtifact,
+    bool,
+    "rust_home_mixer_vm_ranker_user_debias_use_alt_artifact",
+    false
 );
 param!(
     NegativityDemotionEnabled,

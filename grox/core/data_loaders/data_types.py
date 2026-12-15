@@ -299,6 +299,7 @@ class Video(BaseModel):
     crop_seconds: float | None = None
     key_frames_ranking: RankingQuery | None = None
     motion_reveal: bool = False
+    general_overlay: bool = False
 
     @classmethod
     def from_thrift_model(cls, media_entity: t.MediaEntity) -> "Video":

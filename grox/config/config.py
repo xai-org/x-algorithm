@@ -90,6 +90,7 @@ class ModelName:
     EAPI_GROK_4_3_X_ALGO = "eapi-grok-4-3-x-algo"
     EAPI_GROK_4_5_X_ALGO = "eapi-grok-4-5-x-algo"
     EAPI_GROK_4_5_INTERNAL = "eapi-grok-4-5-internal"
+    EAPI_GROK_4_6_X_ALGO = "eapi-grok-4-6-x-algo"
     EAPI_GROK_4_6_INTERNAL = "eapi-grok-4-6-internal"
 
 
@@ -107,6 +108,8 @@ class MediaHydrationConfig(BaseModel):
     max_post_count: int = 9
     video_max_frames: int = 20
     video_sharp_frames: bool = False
+    video_sharp_extra_frame_seconds: float | None = None
+    video_sharp_max_frames: int = 40
     video_even_sampling: bool = False
     video_max_frames_light: int = 2
     video_tile_size: int = 448

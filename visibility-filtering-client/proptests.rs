@@ -2001,14 +2001,13 @@ fn prop_discovery_and_channel_params_env_matrix() {
             };
             let res = channel_params(&c.dc, env);
             let norm_b = c.backend.as_deref().map(|s| s.trim().to_ascii_lowercase());
+            let exp_disc = VfDiscovery::parse("k", c.discovery.as_deref(), VfDiscovery::Xds);
             match norm_b.as_deref() {
-                None | Some("" | "vf") => {
+                Some("vf") => {
                     let (backend, params) = res.map_err(|e| format!("expected Ok: {e}"))?;
                     if backend != SafetyLabelsBackend::Vf {
                         return Err("expected Vf backend".into());
                     }
-                    let exp_disc =
-                        VfDiscovery::parse("k", c.discovery.as_deref(), VfDiscovery::Wily);
                     if params.discovery != exp_disc {
                         return Err("vf discovery mismatch".into());
                     }
@@ -2020,9 +2019,8 @@ fn prop_discovery_and_channel_params_env_matrix() {
                         return Err("vf listener ignored injected env".into());
                     }
                 }
-                Some("store") => {
-                    let disc = VfDiscovery::parse("k", c.discovery.as_deref(), VfDiscovery::Xds);
-                    if disc == VfDiscovery::Wily {
+                None | Some("" | "store") => {
+                    if exp_disc == VfDiscovery::Wily {
                         if !matches!(res, Err(VfChannelError::Config(_))) {
                             return Err("store+wily must fail with Config error".into());
                         }

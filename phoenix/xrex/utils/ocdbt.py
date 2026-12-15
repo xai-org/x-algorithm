@@ -2,12 +2,14 @@
 # Copyright 2026 X.AI Corp.
 import logging
 import struct
-from typing import List, Tuple, Union
+from typing import Callable, List, Optional, Tuple, Union
 
 import zstandard as zstd
 
 logger = logging.getLogger(__name__)
 rank_logger = logging.getLogger("rank")
+
+RangeReadFn = Callable[[str, int, int], bytes]
 
 
 def _read_varint(data: bytes, pos: int) -> Tuple[int, int]:
@@ -72,6 +74,17 @@ def _decompress(zd, data: bytes) -> bytes:
     return b"".join(_get())
 
 
+def _child_may_match_prefix(names: List[str], idx: int, prefix: str) -> bool:
+    if not prefix:
+        return True
+    lo = names[idx]
+    if lo > prefix and not lo.startswith(prefix):
+        return False
+    if idx + 1 < len(names) and names[idx + 1] <= prefix:
+        return False
+    return True
+
+
 def _load_node(
     zd: object,
     ocdbt_path: str,
@@ -80,12 +93,16 @@ def _load_node(
     offset: int,
     size: int,
     shard_sources: List[Union[Tuple[str, str, int, int], Tuple[str, bytes]]],
+    range_read: Optional[RangeReadFn] = None,
 ) -> None:
-    with open(f"{ocdbt_path}/{fname}", "rb") as f:
-        f.seek(offset)
-        btree_header = f.read(size)
-        if len(btree_header) != size:
-            raise NotImplementedError("bad OCDBT B+tree node")
+    if range_read is not None:
+        btree_header = range_read(fname, offset, size)
+    else:
+        with open(f"{ocdbt_path}/{fname}", "rb") as f:
+            f.seek(offset)
+            btree_header = f.read(size)
+    if len(btree_header) != size:
+        raise NotImplementedError("bad OCDBT B+tree node")
 
     if btree_header[:4] != b"\x0c\xdb\x20\xde":
         raise NotImplementedError("bad OCDBT B+tree node magic")
@@ -119,8 +136,21 @@ def _load_node(
             nums_tree_bytes,
             nums_indirect_value_bytes,
         )
-        for fid, offset, size in zip(data_file_ids, data_file_offsets, data_file_lens):
-            _load_node(zd, ocdbt_path, prefix, fnames[fid], offset, size, shard_sources)
+        for idx, (fid, child_offset, child_size) in enumerate(
+            zip(data_file_ids, data_file_offsets, data_file_lens)
+        ):
+            if not _child_may_match_prefix(names, idx, prefix):
+                continue
+            _load_node(
+                zd,
+                ocdbt_path,
+                prefix,
+                fnames[fid],
+                child_offset,
+                child_size,
+                shard_sources,
+                range_read=range_read,
+            )
     else:
         value_lens = []
         value_kinds = []
@@ -155,10 +185,17 @@ def _load_node(
 def load_shard_sources(
     ocdbt_path: str, prefix: str = ""
 ) -> List[Union[Tuple[str, str, int, int], Tuple[str, bytes]]]:
-    zd = zstd.ZstdDecompressor()
+    from xai_checkpointing import o2_kvstore
 
-    with open(f"{ocdbt_path}/manifest.ocdbt", "rb") as f:
-        manif_header = f.read()
+    zd = zstd.ZstdDecompressor()
+    range_read: Optional[RangeReadFn] = None
+    if o2_kvstore.is_object_store_uri(ocdbt_path):
+        reader = o2_kvstore.O2RangeReader(ocdbt_path)
+        manif_header = o2_kvstore.kv_read_bytes(ocdbt_path, "manifest.ocdbt")
+        range_read = reader.read_range
+    else:
+        with open(f"{ocdbt_path}/manifest.ocdbt", "rb") as f:
+            manif_header = f.read()
 
     if manif_header[:4] != b"\x0c\xdb\x3a\x2a":
         raise NotImplementedError("bad OCDBT manifest magic")
@@ -216,5 +253,6 @@ def load_shard_sources(
         data_file_offsets[version],
         data_file_lens[version],
         shard_sources,
+        range_read=range_read,
     )
     return shard_sources

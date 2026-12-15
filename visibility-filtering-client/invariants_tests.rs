@@ -519,8 +519,10 @@ async fn evaluate_tweets_empty_batch_sends_no_rpc_and_emits_no_metrics() {
 #[test]
 fn channel_params_uses_injected_env_for_vf_xds_listener() {
     let custom = "xai-vf-service.staging.visibility:grpc";
-    let (backend, params) = channel_params("atla", |name| {
-        (name == "VF_CLIENT_XDS_LISTENER").then(|| custom.to_string())
+    let (backend, params) = channel_params("atla", |name| match name {
+        "VF_SAFETY_LABELS_BACKEND" => Some("vf".to_string()),
+        "VF_CLIENT_XDS_LISTENER" => Some(custom.to_string()),
+        _ => None,
     })
     .unwrap();
     assert_eq!(backend, SafetyLabelsBackend::Vf);
@@ -778,50 +780,10 @@ fn law_models_proto_roundtrip_and_fail_closed_defaults() {
 }
 
 #[test]
-fn law_evaluation_result_decode_and_into_result_state_truth_table() {
+fn law_evaluation_result_decode() {
     use vf_pb::tweet_evaluation::Outcome;
 
-    let found_clean = TweetFieldsResultState::Found(TweetFieldsResultFound::new(None));
-    let vf_filtered = TweetFieldsResultState::Filtered(TweetFieldsResultFiltered::new(
-        ThriftFilteredReason::TweetIsBounced(true),
-    ));
-    let tp_filtered = TweetFieldsResultState::Filtered(TweetFieldsResultFiltered::new(
-        ThriftFilteredReason::AuthorIsProtected(true),
-    ));
-    let tp_not_found =
-        TweetFieldsResultState::NotFound(TweetFieldsResultNotFound::new(false, false, None));
-    let tp_failed = TweetFieldsResultState::Failed(TweetFieldsResultFailed::new(false, None));
-
-    assert_eq!(
-        EvaluationResult::Evaluated(Box::new(vf_filtered.clone()))
-            .into_result_state(found_clean.clone()),
-        Some(vf_filtered.clone())
-    );
-    assert_eq!(
-        EvaluationResult::NotEvaluated.into_result_state(found_clean.clone()),
-        None
-    );
-    assert_eq!(
-        EvaluationResult::Failed.into_result_state(found_clean),
-        None
-    );
-
-    for kept in [&tp_filtered, &tp_not_found, &tp_failed] {
-        assert_eq!(
-            EvaluationResult::Evaluated(Box::new(vf_filtered.clone()))
-                .into_result_state(kept.clone()),
-            Some(kept.clone()),
-            "non-Found Tweetypie state must never be overwritten by VF"
-        );
-        assert_eq!(
-            EvaluationResult::NotEvaluated.into_result_state(kept.clone()),
-            Some(kept.clone())
-        );
-        assert_eq!(
-            EvaluationResult::Failed.into_result_state(kept.clone()),
-            Some(kept.clone())
-        );
-    }
+    let failed_state = TweetFieldsResultState::Failed(TweetFieldsResultFailed::new(false, None));
 
     assert!(EvaluationResult::decode(None).is_err());
     assert_eq!(
@@ -849,7 +811,7 @@ fn law_evaluation_result_decode_and_into_result_state_truth_table() {
             false,
             Some(not_evaluated_reason),
         )),
-        tp_failed,
+        failed_state,
     ];
     for state in rejected_states {
         let bytes = xai_x_thrift::serialize_compact(&state).unwrap();

@@ -77,14 +77,18 @@ class Video(BaseModel):
     total_duration: float
     is_deluxe_target: bool = False
     motion_reveal_frames: list[bytes] = Field(default_factory=lambda: [])
+    general_overlay_frames: list[bytes] = Field(default_factory=lambda: [])
+    general_overlay_labels: list[str] = Field(default_factory=lambda: [])
     preview_image: bytes | None = None
     shot_key_frames: list[bytes] = Field(default_factory=lambda: [])
     ranked_key_frames: list[bytes] = Field(default_factory=lambda: [])
     sharp_frames: list[bytes] = Field(default_factory=lambda: [])
+    sharp_frames_extra: list[int] = Field(default_factory=lambda: [])
 
     @field_serializer(
         "frames",
         "motion_reveal_frames",
+        "general_overlay_frames",
         "shot_key_frames",
         "ranked_key_frames",
         "sharp_frames",
@@ -105,6 +109,7 @@ class Video(BaseModel):
     @field_validator(
         "frames",
         "motion_reveal_frames",
+        "general_overlay_frames",
         "shot_key_frames",
         "ranked_key_frames",
         "sharp_frames",
@@ -231,6 +236,15 @@ class Video(BaseModel):
             res.append(f"{MOTION_REVEAL_DESCRIPTION}\n")
             for idx, reveal_bytes in enumerate(self.motion_reveal_frames):
                 res.extend([" ", reveal_bytes, f" Motion-reveal still {idx + 1}\n"])
+        elif self.general_overlay_frames:
+            res.append(f"{MOTION_REVEAL_DESCRIPTION}\n")
+            for idx, reveal_bytes in enumerate(self.general_overlay_frames):
+                label = (
+                    self.general_overlay_labels[idx]
+                    if idx < len(self.general_overlay_labels)
+                    else f"Motion-reveal still {idx + 1}"
+                )
+                res.extend([" ", reveal_bytes, f" {label}\n"])
 
         res.extend(self.key_frame_parts())
 
@@ -467,6 +481,18 @@ class Conversation(BaseModel):
                                     "text": f"Motion-reveal still {idx + 1}",
                                 }
                             )
+                            parts.append(_image_part(reveal))
+                    elif c.general_overlay_frames:
+                        parts.append(
+                            {"type": "text", "text": MOTION_REVEAL_DESCRIPTION}
+                        )
+                        for idx, reveal in enumerate(c.general_overlay_frames):
+                            label = (
+                                c.general_overlay_labels[idx]
+                                if idx < len(c.general_overlay_labels)
+                                else f"Motion-reveal still {idx + 1}"
+                            )
+                            parts.append({"type": "text", "text": label})
                             parts.append(_image_part(reveal))
                     for part in c.key_frame_parts():
                         parts.append(

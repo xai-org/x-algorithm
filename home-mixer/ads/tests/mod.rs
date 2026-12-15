@@ -7,7 +7,9 @@ mod safe_gap_blender_tests;
 mod slot_spread_blender_tests;
 mod time_gap_blender_tests;
 
-use crate::ads::util::{should_drop_bsr_low, should_drop_handle, should_drop_keyword};
+use crate::ads::util::{
+    low_risk_block, should_drop_bsr_low, should_drop_handle, should_drop_keyword, BlockReason,
+};
 use xai_ads_injection_proto::ads_injected_timeline::{AdDropReason, DroppedAd};
 use xai_home_mixer_proto::{feed_item, BrandSafetyVerdict, FeedItem, ScoredPost};
 use xai_recsys_proto::{AdAdjacencyControl, AdIndexInfo, BrandSafetyRiskLevel};
@@ -141,4 +143,25 @@ fn assert_brand_safe(items: &[FeedItem]) {
         assert!(!should_drop_handle(ad, above, below), "ad {}", ad.post_id);
         assert!(!should_drop_keyword(ad, above, below), "ad {}", ad.post_id);
     }
+}
+
+#[test]
+fn ias_ad_is_blocked_by_a_neighbour_below_sfa_score_1() {
+    let scored = |tweet_id, sfa_score| ScoredPost {
+        sfa_score,
+        ..post(tweet_id, BrandSafetyVerdict::Safe)
+    };
+    let ias = ad(100, 4, BrandSafetyRiskLevel::BsrIas);
+    let low = ad(101, 4, BrandSafetyRiskLevel::BsrLow);
+    let (one, zero, none) = (scored(1, Some(1.0)), scored(2, Some(0.0)), scored(3, None));
+
+    let block = low_risk_block(&ias, Some(&one), Some(&zero)).unwrap();
+    assert_eq!(
+        (block.tweet_id, block.reason),
+        (2, BlockReason::LowRiskNeighbour)
+    );
+    assert!(low_risk_block(&ias, Some(&one), Some(&one)).is_none());
+    assert!(low_risk_block(&ias, Some(&none), Some(&none)).is_none());
+    assert!(low_risk_block(&low, Some(&one), Some(&zero)).is_none());
+    assert!(low_risk_block(&ias, Some(&scored(4, Some(f64::NAN))), Some(&one)).is_some());
 }

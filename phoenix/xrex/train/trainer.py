@@ -1178,6 +1178,7 @@ class Trainer(Config):
         if (
             self.checkpoint_config.from_checkpoint
             and ctx.checkpoint
+            and getattr(self, "_downloaded_o2_restore", False)
             and checkpoint_o2.is_o2_path(ctx.checkpoint.source)
         ):
             checkpoint_o2.discard_download(
@@ -1196,20 +1197,76 @@ class Trainer(Config):
             rank_logger.info("Not loading checkpoint; starting from scratch")
             return False, 0, 0
 
-        if checkpoint_o2.is_o2_path(ctx.checkpoint.source):
-            checkpoint_o2.download_checkpoint(
-                ctx.checkpoint.source,
-                ctx.checkpoint.path,
-                process_index=jax.process_index(),
-                process_count=jax.process_count(),
-                barrier=multihost_utils.sync_global_devices,
-            )
+        from xai_checkpointing import o2_kvstore
 
-        _src = Path(ctx.checkpoint.path)
-        self._restored_encrypted = any(
-            (p / "_DEK").exists() or checkpointing_load._is_encrypted_tree(p)
-            for p in (_src, _src / "orbax-ckpt")
+        is_o2_src = o2_kvstore.is_object_store_uri(
+            ctx.checkpoint.source
+        ) or o2_kvstore.is_object_store_uri(ctx.checkpoint.path)
+        use_direct_o2 = is_o2_src and (
+            o2_kvstore.is_object_store_uri(ctx.checkpoint.path)
+            or checkpoint_o2.direct_o2_restore_enabled(self.checkpoint_config.checkpoint_dir)
         )
+        self._downloaded_o2_restore = False
+        if use_direct_o2:
+            o2_loc = (
+                ctx.checkpoint.source
+                if o2_kvstore.is_object_store_uri(ctx.checkpoint.source)
+                else ctx.checkpoint.path
+            )
+            o2_candidates = (o2_loc, o2_kvstore.join_uri(o2_loc, tag or "orbax-ckpt"))
+            o2_encrypted = any(
+                o2_kvstore.kv_exists(p, "_DEK") or checkpointing_load._is_encrypted_tree(p)
+                for p in o2_candidates
+            )
+            if (
+                o2_encrypted
+                and not getattr(checkpointing_load, "_SUPPORTS_O2_ENCRYPTED_RESTORE", False)
+                and checkpoint_o2.is_o2_path(ctx.checkpoint.source)
+                and not o2_kvstore.is_object_store_uri(ctx.checkpoint.path)
+            ):
+                rank_logger.info(
+                    "Encrypted O2 checkpoint %s falling back to .o2_restore download",
+                    ctx.checkpoint.source,
+                )
+                use_direct_o2 = False
+
+        if use_direct_o2:
+            checkpoint_loc = (
+                ctx.checkpoint.source
+                if o2_kvstore.is_object_store_uri(ctx.checkpoint.source)
+                else ctx.checkpoint.path
+            )
+            rank_logger.info(
+                "Streaming checkpoint directly from object store %s (skipping .o2_restore download)",
+                checkpoint_loc,
+            )
+        else:
+            if checkpoint_o2.is_o2_path(ctx.checkpoint.source):
+                checkpoint_o2.download_checkpoint(
+                    ctx.checkpoint.source,
+                    ctx.checkpoint.path,
+                    process_index=jax.process_index(),
+                    process_count=jax.process_count(),
+                    barrier=multihost_utils.sync_global_devices,
+                )
+                self._downloaded_o2_restore = True
+            checkpoint_loc = ctx.checkpoint.path
+
+        if o2_kvstore.is_object_store_uri(checkpoint_loc):
+            o2_candidates = (
+                checkpoint_loc,
+                o2_kvstore.join_uri(checkpoint_loc, tag or "orbax-ckpt"),
+            )
+            self._restored_encrypted = any(
+                o2_kvstore.kv_exists(p, "_DEK") or checkpointing_load._is_encrypted_tree(p)
+                for p in o2_candidates
+            )
+        else:
+            _src = Path(checkpoint_loc)
+            self._restored_encrypted = any(
+                (p / "_DEK").exists() or checkpointing_load._is_encrypted_tree(p)
+                for p in (_src, _src / (tag or "orbax-ckpt"))
+            )
 
         do_not_load_opt_state = (
             self.checkpoint_config.no_opt_state or self.reinit_on_load
@@ -1281,7 +1338,7 @@ class Trainer(Config):
             axes, srcs, mask = self._get_checkpoint_infos()
             mask = tree_to_dict(unwrap_tree(mask))
 
-            loads[ctx.checkpoint.path] = host_state
+            loads[checkpoint_loc] = host_state
 
             if ctx.checkpoint.is_manual_load():
                 if self.checkpoint_config.no_loading:

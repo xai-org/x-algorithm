@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use enum_map::EnumMap;
@@ -8,8 +9,12 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::time::Instant;
 use xai_visibility_filtering_proto as vf_pb;
 
+use crate::encoded::EncodedLabelMap;
 use crate::remote::{FailureKind, LookupError};
 use crate::source::SafetyLabelSource;
+
+const ENCODE_SCRATCH_RETAIN_LIMIT: usize = 256 * 1024;
+const ENCODE_SCRATCH_SHRUNK_CAP: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("GetSafetyLabels invariant violation: requested={requested} accounted={accounted}")]
@@ -26,20 +31,52 @@ pub fn dedup_tweet_ids(ids: &mut Vec<u64>) {
 }
 
 #[derive(Debug)]
+enum BatchResults {
+    Parsed(Vec<(u64, Arc<vf_pb::SafetyLabelMap>)>),
+    Encoded(Vec<(u64, Option<EncodedLabelMap>)>),
+}
+
+#[derive(Debug)]
 pub struct GetSafetyLabelsBatch {
-    results: Vec<(u64, Arc<vf_pb::SafetyLabelMap>)>,
+    results: BatchResults,
     failed_ids: Vec<u64>,
 }
 
 impl GetSafetyLabelsBatch {
+    pub(crate) fn empty() -> Self {
+        Self {
+            results: BatchResults::Encoded(Vec::new()),
+            failed_ids: Vec::new(),
+        }
+    }
+
+    pub(crate) fn from_parsed(
+        results: Vec<(u64, Arc<vf_pb::SafetyLabelMap>)>,
+        failed_ids: Vec<u64>,
+    ) -> Self {
+        Self {
+            results: BatchResults::Parsed(results),
+            failed_ids,
+        }
+    }
+
+    pub(crate) fn from_encoded(
+        results: Vec<(u64, Option<EncodedLabelMap>)>,
+        failed_ids: Vec<u64>,
+    ) -> Self {
+        Self {
+            results: BatchResults::Encoded(results),
+            failed_ids,
+        }
+    }
+
     pub async fn fetch(
         source: &SafetyLabelSource,
         mut tweet_ids: Vec<u64>,
         deadline: Option<Instant>,
     ) -> Result<(Self, EnumMap<FailureKind, usize>), AccountedMismatch> {
         dedup_tweet_ids(&mut tweet_ids);
-        let resolved = source.get(&tweet_ids, deadline).await;
-        Self::try_from_resolved(resolved, tweet_ids.len())
+        Self::fetch_unique(source, &tweet_ids, deadline).await
     }
 
     pub async fn fetch_unique(
@@ -47,8 +84,7 @@ impl GetSafetyLabelsBatch {
         unique_ids: &[u64],
         deadline: Option<Instant>,
     ) -> Result<(Self, EnumMap<FailureKind, usize>), AccountedMismatch> {
-        let resolved = source.get(unique_ids, deadline).await;
-        Self::try_from_resolved(resolved, unique_ids.len())
+        source.get_batch_unique(unique_ids, deadline).await
     }
 
     pub fn try_from_resolved(
@@ -79,17 +115,43 @@ impl GetSafetyLabelsBatch {
 
         failed_ids.sort_unstable();
 
-        Ok((
-            Self {
-                results,
-                failed_ids,
-            },
-            failures,
-        ))
+        Ok((Self::from_parsed(results, failed_ids), failures))
     }
 
-    pub fn results(&self) -> &[(u64, Arc<vf_pb::SafetyLabelMap>)] {
-        &self.results
+    pub fn results_len(&self) -> usize {
+        match &self.results {
+            BatchResults::Parsed(results) => results.len(),
+            BatchResults::Encoded(results) => results.len(),
+        }
+    }
+
+    pub fn result_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        let slice_len = self.results_len();
+        (0..slice_len).filter_map(|i| match &self.results {
+            BatchResults::Parsed(results) => results.get(i).map(|(id, _)| *id),
+            BatchResults::Encoded(results) => results.get(i).map(|(id, _)| *id),
+        })
+    }
+
+    pub fn decoded_results(&self) -> Vec<(u64, vf_pb::SafetyLabelMap)> {
+        match &self.results {
+            BatchResults::Parsed(results) => results
+                .iter()
+                .map(|(id, map)| (*id, (**map).clone()))
+                .collect(),
+            BatchResults::Encoded(results) => results
+                .iter()
+                .map(|(id, payload)| {
+                    (
+                        *id,
+                        payload.as_ref().map_or_else(
+                            vf_pb::SafetyLabelMap::default,
+                            EncodedLabelMap::decode_proto,
+                        ),
+                    )
+                })
+                .collect(),
+        }
     }
 
     pub fn failed_ids(&self) -> &[u64] {
@@ -97,32 +159,89 @@ impl GetSafetyLabelsBatch {
     }
 
     pub fn encode(&self, buf: &mut impl BufMut) {
-        for (id, label_map) in &self.results {
-            let key_bytes = if *id == 0 {
-                0
-            } else {
-                uint64::encoded_len(1, id)
-            };
-            if label_map.labels.is_empty() {
-                encode_key(1, WireType::LengthDelimited, buf);
-                encode_varint(key_bytes as u64, buf);
-                if *id != 0 {
-                    uint64::encode(1, id, buf);
-                }
-                continue;
-            }
-            let msg_len = label_map.encoded_len();
-            let val_bytes = key_len(2) + encoded_len_varint(msg_len as u64) + msg_len;
-            encode_key(1, WireType::LengthDelimited, buf);
-            encode_varint((key_bytes + val_bytes) as u64, buf);
-            if *id != 0 {
-                uint64::encode(1, id, buf);
-            }
-            encode_key(2, WireType::LengthDelimited, buf);
-            encode_varint(msg_len as u64, buf);
-            label_map.encode_raw(buf);
+        thread_local! {
+            static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
         }
-        uint64::encode_packed(2, &self.failed_ids, buf);
+        SCRATCH.with(|cell| {
+            let mut out = cell.borrow_mut();
+            out.clear();
+            match &self.results {
+                BatchResults::Encoded(results) => {
+                    let mut total_len = if self.failed_ids.is_empty() {
+                        0
+                    } else {
+                        uint64::encoded_len_packed(2, &self.failed_ids)
+                    };
+                    for (id, payload) in results {
+                        let msg_len = payload.as_ref().map_or(0, |e| e.wire_bytes().len());
+                        let entry_len = map_entry_len(*id, msg_len);
+                        total_len += key_len(1) + encoded_len_varint(entry_len as u64) + entry_len;
+                    }
+                    out.reserve(total_len);
+                    for (id, payload) in results {
+                        match payload {
+                            None => write_map_entry(*id, 0, &mut out, |_| {}),
+                            Some(encoded) => {
+                                let wire = encoded.wire_bytes();
+                                write_map_entry(*id, wire.len(), &mut out, |buf| {
+                                    buf.extend_from_slice(wire);
+                                });
+                            }
+                        }
+                    }
+                }
+                BatchResults::Parsed(results) => {
+                    for (id, label_map) in results {
+                        let msg_len = if label_map.labels.is_empty() {
+                            0
+                        } else {
+                            label_map.encoded_len()
+                        };
+                        write_map_entry(*id, msg_len, &mut out, |buf| label_map.encode_raw(buf));
+                    }
+                }
+            }
+            uint64::encode_packed(2, &self.failed_ids, &mut *out);
+            buf.put_slice(&out);
+            if out.capacity() > ENCODE_SCRATCH_RETAIN_LIMIT {
+                out.clear();
+                out.shrink_to(ENCODE_SCRATCH_SHRUNK_CAP);
+            }
+        });
+    }
+}
+
+#[inline]
+fn map_entry_len(id: u64, msg_len: usize) -> usize {
+    let key_bytes = if id == 0 {
+        0
+    } else {
+        uint64::encoded_len(1, &id)
+    };
+    let val_bytes = if msg_len == 0 {
+        0
+    } else {
+        key_len(2) + encoded_len_varint(msg_len as u64) + msg_len
+    };
+    key_bytes + val_bytes
+}
+
+#[inline]
+fn write_map_entry(
+    id: u64,
+    msg_len: usize,
+    out: &mut Vec<u8>,
+    write_msg: impl FnOnce(&mut Vec<u8>),
+) {
+    encode_key(1, WireType::LengthDelimited, out);
+    encode_varint(map_entry_len(id, msg_len) as u64, out);
+    if id != 0 {
+        uint64::encode(1, &id, out);
+    }
+    if msg_len > 0 {
+        encode_key(2, WireType::LengthDelimited, out);
+        encode_varint(msg_len as u64, out);
+        write_msg(out);
     }
 }
 
@@ -194,7 +313,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(batch.results().len(), 2);
+        assert_eq!(batch.results_len(), 2);
         assert_eq!(batch.failed_ids(), &[2, 3]);
         assert_eq!(failure_counts[FailureKind::ManhattanFetch], 1);
         assert_eq!(failure_counts[FailureKind::ManhattanDecode], 1);
@@ -238,8 +357,8 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(batch.results().len(), 1);
-        assert_eq!(batch.results()[0].0, 1);
+        assert_eq!(batch.results_len(), 1);
+        assert_eq!(batch.result_ids().collect::<Vec<_>>(), vec![1]);
         assert_eq!(batch.failed_ids(), &[2]);
         assert_eq!(failures[FailureKind::ManhattanFetch], 1);
     }
@@ -289,18 +408,22 @@ mod tests {
                 .iter()
                 .map(|(&id, label_map)| (id, Arc::new(label_map.clone())))
                 .collect();
+            let encoded: Vec<_> = generated
+                .iter()
+                .map(|(&id, label_map)| (id, EncodedLabelMap::from_proto(label_map)))
+                .collect();
             let generated_bytes = vf_pb::GetSafetyLabelsResponse {
                 results: generated,
                 failed_ids: failed_ids.clone(),
             }
             .encode_to_vec();
             let mut cached_bytes = Vec::new();
-            GetSafetyLabelsBatch {
-                results: cached,
-                failed_ids,
-            }
-            .encode(&mut cached_bytes);
-            assert_eq!(cached_bytes, generated_bytes, "{name}");
+            GetSafetyLabelsBatch::from_parsed(cached, failed_ids.clone()).encode(&mut cached_bytes);
+            assert_eq!(cached_bytes, generated_bytes, "{name} (parsed)");
+
+            let mut encoded_bytes = Vec::new();
+            GetSafetyLabelsBatch::from_encoded(encoded, failed_ids).encode(&mut encoded_bytes);
+            assert_eq!(encoded_bytes, generated_bytes, "{name} (encoded)");
         }
     }
 
@@ -438,18 +561,24 @@ mod tests {
                 .iter()
                 .map(|(&id, map)| (id, Arc::new(map.clone())))
                 .collect();
+            let encoded_results: Vec<_> = generated_map
+                .iter()
+                .map(|(&id, map)| (id, EncodedLabelMap::from_proto(map)))
+                .collect();
             let generated = vf_pb::GetSafetyLabelsResponse {
                 results: generated_map.clone(),
                 failed_ids: failed_ids.clone(),
             };
             let generated_bytes = generated.encode_to_vec();
             let mut direct_bytes = Vec::new();
-            GetSafetyLabelsBatch {
-                results: direct_results,
-                failed_ids: failed_ids.clone(),
-            }
-            .encode(&mut direct_bytes);
-            assert_eq!(direct_bytes, generated_bytes, "case {case}");
+            GetSafetyLabelsBatch::from_parsed(direct_results, failed_ids.clone())
+                .encode(&mut direct_bytes);
+            assert_eq!(direct_bytes, generated_bytes, "case {case} (parsed)");
+
+            let mut encoded_bytes = Vec::new();
+            GetSafetyLabelsBatch::from_encoded(encoded_results, failed_ids.clone())
+                .encode(&mut encoded_bytes);
+            assert_eq!(encoded_bytes, generated_bytes, "case {case} (encoded)");
 
             let decoded = vf_pb::GetSafetyLabelsResponse::decode(direct_bytes.as_slice()).unwrap();
             assert_eq!(decoded.failed_ids, failed_ids, "case {case}");

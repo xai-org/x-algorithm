@@ -657,6 +657,7 @@ class MediaLoader:
                 is_high_fav,
                 enable_clahe_enhancement,
                 video.motion_reveal,
+                enable_general_overlay=video.general_overlay,
                 max_duration=video.crop_seconds,
                 key_frames_ranking=video.key_frames_ranking,
             )
@@ -806,6 +807,7 @@ class MediaLoader:
         is_high_fav: bool = False,
         enable_clahe_enhancement: bool = False,
         enable_motion_reveal: bool = False,
+        enable_general_overlay: bool = False,
         max_duration: float | None = None,
         key_frames_ranking: RankingQuery | None = None,
     ) -> ConvoVideo:
@@ -829,9 +831,14 @@ class MediaLoader:
             enable_clahe=enable_clahe_enhancement,
             include_combined_video_bytes=False,
             enable_motion_reveal=enable_motion_reveal,
+            enable_general_overlay=enable_general_overlay,
             max_duration=max_duration,
             sharp_frames=grox_config.media_hydration.video_sharp_frames,
             even_sampling=grox_config.media_hydration.video_even_sampling,
+            sharp_extra_frame_seconds=grox_config.media_hydration.video_sharp_extra_frame_seconds
+            if is_main_post
+            else None,
+            sharp_max_frames=grox_config.media_hydration.video_sharp_max_frames,
         )
         times = [frame.time_sec for frame in video_data.frames]
         frames = [frame.frame for frame in video_data.frames]
@@ -872,6 +879,15 @@ class MediaLoader:
                 1, attributes=cls._metrics_attributes()
             )
 
+        if video_data.general_overlay_frames:
+            Metrics.counter("media_loader.general_overlay_built.count").add(
+                1, attributes=cls._metrics_attributes()
+            )
+        elif enable_general_overlay:
+            Metrics.counter("media_loader.general_overlay_skipped.count").add(
+                1, attributes=cls._metrics_attributes()
+            )
+
         shot_key_frames, ranked_key_frames = [], []
         if grox_config.media_hydration.use_key_frames:
             shot_key_frames, ranked_key_frames = await cls._key_frames(
@@ -889,9 +905,12 @@ class MediaLoader:
             total_duration=total_duration,
             is_deluxe_target=is_main_post and is_high_fav,
             motion_reveal_frames=video_data.motion_reveal_frames,
+            general_overlay_frames=video_data.general_overlay_frames,
+            general_overlay_labels=video_data.general_overlay_labels,
             shot_key_frames=shot_key_frames,
             ranked_key_frames=ranked_key_frames,
             sharp_frames=[frame.frame for frame in video_data.sharp_frames],
+            sharp_frames_extra=video_data.sharp_frames_extra,
         )
 
     @classmethod

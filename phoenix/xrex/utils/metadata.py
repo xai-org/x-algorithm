@@ -635,24 +635,39 @@ class MetadataManager:
             )
         path = run.checkpoint_path(base_dir, elapsed_samples)
         rank_logger.info(f"Recorded checkpoint {elapsed_samples=} {path=}")
-        notify_checkpoint_async(path)
+        if any(isinstance(p, FileSystemProvider) for p in self.providers):
+            notify_checkpoint_async(path)
 
     def _record_run(self, run: Run, config: Jsonable):
         for provider in self.providers:
             provider.record_run(run, config)
 
 
-def build_metadata_manager(checkpoint_dir: str | None) -> MetadataManager:
+def build_metadata_manager(
+    checkpoint_dir: str | None, *, direct_o2: bool = False
+) -> MetadataManager:
     from xrex.utils import checkpoint_o2
 
+    o2_only = checkpoint_o2.is_o2_only(checkpoint_dir)
     local_dir = checkpoint_dir_or_default(checkpoint_dir)
+    if direct_o2 and o2_only:
+        return MetadataManager(
+            [
+                checkpoint_o2.O2MetadataProvider(
+                    checkpoint_o2.o2_root(checkpoint_dir),
+                    local_dir,
+                    required=True,
+                    direct=True,
+                ),
+            ]
+        )
     return MetadataManager(
         [
             FileSystemProvider(checkpoint_dir=local_dir),
-            checkpoint_o2.ObjectStoreProvider(
+            checkpoint_o2.O2MetadataProvider(
                 checkpoint_o2.o2_root(checkpoint_dir),
                 local_dir,
-                required=checkpoint_o2.is_o2_only(checkpoint_dir),
+                required=o2_only,
             ),
         ]
     )

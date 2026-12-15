@@ -6,9 +6,12 @@ use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
 use log::{error, info, warn};
+use prometheus::{CounterVec, IntGauge};
 use xai_user_debias::UserDebiasModel;
 
 use crate::metrics::{
+    USER_DEBIAS_ALT_MODEL_LOADED, USER_DEBIAS_ALT_MODEL_RELOADS,
+    USER_DEBIAS_ALT_MODEL_TRAINED_AT_MS, USER_DEBIAS_ALT_MODEL_TRAIN_RECORDS,
     USER_DEBIAS_MODEL_LOADED, USER_DEBIAS_MODEL_RELOADS, USER_DEBIAS_MODEL_TRAINED_AT_MS,
     USER_DEBIAS_MODEL_TRAIN_RECORDS,
 };
@@ -19,24 +22,57 @@ pub enum ReloadOutcome {
     Unchanged,
 }
 
+struct StoreMetrics {
+    loaded: &'static IntGauge,
+    trained_at_ms: &'static IntGauge,
+    train_records: &'static IntGauge,
+    reloads: &'static CounterVec,
+}
+
 pub struct UserDebiasStore {
     path: PathBuf,
     model: ArcSwapOption<UserDebiasModel>,
     loaded_fingerprint: AtomicU64,
     changed_at_ms: AtomicU64,
+    metrics: StoreMetrics,
 }
 
 impl UserDebiasStore {
     pub fn load(path: PathBuf) -> Arc<Self> {
+        Self::load_with_metrics(
+            path,
+            StoreMetrics {
+                loaded: &USER_DEBIAS_MODEL_LOADED,
+                trained_at_ms: &USER_DEBIAS_MODEL_TRAINED_AT_MS,
+                train_records: &USER_DEBIAS_MODEL_TRAIN_RECORDS,
+                reloads: &USER_DEBIAS_MODEL_RELOADS,
+            },
+        )
+    }
+
+    pub fn load_alt(path: PathBuf) -> Arc<Self> {
+        Self::load_with_metrics(
+            path,
+            StoreMetrics {
+                loaded: &USER_DEBIAS_ALT_MODEL_LOADED,
+                trained_at_ms: &USER_DEBIAS_ALT_MODEL_TRAINED_AT_MS,
+                train_records: &USER_DEBIAS_ALT_MODEL_TRAIN_RECORDS,
+                reloads: &USER_DEBIAS_ALT_MODEL_RELOADS,
+            },
+        )
+    }
+
+    fn load_with_metrics(path: PathBuf, metrics: StoreMetrics) -> Arc<Self> {
         let store = Arc::new(Self {
             path,
             model: ArcSwapOption::empty(),
             loaded_fingerprint: AtomicU64::new(0),
             changed_at_ms: AtomicU64::new(0),
+            metrics,
         });
-        USER_DEBIAS_MODEL_LOADED.set(0);
-        USER_DEBIAS_MODEL_TRAINED_AT_MS.set(0);
-        USER_DEBIAS_MODEL_TRAIN_RECORDS.set(0);
+        store.metrics.loaded.set(0);
+        store.metrics.trained_at_ms.set(0);
+        store.metrics.train_records.set(0);
         match store.reload() {
             Ok(_) => info!("user-debias model loaded from {}", store.path.display()),
             Err(e) => error!(
@@ -74,18 +110,14 @@ impl UserDebiasStore {
     fn reload_and_record(&self) {
         match self.reload() {
             Ok(ReloadOutcome::Loaded) => {
-                USER_DEBIAS_MODEL_RELOADS.with_label_values(&["ok"]).inc();
+                self.metrics.reloads.with_label_values(&["ok"]).inc();
                 info!("user-debias model reloaded from {}", self.path.display());
             }
             Ok(ReloadOutcome::Unchanged) => {
-                USER_DEBIAS_MODEL_RELOADS
-                    .with_label_values(&["unchanged"])
-                    .inc();
+                self.metrics.reloads.with_label_values(&["unchanged"]).inc();
             }
             Err(e) => {
-                USER_DEBIAS_MODEL_RELOADS
-                    .with_label_values(&["error"])
-                    .inc();
+                self.metrics.reloads.with_label_values(&["error"]).inc();
                 warn!(
                     "user-debias model reload failed, keeping current model ({}): {e}",
                     self.path.display()
@@ -103,8 +135,8 @@ impl UserDebiasStore {
             return Ok(ReloadOutcome::Unchanged);
         }
         let model = UserDebiasModel::from_bytes(&bytes).map_err(|e| format!("parse: {e}"))?;
-        USER_DEBIAS_MODEL_TRAINED_AT_MS.set(model.trained_at_ms());
-        USER_DEBIAS_MODEL_TRAIN_RECORDS.set(model.train_records());
+        self.metrics.trained_at_ms.set(model.trained_at_ms());
+        self.metrics.train_records.set(model.train_records());
         self.model.store(Some(Arc::new(model)));
         self.loaded_fingerprint
             .store(fingerprint, Ordering::Release);
@@ -115,7 +147,7 @@ impl UserDebiasStore {
                 .unwrap_or(0),
             Ordering::Release,
         );
-        USER_DEBIAS_MODEL_LOADED.set(1);
+        self.metrics.loaded.set(1);
         Ok(ReloadOutcome::Loaded)
     }
 }

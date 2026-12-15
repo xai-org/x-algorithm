@@ -3,7 +3,12 @@ import { type Context, page, ResponseCode, t } from "@serving";
 import { toastAction } from "../../../ui/components/xdsToast";
 import { XDSTrayOrSheet } from "../../../ui/components/xdsTray";
 import { textPrimary, textSecondary } from "../../../ui/themes";
-import { TRACE_LIMIT_SWITCH, TRACE_SETTINGS_SWITCH, traceTitle } from "../../logged_out/cards/under_the_hood/traceView";
+import {
+	TRACE_LIMIT_SWITCH,
+	TRACE_MIN_AGE_SWITCH,
+	TRACE_SETTINGS_SWITCH,
+	traceTitle,
+} from "../../logged_out/cards/under_the_hood/traceView";
 import { oldEnough, readEnabled, readUsage, resumeDate, type TraceUsage } from "./_lib/trace";
 import { Banner, Body, Screen, SwitchIndicator, warningText } from "./_lib/ui";
 
@@ -117,7 +122,7 @@ export default page("logged_in.under_the_hood.timeline_trace", T, async (ctx) =>
 	const fs = await ctx.switches();
 	if (!fs.isTrue(TRACE_SETTINGS_SWITCH)) return ResponseCode.notFound;
 
-	if (!oldEnough(ctx.user?.id)) {
+	if (!oldEnough(ctx.user?.id, fs.getInt(TRACE_MIN_AGE_SWITCH))) {
 		return (
 			<Screen title={traceTitle()} page="under_the_hood_timeline_trace">
 				<Body t={copy.description} />

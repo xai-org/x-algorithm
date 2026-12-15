@@ -11,8 +11,11 @@ use xai_value_model::{CandidateScoringInputs, PhoenixScores};
 use xai_vm_ranker_proto::experiment::RequestPayload;
 use xai_vm_ranker_proto::RankRequest;
 
-use crate::metrics::{USER_DEBIAS_PREDICT_DURATION, USER_DEBIAS_REQUESTS};
+use crate::metrics::{
+    USER_DEBIAS_ALT_FALLBACK, USER_DEBIAS_PREDICT_DURATION, USER_DEBIAS_REQUESTS,
+};
 use crate::params::*;
+use crate::scoring::DebiasModels;
 
 const DEFAULT_HEADS: &[&str] = &[
     "fav",
@@ -115,6 +118,23 @@ impl Skip {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Artifact {
+    Prod,
+    Alt,
+    AltFallback,
+}
+
+impl Artifact {
+    fn label(self) -> &'static str {
+        match self {
+            Artifact::Prod => "prod",
+            Artifact::Alt => "alt",
+            Artifact::AltFallback => "alt_fallback",
+        }
+    }
+}
+
 type ScoreField = fn(&mut PhoenixScores) -> &mut Option<f64>;
 
 struct Recentering {
@@ -125,13 +145,14 @@ struct Recentering {
 pub fn recenter(
     req: &RankRequest,
     params: &Params,
-    model: Option<&UserDebiasModel>,
+    models: &DebiasModels,
     inputs: &[CandidateScoringInputs],
 ) -> Option<Vec<CandidateScoringInputs>> {
     if !params.get(UserDebiasEnabled) {
         return None;
     }
-    match Recentering::for_request(req, params, model) {
+    let (model, artifact) = select_model(params, models);
+    match Recentering::for_request(req, params, model, artifact) {
         Ok(recentering) => Some(
             inputs
                 .iter()
@@ -144,11 +165,35 @@ pub fn recenter(
         ),
         Err(skip) => {
             USER_DEBIAS_REQUESTS
-                .with_label_values(&[skip.label()])
+                .with_label_values(&[skip.label(), artifact.label()])
                 .inc();
             None
         }
     }
+}
+
+fn select_model<'a>(
+    params: &Params,
+    models: &'a DebiasModels,
+) -> (Option<&'a UserDebiasModel>, Artifact) {
+    let prod = models.user.as_deref();
+    if !params.get(UserDebiasUseAltArtifact) {
+        return (prod, Artifact::Prod);
+    }
+    let reason = match models.user_alt.as_deref() {
+        Some(alt) if !is_stale(alt, params.get(UserDebiasMaxArtifactAgeSecs)) => {
+            return (Some(alt), Artifact::Alt);
+        }
+        Some(_) => "alt_stale",
+        None => "alt_not_loaded",
+    };
+    USER_DEBIAS_ALT_FALLBACK.with_label_values(&[reason]).inc();
+    (prod, Artifact::AltFallback)
+}
+
+fn is_stale(model: &UserDebiasModel, max_artifact_age_secs: f64) -> bool {
+    let artifact_age_ms = now_ms() - model.trained_at_ms();
+    max_artifact_age_secs > 0.0 && artifact_age_ms as f64 > max_artifact_age_secs * 1000.0
 }
 
 impl Recentering {
@@ -156,13 +201,11 @@ impl Recentering {
         req: &RankRequest,
         params: &Params,
         model: Option<&UserDebiasModel>,
+        artifact: Artifact,
     ) -> Result<Self, Skip> {
         let model = model.ok_or(Skip::ModelNotLoaded)?;
         let config = Config::from_params(params)?;
-        let artifact_age_ms = now_ms() - model.trained_at_ms();
-        if config.max_artifact_age_secs > 0.0
-            && artifact_age_ms as f64 > config.max_artifact_age_secs * 1000.0
-        {
+        if is_stale(model, config.max_artifact_age_secs) {
             return Err(Skip::StaleArtifact);
         }
         let payload = RequestPayload::decode(req.experiment_payload.as_ref()).unwrap_or_default();
@@ -198,7 +241,9 @@ impl Recentering {
         let ctx = request_context(req_ms, tz, payload.client_app_id, surface);
         let prediction = model.predict(&features, &ctx);
         USER_DEBIAS_PREDICT_DURATION.observe(started.elapsed().as_secs_f64());
-        USER_DEBIAS_REQUESTS.with_label_values(&[path]).inc();
+        USER_DEBIAS_REQUESTS
+            .with_label_values(&[path, artifact.label()])
+            .inc();
 
         let head_index = |name: &str| model.head_names().iter().position(|h| h == name);
         let heads = config

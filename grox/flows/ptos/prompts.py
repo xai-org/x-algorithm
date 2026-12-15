@@ -67,3 +67,8 @@ def media_injected_adult_infrared_video_spam_detection_prompt() -> str:
     return _env.get_template(
         "media_injected_adult_infrared_video_spam_detection.j2"
     ).render()
+
+
+@cache
+def general_overlay_video_detection_prompt() -> str:
+    return _env.get_template("general_overlay_video_detection.j2").render()

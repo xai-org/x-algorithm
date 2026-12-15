@@ -3,13 +3,14 @@ use crate::models::query::ScoredPostsQuery;
 use crate::params;
 use crate::server::QueryBuilder;
 use crate::util::feed_log;
+use crate::util::heads_card;
 use crate::util::under_the_hood;
 use crate::util::urt;
 use std::sync::Arc;
 use tonic::Status;
 use xai_candidate_pipeline::candidate_pipeline::CandidatePipeline;
 use xai_candidate_pipeline::component_library::clients::JetfuelClient;
-use xai_home_mixer_proto::{FeedItem, PipelineTrace, feed_item};
+use xai_home_mixer_proto::{feed_item, FeedItem, PipelineTrace};
 
 pub(crate) struct ForYouFeedOutput {
     pub items: Vec<FeedItem>,
@@ -61,12 +62,17 @@ impl ForYouFeedServer {
             None
         };
         let mut items = result.selected_candidates;
-        if show_frame
-            && let Some(trace) = rendered.as_ref()
-            && let Some(frame) =
-                under_the_hood::trace_frame(self.jetfuel_client.as_ref(), &result.query, trace)
-                    .await
-        {
+        let trace_frame = async {
+            let trace = rendered.as_ref().filter(|_| show_frame)?;
+            under_the_hood::trace_frame(self.jetfuel_client.as_ref(), &result.query, trace).await
+        };
+        let heads_cards = async {
+            if heads_card::shows(&result.query) {
+                heads_card::add_rows(self.jetfuel_client.as_ref(), &result.query, &mut items).await;
+            }
+        };
+        let (trace_frame, ()) = tokio::join!(trace_frame, heads_cards);
+        if let Some(frame) = trace_frame {
             items.insert(
                 0,
                 FeedItem {

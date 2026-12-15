@@ -12,15 +12,18 @@ use xai_visibility_filtering_proto as vf_pb;
 
 use super::consistency::ConsistencyChecker;
 use super::dragonfly::{LabelCachePolicy, RampSwitches};
+use super::encoded::EncodedLabelMap;
 use super::metrics::{CacheKeyCounts, CacheTier, LabelMetrics};
-use super::probe::{DedupProbe, StaleAgeBucket, StaleAgeCounts, TweetAge};
-use super::remote::{FailureKind, LookupError, LookupResults, RemoteLabels, StaleEntries};
+use super::probe::{DedupProbe, StaleAgeBucket, StaleAgeCounts, StaleRefetchCounts, TweetAge};
+use super::remote::{FailureKind, LookupError, LookupResults, RemoteLabels, StaleIds};
+use super::response::{AccountedMismatch, GetSafetyLabelsBatch};
 
 const TTL_NS: u64 = 10 * 1_000_000_000;
 const TTL: Duration = Duration::from_nanos(TTL_NS);
 pub(crate) const REPLY_ALLOWANCE: Duration = Duration::from_millis(5);
 const EXPIRED_FLAG: u64 = 1 << 63;
-const TIME_MASK: u64 = !EXPIRED_FLAG;
+const HAS_EXPIRY_FLAG: u64 = 1 << 62;
+const TIME_MASK: u64 = !(EXPIRED_FLAG | HAS_EXPIRY_FLAG);
 const HEALTHY_TTL_JITTER_DIVISOR: u64 = 6;
 
 pub(crate) fn tweet_timestamp_ms(tweet_id: u64) -> u64 {
@@ -84,16 +87,16 @@ fn jittered_ttl_ns(tweet_id: u64, ttl_ns: u64) -> u64 {
 }
 
 #[derive(Clone)]
-struct Entry {
+struct ParsedEntry {
     labels: Option<Arc<vf_pb::SafetyLabelMap>>,
     stamp: u64,
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<Entry>() == 16);
+    assert!(std::mem::size_of::<ParsedEntry>() == 16);
 };
 
-impl Entry {
+impl ParsedEntry {
     fn live(labels: Option<Arc<vf_pb::SafetyLabelMap>>, inserted_ns: u64) -> Self {
         Self {
             labels,
@@ -108,11 +111,8 @@ impl Entry {
         }
     }
 
-    fn labels(&self) -> Arc<vf_pb::SafetyLabelMap> {
-        match &self.labels {
-            Some(labels) => Arc::clone(labels),
-            None => empty_labels(),
-        }
+    fn into_labels(self) -> Arc<vf_pb::SafetyLabelMap> {
+        self.labels.unwrap_or_else(empty_labels)
     }
 
     fn is_force_expired(&self) -> bool {
@@ -124,25 +124,100 @@ impl Entry {
     }
 }
 
+#[derive(Clone)]
+struct EncodedEntry {
+    payload: Option<EncodedLabelMap>,
+    stamp: u64,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<EncodedEntry>() == 24);
+};
+
+impl EncodedEntry {
+    fn new(payload: Option<EncodedLabelMap>, timestamp_ns: u64, flags: u64) -> Self {
+        let expiry_flag = if payload
+            .as_ref()
+            .is_some_and(|p| p.min_expires_at_msec().is_some())
+        {
+            HAS_EXPIRY_FLAG
+        } else {
+            0
+        };
+        Self {
+            payload,
+            stamp: (timestamp_ns & TIME_MASK) | flags | expiry_flag,
+        }
+    }
+
+    fn live(payload: Option<EncodedLabelMap>, inserted_ns: u64) -> Self {
+        Self::new(payload, inserted_ns, 0)
+    }
+
+    fn force_expired(payload: Option<EncodedLabelMap>, expired_ns: u64) -> Self {
+        Self::new(payload, expired_ns, EXPIRED_FLAG)
+    }
+
+    fn into_payload(self) -> Option<EncodedLabelMap> {
+        self.payload
+    }
+
+    fn has_expiry(&self) -> bool {
+        self.stamp & HAS_EXPIRY_FLAG != 0
+    }
+
+    fn is_force_expired(&self) -> bool {
+        self.stamp & EXPIRED_FLAG != 0
+    }
+
+    fn timestamp_ns(&self) -> u64 {
+        self.stamp & TIME_MASK
+    }
+}
+
+type ParsedCache = Cache<u64, ParsedEntry, UnitWeighter, FxBuildHasher>;
+type EncodedCache = Cache<u64, EncodedEntry, UnitWeighter, FxBuildHasher>;
+
+enum LocalStore {
+    Parsed(ParsedCache),
+    Encoded(EncodedCache),
+}
+
+struct ParsedLocalLookup {
+    hits: usize,
+    misses: Vec<u64>,
+    stale_ids: StaleIds,
+    stale_values: Vec<(u64, Arc<vf_pb::SafetyLabelMap>)>,
+}
+
 struct LocalCache {
-    cache: Cache<u64, Entry, UnitWeighter, FxBuildHasher>,
+    store: LocalStore,
     clock: Clock,
     epoch: quanta::Instant,
 }
 
+fn build_cache<V: Clone>(capacity: usize) -> Cache<u64, V, UnitWeighter, FxBuildHasher> {
+    let cache = Cache::with(
+        capacity,
+        u64::try_from(capacity).unwrap_or(u64::MAX),
+        UnitWeighter,
+        FxBuildHasher,
+        DefaultLifecycle::default(),
+    );
+    cache.reserve(capacity);
+    cache
+}
+
 impl LocalCache {
-    fn new(capacity: usize, clock: Clock) -> Self {
-        let cache = Cache::with(
-            capacity,
-            u64::try_from(capacity).unwrap_or(u64::MAX),
-            UnitWeighter,
-            FxBuildHasher,
-            DefaultLifecycle::default(),
-        );
-        cache.reserve(capacity);
+    fn new(capacity: usize, clock: Clock, encoded: bool) -> Self {
+        let store = if encoded {
+            LocalStore::Encoded(build_cache(capacity))
+        } else {
+            LocalStore::Parsed(build_cache(capacity))
+        };
         let epoch = clock.now();
         Self {
-            cache,
+            store,
             clock,
             epoch,
         }
@@ -157,8 +232,8 @@ impl LocalCache {
         u64::try_from(nanos).unwrap_or(TIME_MASK) & TIME_MASK
     }
 
-    fn insert_backfill(
-        &self,
+    fn insert_backfill_parsed(
+        cache: &ParsedCache,
         tweet_id: u64,
         label_map: &Arc<vf_pb::SafetyLabelMap>,
         inserted_ns: u64,
@@ -168,9 +243,105 @@ impl LocalCache {
             return;
         }
         let labels = (!label_map.labels.is_empty()).then(|| Arc::clone(label_map));
-        self.cache
-            .insert(tweet_id, Entry::live(labels, inserted_ns));
+        cache.insert(tweet_id, ParsedEntry::live(labels, inserted_ns));
     }
+
+    fn insert_backfill_encoded(
+        cache: &EncodedCache,
+        tweet_id: u64,
+        payload: Option<EncodedLabelMap>,
+        inserted_ns: u64,
+        wall_now: &mut Option<SystemTime>,
+    ) {
+        if is_future_dated(tweet_id, *wall_now.get_or_insert_with(SystemTime::now)) {
+            return;
+        }
+        cache.insert(tweet_id, EncodedEntry::live(payload, inserted_ns));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TtlWindow {
+    now_ns: u64,
+    local_ttl_ns: u64,
+    healthy_ttl: HealthyTtl,
+    healthy_since: Option<u64>,
+    effective_healthy_ns: u64,
+}
+
+impl TtlWindow {
+    fn new(source: &SafetyLabelSource, now_ns: u64) -> Self {
+        let (healthy_since, effective_healthy_ns) = match source.healthy_ttl {
+            HealthyTtl::Disabled => (None, source.local_ttl_ns),
+            HealthyTtl::EvictionOnly => (
+                source
+                    .healthy_since_plus_one
+                    .load(Ordering::Acquire)
+                    .checked_sub(1),
+                u64::MAX,
+            ),
+            HealthyTtl::Bounded(healthy_ns) => (
+                source
+                    .healthy_since_plus_one
+                    .load(Ordering::Acquire)
+                    .checked_sub(1),
+                healthy_ns.max(source.local_ttl_ns),
+            ),
+        };
+        Self {
+            now_ns,
+            local_ttl_ns: source.local_ttl_ns,
+            healthy_ttl: source.healthy_ttl,
+            healthy_since,
+            effective_healthy_ns,
+        }
+    }
+
+    #[inline]
+    fn check(&self, tweet_id: u64, timestamp_ns: u64, force_expired: bool) -> Result<u64, u64> {
+        let age_ns = self.now_ns.saturating_sub(timestamp_ns);
+        if force_expired {
+            return Err(age_ns);
+        }
+        let ttl_ns = match (self.healthy_ttl, self.healthy_since) {
+            (HealthyTtl::EvictionOnly, Some(since_ns)) if timestamp_ns >= since_ns => u64::MAX,
+            (HealthyTtl::Bounded(_), Some(since_ns)) if timestamp_ns >= since_ns => {
+                jittered_ttl_ns(tweet_id, self.effective_healthy_ns).max(self.local_ttl_ns)
+            }
+            _ => self.local_ttl_ns,
+        };
+        if age_ns < ttl_ns {
+            Ok(age_ns)
+        } else {
+            Err(age_ns.saturating_sub(ttl_ns))
+        }
+    }
+}
+
+fn filter_expired_parsed(
+    map: &mut Arc<vf_pb::SafetyLabelMap>,
+    now_ms: &mut Option<i64>,
+    clock: &dyn Fn() -> i64,
+) -> usize {
+    if map.labels.is_empty() {
+        return 0;
+    }
+    let has_expired = map.labels.values().any(|label| {
+        label.expires_at_msec.is_some()
+            && !label_is_live(label.expires_at_msec, *now_ms.get_or_insert_with(clock))
+    });
+    if !has_expired {
+        return 0;
+    }
+    let now = *now_ms.get_or_insert_with(clock);
+    let live = drop_expired_labels(map, now);
+    let dropped = map.labels.len() - live.labels.len();
+    *map = if live.labels.is_empty() {
+        empty_labels()
+    } else {
+        Arc::new(live)
+    };
+    dropped
 }
 
 pub struct LabelResults {
@@ -207,6 +378,15 @@ impl SafetyLabelSource {
         Self::with_clocks(remote, cache_capacity, Clock::new(), now_ms, metrics)
     }
 
+    pub(crate) fn new_encoded(
+        remote: Arc<dyn RemoteLabels>,
+        cache_capacity: Option<usize>,
+        metrics: LabelMetrics,
+    ) -> Self {
+        let now_ms = Arc::new(system_unix_ms);
+        Self::with_clocks_mode(remote, cache_capacity, Clock::new(), now_ms, metrics, true)
+    }
+
         pub(crate) fn with_clocks(
         remote: Arc<dyn RemoteLabels>,
         cache_capacity: Option<usize>,
@@ -214,13 +394,36 @@ impl SafetyLabelSource {
         now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
         metrics: LabelMetrics,
     ) -> Self {
+        Self::with_clocks_mode(remote, cache_capacity, clock, now_ms, metrics, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_clocks_encoded(
+        remote: Arc<dyn RemoteLabels>,
+        cache_capacity: Option<usize>,
+        clock: Clock,
+        now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+        metrics: LabelMetrics,
+    ) -> Self {
+        Self::with_clocks_mode(remote, cache_capacity, clock, now_ms, metrics, true)
+    }
+
+    fn with_clocks_mode(
+        remote: Arc<dyn RemoteLabels>,
+        cache_capacity: Option<usize>,
+        clock: Clock,
+        now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+        metrics: LabelMetrics,
+        encoded: bool,
+    ) -> Self {
         info!(
             cache_capacity = cache_capacity.unwrap_or(0),
             ttl_secs = TTL.as_secs(),
+            encoded_l1 = encoded,
             "Hot-key cache initialized (single pool, per-entry TTL)"
         );
         Self {
-            local: cache_capacity.map(|capacity| LocalCache::new(capacity, clock)),
+            local: cache_capacity.map(|capacity| LocalCache::new(capacity, clock, encoded)),
             local_ttl_ns: TTL_NS,
             healthy_ttl: HealthyTtl::Disabled,
             remote,
@@ -295,9 +498,20 @@ impl SafetyLabelSource {
             return 0;
         };
         let mut evicted = 0;
-        for &id in tweet_ids {
-            if local.cache.remove(&id).is_some() {
-                evicted += 1;
+        match &local.store {
+            LocalStore::Parsed(cache) => {
+                for &id in tweet_ids {
+                    if cache.remove(&id).is_some() {
+                        evicted += 1;
+                    }
+                }
+            }
+            LocalStore::Encoded(cache) => {
+                for &id in tweet_ids {
+                    if cache.remove(&id).is_some() {
+                        evicted += 1;
+                    }
+                }
             }
         }
         self.metrics.l1_invalidations(tweet_ids.len(), evicted);
@@ -328,8 +542,13 @@ impl SafetyLabelSource {
         let mut results: FxHashMap<u64, Result<Arc<vf_pb::SafetyLabelMap>, LookupError>> =
             FxHashMap::with_capacity_and_hasher(ids.len(), Default::default());
 
-        let (local_hits, local_misses, stale) = self.get_local(ids, &mut results);
-        let (batch_size, expired) = (local_misses.len(), stale.len());
+        let ParsedLocalLookup {
+            hits: local_hits,
+            misses: local_misses,
+            stale_ids,
+            stale_values,
+        } = self.get_local(ids, &mut results);
+        let (batch_size, expired) = (local_misses.len(), stale_values.len());
         let mut now_ms = None;
 
         let mut stale_answers = if local_misses.is_empty() {
@@ -342,17 +561,17 @@ impl SafetyLabelSource {
                 .probe
                 .as_deref()
                 .map(|probe| probe.begin(&local_misses, &self.metrics));
-            let remote_results = self.remote.get(&local_misses, &stale, answer_by).await;
+            let remote_results = self.remote.get(&local_misses, &stale_ids, answer_by).await;
             let failed = self.backfill_local(remote_results, read_ns, &mut results);
             drop(in_flight);
-            if self.probe.is_some() && !stale.is_empty() {
+            if self.probe.is_some() && !stale_values.is_empty() {
                 let now = *now_ms.get_or_insert_with(|| (self.now_ms)());
-                DedupProbe::record_refetch(&stale, &results, now, &self.metrics);
+                DedupProbe::record_refetch(&stale_values, &results, now, &self.metrics);
             }
             if failed.is_empty() {
                 Vec::new()
             } else {
-                self.serve_stale(failed, stale)
+                self.serve_stale(failed, &stale_values)
             }
         };
 
@@ -371,23 +590,7 @@ impl SafetyLabelSource {
             .values_mut()
             .filter_map(|result| result.as_mut().ok());
         for map in answered.chain(stale_answers.iter_mut().map(|(_, labels)| labels)) {
-            let has_expired = map.labels.values().any(|label| {
-                label.expires_at_msec.is_some()
-                    && !label_is_live(
-                        label.expires_at_msec,
-                        *now_ms.get_or_insert_with(|| (self.now_ms)()),
-                    )
-            });
-            if has_expired {
-                let now = *now_ms.get_or_insert_with(|| (self.now_ms)());
-                let live = drop_expired_labels(map, now);
-                dropped += map.labels.len() - live.labels.len();
-                *map = if live.labels.is_empty() {
-                    empty_labels()
-                } else {
-                    Arc::new(live)
-                };
-            }
+            dropped += filter_expired_parsed(map, &mut now_ms, self.now_ms.as_ref());
         }
         self.metrics.expired_labels(dropped);
 
@@ -397,13 +600,229 @@ impl SafetyLabelSource {
         }
     }
 
+    pub(crate) async fn get_batch_unique(
+        &self,
+        unique_ids: &[u64],
+        deadline: Option<Instant>,
+    ) -> Result<(GetSafetyLabelsBatch, EnumMap<FailureKind, usize>), AccountedMismatch> {
+        if let Some(local) = &self.local
+            && let LocalStore::Encoded(cache) = &local.store
+        {
+            return self
+                .get_batch_unique_encoded(cache, local, unique_ids, deadline)
+                .await;
+        }
+        let resolved = self.get(unique_ids, deadline).await;
+        GetSafetyLabelsBatch::try_from_resolved(resolved, unique_ids.len())
+    }
+
+    async fn get_batch_unique_encoded(
+        &self,
+        cache: &EncodedCache,
+        local: &LocalCache,
+        unique_ids: &[u64],
+        deadline: Option<Instant>,
+    ) -> Result<(GetSafetyLabelsBatch, EnumMap<FailureKind, usize>), AccountedMismatch> {
+        if unique_ids.is_empty() {
+            return Ok((GetSafetyLabelsBatch::empty(), EnumMap::default()));
+        }
+        let mut results = Vec::with_capacity(unique_ids.len());
+        let mut misses = Vec::new();
+        let mut stale_ids = StaleIds::default();
+        let mut stale_values: Vec<(u64, Option<EncodedLabelMap>)> = Vec::new();
+        let mut stale_ages = self.probe.is_some().then(StaleAgeCounts::default);
+        let mut now_ms = None;
+        let mut hits = 0usize;
+        let mut dropped = 0usize;
+        let ttl = TtlWindow::new(self, local.now_ns());
+
+        for &tweet_id in unique_ids {
+            let Some(entry) = cache.get(&tweet_id) else {
+                misses.push(tweet_id);
+                continue;
+            };
+            let (ts, force, has_expiry) = (
+                entry.timestamp_ns(),
+                entry.is_force_expired(),
+                entry.has_expiry(),
+            );
+            let mut payload = entry.into_payload();
+            match ttl.check(tweet_id, ts, force) {
+                Ok(age_ns) => {
+                    hits += 1;
+                    if has_expiry && let Some(encoded) = payload {
+                        let now = *now_ms.get_or_insert_with(|| (self.now_ms)());
+                        let (live, d) = encoded.drop_expired(now);
+                        payload = live;
+                        dropped += d;
+                    }
+                    if let Some(consistency) = &self.consistency {
+                        consistency.maybe_sample_encoded(
+                            tweet_id,
+                            payload.as_ref(),
+                            Duration::from_nanos(age_ns),
+                        );
+                    }
+                    results.push((tweet_id, payload));
+                }
+                Err(expired_for_ns) => {
+                    if let Some(stale_ages) = &mut stale_ages {
+                        let now = *now_ms.get_or_insert_with(|| (self.now_ms)());
+                        let bucket = StaleAgeBucket::of(Duration::from_nanos(expired_for_ns));
+                        stale_ages[TweetAge::of(tweet_id, now)][bucket] += 1;
+                    }
+                    stale_ids.insert(tweet_id);
+                    stale_values.push((tweet_id, payload));
+                    misses.push(tweet_id);
+                }
+            }
+        }
+        if let Some(stale_ages) = stale_ages
+            && !stale_values.is_empty()
+        {
+            self.metrics.stale_age_keys(&stale_ages);
+        }
+
+        let (batch_size, expired) = (misses.len(), stale_values.len());
+        let mut failed_ids = Vec::new();
+        let mut failure_counts = EnumMap::<FailureKind, usize>::default();
+
+        if !misses.is_empty() {
+            let answer_by =
+                deadline.map(|deadline| deadline.checked_sub(REPLY_ALLOWANCE).unwrap_or(deadline));
+            let read_ns = local.now_ns();
+            let in_flight = self
+                .probe
+                .as_deref()
+                .map(|probe| probe.begin(&misses, &self.metrics));
+            let remote_results = self.remote.get(&misses, &stale_ids, answer_by).await;
+            now_ms = None;
+
+            let mut wall_now = None;
+            let mut failed = Vec::new();
+            let mut stale_refetch = (self.probe.is_some() && !stale_values.is_empty())
+                .then(StaleRefetchCounts::default);
+            for (id, result) in remote_results {
+                match result {
+                    Ok(map) => {
+                        let has_any_expiry =
+                            map.labels.values().any(|l| l.expires_at_msec.is_some());
+                        let (encoded, d) = if has_any_expiry {
+                            let now = *now_ms.get_or_insert_with(|| (self.now_ms)());
+                            EncodedLabelMap::from_live_proto(&map, now)
+                        } else {
+                            (EncodedLabelMap::from_proto(&map), 0)
+                        };
+                        dropped += d;
+                        LocalCache::insert_backfill_encoded(
+                            cache,
+                            id,
+                            encoded.clone(),
+                            read_ns,
+                            &mut wall_now,
+                        );
+                        if let Some(counts) = &mut stale_refetch
+                            && stale_ids.contains(&id)
+                            && let Some((_, stale_payload)) =
+                                stale_values.iter().find(|(sid, _)| *sid == id)
+                        {
+                            let now = *now_ms.get_or_insert_with(|| (self.now_ms)());
+                            DedupProbe::observe_encoded_refetch(
+                                counts,
+                                id,
+                                stale_payload.as_ref(),
+                                &map,
+                                encoded.is_none(),
+                                now,
+                            );
+                        }
+                        results.push((id, encoded));
+                    }
+                    Err(failure) => failed.push((id, failure.kind)),
+                }
+            }
+            drop(in_flight);
+            if let Some(counts) = stale_refetch {
+                self.metrics.stale_refetch_keys(&counts);
+            }
+
+            if !failed.is_empty() {
+                let mut outage_counts = EnumMap::<FailureKind, (usize, usize)>::default();
+                for (tweet_id, kind) in failed {
+                    let stale_entry = cache
+                        .peek(&tweet_id)
+                        .map(|e| (e.has_expiry(), e.into_payload()))
+                        .or_else(|| {
+                            stale_values
+                                .iter()
+                                .find(|(id, _)| *id == tweet_id)
+                                .map(|(_, p)| (true, p.clone()))
+                        });
+                    let (answered, unanswered) = &mut outage_counts[kind];
+                    match stale_entry {
+                        Some((has_expiry, mut payload)) => {
+                            if has_expiry && let Some(encoded) = payload {
+                                let now = *now_ms.get_or_insert_with(|| (self.now_ms)());
+                                let (live, d) = encoded.drop_expired(now);
+                                payload = live;
+                                dropped += d;
+                            }
+                            results.push((tweet_id, payload));
+                            *answered += 1;
+                        }
+                        None => {
+                            failed_ids.push(tweet_id);
+                            failure_counts[kind] += 1;
+                            *unanswered += 1;
+                        }
+                    }
+                }
+                for (kind, (answered, unanswered)) in outage_counts {
+                    self.metrics.outage_resolved(kind, answered, unanswered);
+                }
+            }
+        }
+
+        self.metrics.cache_keys(
+            CacheTier::Local,
+            &CacheKeyCounts {
+                hit: hits,
+                miss: batch_size - expired,
+                expired,
+                ..CacheKeyCounts::default()
+            },
+        );
+        self.metrics.expired_labels(dropped);
+
+        let accounted = results.len() + failed_ids.len();
+        if accounted != unique_ids.len() {
+            return Err(AccountedMismatch {
+                requested: unique_ids.len(),
+                accounted,
+            });
+        }
+        if failed_ids.len() > 1 {
+            failed_ids.sort_unstable();
+        }
+        Ok((
+            GetSafetyLabelsBatch::from_encoded(results, failed_ids),
+            failure_counts,
+        ))
+    }
+
     pub(crate) fn hold_expired(&self, tweet_id: u64, labels: Arc<vf_pb::SafetyLabelMap>) {
         if let Some(local) = &self.local {
             let expired_ns = local.now_ns();
-            let labels = (!labels.labels.is_empty()).then_some(labels);
-            local
-                .cache
-                .insert(tweet_id, Entry::force_expired(labels, expired_ns));
+            match &local.store {
+                LocalStore::Parsed(cache) => {
+                    let labels = (!labels.labels.is_empty()).then_some(labels);
+                    cache.insert(tweet_id, ParsedEntry::force_expired(labels, expired_ns));
+                }
+                LocalStore::Encoded(cache) => {
+                    let payload = EncodedLabelMap::from_proto(&labels);
+                    cache.insert(tweet_id, EncodedEntry::force_expired(payload, expired_ns));
+                }
+            }
         }
     }
 
@@ -418,7 +837,7 @@ impl SafetyLabelSource {
     fn serve_stale(
         &self,
         failed: Vec<(u64, FailureKind)>,
-        mut stale: StaleEntries,
+        stale_values: &[(u64, Arc<vf_pb::SafetyLabelMap>)],
     ) -> Vec<(u64, Arc<vf_pb::SafetyLabelMap>)> {
         let mut answers = Vec::new();
         let mut counts = EnumMap::<FailureKind, (usize, usize)>::default();
@@ -426,9 +845,21 @@ impl SafetyLabelSource {
             let labels = self
                 .local
                 .as_ref()
-                .and_then(|local| local.cache.peek(&tweet_id))
-                .map(|entry| entry.labels())
-                .or_else(|| stale.remove(&tweet_id));
+                .and_then(|local| match &local.store {
+                    LocalStore::Parsed(cache) => {
+                        cache.peek(&tweet_id).map(ParsedEntry::into_labels)
+                    }
+                    LocalStore::Encoded(cache) => cache.peek(&tweet_id).map(|e| {
+                        e.into_payload()
+                            .map_or_else(empty_labels, |p| Arc::new(p.decode_proto()))
+                    }),
+                })
+                .or_else(|| {
+                    stale_values
+                        .iter()
+                        .find(|(id, _)| *id == tweet_id)
+                        .map(|(_, l)| Arc::clone(l))
+                });
             let (answered, unanswered) = &mut counts[kind];
             match labels {
                 Some(labels) => {
@@ -448,7 +879,7 @@ impl SafetyLabelSource {
         &self,
         ids: &[u64],
         results: &mut FxHashMap<u64, Result<Arc<vf_pb::SafetyLabelMap>, LookupError>>,
-    ) -> (usize, Vec<u64>, StaleEntries) {
+    ) -> ParsedLocalLookup {
         let Some(local) = &self.local else {
             let misses = if ids.len() > 1 {
                 let mut seen = FxHashSet::with_capacity_and_hasher(ids.len(), Default::default());
@@ -456,49 +887,48 @@ impl SafetyLabelSource {
             } else {
                 ids.to_vec()
             };
-            return (0, misses, StaleEntries::default());
+            return ParsedLocalLookup {
+                hits: 0,
+                misses,
+                stale_ids: StaleIds::default(),
+                stale_values: Vec::new(),
+            };
         };
         let mut hits = 0;
         let mut misses = Vec::new();
         let mut seen_misses = FxHashSet::default();
-        let mut stale = StaleEntries::default();
+        let mut stale_ids = StaleIds::default();
+        let mut stale_values = Vec::new();
         let mut stale_ages = self.probe.is_some().then(StaleAgeCounts::default);
         let mut wall_now_ms = None;
-        let now_ns = local.now_ns();
-        let healthy_since = match self.healthy_ttl {
-            HealthyTtl::Disabled => None,
-            HealthyTtl::EvictionOnly | HealthyTtl::Bounded(_) => self
-                .healthy_since_plus_one
-                .load(Ordering::Acquire)
-                .checked_sub(1),
-        };
+        let ttl = TtlWindow::new(self, local.now_ns());
         let dedup = ids.len() > 1;
+
         for &tweet_id in ids {
             if dedup && (results.contains_key(&tweet_id) || seen_misses.contains(&tweet_id)) {
                 continue;
             }
-            match local.cache.get(&tweet_id) {
-                Some(entry) => {
-                    let age_ns = now_ns.saturating_sub(entry.timestamp_ns());
-                    let ttl_ns = match (self.healthy_ttl, healthy_since) {
-                        (HealthyTtl::EvictionOnly, Some(since_ns))
-                            if entry.timestamp_ns() >= since_ns =>
-                        {
-                            u64::MAX
-                        }
-                        (HealthyTtl::Bounded(healthy_ns), Some(since_ns))
-                            if entry.timestamp_ns() >= since_ns =>
-                        {
-                            jittered_ttl_ns(tweet_id, healthy_ns.max(self.local_ttl_ns))
-                                .max(self.local_ttl_ns)
-                        }
-                        _ => self.local_ttl_ns,
-                    };
-                    let expired_for_ns = if entry.is_force_expired() {
-                        age_ns
-                    } else if age_ns < ttl_ns {
+            let fetched = match &local.store {
+                LocalStore::Parsed(cache) => cache.get(&tweet_id).map(|entry| {
+                    (
+                        entry.timestamp_ns(),
+                        entry.is_force_expired(),
+                        entry.into_labels(),
+                    )
+                }),
+                LocalStore::Encoded(cache) => cache.get(&tweet_id).map(|entry| {
+                    let ts = entry.timestamp_ns();
+                    let force = entry.is_force_expired();
+                    let labels = entry
+                        .into_payload()
+                        .map_or_else(empty_labels, |p| Arc::new(p.decode_proto()));
+                    (ts, force, labels)
+                }),
+            };
+            match fetched {
+                Some((ts, force_expired, labels)) => match ttl.check(tweet_id, ts, force_expired) {
+                    Ok(age_ns) => {
                         hits += 1;
-                        let labels = entry.labels();
                         if let Some(consistency) = &self.consistency {
                             consistency.maybe_sample(
                                 tweet_id,
@@ -507,21 +937,21 @@ impl SafetyLabelSource {
                             );
                         }
                         results.insert(tweet_id, Ok(labels));
-                        continue;
-                    } else {
-                        age_ns.saturating_sub(ttl_ns)
-                    };
-                    if dedup {
-                        seen_misses.insert(tweet_id);
                     }
-                    if let Some(stale_ages) = &mut stale_ages {
-                        let now_ms = *wall_now_ms.get_or_insert_with(|| (self.now_ms)());
-                        let bucket = StaleAgeBucket::of(Duration::from_nanos(expired_for_ns));
-                        stale_ages[TweetAge::of(tweet_id, now_ms)][bucket] += 1;
+                    Err(expired_for_ns) => {
+                        if dedup {
+                            seen_misses.insert(tweet_id);
+                        }
+                        if let Some(stale_ages) = &mut stale_ages {
+                            let now_ms = *wall_now_ms.get_or_insert_with(|| (self.now_ms)());
+                            let bucket = StaleAgeBucket::of(Duration::from_nanos(expired_for_ns));
+                            stale_ages[TweetAge::of(tweet_id, now_ms)][bucket] += 1;
+                        }
+                        stale_ids.insert(tweet_id);
+                        stale_values.push((tweet_id, labels));
+                        misses.push(tweet_id);
                     }
-                    stale.insert(tweet_id, entry.labels());
-                    misses.push(tweet_id);
-                }
+                },
                 None => {
                     if dedup {
                         seen_misses.insert(tweet_id);
@@ -531,11 +961,16 @@ impl SafetyLabelSource {
             }
         }
         if let Some(stale_ages) = stale_ages
-            && !stale.is_empty()
+            && !stale_values.is_empty()
         {
             self.metrics.stale_age_keys(&stale_ages);
         }
-        (hits, misses, stale)
+        ParsedLocalLookup {
+            hits,
+            misses,
+            stale_ids,
+            stale_values,
+        }
     }
 
     fn backfill_local(
@@ -560,7 +995,26 @@ impl SafetyLabelSource {
             if let (Some(local), Some(read_ns)) = (&self.local, read_ns)
                 && let Ok(label_map) = &result
             {
-                local.insert_backfill(id, label_map, read_ns, &mut wall_now);
+                match &local.store {
+                    LocalStore::Parsed(cache) => {
+                        LocalCache::insert_backfill_parsed(
+                            cache,
+                            id,
+                            label_map,
+                            read_ns,
+                            &mut wall_now,
+                        );
+                    }
+                    LocalStore::Encoded(cache) => {
+                        LocalCache::insert_backfill_encoded(
+                            cache,
+                            id,
+                            EncodedLabelMap::from_proto(label_map),
+                            read_ns,
+                            &mut wall_now,
+                        );
+                    }
+                }
             }
             results.insert(id, result);
         }
@@ -601,7 +1055,7 @@ mod tests {
         async fn get(
             &self,
             ids: &[u64],
-            _stale: &StaleEntries,
+            _stale: &StaleIds,
             _answer_by: Option<Instant>,
         ) -> LookupResults {
             self.fetched_keys.fetch_add(ids.len(), Ordering::SeqCst);
@@ -632,11 +1086,10 @@ mod tests {
     }
 
     fn l1_inserted_ns(source: &SafetyLabelSource, tweet_id: u64) -> Option<u64> {
-        source
-            .local
-            .as_ref()
-            .and_then(|local| local.cache.get(&tweet_id))
-            .map(|entry| entry.timestamp_ns())
+        source.local.as_ref().and_then(|local| match &local.store {
+            LocalStore::Parsed(cache) => cache.get(&tweet_id).map(|e| e.timestamp_ns()),
+            LocalStore::Encoded(cache) => cache.get(&tweet_id).map(|e| e.timestamp_ns()),
+        })
     }
 
     fn tweet_id_created_at(created_at: SystemTime) -> u64 {
@@ -1051,7 +1504,7 @@ mod tests {
         async fn get(
             &self,
             ids: &[u64],
-            _stale: &StaleEntries,
+            _stale: &StaleIds,
             _answer_by: Option<Instant>,
         ) -> LookupResults {
             self.started.notify_one();
@@ -1087,107 +1540,130 @@ mod tests {
             (miss_id, Ok(vf_pb::SafetyLabelMap::default())),
         ]);
 
-        let off_stats = Arc::new(RecordedStats::default());
-        let (off_clock, off_mock) = Clock::mock();
-        let off_source = SafetyLabelSource::with_clocks(
-            FakeRemote::new(remote_results.clone()),
-            Some(32),
-            off_clock,
-            Arc::new(move || now_ms),
-            LabelMetrics::new(Some(Arc::<RecordedStats>::clone(&off_stats) as _)),
-        );
-        off_source.hold_expired(new_id, Arc::new(unchanged.clone()));
-        off_mock.increment(Duration::from_secs(3));
-        off_source.get(&[new_id, miss_id], None).await;
-        assert_eq!(
-            off_stats.count("vf_label_source_coalesce_keys", &[("role", "led")]),
-            0
-        );
-        assert_eq!(
-            off_stats.count(
-                "vf_label_source_stale_age_keys",
-                &[("bucket", "le_5s"), ("tweet_age", "new")]
-            ),
-            0
-        );
-        assert_eq!(
-            off_stats.count(
-                "vf_label_source_stale_refetch_keys",
-                &[("result", "unchanged"), ("tweet_age", "new")]
-            ),
-            0
-        );
-
-        let stats = Arc::new(RecordedStats::default());
-        let (clock, mock) = Clock::mock();
-        let gated = Arc::new(GatedRemote {
-            started: tokio::sync::Notify::new(),
-            release: tokio::sync::Notify::new(),
-            results: remote_results,
-        });
-        let source = Arc::new(
-            SafetyLabelSource::with_clocks(
-                Arc::<GatedRemote>::clone(&gated),
+        for encoded_l1 in [false, true] {
+            let off_stats = Arc::new(RecordedStats::default());
+            let (off_clock, off_mock) = Clock::mock();
+            let off_source = SafetyLabelSource::with_clocks_mode(
+                FakeRemote::new(remote_results.clone()),
                 Some(32),
-                clock,
+                off_clock,
                 Arc::new(move || now_ms),
-                LabelMetrics::new(Some(Arc::<RecordedStats>::clone(&stats) as _)),
-            )
-            .with_dedup_probe(),
-        );
-        source.hold_expired(new_id, Arc::new(unchanged.clone()));
-        mock.increment(Duration::from_secs(3));
-        source.hold_expired(old_id, Arc::new(unchanged));
-        mock.increment(Duration::from_secs(12));
+                LabelMetrics::new(Some(Arc::<RecordedStats>::clone(&off_stats) as _)),
+                encoded_l1,
+            );
+            off_source.hold_expired(new_id, Arc::new(unchanged.clone()));
+            off_mock.increment(Duration::from_secs(3));
+            if encoded_l1 {
+                off_source
+                    .get_batch_unique(&[new_id, miss_id], None)
+                    .await
+                    .unwrap();
+            } else {
+                off_source.get(&[new_id, miss_id], None).await;
+            }
+            assert_eq!(
+                off_stats.count("vf_label_source_coalesce_keys", &[("role", "led")]),
+                0
+            );
+            assert_eq!(
+                off_stats.count(
+                    "vf_label_source_stale_age_keys",
+                    &[("bucket", "le_5s"), ("tweet_age", "new")]
+                ),
+                0
+            );
+            assert_eq!(
+                off_stats.count(
+                    "vf_label_source_stale_refetch_keys",
+                    &[("result", "unchanged"), ("tweet_age", "new")]
+                ),
+                0
+            );
 
-        let s1 = Arc::clone(&source);
-        let first = tokio::spawn(async move { s1.get(&[new_id, old_id], None).await });
-        gated.started.notified().await;
+            let stats = Arc::new(RecordedStats::default());
+            let (clock, mock) = Clock::mock();
+            let gated = Arc::new(GatedRemote {
+                started: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                results: remote_results.clone(),
+            });
+            let source = Arc::new(
+                SafetyLabelSource::with_clocks_mode(
+                    Arc::<GatedRemote>::clone(&gated),
+                    Some(32),
+                    clock,
+                    Arc::new(move || now_ms),
+                    LabelMetrics::new(Some(Arc::<RecordedStats>::clone(&stats) as _)),
+                    encoded_l1,
+                )
+                .with_dedup_probe(),
+            );
+            source.hold_expired(new_id, Arc::new(unchanged.clone()));
+            mock.increment(Duration::from_secs(3));
+            source.hold_expired(old_id, Arc::new(unchanged.clone()));
+            mock.increment(Duration::from_secs(12));
 
-        let s2 = Arc::clone(&source);
-        let second = tokio::spawn(async move { s2.get(&[old_id, miss_id], None).await });
-        gated.started.notified().await;
+            let s1 = Arc::clone(&source);
+            let first = tokio::spawn(async move {
+                if encoded_l1 {
+                    s1.get_batch_unique(&[new_id, old_id], None).await.unwrap();
+                } else {
+                    s1.get(&[new_id, old_id], None).await;
+                }
+            });
+            gated.started.notified().await;
 
-        gated.release.notify_waiters();
-        first.await.unwrap();
-        second.await.unwrap();
+            let s2 = Arc::clone(&source);
+            let second = tokio::spawn(async move {
+                if encoded_l1 {
+                    s2.get_batch_unique(&[old_id, miss_id], None).await.unwrap();
+                } else {
+                    s2.get(&[old_id, miss_id], None).await;
+                }
+            });
+            gated.started.notified().await;
 
-        assert_eq!(
-            stats.count("vf_label_source_coalesce_keys", &[("role", "led")]),
-            3
-        );
-        assert_eq!(
-            stats.count("vf_label_source_coalesce_keys", &[("role", "joined")]),
-            1
-        );
-        assert_eq!(
-            stats.count(
-                "vf_label_source_stale_age_keys",
-                &[("bucket", "le_30s"), ("tweet_age", "new")]
-            ),
-            1
-        );
-        assert_eq!(
-            stats.count(
-                "vf_label_source_stale_age_keys",
-                &[("bucket", "le_30s"), ("tweet_age", "old")]
-            ),
-            2
-        );
-        assert_eq!(
-            stats.count(
-                "vf_label_source_stale_refetch_keys",
-                &[("result", "unchanged"), ("tweet_age", "new")]
-            ),
-            1
-        );
-        assert_eq!(
-            stats.count(
-                "vf_label_source_stale_refetch_keys",
-                &[("result", "changed"), ("tweet_age", "old")]
-            ),
-            2
-        );
+            gated.release.notify_waiters();
+            first.await.unwrap();
+            second.await.unwrap();
+
+            assert_eq!(
+                stats.count("vf_label_source_coalesce_keys", &[("role", "led")]),
+                3
+            );
+            assert_eq!(
+                stats.count("vf_label_source_coalesce_keys", &[("role", "joined")]),
+                1
+            );
+            assert_eq!(
+                stats.count(
+                    "vf_label_source_stale_age_keys",
+                    &[("bucket", "le_30s"), ("tweet_age", "new")]
+                ),
+                1
+            );
+            assert_eq!(
+                stats.count(
+                    "vf_label_source_stale_age_keys",
+                    &[("bucket", "le_30s"), ("tweet_age", "old")]
+                ),
+                2
+            );
+            assert_eq!(
+                stats.count(
+                    "vf_label_source_stale_refetch_keys",
+                    &[("result", "unchanged"), ("tweet_age", "new")]
+                ),
+                1
+            );
+            assert_eq!(
+                stats.count(
+                    "vf_label_source_stale_refetch_keys",
+                    &[("result", "changed"), ("tweet_age", "old")]
+                ),
+                2
+            );
+        }
     }
 
     struct MutableRemote {
@@ -1217,7 +1693,7 @@ mod tests {
         async fn get(
             &self,
             ids: &[u64],
-            _stale: &StaleEntries,
+            _stale: &StaleIds,
             _answer_by: Option<Instant>,
         ) -> LookupResults {
             self.fetched_keys.fetch_add(ids.len(), Ordering::SeqCst);
@@ -1380,5 +1856,107 @@ mod tests {
             distinct.insert(jittered);
         }
         assert!(distinct.len() > 150);
+    }
+
+    #[tokio::test]
+    async fn encoded_l1_serves_hits_drops_expired_labels_invalidates_and_falls_back_on_outage() {
+        let now = Arc::new(AtomicI64::new(10_000));
+        let now_ms = Arc::clone(&now);
+        let (clock, mock) = Clock::mock();
+        let stats = Arc::new(RecordedStats::default());
+        let id_labelled = tweet_id_created_at(SystemTime::now() - Duration::from_secs(60));
+        let id_empty = id_labelled + 1;
+        let id_outage = id_labelled + 2;
+
+        let remote = MutableRemote::new(HashMap::from([
+            (
+                id_labelled,
+                Ok(vf_pb::SafetyLabelMap {
+                    labels: HashMap::from([
+                        (1, proto_label(None)),
+                        (2, proto_label(Some(5_000))),
+                        (3, proto_label(Some(20_000))),
+                    ]),
+                }),
+            ),
+            (id_empty, Ok(vf_pb::SafetyLabelMap::default())),
+            (
+                id_outage,
+                Ok(vf_pb::SafetyLabelMap {
+                    labels: HashMap::from([(9, proto_label(Some(15_000)))]),
+                }),
+            ),
+        ]));
+        let source = SafetyLabelSource::with_clocks_encoded(
+            Arc::<MutableRemote>::clone(&remote),
+            Some(64),
+            clock,
+            Arc::new(move || now_ms.load(Ordering::Relaxed)),
+            LabelMetrics::new(Some(Arc::<RecordedStats>::clone(&stats) as _)),
+        )
+        .with_local_ttl(Duration::from_secs(30))
+        .with_invalidation_ttl(Some(Duration::from_secs(1800)));
+        source.set_invalidation_healthy(true);
+
+        let (batch1, failures1) =
+            GetSafetyLabelsBatch::fetch_unique(&source, &[id_labelled, id_empty, id_outage], None)
+                .await
+                .unwrap();
+        assert_eq!(remote.fetched_keys(), 3);
+        assert_eq!(batch1.results_len(), 3);
+        assert!(failures1.values().all(|&c| c == 0));
+        let decoded1: HashMap<_, _> = batch1.decoded_results().into_iter().collect();
+        assert_eq!(label_ids(&decoded1[&id_labelled]), vec![1, 3]);
+        assert!(decoded1[&id_empty].labels.is_empty());
+        assert_eq!(label_ids(&decoded1[&id_outage]), vec![9]);
+        assert_eq!(stats.count("vf_label_source_expired_labels", &[]), 1);
+
+        let (batch2, _) =
+            GetSafetyLabelsBatch::fetch_unique(&source, &[id_labelled, id_empty], None)
+                .await
+                .unwrap();
+        assert_eq!(remote.fetched_keys(), 3);
+        let decoded2: HashMap<_, _> = batch2.decoded_results().into_iter().collect();
+        assert_eq!(label_ids(&decoded2[&id_labelled]), vec![1, 3]);
+        assert_eq!(stats.count("vf_label_source_expired_labels", &[]), 1);
+
+        now.store(20_000, Ordering::Relaxed);
+        let (batch3, _) = GetSafetyLabelsBatch::fetch_unique(&source, &[id_labelled], None)
+            .await
+            .unwrap();
+        assert_eq!(remote.fetched_keys(), 3);
+        let decoded3: HashMap<_, _> = batch3.decoded_results().into_iter().collect();
+        assert_eq!(label_ids(&decoded3[&id_labelled]), vec![1]);
+        assert_eq!(stats.count("vf_label_source_expired_labels", &[]), 2);
+
+        assert_eq!(source.invalidate_local(&[id_labelled]), 1);
+        remote.set(id_labelled, Ok(single_label_map(42)));
+        let (batch4, _) = GetSafetyLabelsBatch::fetch_unique(&source, &[id_labelled], None)
+            .await
+            .unwrap();
+        assert_eq!(remote.fetched_keys(), 4);
+        let decoded4: HashMap<_, _> = batch4.decoded_results().into_iter().collect();
+        assert_eq!(label_ids(&decoded4[&id_labelled]), vec![42]);
+
+        remote.set(
+            id_outage,
+            Err(LookupError::new(FailureKind::ManhattanFetch, "down")),
+        );
+        mock.increment(Duration::from_secs(2000));
+        let (batch5, failures5) = GetSafetyLabelsBatch::fetch_unique(&source, &[id_outage], None)
+            .await
+            .unwrap();
+        assert_eq!(batch5.results_len(), 1);
+        assert!(batch5.failed_ids().is_empty());
+        assert!(failures5.values().all(|&c| c == 0));
+        let decoded5: HashMap<_, _> = batch5.decoded_results().into_iter().collect();
+        assert!(decoded5[&id_outage].labels.is_empty());
+        assert_eq!(
+            stats.count(
+                "vf_label_source_outage_keys",
+                &[("result", "stale"), ("kind", "manhattan_fetch")]
+            ),
+            1
+        );
     }
 }

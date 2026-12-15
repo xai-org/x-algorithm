@@ -33,6 +33,7 @@ pub struct DppContext {
 #[derive(Clone, Default)]
 pub struct DebiasModels {
     pub user: Option<Arc<UserDebiasModel>>,
+    pub user_alt: Option<Arc<UserDebiasModel>>,
     pub user_changed_at_ms: u64,
 }
 
@@ -197,10 +198,10 @@ mod tests {
         BucketMembership, ExperimentBucket, ExperimentBucketsChooser, FeatureSwitches,
         NullBucketImpressor, Recipient,
     };
-    use xai_user_debias::{arrow as seq, debiased_probability, FEATURE_DIM};
+    use xai_user_debias::{FEATURE_DIM, arrow as seq, debiased_probability};
     use xai_value_model::{
-        compute_value_scores, CandidateScoringInputs, ClassFactors, QueryScoringContext,
-        ValueModelWeights, NEGATIVE_SCORES_OFFSET,
+        CandidateScoringInputs, ClassFactors, NEGATIVE_SCORES_OFFSET, QueryScoringContext,
+        ValueModelWeights, compute_value_scores,
     };
     use xai_vm_ranker_proto::experiment::{CandidatePayload, RequestPayload};
     use xai_vm_ranker_proto::{PhoenixScores, RankCandidate, ViewerContext};
@@ -817,6 +818,7 @@ rust_home_mixer_author_exploration:
 
         let debias = DebiasModels {
             user: Some(toy_model(user_logit, global_logit)),
+            user_alt: None,
             user_changed_at_ms: 0,
         };
         let ranked = rank(req, context(config(), debias)).await.unwrap();

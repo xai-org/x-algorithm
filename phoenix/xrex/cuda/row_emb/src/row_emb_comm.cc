@@ -114,6 +114,7 @@ ArenaLayout ArenaLayout::build(const PipelineSpec& spec, int world_size) {
     return result;
   };
   const size_t n = size_t(spec.tokens_per_rank);
+  const size_t u = size_t(spec.unique_capacity);
   const size_t capacity = size_t(spec.recv_capacity);
   const size_t world = size_t(world_size);
   const size_t row_bytes = checkedProduct({size_t(spec.emb_width), sizeof(bf16)});
@@ -130,8 +131,8 @@ ArenaLayout ArenaLayout::build(const PipelineSpec& spec, int world_size) {
   }
   layout.unique_ws_bytes = unique_workspace_bytes(int64_t(std::max(n, capacity)));
   layout.unique_ws = take(layout.unique_ws_bytes);
-  layout.recv_rows = take(checkedProduct({n, row_bytes}));
-  layout.grads_by_owner = take(checkedProduct({n, row_bytes}));
+  layout.recv_rows = take(checkedProduct({u, row_bytes}));
+  layout.grads_by_owner = take(checkedProduct({u, row_bytes}));
   layout.exchange = take(checkedProduct({capacity, row_bytes}));
   layout.owner_unique = take(checkedProduct({capacity, sizeof(int32_t)}));
   layout.owner_inverse = take(checkedProduct({capacity, sizeof(int32_t)}));
@@ -344,6 +345,7 @@ void RowEmbContext::handshake(std::vector<std::vector<uint8_t>> data) {
   LOG(INFO) << "row_emb rank=" << rank_ << " initialized private NCCL communicator"
             << " world_size=" << world_size_ << " rows_per_rank=" << spec_.rows_per_rank
             << " tokens_per_rank=" << spec_.tokens_per_rank
+            << " unique_capacity=" << spec_.unique_capacity
             << " recv_capacity=" << spec_.recv_capacity << " arena_bytes=" << layout_.total;
 }
 
@@ -689,7 +691,7 @@ void RowEmbContext::exchange(
   submitNccl(ncclGroupEnd(), operation);
 }
 
-void RowEmbContext::enqueueLookupTail(LookupSlot& slot, const LookupJob& job) {
+void RowEmbContext::enqueueLookupTail(LookupSlot& slot, const LookupJob& job, uint64_t step) {
   const PipelineSpec& spec = spec_;
   slot.send_offsets[0] = 0;
   slot.recv_offsets[0] = 0;
@@ -698,8 +700,21 @@ void RowEmbContext::enqueueLookupTail(LookupSlot& slot, const LookupJob& job) {
     slot.recv_offsets[p + 1] = slot.recv_offsets[p] + slot.host_counts[world_size_ + p];
   }
   slot.received = slot.recv_offsets[world_size_];
-  if (slot.send_offsets[world_size_] > spec.tokens_per_rank) {
+  const int64_t n_unique = slot.send_offsets[world_size_];
+  if (step % 200 == 1) {
+    LOG(INFO) << "row_emb rank=" << rank_ << " step=" << step << " distinct=" << n_unique
+              << " tokens=" << spec.tokens_per_rank << " unique_capacity=" << spec.unique_capacity
+              << " received=" << slot.received << " recv_capacity=" << spec.recv_capacity;
+  }
+  if (n_unique > spec.tokens_per_rank) {
     throw std::runtime_error("row_emb: per-owner counts exceed the token count");
+  }
+  if (n_unique > spec.unique_capacity) {
+    throw std::runtime_error(
+        "row_emb: rank " + std::to_string(rank_) + " has " + std::to_string(n_unique) +
+        " distinct ids in one lookup but unique_capacity is " +
+        std::to_string(spec.unique_capacity) + "; raise row_emb_unique_factor"
+    );
   }
   if (slot.received > spec.recv_capacity) {
     throw std::runtime_error(
@@ -902,7 +917,7 @@ bool RowEmbContext::flushLookupTail(bool block) {
   } else if (!countsReady(slot)) {
     return false;
   }
-  enqueueLookupTail(slot, pending_lookup_);
+  enqueueLookupTail(slot, pending_lookup_, step);
   std::lock_guard<std::mutex> state_lock(state_mu_);
   lookup_.tail_pending = false;
   return true;
@@ -958,7 +973,7 @@ void RowEmbContext::stageUpdate(const bf16* grads, const int32_t* pending, cudaS
       slot.order,
       slot.offsets,
       slot.n_unique,
-      spec_.tokens_per_rank,
+      spec_.unique_capacity,
       reinterpret_cast<bf16*>(arena() + layout_.grads_by_owner),
       main_stream
   );

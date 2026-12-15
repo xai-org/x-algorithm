@@ -75,7 +75,15 @@ impl FakeLabels {
         self
     }
 
-    pub fn into_source(mut self) -> SafetyLabelSource {
+    pub fn into_source(self) -> SafetyLabelSource {
+        self.into_source_with(false)
+    }
+
+    pub fn into_encoded_source(self) -> SafetyLabelSource {
+        self.into_source_with(true)
+    }
+
+    fn into_source_with(mut self, encoded: bool) -> SafetyLabelSource {
         let expired = std::mem::take(&mut self.expired);
         let backends = Arc::new(self);
         let remote = RemoteSource::new(
@@ -84,8 +92,16 @@ impl FakeLabels {
             backends,
             LabelMetrics::default(),
         );
-        let capacity = (!expired.is_empty()).then_some(EXPIRED_CAPACITY);
-        let source = SafetyLabelSource::new(Arc::new(remote), capacity, LabelMetrics::default());
+        let source = if encoded {
+            SafetyLabelSource::new_encoded(
+                Arc::new(remote),
+                Some(EXPIRED_CAPACITY),
+                LabelMetrics::default(),
+            )
+        } else {
+            let capacity = (!expired.is_empty()).then_some(EXPIRED_CAPACITY);
+            SafetyLabelSource::new(Arc::new(remote), capacity, LabelMetrics::default())
+        };
         for (tweet_id, labels) in expired {
             source.hold_expired(tweet_id, Arc::new(labels));
         }

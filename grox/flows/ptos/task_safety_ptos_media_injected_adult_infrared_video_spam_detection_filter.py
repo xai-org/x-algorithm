@@ -20,6 +20,14 @@ def post_videos(post: Post) -> list[Video]:
     media = [
         *(post.media or []),
         *(post.quoted_post.media or [] if post.quoted_post else []),
+        *(
+            uc.media
+            for p in (post, post.quoted_post)
+            if p is not None
+            for cv in p.cardsV2 or []
+            for uc in cv.unified_cards or []
+            if uc.media is not None
+        ),
     ]
     return [m for m in media if isinstance(m, Video)]
 

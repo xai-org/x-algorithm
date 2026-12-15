@@ -16,6 +16,9 @@ import numpy as np
 import orbax.checkpoint as ocp
 from jax.experimental import multihost_utils
 from opentelemetry.trace import Tracer
+from orbax.checkpoint._src.handlers.base_pytree_checkpoint_handler import (
+    BasePyTreeCheckpointHandler,
+)
 
 from xrex.utils.tracer import MockTracer
 
@@ -24,6 +27,8 @@ rank_logger = logging.getLogger("rank")
 
 _CHECKPOINTER = None
 _CHECKPOINTER_SAVE_CONCURRENT_GB: int | None = None
+_LOCAL_SCRATCH_CHECKPOINTER = None
+_LOCAL_SCRATCH_SAVE_CONCURRENT_GB: int | None = None
 
 _SAVE_NODE_SERIALIZE_ENV = "XAI_SAVE_NODE_SERIALIZE"
 _SAVE_NODE_LOCK_FILE_ENV = "XAI_SAVE_NODE_LOCK_FILE"
@@ -113,6 +118,48 @@ def get_checkpointer(timeout_secs=900, save_concurrent_gb: int | None = None):
             _CHECKPOINTER_SAVE_CONCURRENT_GB,
         )
     return _CHECKPOINTER
+
+
+class _LocalScratchBasePyTreeCheckpointHandler(BasePyTreeCheckpointHandler):
+    def finalize(self, directory) -> None:
+        return None
+
+
+def get_local_scratch_checkpointer(timeout_secs=900, save_concurrent_gb: int | None = None):
+    global _LOCAL_SCRATCH_CHECKPOINTER, _LOCAL_SCRATCH_SAVE_CONCURRENT_GB
+    if _LOCAL_SCRATCH_CHECKPOINTER is None:
+        handler_kwargs: dict[str, Any] = {"use_zarr3": True, "restore_concurrent_gb": 1}
+        if save_concurrent_gb is not None:
+            handler_kwargs["save_concurrent_gb"] = save_concurrent_gb
+            handler_kwargs["restore_concurrent_gb"] = save_concurrent_gb
+        save_concurrent_bytes = (
+            None if save_concurrent_gb is None else int(save_concurrent_gb * 10**9)
+        )
+        restore_concurrent_bytes = (
+            int(1 * 10**9) if save_concurrent_gb is None else save_concurrent_bytes
+        )
+        impl = _LocalScratchBasePyTreeCheckpointHandler(
+            save_concurrent_bytes=save_concurrent_bytes,
+            restore_concurrent_bytes=restore_concurrent_bytes,
+            use_ocdbt=True,
+            use_zarr3=True,
+        )
+        _LOCAL_SCRATCH_SAVE_CONCURRENT_GB = save_concurrent_gb
+        _LOCAL_SCRATCH_CHECKPOINTER = _AsyncCheckpointer(
+            ocp.PyTreeCheckpointHandler(handler_impl=impl, **handler_kwargs),
+            timeout_secs,
+            multiprocessing_options=ocp.options.MultiprocessingOptions(primary_host=None),
+        )
+        if not hasattr(_LOCAL_SCRATCH_CHECKPOINTER, "_post_finalization_callback"):
+            raise RuntimeError("Orbax version is too old")
+    elif save_concurrent_gb is not None and _LOCAL_SCRATCH_SAVE_CONCURRENT_GB != save_concurrent_gb:
+        rank_logger.warning(
+            "get_local_scratch_checkpointer(save_concurrent_gb=%s) ignored; checkpointer already "
+            "created with save_concurrent_gb=%s.",
+            save_concurrent_gb,
+            _LOCAL_SCRATCH_SAVE_CONCURRENT_GB,
+        )
+    return _LOCAL_SCRATCH_CHECKPOINTER
 
 
 class NoCompressionArrayHandler(ocp.type_handlers.ArrayHandler):
@@ -234,6 +281,7 @@ def save_checkpoint(
     save_concurrent_gb: int | None = None,
     kms_client: object | None = None,
     encryption_chunk_size: int = 8 * 1024 * 1024,
+    local_scratch_only: bool = False,
 ):
     if not tracer:
         tracer = MockTracer()
@@ -257,6 +305,10 @@ def save_checkpoint(
             array_handler_cls = ocp.type_handlers.ArrayHandler
         checkpointer = orbax_encrypted.get_encrypted_checkpointer(
             kms_client, encryption_chunk_size, timeout_secs, save_concurrent_gb, array_handler_cls
+        )
+    elif local_scratch_only:
+        checkpointer = get_local_scratch_checkpointer(
+            timeout_secs, save_concurrent_gb=save_concurrent_gb
         )
     else:
         checkpointer = get_checkpointer(timeout_secs, save_concurrent_gb=save_concurrent_gb)
@@ -318,7 +370,7 @@ def save_checkpoint(
     def _callback():
         ocp.type_handlers.register_type_handler(jax.Array, original_handler, override=True)
         rank_logger.info("Finished writing checkpoint to %s", path)
-        if not blocking and callback:
+        if not blocking and callback and (not local_scratch_only or jax.process_index() == 0):
             callback()
 
     checkpointer._post_finalization_callback = _callback
@@ -372,6 +424,8 @@ def save_checkpoint(
 def wait_until_finished():
     if _CHECKPOINTER is not None:
         _CHECKPOINTER.wait_until_finished()
+    if _LOCAL_SCRATCH_CHECKPOINTER is not None:
+        _LOCAL_SCRATCH_CHECKPOINTER.wait_until_finished()
     _orbax_encrypted = sys.modules.get("xai_checkpointing.orbax_encrypted")
     if _orbax_encrypted is not None:
         _orbax_encrypted.wait_until_finished()

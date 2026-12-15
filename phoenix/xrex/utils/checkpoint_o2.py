@@ -12,17 +12,20 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable, Optional, Sequence, TypeVar, final
 from urllib.parse import urlsplit
 
 import pyarrow.fs as pafs
-from serde.json import from_json
+from serde.json import from_json, to_json
 
 from xrex import settings
 from xrex.utils import metadata
 from xrex.utils.metadata import CheckpointMeta, Jsonable, LoadType, Run
+from xrex.utils.toolbox_notify import notify_checkpoint_async
 
 logger = logging.getLogger(__name__)
 rank_logger = logging.getLogger("rank")
@@ -71,12 +74,42 @@ def _url(key: str) -> str:
     return f"{metadata.O2_SCHEME}{key}"
 
 
+def _o2_user() -> Optional[str]:
+    user = (os.environ.get("XAI_USER") or "").strip()
+    if not user:
+        return None
+    if "/" in user or user in (".", ".."):
+        raise ValueError(
+            f"XAI_USER={user!r} must be a single path segment when namespacing O2 checkpoints"
+        )
+    _check_key(user)
+    return user
+
+
+def _with_user_prefix(key: str, user: Optional[str]) -> str:
+    if user is None:
+        return key
+    bucket, _, rest = key.partition("/")
+    if not bucket:
+        raise ValueError(f"{_url(key)!r} is missing an O2 bucket name")
+    rest = rest.lstrip("/")
+    if not rest:
+        return f"{bucket}/{user}"
+    first, _, _ = rest.partition("/")
+    if first == user:
+        return f"{bucket}/{rest}"
+    return f"{bucket}/{user}/{rest}"
+
+
 def o2_root(checkpoint_dir: Optional[str]) -> Optional[str]:
     _, url = metadata.split_checkpoint_dir(checkpoint_dir)
     if url is None:
         return None
     key = _key(url)
+    if not key or key.startswith("/"):
+        raise ValueError(f"{url!r} is missing an O2 bucket name")
     _check_key(key)
+    key = _with_user_prefix(key, _o2_user())
     return _url(key)
 
 
@@ -91,11 +124,71 @@ def end_of_run_wait_secs(checkpoint_dir: Optional[str]) -> float:
     return UPLOAD_WAIT_SECS_WITH_FILESYSTEM
 
 
+LOCAL_SCRATCH_DIR_ENV = "XREX_O2_LOCAL_SCRATCH_DIR"
+USE_RUST_UPLOAD_ENV = "XREX_O2_USE_RUST_UPLOAD"
+
+
+DIRECT_RESTORE_ENV = "XREX_O2_DIRECT_RESTORE"
+
+
+def direct_o2_restore_enabled(checkpoint_dir: Optional[str] = None) -> bool:
+    raw = os.environ.get(DIRECT_RESTORE_ENV)
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() not in ("0", "false", "no")
+    return is_nfs_free_o2(checkpoint_dir)
+
+
+def local_scratch_dir() -> Optional[str]:
+    val = os.environ.get(LOCAL_SCRATCH_DIR_ENV, "").strip()
+    return val or None
+
+
+def is_nfs_free_o2(checkpoint_dir: Optional[str]) -> bool:
+    return is_o2_only(checkpoint_dir) and local_scratch_dir() is not None
+
+
+def local_scratch_checkpoint_path(
+    checkpoint_dir: str,
+    run_name: str,
+    elapsed_samples: int,
+    run_id: str,
+    *,
+    process_index: int = 0,
+) -> str:
+    scratch = local_scratch_dir()
+    root = o2_root(checkpoint_dir)
+    if scratch is None or root is None:
+        raise ValueError(
+            f"local_scratch_checkpoint_path requires O2-only checkpoint_dir and {LOCAL_SCRATCH_DIR_ENV}"
+        )
+    return os.path.join(
+        scratch,
+        f"rank_{process_index}",
+        _key(root),
+        run_name,
+        f"elapsed_samples_{elapsed_samples:018d}",
+        run_id,
+    )
+
+
 def checkpoint_url(checkpoint_dir: str, local_path: str) -> str:
     root = o2_root(checkpoint_dir)
+    if root is None:
+        raise ValueError(f"{local_path!r} is not a checkpoint of checkpoint_dir={checkpoint_dir!r}")
+    scratch = local_scratch_dir()
+    if scratch is not None and is_o2_only(checkpoint_dir):
+        rel_to_scratch = os.path.relpath(local_path, scratch)
+        parts = rel_to_scratch.split(os.sep)
+        root_parts = _key(root).split("/")
+        if (
+            len(parts) > 1 + len(root_parts)
+            and parts[0].startswith("rank_")
+            and parts[1 : 1 + len(root_parts)] == root_parts
+        ):
+            return f"{root}/{'/'.join(parts[1 + len(root_parts) :])}"
     local_dir = metadata.checkpoint_dir_or_default(checkpoint_dir)
     rel = os.path.relpath(local_path, local_dir)
-    if root is None or rel.startswith(os.pardir):
+    if rel.startswith(os.pardir):
         raise ValueError(f"{local_path!r} is not a checkpoint of checkpoint_dir={checkpoint_dir!r}")
     return f"{root}/{rel}"
 
@@ -293,10 +386,14 @@ def _subdirs(fs: pafs.FileSystem, path: str) -> list[str]:
 
 
 def _files(fs: pafs.FileSystem, path: str) -> dict[str, int]:
+    return {rel: size for rel, (size, _) in _file_snapshots(fs, path).items()}
+
+
+def _file_snapshots(fs: pafs.FileSystem, path: str) -> dict[str, tuple[int, int]]:
     infos = fs.get_file_info(pafs.FileSelector(path, recursive=True, allow_not_found=True))
     prefix = path.rstrip("/") + "/"
     return {
-        i.path[len(prefix) :]: i.size
+        i.path[len(prefix) :]: (i.size, i.mtime_ns)
         for i in infos
         if i.type == pafs.FileType.File and i.path.startswith(prefix)
     }
@@ -504,6 +601,28 @@ def _cleanup_failed_upload(fs: pafs.FileSystem, key: str) -> bool:
         return False
 
 
+def _can_use_rust_o2_upload(fs: pafs.FileSystem) -> bool:
+    if os.environ.get(USE_RUST_UPLOAD_ENV, "0").lower() not in ("1", "true", "yes"):
+        return False
+    if not isinstance(fs, pafs.S3FileSystem):
+        return False
+    return bool(
+        (os.environ.get("XAI_O2_ENDPOINT_URL") or os.environ.get("O2_ENDPOINT_URL"))
+        and (os.environ.get("XAI_O2_ACCESS_KEY_ID") or os.environ.get("O2_ACCESS_KEY_ID"))
+    )
+
+
+def _finalize_ocdbt_on_o2(url: str, tag: str, process_count: int) -> None:
+    from xai_checkpointing import save as checkpointing_save
+
+    orbax_url = f"{url.rstrip('/')}/{tag.strip('/')}"
+    checkpointing_save.finalize_ts(
+        orbax_url,
+        world_size=process_count,
+        endpoint=settings.CHECKPOINT_OBJECT_STORE_ENDPOINT,
+    )
+
+
 def upload_checkpoint(
     local_path: str,
     url: str,
@@ -513,6 +632,9 @@ def upload_checkpoint(
     concurrency: int = TRANSFER_CONCURRENCY,
     timeout_secs: float = UPLOAD_TIMEOUT_SECS,
     attempt: str = "",
+    finalize_on_o2: bool = False,
+    tag: str = "orbax-ckpt",
+    on_before_commit: Optional[Callable[[], None]] = None,
 ) -> None:
     fs = _object_store()
     key = _key(url)
@@ -559,7 +681,26 @@ def upload_checkpoint(
             _write_bytes(fs, dst, data)
             size_map[rel] = len(data)
 
-        _run_all([functools.partial(upload, rel, sizes) for rel in sizes], concurrency, deadline)
+        remaining = list(sizes)
+        if remaining and _can_use_rust_o2_upload(fs):
+            large_rels = sorted(rel for rel in remaining if sizes[rel] > _SMALL_FILE_BYTES)
+            if large_rels:
+                try:
+                    import xai_recsys_engine
+
+                    xai_recsys_engine.upload_files_to_storage(local_path, large_rels, url)
+                    large_set = set(large_rels)
+                    remaining = [rel for rel in remaining if rel not in large_set]
+                except Exception as exc:
+                    rank_logger.warning(
+                        "Rust O2 upload failed (%s); falling back to PyArrow uploader", exc
+                    )
+        if remaining:
+            _run_all(
+                [functools.partial(upload, rel, sizes) for rel in remaining],
+                concurrency,
+                deadline,
+            )
         _write_json(fs, record_path, {"attempt": attempt, "files": sizes})
         total = sum(sizes.values())
         elapsed = time.time() - start
@@ -577,13 +718,35 @@ def upload_checkpoint(
 
         files = dict(sizes)
         files.update(_await_processes(fs, key, process_count, deadline, attempt))
-        stored = _files(fs, key)
+        stored_snapshots = _file_snapshots(fs, key)
+        stored = {rel: size for rel, (size, _) in stored_snapshots.items()}
         wrong = sorted(rel for rel, size in files.items() if stored.get(rel) != size)
         if wrong:
             raise CheckpointUploadError(
                 f"{len(wrong)} files of {url} are missing or have the wrong size on O2, "
                 f"e.g. {wrong[0]}"
             )
+        if finalize_on_o2 or on_before_commit is not None:
+            known_commit_files: set[str] = set()
+            if finalize_on_o2:
+                _finalize_ocdbt_on_o2(url, tag, process_count)
+                known_commit_files.add(f"{tag.strip('/')}/manifest.ocdbt")
+            if on_before_commit is not None:
+                on_before_commit()
+                known_commit_files.update(
+                    {
+                        metadata.METADATA_FILENAME,
+                        metadata.COMPLETED_FILENAME,
+                        "run.json",
+                        "config.json",
+                    }
+                )
+            mirror_prefix = f"{MIRROR_DIRNAME}/"
+            for rel, snap in _file_snapshots(fs, key).items():
+                if rel.startswith(mirror_prefix):
+                    continue
+                if stored_snapshots.get(rel) != snap or rel in known_commit_files:
+                    files[rel] = snap[0]
         if deferred:
             deferred_rels = sorted(deferred)
             for rel in deferred_rels:
@@ -612,7 +775,8 @@ def upload_checkpoint(
                 "version": 1,
                 "process_count": process_count,
                 "files": files,
-                "metadata": _checkpoint_metadata(local_path),
+                "metadata": _checkpoint_metadata(local_path)
+                or _read_json(fs, f"{key}/{metadata.METADATA_FILENAME}"),
             },
         )
         committed = True
@@ -624,6 +788,7 @@ def upload_checkpoint(
                 if not _cleanup_failed_upload(fs, key):
                     _mark_failed(url, process_index, repr(e), attempt)
         raise
+    notify_checkpoint_async(url)
     rank_logger.info(
         "Committed checkpoint %s on O2: %d files, %.2f GiB, %.1fs after its save finished",
         url,
@@ -633,11 +798,16 @@ def upload_checkpoint(
     )
 
 
-def _await_local_checkpoint(local_path: str, tag: str, timeout_secs: float) -> None:
+def _await_local_checkpoint(
+    local_path: str, tag: str, timeout_secs: float, *, require_completed: bool = True
+) -> None:
     deadline = time.monotonic() + timeout_secs
     while not (
         os.path.isdir(os.path.join(local_path, tag))
-        and os.path.isfile(os.path.join(local_path, metadata.COMPLETED_FILENAME))
+        and (
+            not require_completed
+            or os.path.isfile(os.path.join(local_path, metadata.COMPLETED_FILENAME))
+        )
     ):
         if _exiting.is_set():
             raise CheckpointUploadError("the process is exiting")
@@ -676,11 +846,22 @@ def _delete_local_checkpoint(local_path: str) -> Optional[threading.Thread]:
 
 @final
 class Upload:
-    def __init__(self, local_path: str, url: str, tag: str, attempt: str):
+    def __init__(
+        self,
+        local_path: str,
+        url: str,
+        tag: str,
+        attempt: str,
+        *,
+        finalize_on_o2: bool = False,
+        on_before_commit: Optional[Callable[[], None]] = None,
+    ):
         self.local_path = local_path
         self.url = url
         self.tag = tag
         self.attempt = attempt
+        self.finalize_on_o2 = finalize_on_o2
+        self.on_before_commit = on_before_commit
         self.skipped = False
         self.ok = False
         self.done = threading.Event()
@@ -710,8 +891,24 @@ class Uploader:
         self._unfinished: list[Upload] = []
         self._thread: Optional[threading.Thread] = None
 
-    def submit(self, local_path: str, url: str, tag: str, attempt: str = "") -> Upload:
-        upload = Upload(local_path, url, tag, attempt)
+    def submit(
+        self,
+        local_path: str,
+        url: str,
+        tag: str,
+        attempt: str = "",
+        *,
+        finalize_on_o2: bool = False,
+        on_before_commit: Optional[Callable[[], None]] = None,
+    ) -> Upload:
+        upload = Upload(
+            local_path,
+            url,
+            tag,
+            attempt,
+            finalize_on_o2=finalize_on_o2,
+            on_before_commit=on_before_commit,
+        )
         with self._lock:
             self._unfinished = [u for u in self._unfinished if not u.done.is_set()]
             self._unfinished.append(upload)
@@ -756,32 +953,70 @@ class Uploader:
                 upload.ok = True
             except Exception:
                 rank_logger.exception(
-                    "Checkpoint %s was not uploaded to %s; it stays on the filesystem",
+                    "Checkpoint %s was not uploaded to %s%s",
                     upload.local_path,
                     upload.url,
+                    ""
+                    if self._delete_local and upload.finalize_on_o2
+                    else "; it stays on the filesystem",
                 )
             finally:
                 upload.done.set()
+
+    def _cleanup_skipped_scratch(self, upload: Upload) -> None:
+        def cleanup() -> None:
+            try:
+                _await_local_checkpoint(
+                    upload.local_path,
+                    upload.tag,
+                    self._save_timeout_secs,
+                    require_completed=False,
+                )
+            except CheckpointUploadError:
+                pass
+            if not _exiting.is_set() and os.path.exists(upload.local_path):
+                _delete_local_checkpoint(upload.local_path)
+
+        threading.Thread(
+            target=cleanup,
+            name="o2-checkpoint-cleanup-skipped-scratch",
+            daemon=True,
+        ).start()
 
     def _upload(self, upload: Upload) -> None:
         if upload.skipped:
             reason = "skipped: uploads were behind the checkpoint cadence"
             _mark_failed(upload.url, self._process_index, reason, upload.attempt)
+            if self._delete_local and upload.finalize_on_o2:
+                self._cleanup_skipped_scratch(upload)
             raise CheckpointUploadError(reason)
         try:
-            _await_local_checkpoint(upload.local_path, upload.tag, self._save_timeout_secs)
-        except CheckpointUploadError as e:
-            _mark_failed(upload.url, self._process_index, str(e), upload.attempt)
-            raise
-        upload_checkpoint(
-            upload.local_path,
-            upload.url,
-            process_index=self._process_index,
-            process_count=self._process_count,
-            timeout_secs=UPLOAD_TIMEOUT_SECS,
-            attempt=upload.attempt,
-        )
-        if self._delete_local and self._process_index == 0:
+            try:
+                _await_local_checkpoint(
+                    upload.local_path,
+                    upload.tag,
+                    self._save_timeout_secs,
+                    require_completed=not upload.finalize_on_o2,
+                )
+            except CheckpointUploadError as e:
+                _mark_failed(upload.url, self._process_index, str(e), upload.attempt)
+                raise
+            upload_checkpoint(
+                upload.local_path,
+                upload.url,
+                process_index=self._process_index,
+                process_count=self._process_count,
+                timeout_secs=UPLOAD_TIMEOUT_SECS,
+                attempt=upload.attempt,
+                finalize_on_o2=upload.finalize_on_o2,
+                tag=upload.tag,
+                on_before_commit=upload.on_before_commit,
+            )
+        finally:
+            if self._delete_local and upload.finalize_on_o2 and not _exiting.is_set():
+                if os.path.exists(upload.local_path):
+                    _delete_local_checkpoint(upload.local_path)
+        if self._delete_local and not upload.finalize_on_o2 and self._process_index == 0:
             _delete_local_checkpoint(upload.local_path)
 
 
@@ -800,9 +1035,12 @@ def restore_path(local_dir: str, run_name: str, url: str) -> str:
 
 
 def _commit_record(fs: pafs.FileSystem, url: str) -> dict:
-    commit = _read_json(fs, _commit_path(_key(url)))
+    key = _key(url)
+    commit = _read_commit_or_direct(fs, key)
     if commit is None:
         raise FileNotFoundError(f"{url} is not a committed O2 checkpoint")
+    if "files" not in commit:
+        commit = {**commit, "files": _files(fs, key)}
     return commit
 
 
@@ -897,11 +1135,73 @@ def _elapsed_samples(elapsed_name: str) -> Optional[int]:
     return int(m["samples"]) if m else None
 
 
+def _is_file(fs: pafs.FileSystem, path: str) -> bool:
+    return fs.get_file_info(path).type == pafs.FileType.File
+
+
+def _run_id_sort_key(run_id: str) -> tuple[str, int, str]:
+    base, sep, count = run_id.rpartition("-")
+    if sep and base and count.isdigit():
+        return base, int(count), run_id
+    return run_id, -1, run_id
+
+
+def _read_commit_or_direct(fs: pafs.FileSystem, key: str) -> Optional[dict]:
+    commit = _read_json(fs, _commit_path(key))
+    if commit is not None:
+        return commit
+    if _children(fs, f"{key}/{MIRROR_DIRNAME}"):
+        return None
+    if (
+        not _is_file(fs, f"{key}/{metadata.COMPLETED_FILENAME}")
+        or not _is_file(fs, f"{key}/run.json")
+        or not _is_file(fs, f"{key}/orbax-ckpt/manifest.ocdbt")
+    ):
+        return None
+    meta = _read_json(fs, f"{key}/{metadata.METADATA_FILENAME}")
+    return {"version": 1, "direct": True, "metadata": meta}
+
+
+def write_checkpoint_records(
+    url: str,
+    run: Run,
+    config: Optional[Jsonable],
+    *,
+    elapsed_samples: int,
+    checkpoint_index: int,
+    checkpoint_ttl: int,
+    elapsed_tokens: int,
+    step: int,
+    notify: bool = True,
+) -> None:
+    fs = _object_store()
+    key = _key(url)
+    _check_key(key)
+    _ensure_parent(fs, f"{key}/run.json")
+    _write_bytes(fs, f"{key}/run.json", to_json(run).encode())
+    if config is not None:
+        _write_bytes(fs, f"{key}/config.json", config.to_json().encode())
+    checkpoint_expiry = (
+        datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=checkpoint_ttl)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with tempfile.TemporaryDirectory(prefix="xrex-o2-meta-") as tmpdir:
+        tmp = Path(tmpdir)
+        metadata.write_metadata_file(
+            tmp, elapsed_samples, checkpoint_index, checkpoint_expiry, elapsed_tokens, step
+        )
+        meta_bytes = (tmp / metadata.METADATA_FILENAME).read_bytes()
+        completed_bytes = (tmp / metadata.COMPLETED_FILENAME).read_bytes()
+    _write_bytes(fs, f"{key}/{metadata.METADATA_FILENAME}", meta_bytes)
+    _write_bytes(fs, f"{key}/{metadata.COMPLETED_FILENAME}", completed_bytes)
+    if notify and _read_commit_or_direct(fs, key) is not None:
+        notify_checkpoint_async(url)
+
+
 def _committed_in(fs: pafs.FileSystem, elapsed_key: str) -> Optional[tuple[str, dict]]:
-    for run_id in sorted(_subdirs(fs, elapsed_key), reverse=True):
+    for run_id in sorted(_subdirs(fs, elapsed_key), key=_run_id_sort_key, reverse=True):
         if not metadata.PATH2_RE.fullmatch(run_id):
             continue
-        commit = _read_json(fs, _commit_path(f"{elapsed_key}/{run_id}"))
+        commit = _read_commit_or_direct(fs, f"{elapsed_key}/{run_id}")
         if commit is not None:
             return f"{elapsed_key}/{run_id}", commit
     return None
@@ -923,7 +1223,7 @@ def _committed_at(fs: pafs.FileSystem, key: str) -> Optional[tuple[str, dict]]:
     if _elapsed_samples(parts[-1]) is not None:
         return _committed_in(fs, key)
     if len(parts) >= 2 and _elapsed_samples(parts[-2]) is not None:
-        commit = _read_json(fs, _commit_path(key))
+        commit = _read_commit_or_direct(fs, key)
         if commit is not None:
             return key, commit
     return None
@@ -931,10 +1231,19 @@ def _committed_at(fs: pafs.FileSystem, key: str) -> Optional[tuple[str, dict]]:
 
 @final
 class ObjectStoreProvider(metadata.MetadataProvider):
-    def __init__(self, root: Optional[str], local_dir: str, required: bool = True):
+    def __init__(
+        self,
+        root: Optional[str],
+        local_dir: str,
+        required: bool = True,
+        *,
+        direct: bool = False,
+    ):
         self._root = None if root is None else _key(root)
         self._local_dir = str(local_dir)
         self._required = required
+        self._direct = direct
+        self._current_config: Optional[Jsonable] = None
 
     def _own_checkpoint(self, run_key: str) -> Optional[tuple[str, dict]]:
         bucket = run_key.split("/", 1)[0]
@@ -1012,7 +1321,7 @@ class ObjectStoreProvider(metadata.MetadataProvider):
         return from_json(Run, data.decode())
 
     def record_run(self, run: Run, config: Jsonable):
-        pass
+        self._current_config = config
 
     def record_checkpoint(
         self,
@@ -1024,7 +1333,25 @@ class ObjectStoreProvider(metadata.MetadataProvider):
         elapsed_tokens: int,
         step: int,
     ):
-        pass
+        if not self._direct:
+            return
+        root = o2_root(base_dir) or (None if self._root is None else _url(self._root))
+        if root is None:
+            return
+        url = f"{root}/{run.name}/elapsed_samples_{elapsed_samples:018d}/{run.run_id}"
+        write_checkpoint_records(
+            url,
+            run,
+            self._current_config,
+            elapsed_samples=elapsed_samples,
+            checkpoint_index=checkpoint_index,
+            checkpoint_ttl=checkpoint_ttl,
+            elapsed_tokens=elapsed_tokens,
+            step=step,
+        )
+
+
+O2MetadataProvider = ObjectStoreProvider
 
 
 def _delete_checkpoint(fs: pafs.FileSystem, key: str) -> bool:
@@ -1147,9 +1474,8 @@ class Cleaner:
             _STALE_UNCOMMITTED_SECS if stale_uncommitted_secs is None else stale_uncommitted_secs
         )
         self._last_run = float("-inf")
-        self._settled: set[str] = set()
         self._settled_committed: set[str] = set()
-        self._newest_committed: Optional[str] = None
+        self._newest_own_committed: Optional[str] = None
 
     def maybe_clean(self) -> None:
         now = time.monotonic()
@@ -1213,7 +1539,7 @@ class Cleaner:
         committed_keys: set[str],
         doomed_keys: set[str],
         mpus_aborted_keys: set[str],
-        newest_committed: Optional[str],
+        newest_own_committed: Optional[str],
     ) -> int:
         if not run_mpus:
             return 0
@@ -1230,13 +1556,15 @@ class Cleaner:
             if self._is_earlier_restart(run_id):
                 to_abort.append((obj_key, upload_id))
                 continue
-            if run_id != self._run_id:
-                continue
             if (
                 ckpt_key in committed_keys
                 or ckpt_key in doomed_keys
-                or (newest_committed is not None and elapsed_name < newest_committed)
                 or age_secs >= self._stale_uncommitted_secs
+                or (
+                    run_id == self._run_id
+                    and newest_own_committed is not None
+                    and elapsed_name < newest_own_committed
+                )
             ):
                 to_abort.append((obj_key, upload_id))
         if not to_abort:
@@ -1256,40 +1584,35 @@ class Cleaner:
 
     def clean(self) -> list[str]:
         fs = _object_store()
-        committed: list[tuple[str, str, dict]] = []
-        uncommitted: list[tuple[str, str]] = []
-        absent: list[str] = []
+        committed: list[tuple[str, str, str, dict]] = []
+        uncommitted: list[tuple[str, str, str]] = []
         doomed: list[str] = []
         for name in sorted(_subdirs(fs, self._run_key)):
-            if not name.startswith("elapsed") or name in self._settled:
+            if not name.startswith("elapsed"):
                 continue
-            run_ids = _subdirs(fs, f"{self._run_key}/{name}")
-            for run_id in run_ids:
+            for run_id in sorted(_subdirs(fs, f"{self._run_key}/{name}"), key=_run_id_sort_key):
                 key = f"{self._run_key}/{name}/{run_id}"
-                if run_id == self._run_id:
-                    commit = _read_json(fs, _commit_path(key))
-                    if commit is not None:
-                        committed.append((name, key, commit))
-                    else:
-                        uncommitted.append((name, key))
+                if key in self._settled_committed:
+                    continue
+                commit = _read_commit_or_direct(fs, key)
+                if commit is not None:
+                    committed.append((name, run_id, key, commit))
                 elif self._is_earlier_restart(run_id):
-                    if _read_json(fs, _commit_path(key)) is None:
-                        doomed.append(key)
-            if self._run_id not in run_ids:
-                absent.append(name)
+                    doomed.append(key)
+                else:
+                    uncommitted.append((name, run_id, key))
 
         if len(committed) > self._keep_last_n:
-            for name, key, commit in committed[: len(committed) - self._keep_last_n]:
+            for _name, _run_id, key, commit in committed[: len(committed) - self._keep_last_n]:
                 if self._keep(commit):
-                    self._settled.add(name)
                     self._settled_committed.add(key)
                 else:
                     doomed.append(key)
-        if committed:
-            newest = committed[-1][0]
-            if self._newest_committed is None or newest > self._newest_committed:
-                self._newest_committed = newest
-            self._settled.update(name for name in absent if name < self._newest_committed)
+        own_committed_names = [name for name, run_id, _, _ in committed if run_id == self._run_id]
+        if own_committed_names:
+            newest_own = own_committed_names[-1]
+            if self._newest_own_committed is None or newest_own > self._newest_own_committed:
+                self._newest_own_committed = newest_own
 
         mpu_listing_ok, run_mpus = _list_multipart_uploads(fs, f"{self._run_key}/")
         _, run_obj_prefix = _split_bucket_key(self._run_key)
@@ -1299,13 +1622,17 @@ class Cleaner:
             parsed = self._parse_mpu_checkpoint(obj_key, run_prefix_slash)
             if parsed is None:
                 continue
-            _, run_id, ckpt_key = parsed
-            if run_id == self._run_id and age_secs < self._stale_uncommitted_secs:
+            _, _run_id, ckpt_key = parsed
+            if age_secs < self._stale_uncommitted_secs:
                 active_mpu_checkpoints.add(ckpt_key)
 
         now_secs = time.time()
-        for name, key in uncommitted:
-            if self._newest_committed is not None and name < self._newest_committed:
+        for name, run_id, key in uncommitted:
+            if (
+                run_id == self._run_id
+                and self._newest_own_committed is not None
+                and name < self._newest_own_committed
+            ):
                 doomed.append(key)
             elif (
                 mpu_listing_ok
@@ -1330,9 +1657,9 @@ class Cleaner:
         if mpu_listing_ok:
             self._abort_run_multipart_uploads(
                 run_mpus,
-                committed_keys=self._settled_committed | {key for _, key, _ in committed},
+                committed_keys=self._settled_committed | {key for _, _, key, _ in committed},
                 doomed_keys=set(doomed),
                 mpus_aborted_keys=mpus_aborted_keys,
-                newest_committed=self._newest_committed,
+                newest_own_committed=self._newest_own_committed,
             )
         return deleted

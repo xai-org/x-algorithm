@@ -5,8 +5,9 @@ use enum_map::EnumMap;
 use rustc_hash::FxHashMap;
 use xai_visibility_filtering_proto as vf_pb;
 
+use crate::encoded::EncodedLabelMap;
 use crate::metrics::LabelMetrics;
-use crate::remote::{LookupError, StaleEntries};
+use crate::remote::LookupError;
 use crate::source::{label_is_live, tweet_timestamp_ms};
 
 const SHARDS: usize = 64;
@@ -117,24 +118,45 @@ impl DedupProbe {
     }
 
     pub(crate) fn record_refetch(
-        stale: &StaleEntries,
+        stale: &[(u64, Arc<vf_pb::SafetyLabelMap>)],
         results: &FxHashMap<u64, Result<Arc<vf_pb::SafetyLabelMap>, LookupError>>,
         now_ms: i64,
         metrics: &LabelMetrics,
     ) {
         let mut counts = StaleRefetchCounts::default();
-        for (&id, stale_map) in stale {
-            let Some(Ok(fresh_map)) = results.get(&id) else {
+        for (id, stale_map) in stale {
+            let Some(Ok(fresh_map)) = results.get(id) else {
                 continue;
             };
-            let entry = &mut counts[TweetAge::of(id, now_ms)];
-            if live_labels_equal(stale_map, fresh_map, now_ms) {
+            let entry = &mut counts[TweetAge::of(*id, now_ms)];
+            if Arc::ptr_eq(stale_map, fresh_map) || live_labels_equal(stale_map, fresh_map, now_ms)
+            {
                 entry.unchanged += 1;
             } else {
                 entry.changed += 1;
             }
         }
         metrics.stale_refetch_keys(&counts);
+    }
+
+    pub(crate) fn observe_encoded_refetch(
+        counts: &mut StaleRefetchCounts,
+        id: u64,
+        stale: Option<&EncodedLabelMap>,
+        fresh: &vf_pb::SafetyLabelMap,
+        fresh_is_empty: bool,
+        now_ms: i64,
+    ) {
+        let unchanged = match stale {
+            None => fresh_is_empty,
+            Some(stale_encoded) => live_labels_equal(&stale_encoded.decode_proto(), fresh, now_ms),
+        };
+        let entry = &mut counts[TweetAge::of(id, now_ms)];
+        if unchanged {
+            entry.unchanged += 1;
+        } else {
+            entry.changed += 1;
+        }
     }
 }
 
@@ -166,14 +188,7 @@ fn has_expired_label(map: &vf_pb::SafetyLabelMap, now_ms: i64) -> bool {
         .any(|label| !label_is_live(label.expires_at_msec, now_ms))
 }
 
-fn live_labels_equal(
-    a: &Arc<vf_pb::SafetyLabelMap>,
-    b: &Arc<vf_pb::SafetyLabelMap>,
-    now_ms: i64,
-) -> bool {
-    if Arc::ptr_eq(a, b) {
-        return true;
-    }
+fn live_labels_equal(a: &vf_pb::SafetyLabelMap, b: &vf_pb::SafetyLabelMap, now_ms: i64) -> bool {
     if !has_expired_label(a, now_ms) && !has_expired_label(b, now_ms) {
         return a == b;
     }

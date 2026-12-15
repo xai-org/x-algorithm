@@ -6,7 +6,9 @@ use crate::query_hydrators::scoring_sequence_query_hydrator::fetch_scoring_seque
 use crate::side_effects::redis_post_candidate_cache_side_effect::{
     RedisPostCandidateCacheSideEffect, REDIS_TTL_SECONDS,
 };
-use crate::util::phoenix_request::{build_prediction_request, set_shadow_followed_users};
+use crate::util::phoenix_request::{
+    author_counts_for, build_prediction_request, set_shadow_followed_users,
+};
 use crate::util::shadow::{
     is_shadow_sampled_for_cluster, is_shadow_traffic, shadow_aggregation_type_for_cluster,
 };
@@ -30,10 +32,7 @@ use xai_candidate_pipeline::component_library::models::PhoenixScores;
 use xai_candidate_pipeline::side_effect::{SideEffect, SideEffectInput};
 use xai_proto::recsys_logging::LoggedScoredCandidate;
 use xai_recsys_logging_thrift::{serialize_to_bytes_binary, PredictionScore, ScoredCandidate};
-use xai_recsys_proto::{
-    language_code_string_to_enum, PredictNextActionsRequest, ProductSurface,
-    UserActionAggregationType,
-};
+use xai_recsys_proto::{language_code_string_to_enum, ProductSurface, UserActionAggregationType};
 use xai_stats_receiver::global_stats_receiver;
 
 const STORED_SCORES_METRIC: &str = "PhoenixExperimentsSideEffect.stored_scores";
@@ -65,14 +64,11 @@ impl PhoenixExperimentsSideEffect {
         }
     }
 
-    async fn override_requests(
+    async fn override_queries(
         &self,
         query: &ScoredPostsQuery,
         clusters: &[PhoenixCluster],
-        candidates: &[PostCandidate],
-        product_surface: ProductSurface,
-        serve_time_ms: i64,
-    ) -> HashMap<UserActionAggregationType, Option<PredictNextActionsRequest>> {
+    ) -> HashMap<UserActionAggregationType, Option<ScoredPostsQuery>> {
         let serving_type =
             UserActionAggregationType::from_str_name(&query.params.get(PhoenixAggregationType));
         let override_types: HashSet<UserActionAggregationType> = clusters
@@ -90,18 +86,13 @@ impl PhoenixExperimentsSideEffect {
                     None,
                 )
                 .await;
-                let request = match fetched {
+                let override_query = match fetched {
                     Ok((scoring_sequence, columnar_scoring_sequence)) => {
                         record_sequence_override("fetched");
                         let mut override_query = query.clone();
                         override_query.scoring_sequence = scoring_sequence;
                         override_query.columnar_scoring_sequence = columnar_scoring_sequence;
-                        Some(build_prediction_request(
-                            &override_query,
-                            candidates,
-                            product_surface,
-                            serve_time_ms,
-                        ))
+                        Some(override_query)
                     }
                     Err(err) => {
                         record_sequence_override("fetch_error");
@@ -113,7 +104,7 @@ impl PhoenixExperimentsSideEffect {
                         None
                     }
                 };
-                (aggregation_type, request)
+                (aggregation_type, override_query)
             });
         join_all(fetches).await.into_iter().collect()
     }
@@ -132,34 +123,31 @@ impl PhoenixExperimentsSideEffect {
             .iter()
             .find_map(|c| c.last_scored_at_ms)
             .map_or(query.request_time_ms, |ms| ms as i64);
-        let base_request =
-            build_prediction_request(query, candidates, product_surface, serve_time_ms);
         let sampled_clusters: Vec<PhoenixCluster> = PhoenixCluster::VARIANTS
             .iter()
             .copied()
             .filter(|&c| is_shadow_sampled_for_cluster(&query.params, query.prediction_id, c))
             .collect();
-        let override_requests = self
-            .override_requests(
-                query,
-                &sampled_clusters,
-                candidates,
-                product_surface,
-                serve_time_ms,
-            )
-            .await;
+        let override_queries = self.override_queries(query, &sampled_clusters).await;
 
         let futures = sampled_clusters
             .iter()
             .filter_map(|&cluster_id| {
-                let mut request =
+                let request_query =
                     match shadow_aggregation_type_for_cluster(&query.params, cluster_id)
-                        .and_then(|t| override_requests.get(&t))
+                        .and_then(|t| override_queries.get(&t))
                     {
-                        Some(Some(request)) => request.clone(),
+                        Some(Some(override_query)) => override_query,
                         Some(None) => return None,
-                        None => base_request.clone(),
+                        None => query,
                     };
+                let mut request = build_prediction_request(
+                    request_query,
+                    candidates,
+                    product_surface,
+                    serve_time_ms,
+                    author_counts_for(query, cluster_id),
+                );
                 set_shadow_followed_users(&mut request, query, cluster_id);
                 Some((cluster_id, request))
             })

@@ -30,6 +30,11 @@ class TaskRateLimitSafetyPtosAdultContentLeadingFrames(TaskTTLDedupeWithPost):
     DEDUPE_NAME = "safety ptos adult content leading frames"
 
 
+class TaskRateLimitSafetyPtosGeneralOverlayVideo(TaskTTLDedupeWithPost):
+    DEDUPE_CACHE = TTLCache(maxsize=10_000, ttl=60)
+    DEDUPE_NAME = "safety ptos general overlay video"
+
+
 class TaskRateLimitSafetyPtosKeyFrames(TaskTTLDedupeWithPost):
     DEDUPE_CACHE = TTLCache(maxsize=10_000, ttl=60)
     DEDUPE_NAME = "safety ptos key frames"

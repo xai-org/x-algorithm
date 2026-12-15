@@ -1,6 +1,6 @@
 use crate::ingress::{self, Entry};
 use crate::metrics::{self as ft_metrics, Endpoint, RequestLevel, RequestMetrics};
-use crate::models::RequestViewer;
+use crate::models::{Evaluation, RequestViewer};
 use crate::params::ClientSwitches;
 use crate::post_evaluator::{NoTrace, PostEvaluation, PostEvaluator};
 use crate::rules::{SafetyLevel, WireLevel};
@@ -125,9 +125,19 @@ impl EvaluateTweetsEndpoint {
                 .filter(|answer| matches!(answer, Answer::Unpaired))
                 .count(),
         );
-        let policies = self.client_switches.limited_actions_policies(
+        let served_with_policies = answers.iter().filter_map(|answer| match answer {
+            Answer::Evaluated(outcome)
+                if outcome.rerendered().is_none()
+                    && matches!(outcome.evaluation, Evaluation::Complete { .. }) =>
+            {
+                Some(&outcome.evaluation)
+            }
+            Answer::NotJudged | Answer::Unpaired | Answer::Evaluated(_) => None,
+        });
+        let policies = self.client_switches.served_limited_actions_policies(
             &viewer,
-            evaluations().flat_map(|evaluation| evaluation.verdict().limited_engagement_reasons()),
+            served_with_policies
+                .flat_map(|evaluation| evaluation.verdict().limited_engagement_reasons()),
             metrics.plain(),
         );
         let results = answers

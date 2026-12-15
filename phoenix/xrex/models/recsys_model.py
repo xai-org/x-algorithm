@@ -1175,6 +1175,28 @@ def metric_ndcg_masks(p: jax.Array, y: jax.Array, masks: jax.Array) -> jax.Array
     return jax.vmap(_mean_ndcg, in_axes=(1, 0))(ndcg_scores, masks)
 
 
+def metric_per_user_ndcg(
+    p: jax.Array, y: jax.Array, mask: jax.Array, users_per_row: int
+) -> tuple[jax.Array, jax.Array]:
+    rows = p.shape[0] * users_per_row
+    in_mask = mask.reshape(rows, -1) > 0
+    gains = jnp.where(in_mask, y.reshape(rows, -1), 0.0)
+    pred_order = jnp.argsort(-jnp.where(in_mask, p.reshape(rows, -1), -jnp.inf), axis=-1)
+    ideal_order = jnp.argsort(-jnp.where(in_mask, gains, -jnp.inf), axis=-1)
+
+    def dcg(order: jax.Array) -> jax.Array:
+        sorted_gains = jnp.take_along_axis(gains, order, axis=1)
+        sorted_in_mask = jnp.take_along_axis(in_mask, order, axis=1)
+        rank = jnp.cumsum(sorted_in_mask, axis=1, dtype=jnp.float32)
+        return jnp.sum(jnp.where(sorted_in_mask, sorted_gains / jnp.log2(rank + 1), 0.0), axis=1)
+
+    idcg = dcg(ideal_order)
+    has_positive = idcg > 0
+    ndcg = jnp.where(has_positive, dcg(pred_order) / jnp.where(has_positive, idcg, 1.0), 0.0)
+    num_users = jnp.sum(has_positive, dtype=jnp.float32)
+    return jnp.sum(ndcg) / jnp.maximum(num_users, 1.0), num_users
+
+
 def metric_calib(p: jnp.ndarray, y: jnp.ndarray, valid_mask: jnp.ndarray) -> jnp.ndarray:
     num_pos = (valid_mask * y).sum() + _CALIB_POS_BASE
     num_prob_pos = (valid_mask * p).sum()
@@ -1758,6 +1780,7 @@ class RecsysAggregatedModelConfig(Config):
     metric_mask_keys: list[str] | None = None
     metric_own_slice: bool = False
     metrics_ndcg_shared_sorts: bool = False
+    metrics_per_user_ndcg: bool = False
 
     conversion_delay_slice_thresholds_s: tuple[int, ...] = ()
 
@@ -3432,6 +3455,57 @@ class RecsysAggregatedModel(hk.Module):
             if _cp is not None:
                 _sid_coverage(_cp, cand_mask, "candidate_post")
 
+        return stats
+
+    def compute_per_user_ndcg_metrics(
+        self,
+        logits: jax.Array,
+        raw_targets: jax.Array,
+        mask: jax.Array | None,
+        history_len: jax.Array | None,
+        batch: RecsysFeaturesBatch,
+        eligible_heads: jax.Array | None = None,
+    ) -> dict[str, jax.Array]:
+        stats: dict[str, jax.Array] = {}
+        users_per_row = 1 if history_len is None else history_len.shape[1]
+        if mask is not None:
+            prob_labels = get_probs_and_labels(
+                logits, raw_targets, self.config.metric_group, self.config.extra_metric_heads()
+            )
+            names = list(prob_labels)
+            eng_to_ids = self.config.engagement_ids()
+            head_masks = [
+                mask
+                if eligible_heads is None
+                else mask & eligible_heads[..., jnp.array(eng_to_ids[name])].any(-1)
+                for name in names
+            ]
+            ndcg, num_users = jax.vmap(
+                functools.partial(metric_per_user_ndcg, users_per_row=users_per_row),
+            )(
+                jnp.stack([prob_labels[name][0] for name in names]),
+                jnp.stack([prob_labels[name][1] for name in names]),
+                jnp.stack(head_masks),
+            )
+            for i, name in enumerate(names):
+                stats[f"{name}_non_negative_home_user_NDCG"] = ndcg[i]
+                stats[f"{name}_non_negative_home_user_NDCG_users"] = num_users[i]
+        history = batch["history_seq"]
+        history_actions = history["actions"]
+        if history_actions is not None:
+            real = cast_jax(history["post_hashes"])[..., 0] != 0
+            not_interested = (
+                cast_jax(history_actions)[..., action_type_map["ClientTweetNotInterestedIn"]] & real
+            )
+            stats["history_not_interested_token_frac"] = jnp.sum(
+                not_interested, dtype=jnp.float32
+            ) / jnp.maximum(jnp.sum(real, dtype=jnp.float32), 1.0)
+        if history_len is not None:
+            stats["history_full_len_user_frac"] = jnp.mean(
+                (history_len >= self.config.history_seq_len).astype(jnp.float32)
+            )
+            stats["history_min_len_slot"] = jnp.min(history_len).astype(jnp.float32)
+            stats["history_mean_len_slot"] = jnp.mean(history_len.astype(jnp.float32))
         return stats
 
     def compute_engagement_count_metrics(
@@ -6728,6 +6802,17 @@ class RecsysAggregatedModel(hk.Module):
             trained_candidate_mask=c.trained_heads,
             is_broadcast=c.is_broadcast,
         )
+        if self.config.metrics_per_user_ndcg:
+            stats.update(
+                self.compute_per_user_ndcg_metrics(
+                    logits=metric_inputs["logits"],
+                    raw_targets=c.targets,
+                    mask=continuous_masks.get("non_negative_home"),
+                    history_len=history_len,
+                    batch=batch,
+                    eligible_heads=c.eligible_heads,
+                )
+            )
         for index, head in metric_inputs["continuous"].items():
             loss_config = self.config.continuous_action_losses[index]
             assert loss_config.metric_name is not None

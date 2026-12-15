@@ -96,6 +96,8 @@ ffi::Error initializeContext(ffi::Dictionary attrs, ffi::CollectiveParamsPartial
   if (!ok) {
     return invalid("row_emb: missing pipeline attrs");
   }
+  auto unique_capacity = attrs.get<int64_t>("unique_capacity");
+  spec.unique_capacity = unique_capacity.has_value() ? *unique_capacity : spec.tokens_per_rank;
   if (*group_size <= 0 || flatten_replicas->size() == 0 ||
       flatten_replicas->size() % size_t(*group_size) != 0) {
     return invalid("row_emb: invalid replica groups");
@@ -104,7 +106,8 @@ ffi::Error initializeContext(ffi::Dictionary attrs, ffi::CollectiveParamsPartial
     return invalid("row_emb: num_devices_per_node must be positive");
   }
   if (spec.tokens_per_rank <= 0 || spec.emb_width <= 0 || spec.emb_width % 8 != 0 ||
-      spec.rows_per_rank <= 0 || spec.recv_capacity <= 0 ||
+      spec.rows_per_rank <= 0 || spec.recv_capacity <= 0 || spec.unique_capacity <= 0 ||
+      spec.unique_capacity > spec.tokens_per_rank ||
       spec.rows_per_rank > std::numeric_limits<int64_t>::max() / *group_size) {
     return invalid("row_emb: invalid pipeline dimensions");
   }
@@ -730,6 +733,7 @@ nb::bytes testSnapshot(int64_t context_id, const std::string& region) {
 
 NB_MODULE(row_emb_api, m) {
   m.attr("LAZY_UPDATE_EXEMPT_WINDOW_AND_STOCHASTIC_ROUNDING") = true;
+  m.attr("UNIQUE_CAPACITY") = true;
   m.def("lookup_start_init", [] { return encapsulate(kLookupStartInit); });
   m.def("lookup_start", [] { return encapsulate(kLookupStart); });
   m.def("lookup_done", [] { return encapsulate(kLookupDone); });

@@ -16,7 +16,7 @@ from jax.experimental import multihost_utils
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 
-from xai_checkpointing import checksum, common
+from xai_checkpointing import checksum, common, o2_kvstore
 from xrex.utils import ocdbt
 
 _NAMES = ("emb_table", "emb_table_state.row_sum_sq.table", "emb_table_state.last_step.table")
@@ -51,16 +51,30 @@ def _resize_adler(adler, delta_bytes):
     return (((adler >> 16) + delta_bytes * a) % _BASE) << 16 | a
 
 
-def _read(root, source, offset, size):
+def _read(root, source, offset, size, reader=None):
     if len(source) == 2:
         data = source[1][offset : offset + size]
+    elif reader is not None:
+        data = reader.read_range(source[1], source[2] + offset, size)
+    elif isinstance(root, str) and o2_kvstore.is_object_store_uri(root):
+        data = o2_kvstore.kv_read_range(root, source[1], source[2] + offset, size)
     else:
-        with (root / source[1]).open("rb") as f:
+        with (Path(root) / source[1]).open("rb") as f:
             f.seek(source[2] + offset)
             data = f.read(size)
     if len(data) != size:
         raise ValueError(f"Truncated raw chunk: {source[0]}")
     return data
+
+
+def _read_optional_json(base: Path | str, rel: str) -> dict | None:
+    if isinstance(base, str) and o2_kvstore.is_object_store_uri(base):
+        try:
+            return json.loads(o2_kvstore.kv_read_bytes(base, rel).decode())
+        except FileNotFoundError:
+            return None
+    p = Path(base) / rel
+    return json.loads(p.read_text()) if p.exists() else None
 
 
 def _prepare(
@@ -76,15 +90,25 @@ def _prepare(
     row_sharded,
     allow_conversion,
 ):
-    root = Path(path) / (tag or "orbax-ckpt")
+    is_o2 = o2_kvstore.is_object_store_uri(path)
+    sub_tag = tag or "orbax-ckpt"
+    root: Path | str = o2_kvstore.join_uri(str(path), sub_tag) if is_o2 else Path(path) / sub_tag
     counts = np.zeros((len(_NAMES), 3), np.int32)
     names = [name for name in _NAMES if arrays.get(name) is not None]
     if not names:
         return root, {}, counts
-    metadata_file = root / "_METADATA"
-    encrypted = (root / "_DEK").exists() or (
-        metadata_file.exists() and metadata_file.read_bytes().startswith(b"XAIENC01")
-    )
+    if is_o2:
+        encrypted = o2_kvstore.kv_exists(str(root), "_DEK")
+        if not encrypted:
+            try:
+                encrypted = o2_kvstore.kv_read_prefix(str(root), "_METADATA", 8) == b"XAIENC01"
+            except FileNotFoundError:
+                encrypted = False
+    else:
+        metadata_file = Path(root) / "_METADATA"
+        encrypted = (Path(root) / "_DEK").exists() or (
+            metadata_file.exists() and metadata_file.read_bytes().startswith(b"XAIENC01")
+        )
     if encrypted:
         if row_sharded:
             from xai_checkpointing import load
@@ -110,15 +134,27 @@ def _prepare(
                 if name == "emb_table" and chunk[0] == store.shape[0] and chunk[1] < store.shape[1]:
                     raise ValueError("Encrypted column-to-row checkpoint conversion is unsupported")
         return root, {}, counts
-    base = {"driver": "file", "path": str(root) + "/"}
-    kv = ts.KvStore.open(
-        {"driver": "ocdbt", "base": base} if (root / "manifest.ocdbt").exists() else base
-    ).result()
+    if is_o2:
+        has_manifest = o2_kvstore.kv_exists(str(root), "manifest.ocdbt")
+        kv = ts.KvStore.open(
+            o2_kvstore.ocdbt_kvstore_spec(str(root))
+            if has_manifest
+            else o2_kvstore.s3_kvstore_spec(str(root))
+        ).result()
+    else:
+        has_manifest = (Path(root) / "manifest.ocdbt").exists()
+        base = {"driver": "file", "path": str(root) + "/"}
+        kv = ts.KvStore.open({"driver": "ocdbt", "base": base} if has_manifest else base).result()
     probe_names = names
     if rename is not None:
+        raw_meta = (
+            o2_kvstore.kv_read_bytes(str(root), "_METADATA").decode()
+            if is_o2
+            else (Path(root) / "_METADATA").read_text()
+        )
         probe_names = [
             ".".join(str(k["key"]) for k in value["key_metadata"])
-            for value in json.loads(metadata_file.read_text())["tree_metadata"].values()
+            for value in json.loads(raw_meta)["tree_metadata"].values()
         ]
     plans = {}
     for source_name in probe_names:
@@ -151,15 +187,17 @@ def _prepare(
         )
         if shape == array.shape and not (column_chunked if row_sharded else row_chunked):
             continue
-        saved_file = Path(path) / "checksums.0.json"
-        sharding_file = root / "_sharding"
-        encoded = base64.b64encode(name.encode()).decode()
-        stored_sharding = (
-            json.loads(sharding_file.read_text()).get(encoded) if sharding_file.exists() else None
+        saved_file_label = (
+            o2_kvstore.join_uri(str(path), "checksums.0.json")
+            if is_o2
+            else str(Path(path) / "checksums.0.json")
         )
+        encoded = base64.b64encode(name.encode()).decode()
+        sharding_json = _read_optional_json(root, "_sharding")
+        stored_sharding = sharding_json.get(encoded) if sharding_json is not None else None
         saved = (
-            json.loads(saved_file.read_text())
-            if saved_file.exists() and (verify_checksums or not stored_sharding)
+            (_read_optional_json(str(path) if is_o2 else Path(path), "checksums.0.json") or {})
+            if (verify_checksums or not stored_sharding)
             else {}
         )
         if stored_sharding:
@@ -186,7 +224,7 @@ def _prepare(
             raise ValueError(f"{name}: row layout conversion requires a complete local checkpoint")
         if source_name != name or (rename and rename(name) != name):
             raise ValueError(f"Renames involving handled row tensor {name} are unsupported")
-        if not zarr3 or not (root / "manifest.ocdbt").exists():
+        if not zarr3 or not has_manifest:
             raise ValueError(f"{name}: changed row restore requires raw Zarr3 OCDBT")
         if logical_rows <= 0 or len(shape) != (2 if name == "emb_table" else 1):
             raise ValueError(f"{name}: invalid row geometry")
@@ -226,7 +264,7 @@ def _prepare(
         ):
             raise ValueError(f"{name}: source rows are not logical rows or source-EP padding")
         if verify_checksums:
-            checksum.check_internal_consistency(saved, str(saved_file), names=[name])
+            checksum.check_internal_consistency(saved, saved_file_label, names=[name])
             if name not in saved.get("global_checksums", {}):
                 raise ValueError(f"{name}: missing stored global checksum")
         sources = ocdbt.load_shard_sources(str(root), prefix=name + "/")
@@ -280,7 +318,7 @@ def _prepare(
     return root, plans, counts
 
 
-def _window(root, metadata, chunks, start, stop, pool):
+def _window(root, metadata, chunks, start, stop, pool, reader=None):
     shape = metadata["shape"]
     chunk = metadata["chunk_grid"]["configuration"]["chunk_shape"]
     dtype = np.dtype(ts.dtype(metadata["data_type"]).numpy_dtype)
@@ -301,6 +339,7 @@ def _window(root, metadata, chunks, start, stop, pool):
                     source,
                     (lo - row * chunk[0]) * chunk_width * dtype.itemsize,
                     (hi - lo) * chunk_width * dtype.itemsize,
+                    reader=reader,
                 )
                 values = np.frombuffer(data, dtype).reshape(hi - lo, chunk_width)
                 block[lo - start : hi - start, col : col + chunk_width] = values[
@@ -363,6 +402,11 @@ def restore_row_embeddings(
         def restore_local():
             contributions = np.zeros(2, np.uint32)
             restored = []
+            o2_reader = (
+                o2_kvstore.O2RangeReader(root)
+                if isinstance(root, str) and o2_kvstore.is_object_store_uri(root)
+                else None
+            )
             with ThreadPoolExecutor(max_workers=8) as pool:
                 for shard in array.addressable_shards:
                     start, end, _ = shard.index[0].indices(array.shape[0])
@@ -375,7 +419,7 @@ def restore_row_embeddings(
                     sums = [0, 0]
                     for lo in range(start, stop, max_bytes // row_bytes):
                         hi = min(stop, lo + max_bytes // row_bytes)
-                        block = _window(root, metadata, chunks, lo, hi, pool)
+                        block = _window(root, metadata, chunks, lo, hi, pool, reader=o2_reader)
                         if np.any(block[max(0, logical_rows - lo) :].view(np.uint8)):
                             raise ValueError(f"{name}: nonzero source padding")
                         if lo < source_rows:
@@ -448,14 +492,16 @@ def restore_row_embeddings(
         device_rows = row_sharding.with_memory_kind("device")
         device_target = target.with_memory_kind("device")
         reshard = _synchronized(
-            lambda: jax.jit(
-                lambda data: data,
-                in_shardings=device_rows,
-                out_shardings=device_target,
-                donate_argnums=(0,),
+            lambda: (
+                jax.jit(
+                    lambda data: data,
+                    in_shardings=device_rows,
+                    out_shardings=device_target,
+                    donate_argnums=(0,),
+                )
+                .lower(jax.ShapeDtypeStruct(shape, original.dtype, sharding=device_rows))
+                .compile()
             )
-            .lower(jax.ShapeDtypeStruct(shape, original.dtype, sharding=device_rows))
-            .compile()
         )
         loaded = _synchronized(lambda: jax.device_put(staging, device_rows).block_until_ready())
         converted = reshard(loaded)

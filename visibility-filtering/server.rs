@@ -187,13 +187,12 @@ mod tests {
     use crate::scenario::{tweet_data, Wire};
     use std::collections::HashMap;
     use xai_safety_label_source::testing::FakeLabels;
+    use xai_visibility_filtering::evaluated::EvaluationResult;
     use xai_visibility_filtering::vf_client::XaiVfClient;
     use xai_visibility_filtering_proto::visibility_filtering_service_client::VisibilityFilteringServiceClient;
-    use xai_x_thrift::safety_result::FilteredReason;
     use xai_x_thrift::tweet_safety_label::{SafetyLabel, SafetyLabelType};
     use xai_x_thrift::tweet_service::{
-        TweetFieldsResultFiltered, TweetFieldsResultFound, TweetFieldsResultNotFound,
-        TweetFieldsResultState,
+        TweetFieldsResultFound, TweetFieldsResultNotFound, TweetFieldsResultState,
     };
 
     fn post_one_label() -> SafetyLabel {
@@ -257,34 +256,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn evaluate_tweets_loopback_overrides_only_a_tweetypie_found() {
+    async fn evaluate_tweets_loopback_decodes_evaluated_and_not_evaluated() {
         let (channel, handle) = serve(server(
             InMemorySources::default().tweet(1, 100).authors(&[100]),
         ))
         .await;
         let client = XaiVfClient::from_channel(channel);
-        let found = || TweetFieldsResultState::Found(TweetFieldsResultFound::new(None));
-        let protected = || {
-            TweetFieldsResultState::Filtered(TweetFieldsResultFiltered::new(
-                FilteredReason::AuthorIsProtected(true),
-            ))
-        };
-        let deleted =
-            || TweetFieldsResultState::NotFound(TweetFieldsResultNotFound::new(true, true, None));
+        let found = TweetFieldsResultState::Found(TweetFieldsResultFound::new(None));
         let not_found =
             TweetFieldsResultState::NotFound(TweetFieldsResultNotFound::new(false, false, None));
-        let cases = [
-            (tweet_data(1, None), found(), Some(found())),
-            (tweet_data(1, None), protected(), Some(protected())),
-            (tweet_data(1, Some(2)), found(), None),
-            (tweet_data(2, None), found(), Some(not_found)),
-            (tweet_data(2, None), deleted(), Some(deleted())),
-        ];
         let home = client
             .evaluate_tweets(
                 vf_pb::EvaluateTweetsRequest {
                     safety_level: 8,
-                    tweets: cases.iter().map(|(tweet, ..)| *tweet).collect(),
+                    tweets: vec![
+                        tweet_data(1, None),
+                        tweet_data(1, Some(2)),
+                        tweet_data(2, None),
+                    ],
                     ..Default::default()
                 },
                 &Default::default(),
@@ -293,14 +282,14 @@ mod tests {
         handle.abort();
         assert!(handle.await.unwrap_err().is_cancelled());
 
-        let served: Vec<_> = home
-            .unwrap()
-            .into_iter()
-            .zip(&cases)
-            .map(|(vf, (_, fetched, _))| vf.into_result_state(fetched.clone()))
-            .collect();
-        let expected: Vec<_> = cases.into_iter().map(|(.., expected)| expected).collect();
-        assert_eq!(served, expected);
+        assert_eq!(
+            home.unwrap(),
+            vec![
+                EvaluationResult::Evaluated(Box::new(found)),
+                EvaluationResult::NotEvaluated,
+                EvaluationResult::Evaluated(Box::new(not_found)),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -320,6 +309,10 @@ mod tests {
         .await;
         let mut client = VisibilityFilteringServiceClient::new(channel)
             .send_compressed(CompressionEncoding::Zstd);
+        #[expect(
+            deprecated,
+            reason = "covers VF GetSafetyLabels handler until route removal"
+        )]
         let response = client
             .get_safety_labels(vf_pb::GetSafetyLabelsRequest {
                 tweet_ids: vec![1, 2, 1],

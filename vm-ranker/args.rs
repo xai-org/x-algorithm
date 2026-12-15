@@ -39,6 +39,9 @@ pub struct Args {
     #[arg(long)]
     pub user_debias_artifact_path: Option<std::path::PathBuf>,
 
+    #[arg(long)]
+    pub user_debias_alt_artifact_path: Option<std::path::PathBuf>,
+
     #[arg(long, default_value_t = 300)]
     pub user_debias_reload_secs: u64,
 

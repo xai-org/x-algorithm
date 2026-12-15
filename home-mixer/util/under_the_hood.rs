@@ -1,4 +1,4 @@
-use xai_candidate_pipeline::component_library::clients::{JetfuelClient, JetfuelView};
+use xai_candidate_pipeline::component_library::clients::JetfuelClient;
 use xai_candidate_pipeline::component_library::utils::client_utils::RequestContext;
 use xai_candidate_pipeline::pipeline_summary::{ComponentTrace, PipelineTrace, StageTrace};
 use xai_home_mixer_proto as pb;
@@ -6,6 +6,8 @@ use xai_home_mixer_proto as pb;
 use crate::models::candidate::PostCandidate;
 use crate::models::query::ScoredPostsQuery;
 use crate::params::EnableRanking;
+use crate::sources::jetfuel_direct_frame_source;
+use crate::util::heads_card;
 
 const X_ALGORITHM_HOME_MIXER_URL: &str =
     "https://github.com/xai-org/x-algorithm/blob/main/home-mixer";
@@ -90,6 +92,10 @@ pub fn post_scores(query: &ScoredPostsQuery, candidate: &PostCandidate) -> pb::U
     }
 }
 
+pub fn includes_top_heads(query: &ScoredPostsQuery) -> bool {
+    query.is_under_the_hood_request || heads_card::shows(query)
+}
+
 pub fn is_viewer_visible_request(query: &ScoredPostsQuery) -> bool {
     !query.is_polling
         && RequestContext::parse(&query.request_context) != RequestContext::BackgroundFetch
@@ -102,15 +108,7 @@ pub async fn trace_frame(
     query: &ScoredPostsQuery,
     trace: &pb::PipelineTrace,
 ) -> Option<pb::Frame> {
-    let view = JetfuelView {
-        client_app_id: i64::from(query.client_app_id),
-        client_version: query.client_version.clone(),
-        user_agent: query.user_agent.clone(),
-        locale: query.language_code.clone(),
-        country_code: query.country_code.clone(),
-        user_id: (query.user_id != 0).then_some(query.user_id),
-        ..Default::default()
-    };
+    let view = jetfuel_direct_frame_source::view(query);
     let body = trace_json(trace).to_string();
     let payload = match jetfuel_client
         .post_frame(TRACE_FRAME_ROUTE, &body, &view)

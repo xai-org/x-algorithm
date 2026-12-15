@@ -3,6 +3,7 @@ import { type Context, page, ResponseCode, t } from "@serving";
 import { pillSurface, textPrimary, textSecondary } from "../../../ui/themes";
 import {
 	TRACE_LIMIT_SWITCH,
+	TRACE_MIN_AGE_SWITCH,
 	TRACE_SETTINGS_ROUTE,
 	TRACE_SETTINGS_SWITCH,
 	traceTitle,
@@ -117,7 +118,7 @@ export default page("logged_in.under_the_hood.settings", T, async (ctx) => {
 
 	const mock: Mock | undefined = canMock(ctx) ? ctx.mock : undefined;
 	const traceOn = fs.isTrue(TRACE_SETTINGS_SWITCH);
-	const eligible = oldEnough(ctx.user?.id);
+	const eligible = oldEnough(ctx.user?.id, fs.getInt(TRACE_MIN_AGE_SWITCH));
 	const limited = traceOn && eligible && fs.isTrue(TRACE_LIMIT_SWITCH);
 	const [state, enabled, usage] = await Promise.all([
 		fs.isTrue("rweb_under_the_hood_report_enabled") ? loadReport(ctx, mock) : Promise.resolve<ReportState>({ status: "pilot" }),

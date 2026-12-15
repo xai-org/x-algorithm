@@ -5,6 +5,7 @@ use crate::params::*;
 use crate::scorers::vm_ranker_debias_payload::{candidate_payload, request_payload};
 use crate::scorers::vm_ranker_engagement_labels::PostLabels;
 use crate::side_effects::update_served_history_side_effect::request_type as served_request_type;
+use crate::util::{heads_card, under_the_hood};
 use rustc_hash::FxHashSet;
 use std::cmp::Reverse;
 use xai_vm_ranker_proto as pb;
@@ -29,7 +30,7 @@ impl RequestShape {
     pub(crate) fn from_query(query: &ScoredPostsQuery) -> Self {
         let omit_cached_weighted_score = query.params.get(ValueModelMode) == "multiplicative";
         let ranker_reads_heads = !query.reuses_cached_scores()
-            || query.is_under_the_hood_request
+            || under_the_hood::includes_top_heads(query)
             || omit_cached_weighted_score;
         Self {
             debias: ranker_reads_heads && query.params.get(VMRankerSendDebiasInputs),
@@ -87,7 +88,8 @@ impl RequestShape {
             compute_value_model: true,
             viewer: query.fs_recipient_inputs.as_ref().map(viewer_context_proto),
             topic_request: query.is_topic_request(),
-            include_top_heads: query.is_under_the_hood_request,
+            include_top_heads: under_the_hood::includes_top_heads(query),
+            include_all_heads: heads_card::shows_exact(query),
             dpp_history: if self.dpp_history {
                 dpp_history(query)
             } else {
