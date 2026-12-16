@@ -1,5 +1,6 @@
 use super::{
-    held_by, one_viewer_batch, source, Backends, CallContext, Expired, Input, SourceFetch,
+    all_map_expired, error_expired, held_by, one_viewer_batch, source, status_expired, Backends,
+    CallContext, Expired, Input, SourceFetch,
 };
 use crate::clients::{
     about_this_account_client, article_client, trusted_friends_client, user_devices_client,
@@ -20,6 +21,17 @@ use {
     std::collections::{HashMap, HashSet},
 };
 
+fn expire_or_warn<T>(result: anyhow::Result<T>, context: &str) -> Result<Option<T>, Expired> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error_expired(&error) => Err(Expired),
+        Err(error) => {
+            warn!(%error, "{context} lookup failed");
+            Ok(None)
+        }
+    }
+}
+
 impl SourceFetch for source::ViewerCountry {
     const DECIDES_EXISTENCE: bool = false;
     type Key = u64;
@@ -29,12 +41,13 @@ impl SourceFetch for source::ViewerCountry {
         let Some(viewer_id) = input.viewer_id else {
             return Ok(HydrationBatch::default());
         };
-        let country = about_this_account_client::tfe_top_country(&backends.strato, viewer_id)
-            .await
-            .inspect_err(|error| warn!(%error, "tfe_top_country lookup failed"));
+        let country = expire_or_warn(
+            about_this_account_client::tfe_top_country(&backends.strato, viewer_id).await,
+            "tfe_top_country",
+        )?;
         Ok(one_viewer_batch(
             viewer_id,
-            country.map(|country| country.map(Arc::from)),
+            country.ok_or(()).map(|c| c.map(Arc::from)),
         ))
     }
 
@@ -67,6 +80,9 @@ impl SourceFetch for source::ArticleLifecycle {
 
     async fn fetch(backends: &Backends, input: &Input<'_>) -> Result<Self::Reply, Expired> {
         let rows = article_client::lifecycles(&backends.strato, input.keys).await;
+        if all_map_expired(input.keys.iter().copied(), &rows) {
+            return Err(Expired);
+        }
         Ok(HydrationBatch::from_results_with(
             input.keys.iter().copied(),
             rows,
@@ -90,6 +106,9 @@ impl SourceFetch for source::ArticleMedia {
 
     async fn fetch(backends: &Backends, input: &Input<'_>) -> Result<Self::Reply, Expired> {
         let rows = article_client::media(&backends.strato, input.viewer_id, input.keys).await;
+        if all_map_expired(input.keys.iter().copied(), &rows) {
+            return Err(Expired);
+        }
         Ok(HydrationBatch::from_results(
             input.keys.iter().copied(),
             rows,
@@ -134,6 +153,9 @@ impl SourceFetch for source::CommunityModeration {
     async fn fetch(backends: &Backends, input: &Input<'_>) -> Result<Self::Reply, Expired> {
         let posts = input.community_posts;
         let moderations = backends.communities.moderations(posts).await;
+        if all_map_expired(posts.iter().map(|post| post.tweet_id), &moderations) {
+            return Err(Expired);
+        }
         Ok(HydrationBatch::from_results(
             posts.iter().map(|post| post.tweet_id),
             moderations,
@@ -166,6 +188,9 @@ impl SourceFetch for source::CommunityModerator {
             return Ok(HydrationBatch::default());
         };
         let moderators = backends.communities.moderators(viewer_id, input.keys).await;
+        if all_map_expired(input.keys.iter().copied(), &moderators) {
+            return Err(Expired);
+        }
         Ok(HydrationBatch::from_results(
             input.keys.iter().copied(),
             moderators,
@@ -194,6 +219,9 @@ impl SourceFetch for source::CommunityViewerRemoved {
             .communities
             .viewer_removals(viewer_id, input.keys)
             .await;
+        if all_map_expired(input.keys.iter().copied(), &removals) {
+            return Err(Expired);
+        }
         Ok(HydrationBatch::from_results(
             input.keys.iter().copied(),
             removals,
@@ -218,16 +246,19 @@ impl SourceFetch for source::UserLocation {
         let Some(viewer_id) = input.viewer_id else {
             return Ok(HydrationBatch::default());
         };
-        let places = user_location_client::places(&backends.strato, viewer_id)
-            .await
-            .inspect_err(|error| warn!(%error, "Geoduck userLocation lookup failed"));
+        let places = expire_or_warn(
+            user_location_client::places(&backends.strato, viewer_id).await,
+            "Geoduck userLocation",
+        )?;
         Ok(HydrationBatch::from_hydrated(
             input
                 .keys
                 .iter()
                 .map(|&place| {
-                    let outside = places.as_ref().map(|places| Some(!places.contains(&place)));
-                    (place, Hydrated::from(outside))
+                    let outside = places.as_ref().map_or(Hydrated::Failed, |places| {
+                        Hydrated::Found(!places.contains(&place))
+                    });
+                    (place, outside)
                 })
                 .collect(),
         ))
@@ -248,10 +279,11 @@ impl SourceFetch for source::ActorEmails {
     type Reply = RawHydrationBatch<bool>;
 
     async fn fetch(backends: &Backends, input: &Input<'_>) -> Result<Self::Reply, Expired> {
-        let confirmed = user_devices_client::confirmed_emails(&backends.strato, input.keys)
-            .await
-            .inspect_err(|error| warn!(%error, "confirmed email lookup failed"));
-        Ok(held_by(input.keys, confirmed.as_ref().ok()))
+        let confirmed = expire_or_warn(
+            user_devices_client::confirmed_emails(&backends.strato, input.keys).await,
+            "confirmed email",
+        )?;
+        Ok(held_by(input.keys, confirmed.as_ref()))
     }
 
     #[cfg(test)]
@@ -269,10 +301,11 @@ impl SourceFetch for source::ActorPhones {
     type Reply = RawHydrationBatch<bool>;
 
     async fn fetch(backends: &Backends, input: &Input<'_>) -> Result<Self::Reply, Expired> {
-        let verified = user_devices_client::verified_phones(&backends.strato, input.keys)
-            .await
-            .inspect_err(|error| warn!(%error, "verified phone lookup failed"));
-        Ok(held_by(input.keys, verified.as_ref().ok()))
+        let verified = expire_or_warn(
+            user_devices_client::verified_phones(&backends.strato, input.keys).await,
+            "verified phone",
+        )?;
+        Ok(held_by(input.keys, verified.as_ref()))
     }
 
     #[cfg(test)]
@@ -299,6 +332,9 @@ impl SourceFetch for source::TrustedFriends {
             input.keys,
         )
         .await;
+        if all_map_expired(input.keys.iter().copied(), &answers) {
+            return Err(Expired);
+        }
         Ok(HydrationBatch::from_results_with(
             input.keys.iter().copied(),
             answers,
@@ -324,10 +360,21 @@ impl SourceFetch for source::Wingman {
         let Some(viewer_id) = input.viewer_id else {
             return Ok(HydrationBatch::default());
         };
-        let answers = backends
+        let answers = match backends
             .wingman
             .batch_exists_intersect(viewer_id, input.keys)
-            .await;
+            .await
+        {
+            Ok(answers) => answers,
+            Err(status) if status_expired(&status) => return Err(Expired),
+            Err(status) => {
+                warn!(
+                    reason = wingman_wire::reason::of(&status).label(),
+                    "Wingman exists_intersect failed"
+                );
+                return Ok(HydrationBatch::failed(input.keys.iter().copied()));
+            }
+        };
         Ok(HydrationBatch::from_results_with(
             input.keys.iter().copied(),
             answers,

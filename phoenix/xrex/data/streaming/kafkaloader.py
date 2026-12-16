@@ -45,6 +45,7 @@ from xrex.data.parquet_recsys import (
 from xrex.data.recsys import (
     id_list_features,
     long_term_author_profile,
+    ranker_group_features,
     reply_features,
     teacher_distill,
 )
@@ -61,6 +62,7 @@ from xrex.data.recsys.recsys_batch import (
     ADS_COUNT_COLUMNS,
     ADS_CTR_COUNT_PAIRS,
     EMBEDDING_CONFIG,
+    FEED_POSITION_COLUMN,
     HISTORY_RANKED_URL_ID_COLUMNS,
     HISTORY_URL_ID_COLUMN,
     USER_ADS_COUNT_COLUMNS,
@@ -1279,8 +1281,14 @@ class PhoenixKafkaDataset(PhoenixDataset):
         if self.read_ad_side_ids:
             ad_columns = [c for f in self.ad_side_field_names for c in AD_SIDE_FIELD_COLUMNS[f]]
             optional_columns = list(dict.fromkeys([*optional_columns, *ad_columns]))
+        if self.read_ranker_group_features:
+            optional_columns = list(
+                dict.fromkeys([*optional_columns, *ranker_group_features.RECORD_COLUMNS])
+            )
         if self.distill_teacher:
             optional_columns = [*optional_columns, teacher_distill.COLUMN]
+        if self.read_feed_position:
+            optional_columns = [*optional_columns, FEED_POSITION_COLUMN]
         if self.search_distill:
             optional_columns = [*optional_columns, *SEARCH_TEACHER_LOGIT_COLUMNS]
         if self.teacher_ad_emb_dim and self.teacher_ad_emb_hist_exact:
@@ -1394,6 +1402,7 @@ class PhoenixKafkaDataset(PhoenixDataset):
             ads_pixel_head_masking=self.ads_pixel_head_masking,
             ads_late_window_heads=self.ads_late_window_heads,
             page_records=self.page_records,
+            read_feed_position=self.read_feed_position,
             id_list_specs=self.id_list_specs or None,
             long_term_author_profile_size=self.long_term_author_profile_size,
             history_url_embedding_dim=self.history_url_embedding_dim,
@@ -1416,6 +1425,7 @@ class PhoenixKafkaDataset(PhoenixDataset):
             teacher_ad_emb_cand=self.teacher_ad_emb_cand,
             teacher_ad_table=self._teacher_ad_tables if self.teacher_ad_emb_dim else None,
             teacher_ad_table_lag_ms=self.teacher_ad_table_lag_ms,
+            ranker_group_reader=self.ranker_group_reader,
         )
 
         cardinality = inspect_prepared_batch(

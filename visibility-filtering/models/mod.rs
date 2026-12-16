@@ -26,6 +26,7 @@ pub(crate) use viewer::{RequestFacts, RequestViewer, RuleSwitchSet};
 
 use crate::hydration::{Hydrator, Hydrators};
 pub(crate) use xai_visibility_filtering::notifications::NotificationKind;
+pub(crate) use xai_visibility_filtering::search::{SearchContext, SearchQueryScope};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TweetId(pub u64);

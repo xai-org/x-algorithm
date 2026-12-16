@@ -153,6 +153,152 @@ pub fn evaluate_invited_reply(
     InvitedVerdict::NotInvited
 }
 
+pub const DEFAULT_MAX_CHAIN_HOPS: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChainPost<'a> {
+    pub post_id: u64,
+    pub facts: &'a ParentPostFacts,
+    pub is_root: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InvitedMatch {
+    pub verdict: InvitedVerdict,
+    pub hop: u8,
+    pub inviting_post_id: Option<u64>,
+    pub inviting_author_id: Option<u64>,
+}
+
+pub fn evaluate_ancestor_post(
+    ancestor: &ParentPostFacts,
+    is_root: bool,
+    replier_id: u64,
+) -> Option<InvitedReason> {
+    if replier_id == 0 {
+        return None;
+    }
+    if ancestor.author_id == Some(replier_id) {
+        return if is_root {
+            Some(InvitedReason::ThreadOwner)
+        } else {
+            None
+        };
+    }
+    if ancestor.typed_mentions.contains(&replier_id) {
+        return Some(InvitedReason::TypedMention);
+    }
+    if ancestor.in_reply_to_user_id == Some(replier_id) {
+        return Some(InvitedReason::RepliedTo);
+    }
+    if ancestor.quoted_user_id == Some(replier_id) {
+        return Some(InvitedReason::Quoted);
+    }
+    if ancestor.root_author_id == Some(replier_id) {
+        return Some(InvitedReason::ThreadOwner);
+    }
+    None
+}
+
+pub fn evaluate_invited_chain(
+    target: ReplyTarget,
+    immediate_parent: Result<Option<&ParentPostFacts>, UnknownReason>,
+    immediate_parent_id: Option<u64>,
+    ancestors: &[ChainPost<'_>],
+    ancestor_lookup_error: Option<UnknownReason>,
+    replier_id: u64,
+) -> InvitedMatch {
+    let hop1 = evaluate_invited_reply(target, immediate_parent, replier_id);
+    match hop1 {
+        InvitedVerdict::NotAReply => {
+            return InvitedMatch {
+                verdict: InvitedVerdict::NotAReply,
+                hop: 0,
+                inviting_post_id: None,
+                inviting_author_id: None,
+            };
+        }
+        InvitedVerdict::Unknown(reason) => {
+            let resolved_parent_id = match target {
+                ReplyTarget::Reply { parent_post_id } => immediate_parent_id.or(parent_post_id),
+                ReplyTarget::NotAReply => None,
+            };
+            return InvitedMatch {
+                verdict: InvitedVerdict::Unknown(reason),
+                hop: 1,
+                inviting_post_id: resolved_parent_id,
+                inviting_author_id: None,
+            };
+        }
+        InvitedVerdict::Invited(reason) => {
+            let parent_author = immediate_parent.ok().flatten().and_then(|p| p.author_id);
+            let resolved_parent_id = match target {
+                ReplyTarget::Reply { parent_post_id } => immediate_parent_id.or(parent_post_id),
+                ReplyTarget::NotAReply => immediate_parent_id,
+            };
+            return InvitedMatch {
+                verdict: InvitedVerdict::Invited(reason),
+                hop: 1,
+                inviting_post_id: resolved_parent_id,
+                inviting_author_id: parent_author,
+            };
+        }
+        InvitedVerdict::NotInvited => {}
+    }
+
+    let Ok(Some(parent)) = immediate_parent else {
+        return InvitedMatch {
+            verdict: InvitedVerdict::NotInvited,
+            hop: 0,
+            inviting_post_id: None,
+            inviting_author_id: None,
+        };
+    };
+
+    if parent.author_id == Some(replier_id) {
+        return InvitedMatch {
+            verdict: InvitedVerdict::NotInvited,
+            hop: 0,
+            inviting_post_id: None,
+            inviting_author_id: None,
+        };
+    }
+
+    for (idx, ancestor) in ancestors.iter().enumerate() {
+        if let Some(reason) = evaluate_ancestor_post(ancestor.facts, ancestor.is_root, replier_id) {
+            let hop = (idx + 2).min(u8::MAX as usize) as u8;
+            let inviting_author_id = if reason == InvitedReason::ThreadOwner {
+                parent.author_id
+            } else {
+                ancestor.facts.author_id
+            };
+            return InvitedMatch {
+                verdict: InvitedVerdict::Invited(reason),
+                hop,
+                inviting_post_id: Some(ancestor.post_id),
+                inviting_author_id,
+            };
+        }
+    }
+
+    if let Some(err) = ancestor_lookup_error {
+        let hop = (ancestors.len() + 2).min(u8::MAX as usize) as u8;
+        return InvitedMatch {
+            verdict: InvitedVerdict::Unknown(err),
+            hop,
+            inviting_post_id: None,
+            inviting_author_id: None,
+        };
+    }
+
+    InvitedMatch {
+        verdict: InvitedVerdict::NotInvited,
+        hop: 0,
+        inviting_post_id: None,
+        inviting_author_id: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,6 +448,91 @@ mod tests {
         assert_eq!(
             filter_visible_mentions(&mentions, -5),
             vec![POSTER, REPLIER]
+        );
+    }
+
+    #[test]
+    fn ancestor_post_excludes_mid_chain_self_authored_and_allows_root_thread_owner() {
+        let self_authored = ParentPostFacts {
+            author_id: Some(REPLIER),
+            in_reply_to_user_id: Some(REPLIER),
+            quoted_user_id: Some(REPLIER),
+            root_author_id: Some(REPLIER),
+            typed_mentions: vec![REPLIER],
+        };
+        assert_eq!(evaluate_ancestor_post(&self_authored, false, REPLIER), None);
+        assert_eq!(
+            evaluate_ancestor_post(&self_authored, true, REPLIER),
+            Some(InvitedReason::ThreadOwner)
+        );
+        assert_eq!(evaluate_ancestor_post(&self_authored, true, 0), None);
+    }
+
+    #[test]
+    fn evaluate_invited_chain_enforces_hop1_self_reply_guard_and_inviting_author() {
+        let self_hop1 = ParentPostFacts {
+            author_id: Some(REPLIER),
+            in_reply_to_user_id: Some(POSTER),
+            ..Default::default()
+        };
+        let root_mentioning_replier = ParentPostFacts {
+            author_id: Some(POSTER),
+            typed_mentions: vec![REPLIER],
+            ..Default::default()
+        };
+        let anc = [ChainPost {
+            post_id: 9000,
+            facts: &root_mentioning_replier,
+            is_root: true,
+        }];
+        let m = evaluate_invited_chain(
+            reply_target(),
+            Ok(Some(&self_hop1)),
+            Some(PARENT),
+            &anc,
+            None,
+            REPLIER,
+        );
+        assert_eq!(
+            m,
+            InvitedMatch {
+                verdict: InvitedVerdict::NotInvited,
+                hop: 0,
+                inviting_post_id: None,
+                inviting_author_id: None,
+            }
+        );
+
+        let other_hop1 = ParentPostFacts {
+            author_id: Some(OTHER),
+            in_reply_to_user_id: Some(POSTER),
+            ..Default::default()
+        };
+        let root_by_replier = ParentPostFacts {
+            author_id: Some(REPLIER),
+            ..Default::default()
+        };
+        let root_anc = [ChainPost {
+            post_id: 9000,
+            facts: &root_by_replier,
+            is_root: true,
+        }];
+        let m = evaluate_invited_chain(
+            reply_target(),
+            Ok(Some(&other_hop1)),
+            Some(PARENT),
+            &root_anc,
+            None,
+            REPLIER,
+        );
+        assert_eq!(
+            m,
+            InvitedMatch {
+                verdict: InvitedVerdict::Invited(InvitedReason::ThreadOwner),
+                hop: 2,
+                inviting_post_id: Some(9000),
+                inviting_author_id: Some(OTHER),
+            }
         );
     }
 }

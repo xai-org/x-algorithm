@@ -1,4 +1,3 @@
-use arc_swap::ArcSwap;
 use enum_map::EnumMap;
 use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
 use quick_cache::UnitWeighter;
@@ -21,12 +20,7 @@ use xai_safety_label_store::types::encode_pkey;
 use xai_visibility_filtering_proto as vf_pb;
 
 use super::decode::{self, CachedLabels, RawSafetyLabel};
-use super::dragonfly::{
-    DragonflySource, EntryRead, Fill, FillJob, FillLabels, LabelCachePolicy, RAMP_BUCKETS,
-    RampSwitches, ReadContext, ServingMode, ShadowComparator, maybe_log_replay,
-};
 use super::metrics::{CacheKeyCounts, CacheTier, LabelMetrics};
-use super::source::system_unix_ms;
 
 const KEY_PREFIX: &str = "slm_";
 const WARM_CHANNEL_CAPACITY: usize = 1024;
@@ -37,7 +31,9 @@ pub(crate) const WARM_DEDUP_WINDOW: Duration = Duration::from_secs(5);
 const WARM_DEDUP_CAPACITY: usize = 65_536;
 pub const DEFAULT_OUTAGE_MANHATTAN_KEYS_PER_SEC: u32 = 2_500;
 const MANHATTAN_SCAN_LIMIT: u32 = 512;
-pub(crate) const MANHATTAN_TIMEOUT: Duration = Duration::from_millis(60);
+const MANHATTAN_BATCH_CHUNK_SIZE: usize = 4;
+const MANHATTAN_POOL_SIZE: usize = 128;
+pub(crate) const MANHATTAN_TIMEOUT: Duration = Duration::from_millis(35);
 const MANHATTAN_RETRIES: usize = 1;
 
 const _: () = {
@@ -72,6 +68,7 @@ impl MhLabelClient {
     ) -> Result<Self, ManhattanError> {
         let mut builder =
             NativeManhattanClient::builder_from_tenant_s2s(&MANHATTAN_TENANT, dc, s2s)
+                .pool_size(MANHATTAN_POOL_SIZE)
                 .timeout(MANHATTAN_TIMEOUT)
                 .retries(MANHATTAN_RETRIES);
         if deterministic_aperture {
@@ -333,7 +330,6 @@ async fn drain_warmer(
 #[strum(serialize_all = "snake_case")]
 pub(crate) enum LabelSource {
     Twemcache,
-    Dragonfly,
     Manhattan,
 }
 
@@ -426,9 +422,6 @@ pub(crate) trait RemoteLabels: Send + Sync {
         let _ = (tweet_id, timeout);
         (TwemcacheRead::Failed, None)
     }
-
-    fn set_policy(&self, policy: LabelCachePolicy);
-    fn set_ramp(&self, switches: RampSwitches);
 }
 
 pub(crate) type CacheOpResult<T> = std::result::Result<T, KVCacheError>;
@@ -448,47 +441,6 @@ impl CacheRead for CacheClient {
     }
 }
 
-#[async_trait]
-pub(crate) trait CacheWrite: CacheRead {
-    async fn set(&self, key: &Key, value: Value, ttl_secs: u32) -> CacheOpResult<()>;
-    async fn delete(&self, key: &Key) -> CacheOpResult<()>;
-}
-
-#[async_trait]
-impl CacheWrite for CacheClient {
-    async fn set(&self, key: &Key, value: Value, ttl_secs: u32) -> CacheOpResult<()> {
-        CacheClient::set(self, key, value, ttl_secs).await
-    }
-
-    async fn delete(&self, key: &Key) -> CacheOpResult<()> {
-        CacheClient::delete(self, key).await
-    }
-}
-
-pub(crate) type NowMs = Arc<dyn Fn() -> u64 + Send + Sync>;
-
-enum DragonflyServing {
-    EveryPost(Arc<DragonflySource>),
-    Ramp {
-        source: Arc<DragonflySource>,
-        switches: ArcSwap<RampSwitches>,
-        shadow: Arc<ShadowComparator>,
-    },
-}
-
-impl DragonflyServing {
-    fn new(source: Arc<DragonflySource>, serving_mode: ServingMode) -> Self {
-        match serving_mode {
-            ServingMode::EveryPost => Self::EveryPost(source),
-            ServingMode::Ramp(switches) => Self::Ramp {
-                source,
-                switches: ArcSwap::from_pointee(switches),
-                shadow: ShadowComparator::new(),
-            },
-        }
-    }
-}
-
 fn outage_limiter(keys_per_sec: u32) -> Option<DefaultDirectRateLimiter> {
     NonZeroU32::new(keys_per_sec).map(|limit| RateLimiter::direct(Quota::per_second(limit)))
 }
@@ -497,10 +449,7 @@ pub(crate) struct RemoteSource {
         twemcache: Option<Arc<dyn CacheRead>>,
         warmer: Option<Arc<CacheWarmer>>,
     manhattan: ManhattanSource,
-    dragonfly: Option<DragonflyServing>,
     outage_budget: Option<DefaultDirectRateLimiter>,
-    policy: ArcSwap<LabelCachePolicy>,
-    now_ms: NowMs,
     metrics: LabelMetrics,
 }
 
@@ -519,10 +468,7 @@ impl RemoteSource {
                 fetcher,
                 metrics: metrics.clone(),
             },
-            dragonfly: None,
             outage_budget: outage_limiter(DEFAULT_OUTAGE_MANHATTAN_KEYS_PER_SEC),
-            policy: ArcSwap::from_pointee(LabelCachePolicy::default()),
-            now_ms: Arc::new(|| system_unix_ms().cast_unsigned()),
             metrics,
         }
     }
@@ -556,38 +502,6 @@ impl RemoteSource {
             results.insert(tweet_id, Err(label_cache_unavailable()));
         }
     }
-
-    pub(crate) fn with_dragonfly(
-        mut self,
-        cache: Arc<dyn CacheWrite>,
-        serving_mode: ServingMode,
-    ) -> Self {
-        let source = DragonflySource::spawn(cache, self.manhattan.clone(), self.metrics.clone());
-        self.dragonfly = Some(DragonflyServing::new(source, serving_mode));
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_test_dragonfly(
-        mut self,
-        dragonfly: Arc<DragonflySource>,
-        serving_mode: ServingMode,
-        now_ms: NowMs,
-    ) -> (Self, Option<Arc<ShadowComparator>>) {
-        let serving = DragonflyServing::new(dragonfly, serving_mode);
-        let shadow = match &serving {
-            DragonflyServing::EveryPost(_) => None,
-            DragonflyServing::Ramp { shadow, .. } => Some(Arc::clone(shadow)),
-        };
-        self.dragonfly = Some(serving);
-        self.now_ms = now_ms;
-        (self, shadow)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn manhattan(&self) -> ManhattanSource {
-        self.manhattan.clone()
-    }
 }
 
 #[async_trait]
@@ -598,74 +512,24 @@ impl RemoteLabels for RemoteSource {
         stale: &StaleIds,
         answer_by: Option<tokio::time::Instant>,
     ) -> LookupResults {
-        let context = ReadContext {
-            now_ms: (self.now_ms)(),
-            policy: **self.policy.load(),
-        };
-        let (dragonfly, ramp, served, unserved) = match &self.dragonfly {
-            Some(DragonflyServing::EveryPost(source)) => (
-                Some(source),
-                None,
-                Cow::Borrowed(ids),
-                Cow::Borrowed(&[][..]),
-            ),
-            Some(DragonflyServing::Ramp {
-                source,
-                switches,
-                shadow,
-            }) => {
-                let switches = **switches.load();
-                let (served_source, served, unserved) = if switches.serve_buckets >= RAMP_BUCKETS {
-                    (Some(source), Cow::Borrowed(ids), Cow::Borrowed(&[][..]))
-                } else if switches.serve_buckets > 0 {
-                    let (served, unserved) = ids.iter().partition(|&&id| switches.serves(id));
-                    (Some(source), Cow::Owned(served), Cow::Owned(unserved))
-                } else {
-                    (None, Cow::Borrowed(&[][..]), Cow::Borrowed(ids))
-                };
-                (
-                    served_source,
-                    Some((source, switches, shadow)),
-                    served,
-                    unserved,
-                )
+        let twemcache_reads = match &self.twemcache {
+            Some(cache) => {
+                let read =
+                    read_twemcache(cache.as_ref(), self.warmer.as_deref(), &self.metrics, ids);
+                by_deadline(answer_by, read).await
             }
-            None => (None, None, Cow::Borrowed(&[][..]), Cow::Borrowed(ids)),
+            None => Some(Vec::new()),
         };
-        let served_reads = async {
-            match dragonfly {
-                Some(dragonfly) if !served.is_empty() => {
-                    let read = dragonfly.read(&served, &context, CacheTier::Dragonfly);
-                    by_deadline(answer_by, read).await
-                }
-                _ => Some(Vec::new()),
-            }
-        };
-        let twemcache_reads = async {
-            match &self.twemcache {
-                Some(cache) if !unserved.is_empty() => {
-                    let read = read_twemcache(
-                        cache.as_ref(),
-                        self.warmer.as_deref(),
-                        &self.metrics,
-                        &unserved,
-                    );
-                    by_deadline(answer_by, read).await
-                }
-                _ => Some(Vec::new()),
-            }
-        };
-        let (twemcache_reads, served_reads) = tokio::join!(twemcache_reads, served_reads);
-        let read_at = tokio::time::Instant::now();
-        let past_deadline = answer_by.is_some_and(|answer_by| read_at >= answer_by);
+        let past_deadline =
+            answer_by.is_some_and(|answer_by| tokio::time::Instant::now() >= answer_by);
         let mut results = FxHashMap::with_capacity_and_hasher(ids.len(), Default::default());
         let mut fallback_ids = Vec::new();
         let mut outage_ids = FxHashSet::default();
         if self.twemcache.is_none() {
-            fallback_ids.extend_from_slice(&unserved);
+            fallback_ids.extend_from_slice(ids);
         } else {
             let twemcache_reads = twemcache_reads.unwrap_or_else(|| {
-                results.extend(unserved.iter().map(|&id| (id, Err(missed_deadline()))));
+                results.extend(ids.iter().map(|&id| (id, Err(missed_deadline()))));
                 Vec::new()
             });
             for (tweet_id, read) in twemcache_reads {
@@ -690,39 +554,6 @@ impl RemoteLabels for RemoteSource {
                 }
             }
         }
-        let served_reads = served_reads.unwrap_or_else(|| {
-            results.extend(served.iter().map(|&id| (id, Err(missed_deadline()))));
-            Vec::new()
-        });
-
-        let mut fills = Vec::new();
-        let mut fill_ids = FxHashSet::default();
-        for (tweet_id, read) in served_reads {
-            if results.contains_key(&tweet_id)
-                || fill_ids.contains(&tweet_id)
-                || outage_ids.contains(&tweet_id)
-            {
-                continue;
-            }
-            match read {
-                EntryRead::Hit { envelope, refresh } => {
-                    fills.extend(refresh);
-                    results.insert(tweet_id, Ok(envelope.into_labels()));
-                }
-                EntryRead::Miss => {
-                    fill_ids.insert(tweet_id);
-                    fallback_ids.push(tweet_id);
-                }
-                EntryRead::Failed => self.handle_cache_failure(
-                    tweet_id,
-                    past_deadline,
-                    stale,
-                    &mut outage_ids,
-                    &mut fallback_ids,
-                    &mut results,
-                ),
-            }
-        }
         fallback_ids.sort_unstable();
         fallback_ids.dedup();
         let scan_results = if fallback_ids.is_empty() {
@@ -738,19 +569,6 @@ impl RemoteLabels for RemoteSource {
         });
         let mut outage_answered = 0;
         for (tweet_id, result) in scan_results {
-            let result = match result {
-                Ok(Scan { items, labels }) => {
-                    if fill_ids.contains(&tweet_id) {
-                        fills.push(FillJob {
-                            tweet_id,
-                            fill: Fill::new(context.now_ms),
-                            labels: FillLabels::Scanned { items, read_at },
-                        });
-                    }
-                    Ok(labels)
-                }
-                Err(e) => Err(e),
-            };
             if outage_ids.contains(&tweet_id) && result.is_ok() {
                 outage_answered += 1;
             }
@@ -758,14 +576,6 @@ impl RemoteLabels for RemoteSource {
         }
         self.metrics
             .outage_manhattan(FailureKind::LabelCacheUnavailable, outage_answered);
-        if let Some(dragonfly) = dragonfly {
-            dragonfly.fill(fills);
-        }
-
-        if let Some((source, switches, shadow)) = ramp {
-            shadow.maybe_shadow(source, &unserved, &results, context, switches);
-            maybe_log_replay(ids, context.now_ms, &switches, &results);
-        }
         results
     }
 
@@ -801,19 +611,9 @@ impl RemoteLabels for RemoteSource {
             )
             .await
             .ok()?;
-            scans.remove(&tweet_id)?.ok().map(|scan| scan.labels)
+            scans.remove(&tweet_id)?.ok()
         };
         tokio::join!(twemcache_fut, manhattan_fut)
-    }
-
-    fn set_policy(&self, policy: LabelCachePolicy) {
-        self.policy.store(Arc::new(policy));
-    }
-
-    fn set_ramp(&self, switches: RampSwitches) {
-        if let Some(DragonflyServing::Ramp { switches: slot, .. }) = &self.dragonfly {
-            slot.store(Arc::new(switches));
-        }
     }
 }
 
@@ -916,25 +716,16 @@ pub(crate) struct ManhattanSource {
     metrics: LabelMetrics,
 }
 
-pub(crate) struct Scan {
-    pub(crate) items: Vec<RawSafetyLabel>,
-    pub(crate) labels: vf_pb::SafetyLabelMap,
-}
-
 impl ManhattanSource {
-    pub(crate) async fn scan(&self, ids: &[u64]) -> FxHashMap<u64, Result<Scan, LookupError>> {
+    pub(crate) async fn scan(&self, ids: &[u64]) -> LookupResults {
         self.scan_inner(ids, true).await
     }
 
-    async fn scan_unmetered(&self, ids: &[u64]) -> FxHashMap<u64, Result<Scan, LookupError>> {
+    async fn scan_unmetered(&self, ids: &[u64]) -> LookupResults {
         self.scan_inner(ids, false).await
     }
 
-    async fn scan_inner(
-        &self,
-        ids: &[u64],
-        record_metrics: bool,
-    ) -> FxHashMap<u64, Result<Scan, LookupError>> {
+    async fn scan_inner(&self, ids: &[u64], record_metrics: bool) -> LookupResults {
         let mut results = FxHashMap::with_capacity_and_hasher(ids.len(), Default::default());
         if ids.is_empty() {
             return results;
@@ -942,40 +733,51 @@ impl ManhattanSource {
 
         let start = Instant::now();
         let mut successes = 0usize;
-        let request_outcome = match self.fetcher.fetch_labels(ids).await {
-            Ok(fetch_results) => {
-                let mut fetch_results = fetch_results.into_iter();
-                for &tweet_id in ids {
-                    let result = match fetch_results.next() {
-                        Some(Ok(items)) => match decode::raw_labels(&items) {
-                            Some(labels) => Ok(Scan { items, labels }),
+        let mut record = |chunk: &[u64], chunk_result: Result<Vec<FetchResult>, ManhattanError>| {
+            match chunk_result {
+                Ok(fetch_results) => {
+                    let mut fetch_results = fetch_results.into_iter();
+                    for &tweet_id in chunk {
+                        let result = match fetch_results.next() {
+                            Some(Ok(items)) => decode::raw_labels(&items).ok_or_else(|| {
+                                LookupError::new(FailureKind::ManhattanDecode, "decode panic")
+                            }),
+                            Some(Err(e)) => {
+                                Err(LookupError::new(FailureKind::ManhattanFetch, e.to_string()))
+                            }
                             None => Err(LookupError::new(
-                                FailureKind::ManhattanDecode,
-                                "decode panic",
+                                FailureKind::ManhattanFetch,
+                                "missing from MH response",
                             )),
-                        },
-                        Some(Err(e)) => {
-                            Err(LookupError::new(FailureKind::ManhattanFetch, e.to_string()))
-                        }
-                        None => Err(LookupError::new(
-                            FailureKind::ManhattanFetch,
-                            "missing from MH response",
-                        )),
-                    };
-                    successes += usize::from(result.is_ok());
-                    results.insert(tweet_id, result);
+                        };
+                        successes += usize::from(result.is_ok());
+                        results.insert(tweet_id, result);
+                    }
+                    true
                 }
-                true
-            }
-            Err(e) => {
-                for &tweet_id in ids {
-                    results.insert(
-                        tweet_id,
-                        Err(LookupError::new(FailureKind::ManhattanFetch, e.to_string())),
-                    );
+                Err(e) => {
+                    let msg = e.to_string();
+                    for &tweet_id in chunk {
+                        results.insert(
+                            tweet_id,
+                            Err(LookupError::new(FailureKind::ManhattanFetch, msg.clone())),
+                        );
+                    }
+                    false
                 }
-                false
             }
+        };
+        let request_outcome = if ids.len() <= MANHATTAN_BATCH_CHUNK_SIZE {
+            record(ids, self.fetcher.fetch_labels(ids).await)
+        } else {
+            let chunk_results = futures::future::join_all(
+                ids.chunks(MANHATTAN_BATCH_CHUNK_SIZE)
+                    .map(|chunk| self.fetcher.fetch_labels(chunk)),
+            )
+            .await;
+            ids.chunks(MANHATTAN_BATCH_CHUNK_SIZE)
+                .zip(chunk_results)
+                .fold(false, |any_ok, (chunk, res)| any_ok | record(chunk, res))
         };
         if record_metrics {
             self.metrics.source_request(
@@ -1038,6 +840,7 @@ mod tests {
         items: HashMap<u64, Vec<RawSafetyLabel>>,
         per_key_errors: HashMap<u64, String>,
         batch_error: Option<String>,
+        fail_chunks_containing: Option<u64>,
         truncate_to: Option<usize>,
         calls: Mutex<Vec<Vec<u64>>>,
     }
@@ -1066,6 +869,11 @@ mod tests {
             self.calls.lock().unwrap().push(tweet_ids.to_vec());
             if let Some(msg) = &self.batch_error {
                 return Err(ManhattanError::NativeProtocol(msg.clone()));
+            }
+            if let Some(poison) = self.fail_chunks_containing
+                && tweet_ids.contains(&poison)
+            {
+                return Err(ManhattanError::NativeTimeout("chunk timeout".into()));
             }
             let mut out: Vec<FetchResult> = tweet_ids
                 .iter()
@@ -1272,9 +1080,6 @@ mod tests {
         }
         .scan(ids)
         .await
-        .into_iter()
-        .map(|(tweet_id, result)| (tweet_id, result.map(|scan| scan.labels)))
-        .collect()
     }
 
     #[tokio::test]
@@ -1709,61 +1514,36 @@ mod tests {
         assert!(zero_fetcher.calls().is_empty());
     }
 
-    struct HangingCache;
-
-    #[async_trait]
-    impl CacheRead for HangingCache {
-        async fn multi_get(&self, _keys: &[Key]) -> HashMap<Key, CacheOpResult<Option<Value>>> {
-            std::future::pending().await
-        }
-    }
-
-    #[async_trait]
-    impl CacheWrite for HangingCache {
-        async fn set(&self, _key: &Key, _value: Value, _ttl_secs: u32) -> CacheOpResult<()> {
-            Ok(())
-        }
-
-        async fn delete(&self, _key: &Key) -> CacheOpResult<()> {
-            Ok(())
-        }
-    }
-
     #[tokio::test(start_paused = true)]
     async fn twemcache_error_past_deadline_spends_no_outage_budget() {
-        let ramp = RampSwitches {
-            serve_buckets: 5_000,
-            ..Default::default()
-        };
-        let served_id = (1..20_000u64).find(|&id| ramp.serves(id)).unwrap();
-        let mut unserved = (1..20_000u64).filter(|&id| !ramp.serves(id));
-        let uncached_id = unserved.next().unwrap();
-        let stale_id = unserved.next().unwrap();
-        let later_id = unserved.next().unwrap();
+        struct DelayedErrorCache(Duration);
+        #[async_trait]
+        impl CacheRead for DelayedErrorCache {
+            async fn multi_get(&self, keys: &[Key]) -> HashMap<Key, CacheOpResult<Option<Value>>> {
+                tokio::time::sleep(self.0).await;
+                keys.iter()
+                    .map(|k| (k.clone(), Err(KVCacheError::Timeout("get".into()))))
+                    .collect()
+            }
+        }
 
-        let cache = FakeCache::from_iter(
-            [uncached_id, stale_id, later_id]
-                .map(|id| (id, Err(KVCacheError::Timeout("get".into())))),
-        );
         let fetcher = Arc::new(FakeLabelFetcher::default());
         let remote = RemoteSource::new(
-            Some(cache as _),
+            Some(Arc::new(DelayedErrorCache(Duration::from_millis(20)))),
             None,
             Arc::<FakeLabelFetcher>::clone(&fetcher),
             LabelMetrics::default(),
         )
-        .with_outage_budget(1)
-        .with_dragonfly(Arc::new(HangingCache), ServingMode::Ramp(ramp));
+        .with_outage_budget(1);
 
+        let stale_id = 2;
         let mut stale = StaleIds::default();
         stale.insert(stale_id);
 
         let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
-        let first = remote
-            .get(&[served_id, uncached_id, stale_id], &stale, Some(deadline))
-            .await;
+        let first = remote.get(&[1, stale_id], &stale, Some(deadline)).await;
         assert!(matches!(
-            first.get(&uncached_id),
+            first.get(&1),
             Some(Err(err)) if err.kind == FailureKind::Deadline
         ));
         assert!(matches!(
@@ -1772,10 +1552,69 @@ mod tests {
         ));
         assert!(fetcher.calls().is_empty());
 
-        let second = remote.get(&[later_id], &StaleIds::default(), None).await;
+        let second = remote.get(&[3], &StaleIds::default(), None).await;
         assert!(
-            second[&later_id].is_ok(),
+            second[&3].is_ok(),
             "past-deadline failure must not spend the outage budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn chunked_manhattan_batch_isolates_partial_failure() {
+        let stats = Arc::new(crate::testing::RecordedStats::default());
+        let metrics = LabelMetrics::new(Some(Arc::clone(&stats) as _));
+        let fetcher = Arc::new(FakeLabelFetcher {
+            fail_chunks_containing: Some(6),
+            ..FakeLabelFetcher::default().with_label(10, SafetyLabelType::ABUSIVE, Some(0.9))
+        });
+        let source = RemoteSource::new(
+            None,
+            None,
+            Arc::<FakeLabelFetcher>::clone(&fetcher),
+            metrics.clone(),
+        );
+
+        assert!(
+            source
+                .get(&[1, 2, 3, 4], &StaleIds::default(), None)
+                .await
+                .values()
+                .all(Result::is_ok)
+        );
+        let partial = source
+            .get(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], &StaleIds::default(), None)
+            .await;
+        assert_eq!(
+            fetcher.calls(),
+            vec![
+                vec![1, 2, 3, 4],
+                vec![1, 2, 3, 4],
+                vec![5, 6, 7, 8],
+                vec![9, 10]
+            ]
+        );
+        assert!((1..=4).chain(9..=10).all(|id| partial[&id].is_ok()));
+        assert_eq!(partial[&10].as_ref().unwrap().labels.len(), 1);
+        assert!(
+            (5..=8).all(
+                |id| matches!(partial[&id], Err(ref e) if e.kind == FailureKind::ManhattanFetch)
+            )
+        );
+
+        let down = Arc::new(FakeLabelFetcher {
+            batch_error: Some("down".into()),
+            ..Default::default()
+        });
+        let failed = RemoteSource::new(None, None, down, metrics)
+            .get(&[1, 2, 3, 4, 5], &StaleIds::default(), None)
+            .await;
+        assert!(failed.values().all(Result::is_err));
+        assert_eq!(
+            stats.count(
+                "vf_label_source_requests",
+                &[("source", "manhattan"), ("outcome", "failure")]
+            ),
+            1
         );
     }
 }

@@ -28,6 +28,7 @@ pub(crate) const ACTION_CONTROL_INFO_KEYS: &[&str] = &[
     "action_control_forced_recording",
     "action_control_follower_threshold",
     "action_control_skip_high_credibility",
+    "action_control_verified_organization_skips",
     "matched_rule_id",
     "rules_would_rule_id",
     "rules_would_action_specs",

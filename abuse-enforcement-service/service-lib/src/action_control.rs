@@ -73,6 +73,7 @@ pub const STATUS_NO_ACTIONS: &str = "no_actions";
 pub const FORCED_RECORDING_KEY: &str = "action_control_forced_recording";
 pub const FOLLOWER_THRESHOLD_KEY: &str = "action_control_follower_threshold";
 pub const SKIP_HIGH_CREDIBILITY_KEY: &str = "action_control_skip_high_credibility";
+pub const VERIFIED_ORGANIZATION_SKIPS_KEY: &str = "action_control_verified_organization_skips";
 
 pub fn lkey_for(
     entity: ControlEntity,
@@ -607,6 +608,9 @@ impl Resolved {
             if let Some(on) = self.author_skips.skip_high_credibility {
                 keys.push((SKIP_HIGH_CREDIBILITY_KEY.to_owned(), on.to_string()));
             }
+            if let Some(kinds) = self.author_skips.verified_organization_skips {
+                keys.push((VERIFIED_ORGANIZATION_SKIPS_KEY.to_owned(), kinds.names()));
+            }
         }
         if let Some(r) = &self.row {
             keys.extend(r.info_keys(self.mode == ControlMode::Recording, self.forced));
@@ -698,17 +702,38 @@ impl Snapshot {
         self.find(&Self::levels(entity, head, alias, classifier, bands))
     }
 
-                fn author_skips(&self, entity: ControlEntity, names: &[&str], factory: bool) -> AuthorSkips {
+                            fn author_skips(
+        &self,
+        entity: ControlEntity,
+        names: &[&str],
+        classifier: Option<&str>,
+        row: LevelRow,
+        factory: bool,
+    ) -> AuthorSkips {
         if factory {
             return AuthorSkips::default();
         }
-        names
+        let mut lkeys = Vec::new();
+        if let Some(scope) = self.row_scope(entity, names, classifier, false) {
+            lkeys.push(level_lkey(entity, scope.head, scope.classifier, row));
+            if scope.classifier.is_some()
+                && let Some((_, head)) = self.mover(entity, names, None)
+            {
+                lkeys.push(level_lkey(entity, &head.head, None, row));
+            }
+        }
+        let head = names
             .iter()
-            .find_map(|n| self.at(&lkey_for(entity, n, None, None)))
-            .map_or_else(AuthorSkips::default, |hit| match hit {
-                Hit::Record(_, r) => AuthorSkips::of(r),
-                Hit::Unreadable | Hit::Ambiguous => AuthorSkips::default(),
+            .map(|n| lkey_for(entity, n, None, None))
+            .find(|k| self.at(k).is_some());
+        lkeys
+            .iter()
+            .chain(head.as_ref())
+            .filter_map(|k| match self.at(k) {
+                Some(Hit::Record(_, r)) => Some(AuthorSkips::of(r)),
+                _ => None,
             })
+            .fold(AuthorSkips::default(), AuthorSkips::or)
     }
 
             fn of_rows(rows: &[(String, Vec<u8>)], except: &[&str]) -> Snapshot {
@@ -959,11 +984,15 @@ pub(crate) fn first_save_of_unknown_head(
     Ok(())
 }
 
+pub(crate) fn takes_author_skips(req: &ActionControlPutRequest) -> bool {
+    req.band.is_none() && (req.classifier.is_none() || req.confidence.is_some())
+}
+
 pub(crate) fn author_skips_after(
     req: &ActionControlPutRequest,
     before: Option<&ActionControlRecord>,
 ) -> AuthorSkips {
-    if req.classifier.is_some() || req.band.is_some() || req.confidence.is_some() {
+    if !takes_author_skips(req) {
         return AuthorSkips::default();
     }
     let kept = before.map_or_else(AuthorSkips::default, AuthorSkips::of);
@@ -972,6 +1001,10 @@ pub(crate) fn author_skips_after(
         skip_high_credibility: req
             .skip_high_credibility
             .unwrap_or(kept.skip_high_credibility),
+        verified_organization_skips: req
+            .verified_organization_skips
+            .unwrap_or(kept.verified_organization_skips)
+            .filter(|kinds| req.confidence.is_some() || !kinds.is_empty()),
     }
 }
 
@@ -1219,7 +1252,10 @@ impl ActionControl {
         let names: Vec<&str> = std::iter::once(input.head)
             .chain(cfg.aliases.get(input.head).map(String::as_str))
             .collect();
-        out.author_skips = snap.author_skips(entity, &names, input.factory);
+        let classifier = (!input.classifier.is_empty() && valid_name(input.classifier))
+            .then_some(input.classifier);
+        out.author_skips =
+            snap.author_skips(entity, &names, classifier, claim().row, input.factory);
         if let Some(m) = &out.matched {
             metrics::ACTION_CONTROL_DECISIONS_TOTAL
                 .with_label_values(&[
@@ -1925,13 +1961,13 @@ impl ActionControl {
                     .into(),
             );
         }
-        let sets_skips = req.follower_threshold.is_some() || req.skip_high_credibility.is_some();
-        if sets_skips
-            && (req.classifier.is_some() || req.band.is_some() || req.confidence.is_some())
-        {
+        let sets_skips = req.follower_threshold.is_some()
+            || req.skip_high_credibility.is_some()
+            || req.verified_organization_skips.is_some();
+        if sets_skips && !takes_author_skips(req) {
             return bad(
                 "author_skips_scope",
-                "the follower threshold and the credibility skip are set on the head record (no classifier, band or row)"
+                "the follower threshold, the credibility skip and the verified-organization skips are set on the head record or on one row (no band, and a classifier only with a row)"
                     .into(),
             );
         }
@@ -1947,7 +1983,7 @@ impl ActionControl {
         if factory && sets_skips {
             return bad(
                 "factory_author_skips",
-                "a Model Factory head keeps the default follower and credibility skips".into(),
+                "a Model Factory head keeps the default follower, credibility and verified-organization skips".into(),
             );
         }
         let skips = crate::safety_checks::follower_skip_view();
@@ -2288,10 +2324,12 @@ impl ActionControl {
             rollout_bp: None,
             follower_threshold: None,
             skip_high_credibility: None,
+            verified_organization_skips: None,
         };
         let skips = author_skips_after(&req, before.as_ref());
         rec.follower_threshold = skips.follower_threshold;
         rec.skip_high_credibility = skips.skip_high_credibility;
+        rec.verified_organization_skips = skips.verified_organization_skips;
         rec.v = rec.schema_version();
         let recording = || ActionControlRecord {
             mode: ControlMode::Recording,
@@ -2724,14 +2762,19 @@ pub(crate) mod test_support {
             rollout_bp: None,
             follower_threshold: None,
             skip_high_credibility: None,
+            verified_organization_skips: None,
         }
     }
 
             pub(crate) fn parse_as_older_image(bytes: &[u8]) -> Result<ActionControlRecord, String> {
         let value: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         if let Some(k) = value.as_object().and_then(|o| {
-            o.keys()
-                .find(|k| *k == "follower_threshold" || *k == "skip_high_credibility")
+            o.keys().find(|k| {
+                matches!(
+                    k.as_str(),
+                    "follower_threshold" | "skip_high_credibility" | "verified_organization_skips"
+                )
+            })
         }) {
             return Err(format!("unknown field `{k}`"));
         }
@@ -2769,6 +2812,38 @@ pub(crate) mod test_support {
         ac.publish(records, unreadable, true);
     }
 
+                    pub(crate) async fn refresh_as_image_before_row_skips(ac: &ActionControl) {
+        let rows = ac.store.scan(MH_PKEY).await.unwrap();
+        let prev = ac.snapshot();
+        let mut records = HashMap::new();
+        let mut unreadable = HashMap::new();
+        for (lkey, value) in rows {
+            let parsed = parse_record(&value).and_then(|rec| {
+                if rec.v > 10 {
+                    Err(format!("record version {} is newer than this pod", rec.v))
+                } else if rec.verified_organization_skips.is_some() {
+                    Err("unknown field `verified_organization_skips`".into())
+                } else {
+                    Ok(rec)
+                }
+            });
+            match parsed {
+                Ok(rec) => {
+                    records.insert(record_lkey(&rec), rec);
+                }
+                Err(err) => match prev.records.get(&lkey).filter(|r| r.v <= 10) {
+                    Some(old) => {
+                        records.insert(lkey, old.clone());
+                    }
+                    None => {
+                        unreadable.insert(lkey, (err, raw_version(&value)));
+                    }
+                },
+            }
+        }
+        ac.publish(records, unreadable, true);
+    }
+
     pub(crate) async fn loaded(
         records: &[ActionControlRecord],
     ) -> (Arc<ActionControl>, Arc<MemControlStore>) {
@@ -2792,8 +2867,11 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use xai_abuse_enforcement_types::action_control::{
-        AUTHOR_SKIPS_RECORD_VERSION, POST_SUSPENSION_OPTIONS_RECORD_VERSION,
-        RAISED_FOLLOWER_LIMIT_RECORD_VERSION, SUSPENSION_OPTIONS_RECORD_VERSION,
+        AUTHOR_SKIPS_RECORD_VERSION, ORGANIZATION_SKIPS_RECORD_VERSION,
+        POST_SUSPENSION_OPTIONS_RECORD_VERSION, RAISED_FOLLOWER_LIMIT_RECORD_VERSION,
+        ROW_AUTHOR_SKIPS_RECORD_VERSION, SUSPENSION_OPTIONS_RECORD_VERSION,
+        VerifiedOrgKind::{self, *},
+        VerifiedOrgKinds,
     };
 
     const SUSPEND: PageAction = PageAction::SUSPEND;
@@ -3897,6 +3975,7 @@ mod tests {
             rollout_bp: None,
             follower_threshold: None,
             skip_high_credibility: None,
+            verified_organization_skips: None,
         }
     }
 
@@ -5262,8 +5341,19 @@ mod tests {
                 ..put("H2", ControlMode::Recording, vec![])
             },
             ActionControlPutRequest {
-                follower_threshold: Some(None),
-                ..row_put("H2", LevelRow::High, ControlMode::Recording, vec![])
+                classifier: Some("c".into()),
+                verified_organization_skips: Some(Some(VerifiedOrgKinds::default())),
+                ..put("H2", ControlMode::Recording, vec![])
+            },
+            ActionControlPutRequest {
+                band: Some("b".into()),
+                verified_organization_skips: Some(None),
+                ..put("H2", ControlMode::Recording, vec![])
+            },
+            ActionControlPutRequest {
+                classifier: Some("c".into()),
+                verified_organization_skips: Some(Some(VerifiedOrgKinds::default())),
+                ..move_put("H2", RowsRequest::default())
             },
         ] {
             assert_eq!(code(set(&ac, narrow).await), "author_skips_scope");
@@ -5286,6 +5376,14 @@ mod tests {
             ActionControlPutRequest {
                 follower_threshold: Some(Some(ceiling)),
                 ..move_put("Factory", RowsRequest::default())
+            },
+            ActionControlPutRequest {
+                verified_organization_skips: Some(Some(VerifiedOrgKinds::default())),
+                ..move_put("Factory", RowsRequest::default())
+            },
+            ActionControlPutRequest {
+                follower_threshold: Some(Some(no_skip())),
+                ..row_put("Factory", LevelRow::High, ControlMode::Recording, vec![])
             },
         ] {
             assert_eq!(code(set(&ac, factory).await), "factory_author_skips");
@@ -5428,6 +5526,7 @@ mod tests {
         let want = AuthorSkips {
             follower_threshold: Some(no_skip()),
             skip_high_credibility: Some(false),
+            verified_organization_skips: None,
         };
         let r = resolve(&ac, "H", "c", &[]);
         assert!(r.page_driven());
@@ -5478,10 +5577,542 @@ mod tests {
     async fn the_list_says_the_service_takes_the_skips_and_their_default() {
         let (ac, _) = loaded(&[]).await;
         let list = ac.list(&on(), baked_safety()).await;
-        assert_eq!(list.feature_version, 10);
+        assert_eq!(list.feature_version, 11);
         let view = list.follower_skip.unwrap();
         assert_eq!(view, crate::safety_checks::follower_skip_view());
         assert!(view.today_threshold < view.ceiling);
+    }
+
+
+    fn orgs() -> VerifiedOrgKinds {
+        VerifiedOrgKinds::of([
+            VerifiedOrgKind::Business,
+            VerifiedOrgKind::Government,
+            VerifiedOrgKind::Organization,
+        ])
+    }
+
+    fn at_row(ac: &ActionControl, head: &str, classifier: &str, row: LevelRow) -> Resolved {
+        ac.resolve(
+            &ResolveInput {
+                confidence: Some(crate::confidence::Claim {
+                    row,
+                    unknown: false,
+                    evidence: None,
+                    now_ms: NOW_MS,
+                }),
+                ..input(head, classifier, &[])
+            },
+            &on(),
+            |_| true,
+        )
+    }
+
+    fn info(r: &Resolved, key: &str) -> Option<String> {
+        r.info_keys()
+            .into_iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+    }
+
+            async fn head_on_rows_below_the_ceiling() -> (Arc<ActionControl>, Arc<MemControlStore>) {
+        let (ac, store) = loaded(&[]).await;
+        let rows = RowsRequest {
+            high: Some(setting(ControlMode::Live, vec![SUSPEND])),
+            mid: Some(setting(ControlMode::Live, vec![SUSPEND])),
+            ..Default::default()
+        };
+        let moved = ActionControlPutRequest {
+            follower_threshold: Some(Some(no_skip())),
+            skip_high_credibility: Some(Some(false)),
+            ..move_put("H", rows)
+        };
+        set(&ac, moved).await.unwrap();
+        (ac, store)
+    }
+
+                    #[tokio::test]
+    async fn a_row_raises_its_own_ceiling_and_skips_its_own_organizations() {
+        let (ac, store) = head_on_rows_below_the_ceiling().await;
+        let ceiling = crate::safety_checks::follower_ceiling() as u32;
+        let wide = |confirm: Option<&str>, repeated: Option<u32>| ActionControlPutRequest {
+            expected_version: Some(1),
+            confirm: confirm.map(Into::into),
+            follower_threshold: Some(Some(999_999)),
+            confirm_follower_limit: repeated,
+            verified_organization_skips: Some(Some(orgs())),
+            ..row_put("H", LevelRow::High, ControlMode::Live, vec![SUSPEND])
+        };
+        for (confirm, repeated) in [
+            (Some(CONFIRM_WORD), None),
+            (None, Some(999_999)),
+            (Some(CONFIRM_WORD), Some(999_998)),
+        ] {
+            assert_eq!(
+                code(set(&ac, wide(confirm, repeated)).await),
+                "follower_limit_unconfirmed",
+                "{confirm:?} {repeated:?}"
+            );
+        }
+        let out = set(&ac, wide(Some(CONFIRM_WORD), Some(999_999)))
+            .await
+            .unwrap();
+        assert!(
+            out.harsher_because.contains(&format!(
+                "high row: raises the follower ceiling ({ceiling}+ to 999999+), acting on accounts every other head skips"
+            )),
+            "{:?}",
+            out.harsher_because
+        );
+        assert!(
+            out.harsher_because
+                .iter()
+                .all(|w| w.starts_with("high row: ")),
+            "only the high row changes: {:?}",
+            out.harsher_because
+        );
+        let high = stored(&store, "user/l/H/high");
+        assert_eq!(
+            (
+                high.follower_threshold,
+                high.skip_high_credibility,
+                high.verified_organization_skips,
+                high.v
+            ),
+            (
+                Some(999_999),
+                None,
+                Some(orgs()),
+                ORGANIZATION_SKIPS_RECORD_VERSION
+            )
+        );
+        let head = stored(&store, "user/h/H");
+        assert_eq!(
+            (head.follower_threshold, head.verified_organization_skips),
+            (Some(no_skip()), None)
+        );
+        assert_eq!(skips_of(&stored(&store, "user/l/H/mid")), (None, None));
+
+        let r = at_row(&ac, "H", "c", LevelRow::High);
+        assert!(r.page_driven());
+        assert_eq!(
+            r.author_skips,
+            AuthorSkips {
+                follower_threshold: Some(999_999),
+                skip_high_credibility: Some(false),
+                verified_organization_skips: Some(orgs()),
+            }
+        );
+        assert_eq!(
+            info(&r, VERIFIED_ORGANIZATION_SKIPS_KEY).as_deref(),
+            Some("business,government,organization")
+        );
+        assert_eq!(info(&r, FOLLOWER_THRESHOLD_KEY).as_deref(), Some("999999"));
+        let mid = at_row(&ac, "H", "c", LevelRow::Mid);
+        assert_eq!(
+            mid.author_skips,
+            AuthorSkips {
+                follower_threshold: Some(no_skip()),
+                skip_high_credibility: Some(false),
+                verified_organization_skips: None,
+            }
+        );
+        assert_eq!(info(&mid, VERIFIED_ORGANIZATION_SKIPS_KEY), None);
+        assert_eq!(
+            info(&mid, FOLLOWER_THRESHOLD_KEY),
+            Some(no_skip().to_string())
+        );
+        let missing = at_row(&ac, "H", "c", LevelRow::Missing);
+        assert_eq!(missing.author_skips, mid.author_skips);
+
+        let same = ActionControlPutRequest {
+            expected_version: Some(2),
+            confirm: None,
+            ..row_put("H", LevelRow::High, ControlMode::Live, vec![SUSPEND])
+        };
+        let kept = set(&ac, same).await.unwrap();
+        assert!(
+            kept.harsher_because.is_empty(),
+            "{:?}",
+            kept.harsher_because
+        );
+        let high = stored(&store, "user/l/H/high");
+        assert_eq!(
+            (high.follower_threshold, high.verified_organization_skips),
+            (Some(999_999), Some(orgs())),
+            "a save that leaves the skips out keeps them"
+        );
+    }
+
+                    #[tokio::test]
+    async fn a_row_skip_change_is_judged_on_what_the_row_reads() {
+        let (ac, store) = head_on_rows_below_the_ceiling().await;
+        let row = |version: u64, confirm: bool| ActionControlPutRequest {
+            expected_version: Some(version),
+            confirm: confirm.then(|| CONFIRM_WORD.into()),
+            ..row_put("H", LevelRow::High, ControlMode::Live, vec![SUSPEND])
+        };
+        set(
+            &ac,
+            ActionControlPutRequest {
+                verified_organization_skips: Some(Some(orgs())),
+                ..row(1, false)
+            },
+        )
+        .await
+        .unwrap();
+        let fewer = |version: u64, confirm: bool| ActionControlPutRequest {
+            verified_organization_skips: Some(Some(VerifiedOrgKinds::of([Business]))),
+            ..row(version, confirm)
+        };
+        match set(&ac, fewer(2, false)).await {
+            Err(SetError::Invalid("confirm_required", msg)) => assert!(
+                msg.contains(
+                    "high row: stops skipping verified organizations (government, organization)"
+                ),
+                "{msg}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        set(&ac, fewer(2, true)).await.unwrap();
+        let cleared = |version: u64, confirm: bool| ActionControlPutRequest {
+            verified_organization_skips: Some(None),
+            ..row(version, confirm)
+        };
+        match set(&ac, cleared(3, false)).await {
+            Err(SetError::Invalid("confirm_required", msg)) => {
+                assert!(msg.contains("(business)"), "{msg}")
+            }
+            other => panic!("{other:?}"),
+        }
+        set(&ac, cleared(3, true)).await.unwrap();
+        assert_eq!(
+            stored(&store, "user/l/H/high").verified_organization_skips,
+            None
+        );
+
+        set(
+            &ac,
+            ActionControlPutRequest {
+                follower_threshold: Some(Some(999_999)),
+                confirm_follower_limit: Some(999_999),
+                ..row(4, true)
+            },
+        )
+        .await
+        .unwrap();
+        let back = set(
+            &ac,
+            ActionControlPutRequest {
+                follower_threshold: Some(None),
+                ..row(5, false)
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            back.harsher_because.is_empty(),
+            "{:?}",
+            back.harsher_because
+        );
+        let high = stored(&store, "user/l/H/high");
+        assert_eq!(skips_of(&high), (None, None));
+        assert!(high.v < ROW_AUTHOR_SKIPS_RECORD_VERSION, "{}", high.v);
+        assert_eq!(
+            at_row(&ac, "H", "c", LevelRow::High)
+                .author_skips
+                .follower_threshold,
+            Some(no_skip())
+        );
+    }
+
+            #[tokio::test]
+    async fn head_verified_organization_skips_harshness_guard() {
+        let (ac, _) = loaded(&[]).await;
+        set(&ac, put("H", ControlMode::Live, vec![SUSPEND]))
+            .await
+            .unwrap();
+        let added = set(
+            &ac,
+            ActionControlPutRequest {
+                expected_version: Some(1),
+                confirm: None,
+                verified_organization_skips: Some(Some(VerifiedOrgKinds::of([
+                    Organization,
+                    Business,
+                ]))),
+                ..put("H", ControlMode::Live, vec![SUSPEND])
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            added.harsher_because.is_empty(),
+            "{:?}",
+            added.harsher_because
+        );
+        let added2 = set(
+            &ac,
+            ActionControlPutRequest {
+                expected_version: Some(2),
+                confirm: None,
+                verified_organization_skips: Some(Some(VerifiedOrgKinds::of([
+                    Organization,
+                    Business,
+                    Affiliate,
+                ]))),
+                ..put("H", ControlMode::Live, vec![SUSPEND])
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            added2.harsher_because.is_empty(),
+            "{:?}",
+            added2.harsher_because
+        );
+        let drop_business = ActionControlPutRequest {
+            expected_version: Some(3),
+            confirm: None,
+            verified_organization_skips: Some(Some(VerifiedOrgKinds::of([
+                Organization,
+                Affiliate,
+            ]))),
+            ..put("H", ControlMode::Live, vec![SUSPEND])
+        };
+        match set(&ac, drop_business.clone()).await {
+            Err(SetError::Invalid("confirm_required", msg)) => {
+                assert!(
+                    msg.contains("stops skipping verified organizations (business)"),
+                    "{msg}"
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+        set(
+            &ac,
+            ActionControlPutRequest {
+                confirm: Some(CONFIRM_WORD.into()),
+                ..drop_business
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+                #[tokio::test]
+    async fn a_classifier_row_then_the_head_row_then_the_head_record() {
+        let mut head = record("H", None, None, ControlMode::Rows, vec![]);
+        head.follower_threshold = Some(no_skip());
+        head.skip_high_credibility = Some(false);
+        let mut head_high = row_rec("H", LevelRow::High, ControlMode::Live, vec![SUSPEND]);
+        head_high.follower_threshold = Some(999_999);
+        head_high.verified_organization_skips =
+            Some(VerifiedOrgKinds::of([VerifiedOrgKind::Business]));
+        let head_mid = row_rec("H", LevelRow::Mid, ControlMode::Live, vec![SUSPEND]);
+        let classifier = record("H", Some("c"), None, ControlMode::Rows, vec![]);
+        let cl_row = |row: LevelRow| ActionControlRecord {
+            confidence: Some(row),
+            ..record("H", Some("c"), None, ControlMode::Live, vec![SUSPEND])
+        };
+        let mut c_high = cl_row(LevelRow::High);
+        c_high.verified_organization_skips = Some(VerifiedOrgKinds::default());
+        let mut c_mid = cl_row(LevelRow::Mid);
+        c_mid.skip_high_credibility = Some(true);
+        let plain = live("Plain", None, None, vec![SUSPEND]);
+        let mut stale = row_rec("Plain", LevelRow::High, ControlMode::Live, vec![SUSPEND]);
+        stale.follower_threshold = Some(999_999);
+        stale.verified_organization_skips = Some(orgs());
+        let mut all = vec![
+            head, head_high, head_mid, classifier, c_high, c_mid, plain, stale,
+        ];
+        for r in &mut all {
+            r.v = r.schema_version();
+        }
+        let (ac, _) = loaded(&all).await;
+
+        let skips =
+            |classifier: &str, row: LevelRow| at_row(&ac, "H", classifier, row).author_skips;
+        assert_eq!(
+            skips("c", LevelRow::High),
+            AuthorSkips {
+                follower_threshold: Some(999_999),
+                skip_high_credibility: Some(false),
+                verified_organization_skips: Some(VerifiedOrgKinds::default()),
+            },
+            "classifier row, then head row, then head record"
+        );
+        assert_eq!(
+            info(
+                &at_row(&ac, "H", "c", LevelRow::High),
+                VERIFIED_ORGANIZATION_SKIPS_KEY
+            )
+            .as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            skips("c", LevelRow::Mid),
+            AuthorSkips {
+                follower_threshold: Some(no_skip()),
+                skip_high_credibility: Some(true),
+                verified_organization_skips: None,
+            }
+        );
+        assert_eq!(
+            skips("d", LevelRow::High),
+            AuthorSkips {
+                follower_threshold: Some(999_999),
+                skip_high_credibility: Some(false),
+                verified_organization_skips: Some(VerifiedOrgKinds::of([
+                    VerifiedOrgKind::Business
+                ])),
+            },
+            "another classifier is on the head's rows"
+        );
+        assert_eq!(
+            skips("d", LevelRow::Missing),
+            AuthorSkips {
+                follower_threshold: Some(no_skip()),
+                skip_high_credibility: Some(false),
+                verified_organization_skips: None,
+            }
+        );
+        let plain = at_row(&ac, "Plain", "c", LevelRow::High);
+        assert!(plain.page_driven());
+        assert_eq!(
+            plain.author_skips,
+            AuthorSkips::default(),
+            "a row of a scope not on rows decides nothing"
+        );
+    }
+
+                #[tokio::test]
+    async fn a_row_with_skips_is_refused_by_an_image_before_them() {
+        let (ac, store) = head_on_rows_below_the_ceiling().await;
+        let old = Arc::new(ActionControl::new(
+            store.clone(),
+            "prod".into(),
+            "pod-old".into(),
+        ));
+        refresh_as_image_before_row_skips(&old).await;
+        assert_eq!(
+            at_row(&old, "H", "c", LevelRow::High).mode,
+            ControlMode::Live
+        );
+
+        let threshold_only = ActionControlPutRequest {
+            expected_version: Some(1),
+            follower_threshold: Some(Some(999_999)),
+            confirm_follower_limit: Some(999_999),
+            ..row_put("H", LevelRow::High, ControlMode::Live, vec![SUSPEND])
+        };
+        set(&ac, threshold_only).await.unwrap();
+        let high = stored(&store, "user/l/H/high");
+        assert_eq!(high.v, ROW_AUTHOR_SKIPS_RECORD_VERSION);
+        assert!(high.v > POST_SUSPENSION_OPTIONS_RECORD_VERSION);
+        let fresh = Arc::new(ActionControl::new(
+            store.clone(),
+            "prod".into(),
+            "pod-fresh".into(),
+        ));
+        refresh_as_image_before_row_skips(&fresh).await;
+        let r = at_row(&fresh, "H", "c", LevelRow::High);
+        assert_eq!(
+            (r.mode, r.forced),
+            (ControlMode::Recording, Some("unreadable")),
+            "a pod that never read the row records only"
+        );
+        refresh_as_image_before_row_skips(&old).await;
+        let held = old.snapshot();
+        assert_eq!(
+            held.records["user/l/H/high"].follower_threshold, None,
+            "a pod that read the row before keeps its copy, with the head's skips"
+        );
+        assert_eq!(held.records["user/l/H/high"].version, 1);
+        let mid = at_row(&fresh, "H", "c", LevelRow::Mid);
+        assert_eq!((mid.mode, mid.forced), (ControlMode::Live, None));
+        assert_eq!(mid.author_skips.follower_threshold, Some(no_skip()));
+
+        let head_orgs = ActionControlPutRequest {
+            expected_version: Some(1),
+            verified_organization_skips: Some(Some(orgs())),
+            ..move_put(
+                "H",
+                RowsRequest {
+                    high: Some(RowSetting {
+                        expected_version: Some(2),
+                        ..setting(ControlMode::Live, vec![SUSPEND])
+                    }),
+                    mid: Some(RowSetting {
+                        expected_version: Some(1),
+                        ..setting(ControlMode::Live, vec![SUSPEND])
+                    }),
+                    low: Some(RowSetting {
+                        expected_version: Some(1),
+                        ..setting(ControlMode::Recording, vec![])
+                    }),
+                    missing: Some(RowSetting {
+                        expected_version: Some(1),
+                        ..setting(ControlMode::Recording, vec![])
+                    }),
+                },
+            )
+        };
+        set(&ac, head_orgs).await.unwrap();
+        assert_eq!(
+            stored(&store, "user/h/H").v,
+            ORGANIZATION_SKIPS_RECORD_VERSION
+        );
+        assert_eq!(
+            stored(&store, "user/l/H/high").follower_threshold,
+            Some(999_999),
+            "a move keeps each row's own skips"
+        );
+        let fresh = Arc::new(ActionControl::new(
+            store.clone(),
+            "prod".into(),
+            "pod-fresh-2".into(),
+        ));
+        refresh_as_image_before_row_skips(&fresh).await;
+        let mid = at_row(&fresh, "H", "c", LevelRow::Mid);
+        assert_eq!(
+            mid.mode,
+            ControlMode::Recording,
+            "a head record it can't read takes the head off rows there: {mid:?}"
+        );
+    }
+
+            #[tokio::test]
+    async fn an_empty_organization_list_is_stored_on_rows_only() {
+        let (ac, store) = head_on_rows_below_the_ceiling().await;
+        let none = Some(Some(VerifiedOrgKinds::default()));
+        set(
+            &ac,
+            ActionControlPutRequest {
+                expected_version: Some(1),
+                verified_organization_skips: none,
+                ..row_put("H", LevelRow::High, ControlMode::Live, vec![SUSPEND])
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            stored(&store, "user/l/H/high").verified_organization_skips,
+            Some(VerifiedOrgKinds::default())
+        );
+        let (ac, store) = loaded(&[]).await;
+        set(
+            &ac,
+            ActionControlPutRequest {
+                verified_organization_skips: none,
+                ..put("Flat", ControlMode::Live, vec![SUSPEND])
+            },
+        )
+        .await
+        .unwrap();
+        let head = stored(&store, "user/h/Flat");
+        assert_eq!(head.verified_organization_skips, None);
+        assert!(head.v < ORGANIZATION_SKIPS_RECORD_VERSION, "{}", head.v);
     }
 
     #[tokio::test]

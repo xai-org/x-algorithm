@@ -337,6 +337,9 @@ fn compile_leaf(predicate: Predicate, positive: bool) -> GuardAcc {
             UserLeaf::AuthorFollowsViewer => (AUTHOR_FOLLOWS_VIEWER, 0, None, None),
             UserLeaf::IsSourceTweet
             | UserLeaf::RequestCountryIs(_)
+            | UserLeaf::ViewerOptInSafeSearch
+            | UserLeaf::ViewerOptInHideBlockedAndMuted
+            | UserLeaf::SearchQueryScopedToAuthor
             | UserLeaf::ViewerHasBlinkLabel
             | UserLeaf::IsSelfQuote
             | UserLeaf::AuthorHasDefaultProfileImage

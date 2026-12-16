@@ -35,6 +35,7 @@ impl From<&pb::PhoenixScores> for PhoenixScores {
             click_dwell_time: s.click_dwell_time,
             home_video_continuation_secs: s.home_video_continuation_secs,
             home_profile_visit_secs: s.home_profile_visit_secs,
+            home_future_time_5m_secs: s.home_future_time_5m_secs,
         }
     }
 }
@@ -73,6 +74,7 @@ impl From<&PhoenixScores> for pb::PhoenixScores {
             home_video_continuation_secs: s.home_video_continuation_secs,
             home_profile_visit_secs: s.home_profile_visit_secs,
             continuous_values: Default::default(),
+            home_future_time_5m_secs: s.home_future_time_5m_secs,
         }
     }
 }
@@ -99,6 +101,7 @@ impl CandidateScoringInputs {
             weighted_score: c.weighted_score,
             author_exploration_bonus: 0.0,
             user_video_continuation_secs: None,
+            future_time_5m_centered_secs: None,
         }
     }
 }

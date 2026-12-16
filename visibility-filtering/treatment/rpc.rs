@@ -11,7 +11,7 @@ use crate::rules::{RerenderReason, RuleId, SafetyLevel};
 use prost::bytes::Bytes;
 use std::sync::LazyLock;
 use vf_pb::tweet_evaluation::Outcome as TweetEvaluationOutcome;
-use vf_pb::NotificationDropReason;
+use vf_pb::{NotificationDropReason, SearchDropReason};
 use xai_visibility_filtering::models::FilteredReason;
 use xai_visibility_filtering_proto as vf_pb;
 use xai_x_thrift::tweet_service::{TweetFieldsResultNotFound, TweetFieldsResultState};
@@ -385,6 +385,157 @@ pub(crate) fn notification_reason_label(reason: NotificationDropReason) -> &'sta
         NotificationDropReason::PostNotFound => "post_not_found",
         NotificationDropReason::MutedKeyword => "muted_keyword",
     }
+}
+
+pub(crate) fn search_result(evaluation: &Evaluation) -> vf_pb::SearchVisibilityResult {
+    use vf_pb::search_visibility_result::Outcome;
+    let dropped = |reason: SearchDropReason| {
+        Outcome::Dropped(vf_pb::SearchDropped {
+            reason: Some(reason.into()),
+        })
+    };
+    let outcome = match evaluation {
+        Evaluation::Complete { verdict, .. } => match verdict {
+            Verdict::Withheld(Decided { id, .. }) => dropped(search_drop_reason(*id)),
+            Verdict::Fosnr(_) | Verdict::Shown { .. } => Outcome::Allowed(vf_pb::Allowed {}),
+        },
+        Evaluation::NotFound(Lookup::Tweet | Lookup::SharedTweet) | Evaluation::Deleted(_) => {
+            Outcome::NotFound(vf_pb::NotFound {})
+        }
+        Evaluation::NotFound(Lookup::Author | Lookup::SharedAuthor) => {
+            dropped(SearchDropReason::AuthorInactive)
+        }
+        Evaluation::Partial { .. } | Evaluation::Failed(_) => Outcome::Failed(vf_pb::Failed {}),
+    };
+    vf_pb::SearchVisibilityResult {
+        outcome: Some(outcome),
+    }
+}
+
+const SEARCH_DROP_REASONS: [(RuleId, SearchDropReason); 41] = [
+    (RuleId::SuspendedAuthor, SearchDropReason::AuthorInactive),
+    (RuleId::DeactivatedAuthor, SearchDropReason::AuthorInactive),
+    (RuleId::ErasedAuthor, SearchDropReason::AuthorInactive),
+    (RuleId::OffboardedAuthor, SearchDropReason::AuthorInactive),
+    (RuleId::ProtectedAuthor, SearchDropReason::AuthorProtected),
+    (
+        RuleId::SearchViewerBlocksAuthor,
+        SearchDropReason::ViewerBlocksAuthor,
+    ),
+    (
+        RuleId::SearchViewerMutesAuthor,
+        SearchDropReason::ViewerMutesAuthor,
+    ),
+    (
+        RuleId::SafeSearchNsfwAdminAuthor,
+        SearchDropReason::SafeSearch,
+    ),
+    (
+        RuleId::SafeSearchNsfwUserAuthor,
+        SearchDropReason::SafeSearch,
+    ),
+    (
+        RuleId::SafeSearchNsfwHighPrecisionUserLabel,
+        SearchDropReason::SafeSearch,
+    ),
+    (
+        RuleId::SafeSearchNsfwHighRecallUserLabel,
+        SearchDropReason::SafeSearch,
+    ),
+    (
+        RuleId::SafeSearchNsfwAvatarUserLabel,
+        SearchDropReason::SafeSearch,
+    ),
+    (
+        RuleId::SafeSearchNsfwBannerUserLabel,
+        SearchDropReason::SafeSearch,
+    ),
+    (
+        RuleId::SafeSearchNsfwTextUserLabel,
+        SearchDropReason::SafeSearch,
+    ),
+    (
+        RuleId::SafeSearchAbusiveHighRecallUserLabel,
+        SearchDropReason::SafeSearch,
+    ),
+    (
+        RuleId::SafeSearchNotGraduatedUserLabel,
+        SearchDropReason::SafeSearch,
+    ),
+    (
+        RuleId::SafeSearchDownrankSpamReplyUserLabel,
+        SearchDropReason::SafeSearch,
+    ),
+    (
+        RuleId::SafeSearchNsfwAdminTweetFlag,
+        SearchDropReason::SafeSearch,
+    ),
+    (
+        RuleId::SafeSearchNsfwUserTweetFlag,
+        SearchDropReason::SafeSearch,
+    ),
+    (
+        RuleId::SafeSearchNsfwHighPrecision,
+        SearchDropReason::SafeSearch,
+    ),
+    (
+        RuleId::SafeSearchNsfwHighRecall,
+        SearchDropReason::SafeSearch,
+    ),
+    (RuleId::SafeSearchNsfwText, SearchDropReason::SafeSearch),
+    (
+        RuleId::SafeSearchNsfwTextHighPrecision,
+        SearchDropReason::SafeSearch,
+    ),
+    (RuleId::SafeSearchNsfwVideo, SearchDropReason::SafeSearch),
+    (
+        RuleId::SafeSearchNsfwCardImage,
+        SearchDropReason::SafeSearch,
+    ),
+    (
+        RuleId::SafeSearchNsfwReportedHeuristics,
+        SearchDropReason::SafeSearch,
+    ),
+    (
+        RuleId::SafeSearchGoreAndViolenceHighPrecision,
+        SearchDropReason::SafeSearch,
+    ),
+    (
+        RuleId::SafeSearchGoreAndViolenceReportedHeuristics,
+        SearchDropReason::SafeSearch,
+    ),
+    (
+        RuleId::SafeSearchGoreAndViolenceTopicHighRecall,
+        SearchDropReason::SafeSearch,
+    ),
+    (
+        RuleId::SafeSearchGoreAndViolence,
+        SearchDropReason::SafeSearch,
+    ),
+    (RuleId::SafeSearchAbusive, SearchDropReason::SafeSearch),
+    (
+        RuleId::SafeSearchBystanderAbusive,
+        SearchDropReason::SafeSearch,
+    ),
+    (
+        RuleId::SafeSearchDownrankSpamReply,
+        SearchDropReason::SafeSearch,
+    ),
+    (RuleId::SafeSearchUntrustedUrl, SearchDropReason::SafeSearch),
+    (RuleId::Spam, SearchDropReason::Spam),
+    (RuleId::SpamHighRecall, SearchDropReason::Spam),
+    (RuleId::SmyteSpamTweet, SearchDropReason::Spam),
+    (RuleId::CopypastaSpamAllViewers, SearchDropReason::Spam),
+    (RuleId::CopypastaSpamNonFollower, SearchDropReason::Spam),
+    (RuleId::LegalTakedown, SearchDropReason::Takedown),
+    (RuleId::LocalLawsTakedown, SearchDropReason::Takedown),
+];
+
+fn search_drop_reason(rule: RuleId) -> SearchDropReason {
+    SEARCH_DROP_REASONS
+        .iter()
+        .find(|&&(id, _)| id == rule)
+        .map_or(SearchDropReason::Unspecified, |&(_, reason)| reason)
 }
 
 #[cfg(test)]

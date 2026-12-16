@@ -1,6 +1,6 @@
 use crate::models::{
     AuthorId, NotificationKind, PlacedCandidate, Placement, RawCandidate, RequestFacts,
-    RequestViewer, RetweetMerge, TweetId,
+    RequestViewer, RetweetMerge, SearchContext, TweetId,
 };
 use crate::params::{ClientSwitches, RequestedSwitches};
 use crate::post_evaluator::PostBatch;
@@ -61,6 +61,35 @@ pub(crate) fn notification_level(number: i32) -> Result<SafetyLevel, Status> {
             Status::unimplemented("FilterNotifications does not serve this safety level")
         }
     })
+}
+
+pub(crate) struct SearchRequest {
+    pub(crate) viewer: RequestViewer,
+    pub(crate) search: SearchContext,
+    pub(crate) rows: Vec<PlacedCandidate>,
+}
+
+pub(crate) fn filter_search(
+    request: &vf_pb::FilterSearchRequest,
+    context: Option<TwitterContextViewer>,
+) -> SearchRequest {
+    let viewer = RequestViewer::with_context(request.viewer_id, context);
+    let search = SearchContext::from_proto(request.search_context, viewer.id().is_some());
+    let rows = request
+        .post_ids
+        .iter()
+        .map(|&post_id| {
+            PlacedCandidate::standalone(RawCandidate {
+                tweet_id: TweetId(post_id),
+                request_author_id: None,
+            })
+        })
+        .collect();
+    SearchRequest {
+        viewer,
+        search,
+        rows,
+    }
 }
 
 pub(crate) fn filter_tweets(
@@ -256,4 +285,28 @@ pub(crate) fn evaluate_tweets_batch(
             experiments: Default::default(),
         },
     )
+}
+
+pub(crate) fn filter_search_batch(
+    rule_engine: &RuleEngine,
+    client_switches: &ClientSwitches,
+    request: SearchRequest,
+    safety_level: SafetyLevel,
+) -> PostBatch {
+    let facts = client_switches
+        .resolve_facts(
+            request.viewer,
+            RequestedSwitches {
+                client_capability: false,
+                rule_switches: rule_engine.rule_switches(safety_level),
+                experiments: rule_engine.experiments(safety_level),
+            },
+        )
+        .with_search(request.search);
+    PostBatch {
+        facts,
+        safety_level,
+        candidates: request.rows,
+        retweet_merge: RetweetMerge::Merged,
+    }
 }

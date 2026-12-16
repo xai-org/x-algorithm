@@ -21,6 +21,7 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 GENERATION_RE = re.compile(r"_(\d{10})\.parquet$")
+SECONDARY_SETTLE_SECONDS = 180
 META_FILENAME = "meta.json"
 STAGED_ARRAYS = (
     "post_ids",
@@ -112,7 +113,53 @@ def pinned_path(logical_path: str, generation: int) -> str:
     return str(base.with_name(f"{base.stem}_{generation}{base.suffix}"))
 
 
+def _source_groups(logical_paths: Mapping[str, str]) -> list[dict[str, str]]:
+    groups: dict[str, dict[str, str]] = {}
+    for name, logical in logical_paths.items():
+        groups.setdefault(os.path.dirname(os.path.abspath(logical)), {})[name] = logical
+    return sorted(groups.values(), key=len, reverse=True)
+
+
+def _published_generations(logical: str) -> set[int]:
+    base = Path(logical)
+    pattern = re.compile(rf"{re.escape(base.stem)}_(\d{{10}})\.parquet")
+    if not base.parent.is_dir():
+        return set()
+    return {
+        int(match.group(1))
+        for entry in os.listdir(base.parent)
+        if (match := pattern.fullmatch(entry)) is not None
+    }
+
+
+def _settled_generation(logical_paths: Mapping[str, str], generation: int) -> int | None:
+    common = set.intersection(*(_published_generations(p) for p in logical_paths.values()))
+    return max((g for g in common if g <= generation - SECONDARY_SETTLE_SECONDS), default=None)
+
+
+def generation_paths(logical_paths: Mapping[str, str], generation: int) -> dict[str, str] | None:
+    if not logical_paths:
+        return None
+    primary, *secondaries = _source_groups(logical_paths)
+    paths = {name: pinned_path(p, generation) for name, p in primary.items()}
+    for group in secondaries:
+        settled = _settled_generation(group, generation)
+        if settled is None:
+            return None
+        paths.update({name: pinned_path(p, settled) for name, p in group.items()})
+    return {name: paths[name] for name in logical_paths}
+
+
 def select_generation(logical_paths: Mapping[str, str]) -> int | None:
+    if not logical_paths:
+        return None
+    generation = _coherent_generation(_source_groups(logical_paths)[0])
+    if generation is None or generation_paths(logical_paths, generation) is None:
+        return None
+    return generation
+
+
+def _coherent_generation(logical_paths: Mapping[str, str]) -> int | None:
     generations = []
     for logical in logical_paths.values():
         try:
@@ -172,8 +219,11 @@ def load_generation(config: StagerConfig, generation: int) -> tuple[np.ndarray, 
             "Corpus staging requires local generation-stable datasets; "
             "HOME_COLD/HOME_HOT use the synchronous loader"
         )
+    pinned = generation_paths(logical, generation)
+    if pinned is None:
+        raise ValueError(f"No dataset generation settled before corpus generation {generation}")
     datasets = [RetrievalDataset[name] for name in config.dataset_names]
-    paths = {RetrievalDataset[name]: pinned_path(p, generation) for name, p in logical.items()}
+    paths = {RetrievalDataset[name]: p for name, p in pinned.items()}
     return RetrievalDataset.load_datasets(
         datasets,
         max_posts=config.max_posts,
@@ -277,7 +327,7 @@ def stage_generation(config: StagerConfig, generation: int, hash_table: Any) -> 
         "fingerprint": config.fingerprint(),
         "rows": int(len(post_ids)),
         "real_rows": int(np.count_nonzero(post_ids)),
-        "files": {name: pinned_path(p, generation) for name, p in logical.items()},
+        "files": generation_paths(logical, generation) or {},
         "load_seconds": loaded - start,
         "hash_seconds": hashed - loaded,
         "staged_at": time.time(),

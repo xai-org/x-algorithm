@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 use cel::Program;
 use serde::{Deserialize, Serialize};
 use xai_abuse_enforcement_types::action_control::{
-    self as types, ActionControlRecord, FollowerSkipView,
+    self as types, ActionControlRecord, FollowerSkipView, VerifiedOrgKind, VerifiedOrgKinds,
 };
 pub use xai_abuse_enforcement_types::action_control::{
     AlwaysOnCheckView, SafetyCheckView, SafetyChecksByEntity, SafetyChecksStatus,
@@ -228,14 +228,47 @@ pub const INVITED_REPLY_UNKNOWN: SafetyCheck = SafetyCheck {
     when: "the reply's parent post couldn't be read",
 };
 
+pub const VERIFIED_ORGANIZATION: SafetyCheck = SafetyCheck {
+    id: "verified_organization",
+    reason: "verified_organization_skipped",
+    when: "gizmoduck shows the account with a verified-organization kind the head or row skips",
+};
+
 const SERVICE_ONLY: &[&str] = &[
     FOLLOWER_CEILING.id,
     GIZMODUCK_TEST_USER.id,
     TEST_ACCOUNT.id,
     GREY_BADGE.id,
+    VERIFIED_ORGANIZATION.id,
     INVITED_REPLY.id,
     INVITED_REPLY_UNKNOWN.id,
 ];
+
+pub fn verified_org_kinds(user: &GizmoduckFacts) -> VerifiedOrgKinds {
+    if !user.present {
+        return VerifiedOrgKinds::default();
+    }
+    let checkmark = user.verified_type.as_deref();
+    VerifiedOrgKinds::of(
+        [
+            (checkmark == Some("Business")).then_some(VerifiedOrgKind::Business),
+            (checkmark == Some("Government")).then_some(VerifiedOrgKind::Government),
+            user.is_verified_organization
+                .then_some(VerifiedOrgKind::Organization),
+            user.is_affiliate.then_some(VerifiedOrgKind::Affiliate),
+        ]
+        .into_iter()
+        .flatten(),
+    )
+}
+
+pub fn verified_organization_kind(facts: &Facts, skips: AuthorSkips) -> Option<VerifiedOrgKind> {
+    let mut kinds = verified_org_kinds(facts.user());
+    if facts.user().present && facts.cred().is_grey_badge == Some(true) {
+        kinds = VerifiedOrgKinds::of(kinds.iter().chain([VerifiedOrgKind::Government]));
+    }
+    kinds.first_shared(skips.skipped_org_kinds())
+}
 
 pub fn grey_badge_stop(facts: &Facts) -> Option<&'static SafetyCheck> {
     let is_grey = facts.cred().is_grey_badge == Some(true)
@@ -509,6 +542,7 @@ pub fn follower_ceiling() -> u64 {
 pub struct AuthorSkips {
     pub follower_threshold: Option<u32>,
     pub skip_high_credibility: Option<bool>,
+    pub verified_organization_skips: Option<VerifiedOrgKinds>,
 }
 
 impl AuthorSkips {
@@ -519,7 +553,26 @@ impl AuthorSkips {
                 n => n,
             }),
             skip_high_credibility: record.skip_high_credibility,
+            verified_organization_skips: record.verified_organization_skips,
         }
+    }
+
+        pub fn or(self, parent: Self) -> Self {
+        Self {
+            follower_threshold: self.follower_threshold.or(parent.follower_threshold),
+            skip_high_credibility: self.skip_high_credibility.or(parent.skip_high_credibility),
+            verified_organization_skips: self
+                .verified_organization_skips
+                .or(parent.verified_organization_skips),
+        }
+    }
+
+        fn list_defaults(self) -> bool {
+        self.follower_threshold.is_none() && self.skip_high_credibility.is_none()
+    }
+
+        pub fn skipped_org_kinds(self) -> VerifiedOrgKinds {
+        self.verified_organization_skips.unwrap_or_default()
     }
 
         pub fn follower_floor(self) -> f64 {
@@ -559,6 +612,16 @@ impl AuthorSkips {
         if before.skips_high_credibility() && !self.skips_high_credibility() {
             why.push("stops skipping high-credibility accounts".to_owned());
         }
+        let lost = before.skipped_org_kinds().without(self.skipped_org_kinds());
+        if !lost.is_empty() {
+            why.push(format!(
+                "stops skipping verified organizations ({})",
+                lost.iter()
+                    .map(VerifiedOrgKind::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
         why
     }
 }
@@ -568,7 +631,7 @@ pub fn first_page_stop(
     facts: &Facts,
     skips: AuthorSkips,
 ) -> Result<Option<&'static SafetyCheck>, EvalError> {
-    let listed = if skips == AuthorSkips::default() {
+    let listed = if skips.list_defaults() {
         first_stop(entity, facts)
     } else {
         first_stop_with(entity, facts, skips)
@@ -588,7 +651,9 @@ pub fn first_page_stop(
         return Ok(Some(&FOLLOWER_CEILING));
     }
     match listed {
-        Ok(None) => Ok(invited_reply_stop(facts)),
+        Ok(None) => Ok(verified_organization_kind(facts, skips)
+            .map(|_| &VERIFIED_ORGANIZATION)
+            .or_else(|| invited_reply_stop(facts))),
         listed => listed,
     }
 }
@@ -643,6 +708,7 @@ fn first_stop_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use VerifiedOrgKind::*;
 
     const BAKED_USER: &str = include_str!("../rules/enforcement_user.yaml");
     const BAKED_POST: &str = include_str!("../rules/enforcement_post.yaml");
@@ -979,6 +1045,7 @@ mod tests {
         AuthorSkips {
             follower_threshold,
             skip_high_credibility,
+            ..Default::default()
         }
     }
 
@@ -2133,5 +2200,314 @@ mod tests {
         let legacy: SafetyChecksStatus =
             serde_json::from_str(r#"{"ok":true,"problems":[],"checks":[]}"#).unwrap();
         assert!(legacy.always_on.is_empty());
+    }
+
+            fn organization(kind: Option<VerifiedOrgKind>) -> GizmoduckFacts {
+        let mut user = GizmoduckFacts {
+            present: true,
+            is_blue_verified: true,
+            ..Default::default()
+        };
+        match kind {
+            Some(VerifiedOrgKind::Business) => user.verified_type = Some("Business".into()),
+            Some(VerifiedOrgKind::Government) => user.verified_type = Some("Government".into()),
+            Some(VerifiedOrgKind::Organization) => user.is_verified_organization = true,
+            Some(VerifiedOrgKind::Affiliate) => user.is_affiliate = true,
+            None => user.verified_type = Some("User".into()),
+        }
+        user
+    }
+
+    fn org_skips(kinds: &[VerifiedOrgKind]) -> AuthorSkips {
+        AuthorSkips {
+            verified_organization_skips: Some(VerifiedOrgKinds::of(kinds.iter().copied())),
+            ..Default::default()
+        }
+    }
+
+    const ORGS: [VerifiedOrgKind; 3] = [
+        VerifiedOrgKind::Business,
+        VerifiedOrgKind::Government,
+        VerifiedOrgKind::Organization,
+    ];
+
+    #[test]
+    fn what_each_verified_organization_kind_reads() {
+        for kind in VerifiedOrgKind::ALL {
+            assert_eq!(
+                verified_org_kinds(&organization(Some(kind))),
+                VerifiedOrgKinds::of([kind]),
+                "{kind:?}"
+            );
+        }
+        assert!(verified_org_kinds(&organization(None)).is_empty());
+        for other in ["User", "Notable", "Unknown(9)", ""] {
+            let user = GizmoduckFacts {
+                present: true,
+                verified_type: Some(other.into()),
+                ..Default::default()
+            };
+            assert!(verified_org_kinds(&user).is_empty(), "{other:?}");
+        }
+        let both = GizmoduckFacts {
+            is_affiliate: true,
+            is_verified_organization: true,
+            ..organization(Some(Business))
+        };
+        assert_eq!(
+            verified_org_kinds(&both),
+            VerifiedOrgKinds::of([Business, Organization, Affiliate])
+        );
+        let missing = GizmoduckFacts {
+            present: false,
+            ..organization(Some(Business))
+        };
+        assert!(verified_org_kinds(&missing).is_empty());
+        let mut grey = test_account_facts(EntityType::User, with_followers(1), organization(None));
+        grey.cred_mut().is_grey_badge = Some(true);
+        assert_eq!(
+            verified_organization_kind(&grey, org_skips(&[Government])),
+            Some(Government)
+        );
+    }
+
+                #[test]
+    fn without_a_list_no_verified_organization_is_skipped() {
+        for entity in BOTH {
+            for kind in [Some(Business), Some(Organization), Some(Affiliate), None] {
+                for s in [
+                    AuthorSkips::default(),
+                    skips(Some(0), Some(false)),
+                    org_skips(&[]),
+                ] {
+                    let f = test_account_facts(entity, with_followers(1), organization(kind));
+                    assert_eq!(
+                        first_page_stop(entity, &f, s).unwrap().map(|c| c.id),
+                        None,
+                        "{entity:?} {kind:?} {s:?}"
+                    );
+                }
+            }
+            let govt =
+                test_account_facts(entity, with_followers(1), organization(Some(Government)));
+            assert_eq!(
+                first_page_stop(entity, &govt, AuthorSkips::default())
+                    .unwrap()
+                    .map(|c| c.reason),
+                Some("grey_badge_skipped"),
+                "{entity:?} government stays skipped via always-on grey badge"
+            );
+        }
+        let rules = compiled(BAKED_POST);
+        for kind in [Business, Organization, Affiliate] {
+            let mut f = test_account_facts(
+                EntityType::Post,
+                with_followers(1),
+                organization(Some(kind)),
+            );
+            f.score.labels = vec!["cse_reports_embedding_v2".to_owned()];
+            let (d, _) = crate::rules::decide_with_id(&rules, &f).unwrap();
+            assert!(
+                matches!(d, crate::decision::Decision::Act(_)),
+                "{kind:?}: the rules never run the check, {d:?}"
+            );
+        }
+    }
+
+                #[test]
+    fn a_list_skips_only_its_kinds() {
+        for entity in BOTH {
+            for s in [
+                org_skips(&ORGS),
+                AuthorSkips {
+                    follower_threshold: Some(999_999),
+                    skip_high_credibility: Some(false),
+                    ..org_skips(&ORGS)
+                },
+            ] {
+                let stop = |user: GizmoduckFacts| {
+                    first_page_stop(
+                        entity,
+                        &test_account_facts(entity, with_followers(1), user),
+                        s,
+                    )
+                    .unwrap()
+                    .map(|c| c.reason)
+                };
+                for kind in [Business, Organization] {
+                    assert_eq!(
+                        stop(organization(Some(kind))),
+                        Some("verified_organization_skipped"),
+                        "{entity:?} {kind:?}"
+                    );
+                }
+                assert_eq!(
+                    stop(organization(Some(Government))),
+                    Some("grey_badge_skipped"),
+                    "{entity:?} government still hits always-on grey_badge_skipped first"
+                );
+                assert_eq!(stop(organization(Some(Affiliate))), None, "{entity:?}");
+                assert_eq!(stop(organization(None)), None, "{entity:?}");
+                let affiliated_business = GizmoduckFacts {
+                    is_affiliate: true,
+                    ..organization(Some(Business))
+                };
+                assert_eq!(
+                    stop(affiliated_business),
+                    Some("verified_organization_skipped")
+                );
+            }
+            let only_affiliates = org_skips(&[Affiliate]);
+            let f = test_account_facts(entity, with_followers(1), organization(Some(Affiliate)));
+            assert_eq!(
+                first_page_stop(entity, &f, only_affiliates)
+                    .unwrap()
+                    .map(|c| c.id),
+                Some(VERIFIED_ORGANIZATION.id)
+            );
+            assert_eq!(
+                verified_organization_kind(&f, only_affiliates),
+                Some(Affiliate)
+            );
+            assert_eq!(verified_organization_kind(&f, org_skips(&ORGS)), None);
+        }
+    }
+
+                #[test]
+    fn the_organization_check_runs_after_the_list_and_before_invited_replies() {
+        let d = DEFAULT_FOLLOWER_SKIP.ceil() as i64;
+        let c = follower_ceiling() as i64;
+        let s = org_skips(&ORGS);
+        let business = organization(Some(VerifiedOrgKind::Business));
+        let reason = |entity: EntityType, a: Author, user: GizmoduckFacts, s: AuthorSkips| {
+            first_page_stop(entity, &test_account_facts(entity, a, user), s)
+                .unwrap()
+                .map(|c| c.reason)
+        };
+        for entity in BOTH {
+            assert_eq!(
+                reason(entity, with_followers(d), business.clone(), s),
+                Some("high_follower_count")
+            );
+            assert_eq!(
+                reason(entity, with_followers(c), business.clone(), s),
+                Some("very_high_follower_count")
+            );
+            let allowlisted = Author {
+                allowlisted: true,
+                ..with_followers(1)
+            };
+            assert_eq!(
+                reason(entity, allowlisted, business.clone(), s),
+                Some("user_in_allowlist")
+            );
+            let test = GizmoduckFacts {
+                test_user_status: Some("Temporary".into()),
+                ..business.clone()
+            };
+            assert_eq!(
+                reason(entity, with_followers(1), test, s),
+                Some("test_user_skipped")
+            );
+            let govt_org = GizmoduckFacts {
+                is_verified_organization: true,
+                ..organization(Some(VerifiedOrgKind::Government))
+            };
+            assert_eq!(
+                reason(entity, with_followers(1), govt_org, s),
+                Some("grey_badge_skipped"),
+                "grey badge precedes verified_organization"
+            );
+            let raised = AuthorSkips {
+                follower_threshold: Some(999_999),
+                ..s
+            };
+            assert_eq!(
+                reason(entity, with_followers(c), business.clone(), raised),
+                Some("verified_organization_skipped"),
+                "a raised limit reaches the organization check"
+            );
+        }
+        let mut f = test_account_facts(EntityType::Post, with_followers(1), business);
+        if let EntityFacts::Post(p) = &mut f.entity {
+            p.invited = InvitedReply::Mentioned;
+        }
+        assert_eq!(
+            first_page_stop(EntityType::Post, &f, s)
+                .unwrap()
+                .map(|c| c.reason),
+            Some("verified_organization_skipped")
+        );
+        assert_eq!(
+            first_page_stop(EntityType::Post, &f, AuthorSkips::default())
+                .unwrap()
+                .map(|c| c.reason),
+            Some("invited_reply_skipped")
+        );
+    }
+
+    #[test]
+    fn dropping_a_kind_is_harsher_and_adding_one_is_not() {
+        let none = AuthorSkips::default();
+        let orgs = org_skips(&ORGS);
+        assert!(orgs.harsher_than(none).is_empty());
+        assert!(
+            org_skips(&VerifiedOrgKind::ALL)
+                .harsher_than(orgs)
+                .is_empty()
+        );
+        assert!(org_skips(&[]).harsher_than(none).is_empty());
+        assert_eq!(
+            none.harsher_than(orgs),
+            ["stops skipping verified organizations (business, government, organization)"]
+        );
+        assert_eq!(
+            org_skips(&[]).harsher_than(orgs),
+            ["stops skipping verified organizations (business, government, organization)"]
+        );
+        assert_eq!(
+            org_skips(&[Business, Affiliate]).harsher_than(org_skips(&[Business, Government])),
+            ["stops skipping verified organizations (government)"]
+        );
+    }
+
+            #[test]
+    fn a_row_takes_each_unset_skip_from_its_parent() {
+        let head = AuthorSkips {
+            follower_threshold: Some(types::stored_off_follower_threshold()),
+            skip_high_credibility: Some(false),
+            verified_organization_skips: None,
+        };
+        let row = AuthorSkips {
+            follower_threshold: Some(999_999),
+            ..org_skips(&ORGS)
+        };
+        assert_eq!(
+            row.or(head),
+            AuthorSkips {
+                follower_threshold: Some(999_999),
+                skip_high_credibility: Some(false),
+                verified_organization_skips: Some(VerifiedOrgKinds::of(ORGS)),
+            }
+        );
+        assert_eq!(AuthorSkips::default().or(head), head);
+        assert_eq!(
+            org_skips(&[]).or(org_skips(&ORGS)).skipped_org_kinds(),
+            VerifiedOrgKinds::default(),
+            "an empty list on a row skips none whatever its head lists"
+        );
+    }
+
+    #[test]
+    fn the_organization_check_leaves_the_comparison_alone() {
+        let rule = format!(
+            "  - id: {}\n    when: user.deactivated\n    then:\n      kind: skip\n      reason: {}\n\n",
+            VERIFIED_ORGANIZATION.id, VERIFIED_ORGANIZATION.reason
+        );
+        let st = edited_user(|y| {
+            let (s, _) = rule_block(y, "high_follower_count");
+            format!("{}{}{}", &y[..s], rule, &y[s..])
+        });
+        assert!(st.ok, "{:?}", st.problems);
     }
 }

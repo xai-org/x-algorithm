@@ -49,17 +49,14 @@ use crate::notifications::{
 };
 use crate::test_support::RecordingReceiver;
 use crate::tweet_safety_label::{
-    ProdTweetSafetyLabelClient, SafetyLabelsBackend, TweetSafetyLabelClient, channel_params,
-    proto_to_safety_label, proto_to_safety_label_map,
+    ProdTweetSafetyLabelClient, TweetSafetyLabelClient, channel_params, proto_to_safety_label,
+    proto_to_safety_label_map,
 };
 use crate::vf_client::{
     SafetyLevel, VfClient, XAI_VF_MAX_BATCH_SIZE, XaiVfClient, action_from_strato_reason,
     chunk_results, plan_evaluate_chunks, result_to_visibility,
 };
-use crate::vf_rpc::{
-    ClientRpc, RpcCall, VF_XDS_LISTENER_ENV, VfChannelError, VfDiscovery, env_override,
-    visibility_tls_domain,
-};
+use crate::vf_rpc::{ClientRpc, RpcCall, env_override, visibility_tls_domain};
 
 
 const DEFAULT_SEED: u64 = 0x5646_434C_4945_4E54;
@@ -387,14 +384,6 @@ impl VisibilityFilteringService for MockServer {
             })
         };
         resp.map(Response::new)
-    }
-
-    async fn get_safety_labels(
-        &self,
-        request: Request<vf_pb::GetSafetyLabelsRequest>,
-    ) -> Result<Response<vf_pb::GetSafetyLabelsResponse>, Status> {
-        self.handle_safety_labels(request.into_inner())
-            .map(Response::new)
     }
 
     async fn filter_notifications(
@@ -1483,7 +1472,6 @@ async fn prop_filter_tweets_permutation_duplicates_and_mixed_chunks_e2e() {
 struct SafetyLabelsCase {
     ids: Vec<u64>,
     batch_size: usize,
-    use_store: bool,
     fail_mask: u8,
 }
 
@@ -1500,10 +1488,10 @@ impl Shrink for SafetyLabelsCase {
 }
 
 #[tokio::test]
-async fn prop_get_safety_labels_splitting_duplicates_and_backends_e2e() {
+async fn prop_get_safety_labels_splitting_and_duplicates_e2e() {
     let harness = Arc::new(TestGrpcHarness::start().await);
     check_async_prop(
-        "get_safety_labels_splitting_duplicates_and_backends_e2e",
+        "get_safety_labels_splitting_and_duplicates_e2e",
         32,
         Some(400),
         |rng| {
@@ -1512,25 +1500,17 @@ async fn prop_get_safety_labels_splitting_duplicates_and_backends_e2e() {
             SafetyLabelsCase {
                 ids: (0..n).map(|_| 1 + (rng.next_u64() % pool)).collect(),
                 batch_size: rng.range(1, 16),
-                use_store: rng.bool(),
                 fail_mask: rng.usize(8) as u8,
             }
         },
         move |c| {
             let harness = harness.clone();
             async move {
-                let backend = if c.use_store {
-                    SafetyLabelsBackend::Store
-                } else {
-                    SafetyLabelsBackend::Vf
-                };
                 let sr = Arc::new(RecordingReceiver::default());
-                let client = ProdTweetSafetyLabelClient::from_channel_for_test(
-                    backend,
-                    harness.channel.clone(),
-                )
-                .with_max_batch_size(c.batch_size)
-                .with_stats(sr.clone());
+                let client =
+                    ProdTweetSafetyLabelClient::from_channel_for_test(harness.channel.clone())
+                        .with_max_batch_size(c.batch_size)
+                        .with_stats(sr.clone());
                 let batches: Vec<&[u64]> = c.ids.chunks(c.batch_size).collect();
                 let mut responses = HashMap::new();
                 for b in &batches {
@@ -1835,7 +1815,6 @@ async fn prop_extreme_timeout_ms_never_panics() {
     .await;
 }
 
-
 #[derive(Clone, Debug)]
 struct BytesCase(Vec<u8>);
 
@@ -1920,24 +1899,15 @@ fn prop_compact_thrift_decode_hostile_bytes_and_size_bombs() {
 }
 
 #[derive(Clone, Debug)]
-struct DiscoveryEnvCase {
+struct StoreChannelEnvCase {
     dc: String,
-    backend: Option<String>,
-    discovery: Option<String>,
-    vf_listener: Option<String>,
     store_listener: Option<String>,
     store_tls: Option<String>,
 }
 
-impl Shrink for DiscoveryEnvCase {
+impl Shrink for StoreChannelEnvCase {
     fn shrink(&self) -> Vec<Self> {
         let mut out = Vec::new();
-        if self.vf_listener.is_some() {
-            out.push(Self {
-                vf_listener: None,
-                ..self.clone()
-            });
-        }
         if self.store_listener.is_some() {
             out.push(Self {
                 store_listener: None,
@@ -1950,101 +1920,41 @@ impl Shrink for DiscoveryEnvCase {
                 ..self.clone()
             });
         }
-        if self.discovery.is_some() {
-            out.push(Self {
-                discovery: None,
-                ..self.clone()
-            });
-        }
         out
     }
 }
 
 #[test]
-fn prop_discovery_and_channel_params_env_matrix() {
+fn prop_channel_params_env_matrix() {
     let dcs = ["atla", "pdxa", "smf1"];
-    let backends = [
-        None,
-        Some(""),
-        Some("vf"),
-        Some("VF"),
-        Some("store"),
-        Some("bogus"),
-    ];
-    let discs = [
-        None,
-        Some(""),
-        Some("wily"),
-        Some("xds"),
-        Some("XDS"),
-        Some("bogus"),
-    ];
     check_prop(
-        "discovery_and_channel_params_env_matrix",
+        "channel_params_env_matrix",
         128,
-        |rng| DiscoveryEnvCase {
+        |rng| StoreChannelEnvCase {
             dc: (*rng.choose(&dcs)).into(),
-            backend: rng.choose(&backends).map(str::to_string),
-            discovery: rng.choose(&discs).map(str::to_string),
-            vf_listener: rng.bool().then(|| rng.string(16)),
             store_listener: rng.bool().then(|| rng.string(16)),
             store_tls: rng.bool().then(|| rng.string(16)),
         },
         |c| {
             let env = |k: &str| match k {
-                "VF_SAFETY_LABELS_BACKEND" => c.backend.clone(),
-                "VF_SAFETY_LABELS_DISCOVERY" => c.discovery.clone(),
-                k if k == VF_XDS_LISTENER_ENV => c.vf_listener.clone(),
                 "SAFETY_LABEL_STORE_CLIENT_XDS_LISTENER" => c.store_listener.clone(),
                 "SAFETY_LABEL_STORE_CLIENT_TLS_NAME" => c.store_tls.clone(),
                 _ => None,
             };
-            let res = channel_params(&c.dc, env);
-            let norm_b = c.backend.as_deref().map(|s| s.trim().to_ascii_lowercase());
-            let exp_disc = VfDiscovery::parse("k", c.discovery.as_deref(), VfDiscovery::Xds);
-            match norm_b.as_deref() {
-                Some("vf") => {
-                    let (backend, params) = res.map_err(|e| format!("expected Ok: {e}"))?;
-                    if backend != SafetyLabelsBackend::Vf {
-                        return Err("expected Vf backend".into());
-                    }
-                    if params.discovery != exp_disc {
-                        return Err("vf discovery mismatch".into());
-                    }
-                    let exp_listener = env_override(
-                        c.vf_listener.as_deref(),
-                        "xai-vf-service.prod.visibility:grpc".into(),
-                    );
-                    if params.listener != exp_listener {
-                        return Err("vf listener ignored injected env".into());
-                    }
-                }
-                None | Some("" | "store") => {
-                    if exp_disc == VfDiscovery::Wily {
-                        if !matches!(res, Err(VfChannelError::Config(_))) {
-                            return Err("store+wily must fail with Config error".into());
-                        }
-                    } else {
-                        let (backend, params) = res.map_err(|e| format!("expected Ok: {e}"))?;
-                        if backend != SafetyLabelsBackend::Store
-                            || params.discovery != VfDiscovery::Xds
-                        {
-                            return Err("store backend/discovery mismatch".into());
-                        }
-                        let exp_tls = env_override(
-                            c.store_tls.as_deref(),
-                            visibility_tls_domain("xai-safety-label-store", &c.dc),
-                        );
-                        if params.tls_domain != exp_tls {
-                            return Err("store tls mismatch".into());
-                        }
-                    }
-                }
-                Some(_) => {
-                    if !matches!(res, Err(VfChannelError::Config(_))) {
-                        return Err("unknown backend must fail with Config error".into());
-                    }
-                }
+            let params = channel_params(&c.dc, env);
+            let exp_listener = env_override(
+                c.store_listener.as_deref(),
+                "xai-safety-label-store.prod.visibility:grpc".into(),
+            );
+            if params.listener != exp_listener {
+                return Err("store listener mismatch".into());
+            }
+            let exp_tls = env_override(
+                c.store_tls.as_deref(),
+                visibility_tls_domain("xai-safety-label-store", &c.dc),
+            );
+            if params.tls_domain != exp_tls {
+                return Err("store tls mismatch".into());
             }
             Ok(())
         },

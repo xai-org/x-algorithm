@@ -4,7 +4,7 @@ use std::time::Duration;
 use anyhow::Result;
 use tonic::async_trait;
 use xai_manhattan::s2s::S2sConfig;
-use xai_manhattan::{ConsistencyLevel, LkeySelector, NativeManhattanClient, Tenant};
+use xai_manhattan::{ConsistencyLevel, Key, LkeySelector, NativeManhattanClient, Tenant};
 use xai_x_thrift::served_history::ServedHistory;
 
 use crate::clients::s2s::{S2S_CHAIN_PATH, S2S_CRT_PATH, S2S_KEY_PATH};
@@ -50,6 +50,14 @@ pub trait ServedHistoryClient: Send + Sync {
         user_id: u64,
         timeline_type: TimelineType,
         client_platform: i32,
+    ) -> Result<Vec<ServedHistory>>;
+
+    async fn get_since(
+        &self,
+        user_id: u64,
+        timeline_type: TimelineType,
+        client_platform: i32,
+        since_ms: i64,
     ) -> Result<Vec<ServedHistory>>;
 
     async fn put(
@@ -99,22 +107,12 @@ impl ProdServedHistoryClient {
         );
         Ok(Self { client, tenant })
     }
-}
 
-#[async_trait]
-impl ServedHistoryClient for ProdServedHistoryClient {
-    async fn get_recent(
+    async fn scan(
         &self,
-        user_id: u64,
-        timeline_type: TimelineType,
-        client_platform: i32,
+        pkey: Vec<Vec<u8>>,
+        range: LkeySelector<'_>,
     ) -> Result<Vec<ServedHistory>> {
-        let pkey = timeline_pkey(timeline_type, user_id, client_platform);
-        let range = LkeySelector::Range {
-            from: None,
-            to: None,
-        };
-
         let items = self
             .client
             .scan_with_consistency(
@@ -149,6 +147,46 @@ impl ServedHistoryClient for ProdServedHistoryClient {
         }
 
         Ok(entries)
+    }
+}
+
+#[async_trait]
+impl ServedHistoryClient for ProdServedHistoryClient {
+    async fn get_recent(
+        &self,
+        user_id: u64,
+        timeline_type: TimelineType,
+        client_platform: i32,
+    ) -> Result<Vec<ServedHistory>> {
+        let range = LkeySelector::Range {
+            from: None,
+            to: None,
+        };
+        self.scan(
+            timeline_pkey(timeline_type, user_id, client_platform),
+            range,
+        )
+        .await
+    }
+
+    async fn get_since(
+        &self,
+        user_id: u64,
+        timeline_type: TimelineType,
+        client_platform: i32,
+        since_ms: i64,
+    ) -> Result<Vec<ServedHistory>> {
+        let range = LkeySelector::Range {
+            from: None,
+            to: Some(Key::from(vec![
+                (i64::MAX - since_ms).to_be_bytes().to_vec(),
+            ])),
+        };
+        self.scan(
+            timeline_pkey(timeline_type, user_id, client_platform),
+            range,
+        )
+        .await
     }
 
     async fn put(
@@ -198,6 +236,16 @@ impl ServedHistoryClient for MockServedHistoryClient {
         _user_id: u64,
         _timeline_type: TimelineType,
         _client_platform: i32,
+    ) -> Result<Vec<ServedHistory>> {
+        Ok(vec![])
+    }
+
+    async fn get_since(
+        &self,
+        _user_id: u64,
+        _timeline_type: TimelineType,
+        _client_platform: i32,
+        _since_ms: i64,
     ) -> Result<Vec<ServedHistory>> {
         Ok(vec![])
     }

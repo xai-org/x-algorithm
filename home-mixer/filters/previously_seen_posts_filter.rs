@@ -16,6 +16,7 @@ impl Filter<ScoredPostsQuery, PostCandidate> for PreviouslySeenPostsFilter {
         let bloom_filters = query
             .bloom_filter_entries
             .iter()
+            .chain(&query.cross_account_bloom_filter_entries)
             .map(|e| BloomFilter::from_parts(e.size_cap, e.false_positive_rate, &e.bloom_filter))
             .collect::<Vec<_>>();
 

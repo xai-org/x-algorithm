@@ -12,10 +12,14 @@ use thrift::protocol::{
 use tokio::sync::Notify;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::codec::CompressionEncoding;
+use tonic::service::Routes;
 use tonic::transport::{Channel, Server};
 use tonic::{Code, Request, Response, Status};
 use xai_strato::MValCodec;
 use xai_visibility_filtering_proto as vf_pb;
+use xai_visibility_filtering_proto::safety_label_store_service_server::{
+    SafetyLabelStoreService, SafetyLabelStoreServiceServer,
+};
 use xai_visibility_filtering_proto::visibility_filtering_service_server::{
     VisibilityFilteringService, VisibilityFilteringServiceServer,
 };
@@ -47,16 +51,14 @@ use crate::notifications::{
 };
 use crate::test_support::RecordingReceiver;
 use crate::tweet_safety_label::{
-    ProdTweetSafetyLabelClient, SafetyLabelFailure, SafetyLabelsBackend, TweetSafetyLabelClient,
+    ProdTweetSafetyLabelClient, SafetyLabelFailure, TweetSafetyLabelClient,
     channel_error_to_status, channel_params,
 };
 use crate::vf_client::{
     SafetyLevel, TweetVisibility, VfClient, XAI_VF_MAX_BATCH_SIZE, XaiVfClient,
     action_from_strato_reason, plan_evaluate_chunks, to_proto_safety_level,
 };
-use crate::vf_rpc::{
-    ClientRpc, RpcCall, VfChannelError, VfDiscovery, env_override, visibility_tls_domain,
-};
+use crate::vf_rpc::{ClientRpc, RpcCall, VfChannelError, env_override, visibility_tls_domain};
 
 fn write_empty_struct(proto: &mut dyn TOutputProtocol, name: &str) {
     proto
@@ -176,18 +178,12 @@ fn underscore_regional_locale_tags_match_hyphenated_catalogs() {
     assert!(is_rtl("AR_X_FM"));
 }
 
-async fn serve_vf<S: VisibilityFilteringService>(
-    stub: S,
-) -> (Channel, tokio::task::JoinHandle<()>) {
+async fn serve_routes(routes: Routes) -> (Channel, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
         Server::builder()
-            .add_service(
-                VisibilityFilteringServiceServer::new(stub)
-                    .accept_compressed(CompressionEncoding::Zstd)
-                    .send_compressed(CompressionEncoding::Zstd),
-            )
+            .add_routes(routes)
             .serve_with_incoming(TcpListenerStream::new(listener))
             .await
             .unwrap();
@@ -200,12 +196,34 @@ async fn serve_vf<S: VisibilityFilteringService>(
     (channel, handle)
 }
 
+async fn serve_vf<S: VisibilityFilteringService>(
+    stub: S,
+) -> (Channel, tokio::task::JoinHandle<()>) {
+    serve_routes(Routes::new(
+        VisibilityFilteringServiceServer::new(stub)
+            .accept_compressed(CompressionEncoding::Zstd)
+            .send_compressed(CompressionEncoding::Zstd),
+    ))
+    .await
+}
+
+async fn serve_store<S: SafetyLabelStoreService>(
+    stub: S,
+) -> (Channel, tokio::task::JoinHandle<()>) {
+    serve_routes(Routes::new(
+        SafetyLabelStoreServiceServer::new(stub)
+            .accept_compressed(CompressionEncoding::Zstd)
+            .send_compressed(CompressionEncoding::Zstd),
+    ))
+    .await
+}
+
 #[tokio::test]
 async fn get_safety_labels_marks_omitted_ids_failed_and_drops_unsolicited_ids() {
     struct PartialAndUnsolicitedLabels;
 
     #[tonic::async_trait]
-    impl VisibilityFilteringService for PartialAndUnsolicitedLabels {
+    impl SafetyLabelStoreService for PartialAndUnsolicitedLabels {
         async fn get_safety_labels(
             &self,
             _: Request<vf_pb::GetSafetyLabelsRequest>,
@@ -220,12 +238,11 @@ async fn get_safety_labels_marks_omitted_ids_failed_and_drops_unsolicited_ids() 
         }
     }
 
-    let (channel, handle) = serve_vf(PartialAndUnsolicitedLabels).await;
+    let (channel, handle) = serve_store(PartialAndUnsolicitedLabels).await;
     let sr = Arc::new(RecordingReceiver::default());
-    let client =
-        ProdTweetSafetyLabelClient::from_channel_for_test(SafetyLabelsBackend::Vf, channel)
-            .with_timeout_ms(5_000)
-            .with_stats(sr.clone());
+    let client = ProdTweetSafetyLabelClient::from_channel_for_test(channel)
+        .with_timeout_ms(5_000)
+        .with_stats(sr.clone());
     let batch = client.get_safety_labels(vec![1, 2, 3]).await.unwrap();
     handle.abort();
 
@@ -261,7 +278,7 @@ async fn get_safety_labels_marks_omitted_ids_failed_and_drops_unsolicited_ids() 
 
     struct CrossBatchLeak;
     #[tonic::async_trait]
-    impl VisibilityFilteringService for CrossBatchLeak {
+    impl SafetyLabelStoreService for CrossBatchLeak {
         async fn get_safety_labels(
             &self,
             req: Request<vf_pb::GetSafetyLabelsRequest>,
@@ -279,12 +296,11 @@ async fn get_safety_labels_marks_omitted_ids_failed_and_drops_unsolicited_ids() 
             }
         }
     }
-    let (channel, handle) = serve_vf(CrossBatchLeak).await;
+    let (channel, handle) = serve_store(CrossBatchLeak).await;
     let sr = Arc::new(RecordingReceiver::default());
-    let client =
-        ProdTweetSafetyLabelClient::from_channel_for_test(SafetyLabelsBackend::Vf, channel)
-            .with_max_batch_size(2)
-            .with_stats(sr);
+    let client = ProdTweetSafetyLabelClient::from_channel_for_test(channel)
+        .with_max_batch_size(2)
+        .with_stats(sr);
     let batch = client.get_safety_labels(vec![1, 1, 2]).await.unwrap();
     handle.abort();
     assert_eq!(batch.labels.keys().copied().collect::<Vec<_>>(), vec![1]);
@@ -517,18 +533,15 @@ async fn evaluate_tweets_empty_batch_sends_no_rpc_and_emits_no_metrics() {
 }
 
 #[test]
-fn channel_params_uses_injected_env_for_vf_xds_listener() {
-    let custom = "xai-vf-service.staging.visibility:grpc";
-    let (backend, params) = channel_params("atla", |name| match name {
-        "VF_SAFETY_LABELS_BACKEND" => Some("vf".to_string()),
-        "VF_CLIENT_XDS_LISTENER" => Some(custom.to_string()),
+fn channel_params_uses_injected_env_for_store_xds_listener() {
+    let custom = "xai-safety-label-store.staging.visibility:grpc";
+    let params = channel_params("atla", |name| match name {
+        "SAFETY_LABEL_STORE_CLIENT_XDS_LISTENER" => Some(custom.to_string()),
         _ => None,
-    })
-    .unwrap();
-    assert_eq!(backend, SafetyLabelsBackend::Vf);
+    });
     assert_eq!(
         params.listener, custom,
-        "channel_params must honor VF_CLIENT_XDS_LISTENER from its injected env closure"
+        "channel_params must honor SAFETY_LABEL_STORE_CLIENT_XDS_LISTENER from its injected env closure"
     );
 }
 
@@ -1387,7 +1400,10 @@ async fn law_midflight_cancellation_records_cancelled_and_no_latency_across_all_
             self.arrived.notify_one();
             std::future::pending().await
         }
+    }
 
+    #[tonic::async_trait]
+    impl SafetyLabelStoreService for BarrierHangService {
         async fn get_safety_labels(
             &self,
             _: Request<vf_pb::GetSafetyLabelsRequest>,
@@ -1472,11 +1488,14 @@ async fn law_midflight_cancellation_records_cancelled_and_no_latency_across_all_
         ["incr vf_client_filter_tweets_requests|outcome=cancelled"]
     );
 
+    let (store_channel, store_server) = serve_store(BarrierHangService {
+        arrived: arrived.clone(),
+    })
+    .await;
     let sr = Arc::new(RecordingReceiver::default());
-    let labels =
-        ProdTweetSafetyLabelClient::from_channel_for_test(SafetyLabelsBackend::Vf, channel)
-            .with_timeout_ms(10_000)
-            .with_stats(sr.clone());
+    let labels = ProdTweetSafetyLabelClient::from_channel_for_test(store_channel)
+        .with_timeout_ms(10_000)
+        .with_stats(sr.clone());
     cancel_in_flight(&arrived, async move {
         let _ = labels.get_safety_labels(vec![1]).await;
     })
@@ -1486,28 +1505,12 @@ async fn law_midflight_cancellation_records_cancelled_and_no_latency_across_all_
         ["incr vf_client_get_safety_labels_requests|outcome=cancelled"]
     );
 
+    store_server.abort();
     server.abort();
 }
 
 #[test]
-fn law_discovery_and_error_classification_invariants() {
-    for default in [VfDiscovery::Wily, VfDiscovery::Xds] {
-        for empty_or_unknown in [None, Some(""), Some("   "), Some("\t\n"), Some("unknown")] {
-            assert_eq!(
-                VfDiscovery::parse("ENV", empty_or_unknown, default),
-                default
-            );
-        }
-        assert_eq!(
-            VfDiscovery::parse("ENV", Some(" wIlY "), default),
-            VfDiscovery::Wily
-        );
-        assert_eq!(
-            VfDiscovery::parse("ENV", Some(" XdS "), default),
-            VfDiscovery::Xds
-        );
-    }
-
+fn law_channel_config_and_error_classification_invariants() {
     assert_eq!(env_override(None, "def".into()), "def");
     assert_eq!(env_override(Some(""), "def".into()), "def");
     assert_eq!(env_override(Some("   "), "def".into()), "def");

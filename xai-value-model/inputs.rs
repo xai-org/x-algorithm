@@ -15,6 +15,7 @@ pub struct CandidateScoringInputs {
     pub weighted_score: Option<f64>,
     pub author_exploration_bonus: f64,
     pub user_video_continuation_secs: Option<f64>,
+    pub future_time_5m_centered_secs: Option<f64>,
 }
 
 impl CandidateScoringInputs {

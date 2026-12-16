@@ -34,6 +34,11 @@ pub enum AuthorLabel {
     EngagementSpammer,
     BlinkWorst,
     DownrankSpamReply,
+    SearchBlacklist,
+    NsfwText,
+    EgregiousNsfw,
+    SpammyUserModelHighPrecision,
+    DelayedRemediation,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

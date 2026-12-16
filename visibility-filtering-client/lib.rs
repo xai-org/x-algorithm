@@ -7,6 +7,7 @@ pub mod models;
 pub mod notifications;
 #[cfg(test)]
 mod proptests;
+pub mod search;
 #[cfg(test)]
 mod test_support;
 pub mod tweet_safety_label;

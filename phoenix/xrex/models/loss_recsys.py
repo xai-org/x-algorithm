@@ -77,11 +77,12 @@ def continuous_loss_compute(
     mask_negatives: bool = True,
     raw_weights: jax.Array | None = None,
     normalizer: jax.Array | None = None,
+    signed: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     gt_raw = gt_raw.astype(jnp.float32)
     pred_raw = pred_raw.astype(jnp.float32)
 
-    gt_clamped = jnp.clip(gt_raw, 0.0, norm_scale)
+    gt_clamped = jnp.clip(gt_raw, -norm_scale if signed else 0.0, norm_scale)
     gt_norm = gt_clamped / norm_scale
     pred_norm = pred_raw
 
@@ -107,6 +108,14 @@ def continuous_loss_compute(
     loss = jnp.sum(errors * weights) / jnp.maximum(normalizer, 1.0)
 
     return loss, gt_clamped, pred_in_original_units, loss_mask, errors
+
+
+def request_relative(label: jax.Array, valid: jax.Array, users: int) -> tuple[jax.Array, jax.Array]:
+    v = valid.reshape(label.shape[0], users, -1)
+    x = jnp.where(v, label.reshape(v.shape).astype(jnp.float32), 0.0)
+    others = jnp.sum(v, axis=-1, keepdims=True) - v
+    relative = x - (jnp.sum(x, axis=-1, keepdims=True) - x) / jnp.maximum(others, 1)
+    return relative.reshape(label.shape), (v & (others > 0)).reshape(label.shape)
 
 
 def cread_log_thresholds(

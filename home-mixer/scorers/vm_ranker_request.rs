@@ -75,6 +75,7 @@ impl RequestShape {
             .map(|(i, (c, local))| {
                 let labels = PostLabels {
                     negative_sentiment: local.negative_sentiment,
+                    video_quality: local.video_quality,
                     ..labels.get(i).copied().unwrap_or_default()
                 };
                 self.candidate(c, local, topics.get(i).and_then(Option::as_ref), labels)
@@ -258,6 +259,7 @@ fn phoenix_scores_proto(s: &PhoenixScores) -> pb::PhoenixScores {
         home_video_continuation_secs: s.home_video_continuation_secs,
         home_profile_visit_secs: s.home_profile_visit_secs,
         continuous_values: s.continuous_values.clone(),
+        home_future_time_5m_secs: s.home_future_time_5m_secs,
     }
 }
 

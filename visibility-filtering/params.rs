@@ -17,7 +17,6 @@ use xai_feature_switches::{
     NullExperimentBucketsChooser, QueryNode, RecipientBuilder, ReloadableAbDeciderStore, Value,
     DEFAULT_ABDECIDER_PATH,
 };
-use xai_safety_label_source::{LabelCachePolicy, RampSwitches, SafetyLabelSource};
 
 pub(crate) use client_switches::{ClientSwitches, RequestedSwitches};
 pub(crate) use limited_actions::LimitedActionsPolicies;
@@ -411,7 +410,6 @@ fn load_failed(file: &str, error: &xai_feature_switches::Error, metrics: &Metric
 )]
 pub(crate) fn serve(
     mut files: SwitchFiles,
-    safety_label_source: Arc<SafetyLabelSource>,
     copy_drift: DriftCheck,
     metrics: Metrics,
 ) -> (Arc<ArcSwap<SwitchEngines>>, Arc<CountryLists>) {
@@ -419,10 +417,6 @@ pub(crate) fn serve(
     let lists = Arc::clone(&country_lists);
     let publish = move |engines: SwitchEngines| {
         lists.refresh(&engines.visibility);
-        safety_label_source
-            .set_label_cache_policy(LabelCachePolicy::from_feature_switches(&engines.visibility));
-        safety_label_source
-            .set_label_cache_ramp(RampSwitches::from_feature_switches(&engines.visibility));
         Arc::new(engines)
     };
     let feature_switches = Arc::new(ArcSwap::new(publish(

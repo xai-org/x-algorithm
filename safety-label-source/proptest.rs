@@ -1,6 +1,5 @@
 use std::fmt::Debug;
 
-use prost::Message;
 use thrift::OrderedFloat;
 use xai_safety_label_store::mval_safety_label_map::decode_mval;
 use xai_safety_label_store::types::{encode_lkey, safety_label_metas};
@@ -17,10 +16,6 @@ use xai_x_thrift::tweet_safety_label::{
 use crate::decode::{
     CachedLabels, RawSafetyLabel, cached_value, decode_manhattan_mval, label_map_to_proto,
     label_to_proto, raw_label_pairs, raw_labels,
-};
-use crate::dragonfly::envelope::{
-    Envelope, Fill, Status, StoredEntry, StoredItem, TEST_VALUE_VERSION, encode_entry,
-    twemcache_types_only,
 };
 
 struct Rng(u64);
@@ -73,18 +68,6 @@ impl Rng {
             4 => i64::MAX,
             5 => 1i64 << 40,
             _ => self.next_u64().cast_signed(),
-        }
-    }
-
-    fn u64_edge(&mut self) -> u64 {
-        match self.next_usize(7) {
-            0 => 0,
-            1 => 1,
-            2 => u64::MAX,
-            3 => i64::MAX.cast_unsigned(),
-            4 => i64::MAX.cast_unsigned() + 1,
-            5 => 1_700_000_000_000,
-            _ => self.next_u64(),
         }
     }
 
@@ -871,41 +854,8 @@ fn twemcache_cached_value_matches_reference_on_structured_and_hostile_bytes() {
     );
 }
 
-#[derive(Clone, Debug)]
-struct EnvelopeRoundTripCase {
-    filled_at_ms: u64,
-    step: u8,
-    items: Vec<RawSafetyLabel>,
-}
-
-fn shrink_envelope_case(case: &EnvelopeRoundTripCase) -> Vec<EnvelopeRoundTripCase> {
-    let mut out = Vec::new();
-    for items in shrink_vec(&case.items, 0) {
-        out.push(EnvelopeRoundTripCase {
-            filled_at_ms: case.filled_at_ms,
-            step: case.step,
-            items,
-        });
-    }
-    if case.step > 0 {
-        out.push(EnvelopeRoundTripCase {
-            filled_at_ms: case.filled_at_ms,
-            step: 0,
-            items: case.items.clone(),
-        });
-    }
-    if case.filled_at_ms > 0 {
-        out.push(EnvelopeRoundTripCase {
-            filled_at_ms: 0,
-            step: case.step,
-            items: case.items.clone(),
-        });
-    }
-    out
-}
-
 #[test]
-fn decoders_never_panic_on_arbitrary_bytes_and_envelope_round_trips() {
+fn decoders_never_panic_on_arbitrary_bytes_and_raw_labels_agree() {
     check_prop(
         "decoders_never_panic_on_arbitrary_bytes",
         500,
@@ -923,7 +873,6 @@ fn decoders_never_panic_on_arbitrary_bytes_and_envelope_round_trips() {
                 }
             }
             let _ = cached_value(bytes);
-            let _ = Envelope::decode(bytes);
             crate::strato_warm::fuzz_decode(bytes);
             Ok(())
         },
@@ -931,11 +880,11 @@ fn decoders_never_panic_on_arbitrary_bytes_and_envelope_round_trips() {
 
     let metas = safety_label_metas();
     check_prop(
-        "cached_value_and_envelope_round_trip",
+        "raw_labels_and_raw_label_pairs_agree",
         300,
         |rng| {
             let count = rng.next_usize(6);
-            let items: Vec<RawSafetyLabel> = (0..count)
+            (0..count)
                 .map(|_| {
                     let lt = match rng.next_usize(6) {
                         0 => SafetyLabelType::IAS_REVIEWED,
@@ -953,186 +902,16 @@ fn decoders_never_panic_on_arbitrary_bytes_and_envelope_round_trips() {
                         mval,
                     }
                 })
-                .collect();
-            let filled_at_ms = rng.u64_edge();
-            let rand_step = rng.next_u64() as u8;
-            let step = *rng.choose(&[0, 1, 2, 127, 255, rand_step]);
-            EnvelopeRoundTripCase {
-                filled_at_ms,
-                step,
-                items,
-            }
+                .collect::<Vec<_>>()
         },
-        shrink_envelope_case,
-        |case| {
-            let fill = Fill {
-                filled_at_ms: case.filled_at_ms,
-                step: case.step,
-            };
-            let raw_map =
-                raw_labels(&case.items).ok_or_else(|| "raw_labels returned None".to_owned())?;
-            let pair_map = raw_label_pairs(
-                case.items
-                    .iter()
-                    .map(|item| (item.lkey, item.mval.as_slice())),
-            )
-            .ok_or_else(|| "raw_label_pairs returned None".to_owned())?;
+        |items| shrink_vec(items, 0),
+        |items| {
+            let raw_map = raw_labels(items).ok_or_else(|| "raw_labels returned None".to_owned())?;
+            let pair_map =
+                raw_label_pairs(items.iter().map(|item| (item.lkey, item.mval.as_slice())))
+                    .ok_or_else(|| "raw_label_pairs returned None".to_owned())?;
             if !label_map_eq_bits(&raw_map, &pair_map) {
                 return Err("raw_labels and raw_label_pairs disagreed".to_owned());
-            }
-
-            let encoded = encode_entry(fill, &case.items);
-            let decoded = Envelope::decode(&encoded)
-                .ok_or_else(|| "Envelope::decode returned None on valid entry".to_owned())?;
-            if decoded.fill != fill {
-                return Err(format!("fill mismatch: {:?} vs {fill:?}", decoded.fill));
-            }
-            if case.items.is_empty() {
-                if decoded.status != Status::NotFound {
-                    return Err(format!("empty items decoded as {:?}", decoded.status));
-                }
-            } else {
-                let expected = twemcache_types_only(raw_map);
-                match decoded.status {
-                    Status::Found(got) => {
-                        if !label_map_eq_bits(&got, &expected) {
-                            return Err(format!(
-                                "envelope labels mismatch:\n  got: {got:?}\n  exp: {expected:?}"
-                            ));
-                        }
-                    }
-                    Status::NotFound => {
-                        return Err("non-empty items decoded as NotFound".to_owned());
-                    }
-                }
-            }
-            for end in 0..encoded.len() {
-                let _ = Envelope::decode(&encoded[..end]);
-            }
-            Ok(())
-        },
-    );
-
-    check_prop(
-        "envelope_rejects_malformed_headers_and_never_panics_on_hostile_protobufs",
-        400,
-        |rng| {
-            let mode = rng.next_usize(5);
-            match mode {
-                0 => {
-                    let mut version = rng.next_u64() as u8;
-                    if version == TEST_VALUE_VERSION {
-                        version = version.wrapping_add(1);
-                    }
-                    let mut bytes = vec![version];
-                    bytes.extend_from_slice(&rng.bytes(64));
-                    (false, bytes)
-                }
-                1 => {
-                    let step = 256 + (rng.next_u64() as u32 % (u32::MAX - 256));
-                    let entry = StoredEntry {
-                        filled_at_ms: rng.u64_edge(),
-                        step,
-                        items: Vec::new(),
-                    };
-                    let mut bytes = vec![TEST_VALUE_VERSION];
-                    bytes.extend_from_slice(&entry.encode_to_vec());
-                    (false, bytes)
-                }
-                2 => {
-                    let bad_len = *rng.choose(&[0, 1, 2, 3, 5, 8, 32]);
-                    let entry = StoredEntry {
-                        filled_at_ms: rng.u64_edge(),
-                        step: u32::from(rng.next_u64() as u8),
-                        items: vec![StoredItem {
-                            lkey: vec![0x80; bad_len],
-                            mval: rng.bytes(16),
-                        }],
-                    };
-                    let mut bytes = vec![TEST_VALUE_VERSION];
-                    bytes.extend_from_slice(&entry.encode_to_vec());
-                    (false, bytes)
-                }
-                3 => {
-                    let mut bytes = vec![TEST_VALUE_VERSION];
-                    bytes.extend_from_slice(&rng.bytes(128));
-                    (true, bytes)
-                }
-                _ => {
-                    let item = RawSafetyLabel {
-                        lkey: encode_lkey(SafetyLabelType::SPAM),
-                        mval: crate::testing::mval(&gen_safety_label(rng)).unwrap(),
-                    };
-                    let mut bytes = encode_entry(Fill::new(rng.u64_edge()), &[item]);
-                    if !bytes.is_empty() {
-                        if rng.bool() {
-                            let cut = rng.next_usize(bytes.len());
-                            bytes.truncate(cut);
-                        } else {
-                            let at = rng.next_usize(bytes.len());
-                            bytes[at] = rng.next_u64() as u8;
-                        }
-                    }
-                    (true, bytes)
-                }
-            }
-        },
-        |(may_succeed, bytes)| {
-            if *may_succeed {
-                shrink_bytes(bytes).into_iter().map(|b| (true, b)).collect()
-            } else {
-                Vec::new()
-            }
-        },
-        |(may_succeed, bytes)| {
-            let decoded = Envelope::decode(bytes);
-            if !may_succeed && decoded.is_some() {
-                return Err(format!(
-                    "expected None on invalid envelope header {:02x?}, got {decoded:?}",
-                    bytes
-                ));
-            }
-            let ref_decoded = bytes
-                .split_first()
-                .filter(|&(&v, _)| v == TEST_VALUE_VERSION)
-                .and_then(|(_, body)| StoredEntry::decode(body).ok())
-                .and_then(|entry| {
-                    let fill = Fill {
-                        filled_at_ms: entry.filled_at_ms,
-                        step: u8::try_from(entry.step).ok()?,
-                    };
-                    if entry.items.is_empty() {
-                        return Some(Envelope {
-                            fill,
-                            status: Status::NotFound,
-                        });
-                    }
-                    if entry.items.iter().any(|item| item.lkey.len() != 4) {
-                        return None;
-                    }
-                    let labels = raw_label_pairs(entry.items.iter().map(|item| {
-                        let lkey: [u8; 4] = item.lkey.as_slice().try_into().unwrap();
-                        (lkey, item.mval.as_slice())
-                    }))?;
-                    Some(Envelope {
-                        fill,
-                        status: Status::Found(twemcache_types_only(labels)),
-                    })
-                });
-            let eq = match (&decoded, &ref_decoded) {
-                (None, None) => true,
-                (Some(a), Some(b)) if a.fill == b.fill => match (&a.status, &b.status) {
-                    (Status::NotFound, Status::NotFound) => true,
-                    (Status::Found(am), Status::Found(bm)) => label_map_eq_bits(am, bm),
-                    _ => false,
-                },
-                _ => false,
-            };
-            if !eq {
-                return Err(format!(
-                    "zero-copy Envelope::decode disagreed with prost reference on {:02x?}:\n  got: {decoded:?}\n  ref: {ref_decoded:?}",
-                    bytes
-                ));
             }
             Ok(())
         },

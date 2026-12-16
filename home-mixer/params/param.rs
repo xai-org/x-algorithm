@@ -1,4 +1,4 @@
-// mirrored from config feature-switch defaults; last sync 2026-12-14T16:00:36Z
+// mirrored from config feature-switch defaults; last sync 2026-12-15T16:00:45Z
 use xai_feature_switches::param;
 
 param!(
@@ -115,7 +115,7 @@ param!(
         "Experiment9Memy04:0.3".to_string(),
         "Experiment20Fou:0.3".to_string(),
         "Experiment21Fou:0.3".to_string(),
-        "Experiment4Fou:0.3".to_string(),
+        "Experiment4Fou:0".to_string(),
         "Experiment13Fou:0".to_string()
     ]
 );
@@ -1547,6 +1547,12 @@ param!(
     "rust_home_mixer_exclude_served_tweet_ids_number",
     100
 );
+param!(
+    EnableCrossPlatformServedIds,
+    bool,
+    "rust_home_mixer_enable_cross_platform_served_ids",
+    false
+);
 
 param!(
     EnableJetfuelFrames,
@@ -1741,6 +1747,12 @@ param!(
     bool,
     "rust_home_mixer_enable_video_carousel_seen_filter",
     true
+);
+param!(
+    EnableCrossAccountSeenFilter,
+    bool,
+    "rust_home_mixer_enable_cross_account_seen_filter",
+    false
 );
 param!(
     EnableVideoCarouselTakeFromFeed,

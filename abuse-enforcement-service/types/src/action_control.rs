@@ -2,7 +2,9 @@ use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 
-pub const ACTION_CONTROL_RECORD_VERSION: u32 = 10;
+pub const ACTION_CONTROL_RECORD_VERSION: u32 = 11;
+pub const ORGANIZATION_SKIPS_RECORD_VERSION: u32 = 11;
+pub const ROW_AUTHOR_SKIPS_RECORD_VERSION: u32 = 11;
 pub const POST_SUSPENSION_OPTIONS_RECORD_VERSION: u32 = 10;
 pub const RAISED_FOLLOWER_LIMIT_RECORD_VERSION: u32 = 9;
 pub const FOLLOWER_CEILING_CHECK: FollowerCeilingCheck = FollowerCeilingCheck {
@@ -156,6 +158,93 @@ impl From<ConfidenceLevel> for LevelRow {
             ConfidenceLevel::Mid => LevelRow::Mid,
             ConfidenceLevel::High => LevelRow::High,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum VerifiedOrgKind {
+        Business,
+        Government,
+        Organization,
+        Affiliate,
+}
+
+impl VerifiedOrgKind {
+    pub const ALL: [VerifiedOrgKind; 4] = [
+        VerifiedOrgKind::Business,
+        VerifiedOrgKind::Government,
+        VerifiedOrgKind::Organization,
+        VerifiedOrgKind::Affiliate,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VerifiedOrgKind::Business => "business",
+            VerifiedOrgKind::Government => "government",
+            VerifiedOrgKind::Organization => "organization",
+            VerifiedOrgKind::Affiliate => "affiliate",
+        }
+    }
+
+    fn bit(self) -> u8 {
+        match self {
+            VerifiedOrgKind::Business => 1,
+            VerifiedOrgKind::Government => 2,
+            VerifiedOrgKind::Organization => 4,
+            VerifiedOrgKind::Affiliate => 8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct VerifiedOrgKinds(u8);
+
+impl VerifiedOrgKinds {
+    pub fn of(kinds: impl IntoIterator<Item = VerifiedOrgKind>) -> Self {
+        Self(kinds.into_iter().fold(0, |set, k| set | k.bit()))
+    }
+
+    pub fn contains(self, kind: VerifiedOrgKind) -> bool {
+        self.0 & kind.bit() != 0
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = VerifiedOrgKind> {
+        VerifiedOrgKind::ALL
+            .into_iter()
+            .filter(move |k| self.contains(*k))
+    }
+
+        pub fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+        pub fn first_shared(self, other: Self) -> Option<VerifiedOrgKind> {
+        Self(self.0 & other.0).iter().next()
+    }
+
+        pub fn names(self) -> String {
+        self.iter()
+            .map(VerifiedOrgKind::as_str)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+impl Serialize for VerifiedOrgKinds {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.iter())
+    }
+}
+
+impl<'de> Deserialize<'de> for VerifiedOrgKinds {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Vec::<VerifiedOrgKind>::deserialize(d).map(Self::of)
     }
 }
 
@@ -527,10 +616,13 @@ pub struct ActionControlRecord {
     pub admit_unlisted_labels: bool,
                         #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout_bp: Option<u32>,
-                            #[serde(default, skip_serializing_if = "Option::is_none")]
+                                #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follower_threshold: Option<u32>,
                 #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_high_credibility: Option<bool>,
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<Vec<VerifiedOrgKind>>))]
+    pub verified_organization_skips: Option<VerifiedOrgKinds>,
 }
 
 impl ActionControlRecord {
@@ -555,6 +647,7 @@ impl ActionControlRecord {
         "rollout_bp",
         "follower_threshold",
         "skip_high_credibility",
+        "verified_organization_skips",
     ];
 
             pub fn uses_confidence(&self) -> bool {
@@ -575,7 +668,9 @@ impl ActionControlRecord {
     }
 
         pub fn sets_author_skips(&self) -> bool {
-        self.follower_threshold.is_some() || self.skip_high_credibility.is_some()
+        self.follower_threshold.is_some()
+            || self.skip_high_credibility.is_some()
+            || self.verified_organization_skips.is_some()
     }
 
         pub fn uses_post_label(&self) -> bool {
@@ -587,8 +682,12 @@ impl ActionControlRecord {
             .is_some_and(|n| n >= follower_ceiling())
     }
 
-                                        pub fn schema_version(&self) -> u32 {
-        if self.uses_post_suspension_options() {
+                                                pub fn schema_version(&self) -> u32 {
+        if self.verified_organization_skips.is_some() {
+            ORGANIZATION_SKIPS_RECORD_VERSION
+        } else if self.confidence.is_some() && self.sets_author_skips() {
+            ROW_AUTHOR_SKIPS_RECORD_VERSION
+        } else if self.uses_post_suspension_options() {
             POST_SUSPENSION_OPTIONS_RECORD_VERSION
         } else if self.raises_follower_limit() {
             RAISED_FOLLOWER_LIMIT_RECORD_VERSION
@@ -684,12 +783,15 @@ pub struct ActionControlPutRequest {
     pub admit_unlisted_labels: Option<bool>,
             #[serde(default)]
     pub rollout_bp: Option<u32>,
-            #[serde(default, skip_serializing_if = "Option::is_none", with = "keep_or_set")]
+                #[serde(default, skip_serializing_if = "Option::is_none", with = "keep_or_set")]
     #[cfg_attr(feature = "openapi", schema(value_type = Option<u32>, nullable))]
     pub follower_threshold: Option<Option<u32>>,
-            #[serde(default, skip_serializing_if = "Option::is_none", with = "keep_or_set")]
+                #[serde(default, skip_serializing_if = "Option::is_none", with = "keep_or_set")]
     #[cfg_attr(feature = "openapi", schema(value_type = Option<bool>, nullable))]
     pub skip_high_credibility: Option<Option<bool>>,
+                #[serde(default, skip_serializing_if = "Option::is_none", with = "keep_or_set")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<Vec<VerifiedOrgKind>>, nullable))]
+    pub verified_organization_skips: Option<Option<VerifiedOrgKinds>>,
 }
 
 mod keep_or_set {
@@ -949,6 +1051,7 @@ pub struct PodOffSwitchView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use VerifiedOrgKind::*;
 
     #[test]
     fn page_actions_parse_from_the_documented_json() {
@@ -1149,15 +1252,22 @@ mod tests {
                 policy: SuspensionPolicy::Cse,
             },
         ];
-        r.follower_threshold = Some(follower_ceiling());
+        let mut head = ActionControlRecord {
+            confidence: None,
+            rollout_bp: None,
+            ..r.clone()
+        };
+        head.follower_threshold = Some(follower_ceiling());
         assert_eq!(
-            r.schema_version(),
+            head.schema_version(),
             POST_SUSPENSION_OPTIONS_RECORD_VERSION,
             "above the raised follower limit"
         );
+        r.follower_threshold = Some(follower_ceiling());
         assert_eq!(
-            POST_SUSPENSION_OPTIONS_RECORD_VERSION,
-            ACTION_CONTROL_RECORD_VERSION
+            r.schema_version(),
+            ROW_AUTHOR_SKIPS_RECORD_VERSION,
+            "a row with its own limit is above both"
         );
 
         let user = r#"{"v":6,"entity_type":"user","head":"H","mode":"live","actions":[{"kind":"suspend","permanent":true,"policy":"Cse"}],"version":1}"#;
@@ -1236,7 +1346,7 @@ mod tests {
                 "evidence":{"precision_lower_bound":0.95,"reads":59,"humans":0,"read_at_ms":4,"link":"l"},
                 "evidence_override":{"by":"operator@example.com","reason":"seeded","expires_at_ms":6},
                 "admit_unlisted_labels":true,"rollout_bp":500,"follower_threshold":250,
-                "skip_high_credibility":false}"#,
+                "skip_high_credibility":false,"verified_organization_skips":["affiliate"]}"#,
         )
         .unwrap();
         let keys: Vec<String> = serde_json::to_value(&r)
@@ -1395,6 +1505,156 @@ mod tests {
         }
         assert_eq!(stored_off_follower_threshold(), c - 1);
         assert_eq!(FOLLOWER_CEILING_CHECK.id, "very_high_follower_count");
+    }
+
+    #[test]
+    fn verified_organization_kinds_are_a_set_written_in_order() {
+        let set: VerifiedOrgKinds =
+            serde_json::from_str(r#"["affiliate","business","business"]"#).unwrap();
+        assert_eq!(set, VerifiedOrgKinds::of([Business, Affiliate]));
+        assert_eq!(
+            serde_json::to_string(&set).unwrap(),
+            r#"["business","affiliate"]"#
+        );
+        assert_eq!(set.names(), "business,affiliate");
+        assert!(set.contains(Business) && set.contains(Affiliate));
+        assert!(!set.contains(Government) && !set.contains(Organization));
+        let none: VerifiedOrgKinds = serde_json::from_str("[]").unwrap();
+        assert!(none.is_empty());
+        assert_eq!(serde_json::to_string(&none).unwrap(), "[]");
+        assert_eq!(none.names(), "");
+        let orgs = VerifiedOrgKinds::of([Business, Government, Organization]);
+        assert_eq!(
+            VerifiedOrgKinds::of(VerifiedOrgKind::ALL).without(orgs),
+            VerifiedOrgKinds::of([Affiliate])
+        );
+        assert_eq!(orgs.first_shared(VerifiedOrgKinds::of([Affiliate])), None);
+        assert_eq!(
+            orgs.first_shared(VerifiedOrgKinds::of([Organization, Government])),
+            Some(Government)
+        );
+        assert_eq!(
+            VerifiedOrgKind::ALL.map(VerifiedOrgKind::as_str),
+            ["business", "government", "organization", "affiliate"]
+        );
+        for k in VerifiedOrgKind::ALL {
+            assert_eq!(
+                serde_json::to_value(k).unwrap(),
+                serde_json::json!(k.as_str())
+            );
+        }
+        for bad in [r#"["gold"]"#, r#""business""#, r#"[1]"#, "null"] {
+            assert!(
+                serde_json::from_str::<VerifiedOrgKinds>(bad).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn organization_skips_and_row_skips_are_refused_by_older_images() {
+        let head = r#"{"v":1,"entity_type":"post","head":"H","classifier":null,"band":null,"mode":"live","actions":[{"kind":"hide_reply","lifetime":"permanent"}],"reason":"","updated_by":"","key_id":"","updated_at_ms":0,"version":1,"write_nonce":0}"#;
+        let r = ActionControlRecord::parse_strict(head.as_bytes()).unwrap();
+        assert_eq!(r.verified_organization_skips, None);
+        assert_eq!(serde_json::to_string(&r).unwrap(), head, "bytes unchanged");
+        let mut orgs = r.clone();
+        orgs.verified_organization_skips =
+            Some(VerifiedOrgKinds::of([Business, Government, Organization]));
+        assert!(orgs.sets_author_skips());
+        assert_eq!(orgs.schema_version(), 11);
+        assert_eq!(orgs.schema_version(), ORGANIZATION_SKIPS_RECORD_VERSION);
+        assert_eq!(orgs.schema_version(), ACTION_CONTROL_RECORD_VERSION);
+        orgs.v = orgs.schema_version();
+        let json = serde_json::to_string(&orgs).unwrap();
+        assert!(
+            json.ends_with(
+                r#","verified_organization_skips":["business","government","organization"]}"#
+            ),
+            "{json}"
+        );
+        assert_eq!(
+            ActionControlRecord::parse_strict(json.as_bytes()).unwrap(),
+            orgs
+        );
+        assert!(orgs.v > POST_SUSPENSION_OPTIONS_RECORD_VERSION);
+
+        let mut head_raised = r.clone();
+        head_raised.follower_threshold = Some(999_999);
+        assert_eq!(
+            head_raised.schema_version(),
+            RAISED_FOLLOWER_LIMIT_RECORD_VERSION,
+            "a head record's own skips keep their versions"
+        );
+        let mut row = r.clone();
+        row.confidence = Some(LevelRow::High);
+        assert_eq!(row.schema_version(), ROWS_RECORD_VERSION);
+        let skips: [fn(&mut ActionControlRecord); 4] = [
+            |r| r.follower_threshold = Some(999_999),
+            |r| r.follower_threshold = Some(follower_ceiling() - 1),
+            |r| r.skip_high_credibility = Some(false),
+            |r| r.verified_organization_skips = Some(VerifiedOrgKinds::default()),
+        ];
+        for set in skips {
+            for classifier in [None, Some("c".to_owned())] {
+                let mut w = row.clone();
+                w.classifier = classifier;
+                set(&mut w);
+                assert_eq!(w.schema_version(), 11, "{w:?}");
+                assert_eq!(w.schema_version(), ROW_AUTHOR_SKIPS_RECORD_VERSION);
+                assert!(
+                    w.schema_version() > POST_SUSPENSION_OPTIONS_RECORD_VERSION,
+                    "an image that reads skips on head records only refuses the row"
+                );
+            }
+        }
+        let mut band = r;
+        band.band = Some("b".into());
+        assert_eq!(band.schema_version(), BAND_RECORD_VERSION);
+    }
+
+    #[test]
+    fn a_put_carries_organization_skips_only_when_sent() {
+        let base = r#""entity_type":"post","head":"H","mode":"live","reason":"r""#;
+        let parse = |extra: &str| {
+            serde_json::from_str::<ActionControlPutRequest>(&format!("{{{base}{extra}}}"))
+        };
+        assert_eq!(parse("").unwrap().verified_organization_skips, None);
+        assert_eq!(
+            parse(r#","verified_organization_skips":null"#)
+                .unwrap()
+                .verified_organization_skips,
+            Some(None)
+        );
+        assert_eq!(
+            parse(r#","verified_organization_skips":[]"#)
+                .unwrap()
+                .verified_organization_skips,
+            Some(Some(VerifiedOrgKinds::default()))
+        );
+        assert_eq!(
+            parse(r#","verified_organization_skips":["organization","government","business"]"#)
+                .unwrap()
+                .verified_organization_skips,
+            Some(Some(VerifiedOrgKinds::of([
+                Business,
+                Government,
+                Organization
+            ])))
+        );
+        for bad in [
+            r#","verified_organization_skips":"business""#,
+            r#","verified_organization_skips":["gold"]"#,
+            r#","verified_organization_skips":true"#,
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        assert!(
+            serde_json::to_value(parse("").unwrap())
+                .unwrap()
+                .get("verified_organization_skips")
+                .is_none(),
+            "left out when not sent, so an older service still parses the request"
+        );
     }
 
     #[test]

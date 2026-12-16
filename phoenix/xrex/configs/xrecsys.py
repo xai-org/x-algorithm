@@ -318,6 +318,28 @@ def _home_excursion_losses(mparams) -> list[ContinuousActionLossConfig]:
     return losses
 
 
+HOME_FUTURE_TIME_5M_ACTION_INDEX = 4
+
+
+def _home_future_time_losses(mparams) -> list[ContinuousActionLossConfig]:
+    weight = mparams.get("home_future_time_5m_loss_weight", 0.0)
+    if weight <= 0:
+        return []
+    return [
+        ContinuousActionLossConfig(
+            action_index=HOME_FUTURE_TIME_5M_ACTION_INDEX,
+            metric_name="ft-rel-5m",
+            loss_weight=weight,
+            loss_type="huber",
+            activation="linear",
+            relative=True,
+            mask_label_below=0.0,
+            product_surfaces=_HOME_SURFACES,
+            norm_config=NormConfig(norm_scale=300.0),
+        )
+    ]
+
+
 def _seconds_wce_losses(mparams) -> list[ContinuousActionLossConfig]:
     return [
         ContinuousActionLossConfig(
@@ -732,6 +754,17 @@ MODEL_CFGS = {
     ),
 }
 
+MODEL_CFGS["home_direct_packed_ft5m"] = {
+    **MODEL_CFGS["home_direct_packed"],
+    "home_future_time_5m_loss_weight": 0.1,
+    "ft_position_debias_slots": (HOME_FUTURE_TIME_5M_ACTION_INDEX,),
+    "optim_config": replace(
+        MODEL_CFGS["home_direct_packed"]["optim_config"],
+        muon_adam_patterns=MODEL_CFGS["home_direct_packed"]["optim_config"].muon_adam_patterns
+        + ",ft_position_bias",
+    ),
+}
+
 
 for _build_model_cfgs in config_registry.RANKING_MODEL_CFG_BUILDERS:
     MODEL_CFGS.update(_build_model_cfgs(_make_cfg))
@@ -934,6 +967,7 @@ def make_trainer(config_name: str, mparams: dict, dataset_type: str) -> RecsysTr
             metric_own_slice=mparams.get("metric_own_slice", False),
             metrics_ndcg_shared_sorts=mparams.get("metrics_ndcg_shared_sorts", False),
             metrics_per_user_ndcg=mparams.get("metrics_per_user_ndcg", False),
+            ft_position_debias_slots=tuple(mparams.get("ft_position_debias_slots", ())),
             conversion_delay_slice_thresholds_s=tuple(
                 mparams.get("conversion_delay_slice_thresholds_s", ())
             ),
@@ -1004,6 +1038,7 @@ def make_trainer(config_name: str, mparams: dict, dataset_type: str) -> RecsysTr
                     norm_config=NormConfig(norm_scale=240.0, use_log=False),
                 ),
                 *_home_excursion_losses(mparams),
+                *_home_future_time_losses(mparams),
                 *_seconds_wce_losses(mparams),
             ],
             context_features=ContextFeaturesConfig(

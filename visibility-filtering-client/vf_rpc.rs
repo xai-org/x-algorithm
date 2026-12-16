@@ -12,16 +12,11 @@ use tonic::transport::Channel;
 use tracing::{info, warn};
 use xai_stats_receiver::{StatsReceiverExt, global_stats_receiver};
 use xai_visibility_filtering_proto::visibility_filtering_service_client::VisibilityFilteringServiceClient;
-use xai_wily::WilyNs;
 use xai_x_rpc::balanced_channel::{LbPolicy, LoadBalancedChannel};
-use xai_x_rpc::endpoint_source::PollingEndpointSource;
-use xai_x_rpc::endpoint_weights::EndpointWeights;
 use xai_x_rpc::grpc_client::{ChannelBuilder, TlsMode};
-use xai_x_rpc::lookup_service::LookupService;
 use xai_x_rpc::retry::{RetryConfig, RetryingChannel};
 use xai_x_rpc::timed_buffer::DEFAULT_BUFFER_MAX_WAIT;
 use xai_x_rpc::total_timeout::DEFAULT_TOTAL_TIMEOUT;
-use xai_x_rpc::wily_lookup_service::WilyNsLookup;
 use xai_x_rpc::xds_channel_builder::XdsChannelBuildError;
 use xai_xds_client::StartFrom;
 
@@ -30,42 +25,12 @@ pub(crate) const EVALUATION_DEADLINE_EXCEEDED: &str = "VF evaluation deadline ex
 
 const MAX_RPC_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
-const VF_WILY_PATH: &str = "/s/visibility/xai-vf-service:grpc";
 const DEFAULT_VF_XDS_LISTENER: &str = "xai-vf-service.prod.visibility:grpc";
-pub(crate) const VF_XDS_LISTENER_ENV: &str = "VF_CLIENT_XDS_LISTENER";
-const VF_DNS_POLL_INTERVAL: Duration = Duration::from_millis(5_000);
+const VF_XDS_LISTENER_ENV: &str = "VF_CLIENT_XDS_LISTENER";
 const VF_XDS_BUILD_TIMEOUT: Duration = Duration::from_secs(10);
 const VF_READINESS_PROBE_PORT: u16 = 9090;
 const VF_READINESS_PROBE_PATH: &str = "/readyz";
 const VF_APERTURE_SIZE: usize = 16;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VfDiscovery {
-    Wily,
-    Xds,
-}
-
-impl VfDiscovery {
-    pub(crate) fn parse(env_name: &str, value: Option<&str>, default: Self) -> Self {
-        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-            Some("xds") => Self::Xds,
-            Some("wily") => Self::Wily,
-            None | Some("") => default,
-            Some(other) => {
-                warn!(
-                    value = other,
-                    env = env_name,
-                    "unrecognized VF discovery mode; defaulting to {default:?}"
-                );
-                default
-            }
-        }
-    }
-
-    pub(crate) fn from_env(env_name: &str, default: Self) -> Self {
-        Self::parse(env_name, std::env::var(env_name).ok().as_deref(), default)
-    }
-}
 
 #[derive(Debug)]
 pub(crate) enum VfChannelError {
@@ -95,43 +60,26 @@ pub(crate) fn visibility_tls_domain(service: &str, dc: &str) -> String {
     format!("visibility.{service}.prod.{dc}.s2s.twttr.net")
 }
 
-fn vf_tls_domain(dc: &str) -> String {
-    visibility_tls_domain("visibility-filtering-service", dc)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct VfChannelParams<'a> {
-    pub name: &'a str,
-    pub dc: &'a str,
-    pub discovery: VfDiscovery,
-        pub listener: String,
+pub(crate) struct VfChannelParams {
+    pub name: &'static str,
+    pub listener: String,
     pub tls_domain: String,
 }
 
-impl<'a> VfChannelParams<'a> {
-    pub(crate) fn vf(
-        name: &'a str,
-        dc: &'a str,
-        discovery: VfDiscovery,
-        env: impl Fn(&str) -> Option<String>,
-    ) -> Self {
+impl VfChannelParams {
+    pub(crate) fn vf_from_env(name: &'static str, dc: &str) -> Self {
         Self {
             name,
-            dc,
-            discovery,
-            listener: vf_xds_listener(env(VF_XDS_LISTENER_ENV).as_deref()),
-            tls_domain: vf_tls_domain(dc),
+            listener: vf_xds_listener(std::env::var(VF_XDS_LISTENER_ENV).ok().as_deref()),
+            tls_domain: visibility_tls_domain("visibility-filtering-service", dc),
         }
-    }
-
-    pub(crate) fn vf_from_env(name: &'a str, dc: &'a str, discovery: VfDiscovery) -> Self {
-        Self::vf(name, dc, discovery, |k| std::env::var(k).ok())
     }
 }
 
 #[derive(Clone)]
 pub(crate) enum VfChannel {
-    Wily(Channel),
+    Direct(Channel),
     Xds(RetryingChannel<LoadBalancedChannel>),
 }
 
@@ -147,14 +95,14 @@ impl Service<GrpcRequest> for VfChannel {
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StdError>> {
         match self {
-            Self::Wily(c) => c.poll_ready(cx).map_err(Into::into),
+            Self::Direct(c) => c.poll_ready(cx).map_err(Into::into),
             Self::Xds(c) => c.poll_ready(cx),
         }
     }
 
     fn call(&mut self, request: GrpcRequest) -> Self::Future {
         match self {
-            Self::Wily(c) => Either::Left(c.call(request).err_into()),
+            Self::Direct(c) => Either::Left(c.call(request).err_into()),
             Self::Xds(c) => Either::Right(c.call(request)),
         }
     }
@@ -167,7 +115,7 @@ pub(crate) fn make_vf_client(channel: VfChannel) -> VisibilityFilteringServiceCl
 }
 
 pub(crate) async fn connect_vf_client(
-    params: &VfChannelParams<'_>,
+    params: &VfChannelParams,
 ) -> Result<VisibilityFilteringServiceClient<VfChannel>> {
     let channel = build_vf_channel(params).await.map_err(|e| match e {
         VfChannelError::Config(e) | VfChannelError::Connect(e) => e,
@@ -175,122 +123,50 @@ pub(crate) async fn connect_vf_client(
     Ok(make_vf_client(channel))
 }
 
-fn s2s_tls(tls_domain: &str) -> Result<TlsMode, VfChannelError> {
-    Ok(TlsMode::mtls_from_env()
-        .context("failed to load mTLS certs (S2S cert env vars required)")
-        .map_err(VfChannelError::Config)?
-        .with_domain_override(tls_domain.to_string()))
-}
-
-fn incr_build_metric(name: &str, transport: &str, result: &str) {
+fn incr_build_metric(name: &str, result: &str) {
     if let Some(sr) = global_stats_receiver() {
         sr.incr(
             "vf_client_channel_builds",
-            &[
-                ("channel", name),
-                ("transport", transport),
-                ("result", result),
-            ],
+            &[("channel", name), ("transport", "xds"), ("result", result)],
             1,
         );
     }
 }
 
-fn deterministic_aperture() -> bool {
-    std::env::var("APP_ENV").as_deref() == Ok("prod")
-}
-
 pub(crate) async fn build_vf_channel(
-    params: &VfChannelParams<'_>,
+    params: &VfChannelParams,
 ) -> Result<VfChannel, VfChannelError> {
-    match params.discovery {
-        VfDiscovery::Wily => {
-            let channel = build_wily_channel(params).await?;
-            incr_build_metric(params.name, "wily", "built");
-            Ok(VfChannel::Wily(channel))
+    let result = match tokio::time::timeout(VF_XDS_BUILD_TIMEOUT, build_xds_channel(params)).await {
+        Ok(result) => result,
+        Err(_) => Err(VfChannelError::Connect(anyhow::anyhow!(
+            "timed out after {}s",
+            VF_XDS_BUILD_TIMEOUT.as_secs()
+        ))),
+    };
+    match result {
+        Ok(channel) => {
+            incr_build_metric(params.name, "built");
+            Ok(VfChannel::Xds(channel))
         }
-        VfDiscovery::Xds => {
-            let result =
-                match tokio::time::timeout(VF_XDS_BUILD_TIMEOUT, build_xds_channel(params)).await {
-                    Ok(result) => result,
-                    Err(_) => Err(VfChannelError::Connect(anyhow::anyhow!(
-                        "timed out after {}s",
-                        VF_XDS_BUILD_TIMEOUT.as_secs()
-                    ))),
-                };
-            match result {
-                Ok(channel) => {
-                    incr_build_metric(params.name, "xds", "built");
-                    Ok(VfChannel::Xds(channel))
-                }
-                Err(e) => {
-                    warn!(
-                        channel = params.name,
-                        listener = %params.listener,
-                        error = %e,
-                        "VF xDS channel build failed"
-                    );
-                    incr_build_metric(params.name, "xds", "failed");
-                    Err(e)
-                }
-            }
+        Err(e) => {
+            warn!(
+                channel = params.name,
+                listener = %params.listener,
+                error = %e,
+                "VF xDS channel build failed"
+            );
+            incr_build_metric(params.name, "failed");
+            Err(e)
         }
     }
-}
-
-struct NamedWilyLookup {
-    name: String,
-    inner: WilyNsLookup,
-}
-
-#[tonic::async_trait]
-impl LookupService for NamedWilyLookup {
-    async fn resolve_service_endpoints(&self) -> Result<EndpointWeights, anyhow::Error> {
-        self.inner
-            .resolve_service_endpoints()
-            .await
-            .with_context(|| format!("{}: WilyNS lookup failed for {VF_WILY_PATH}", self.name))
-    }
-}
-
-async fn build_wily_channel(params: &VfChannelParams<'_>) -> Result<Channel, VfChannelError> {
-    let name = params.name;
-    let wilyns = WilyNs::new(xai_wily::WilyConfig::local_zone(params.dc))
-        .with_context(|| format!("{name}: failed to create WilyNs"))
-        .map_err(VfChannelError::Config)?;
-    let source = PollingEndpointSource::new(
-        NamedWilyLookup {
-            name: name.to_string(),
-            inner: WilyNsLookup {
-                wilyns,
-                wily_path: VF_WILY_PATH.to_string(),
-                num_endpoints: None,
-                shard_coordinate: None,
-                filter_to_k8s_only: false,
-            },
-        },
-        VF_DNS_POLL_INTERVAL,
-    );
-    let mut builder = ChannelBuilder::new(name)
-        .tls(s2s_tls(&vf_tls_domain(params.dc))?)
-        .endpoint_source(source)
-        .aperture(VF_APERTURE_SIZE);
-    if deterministic_aperture() {
-        builder = builder.deterministic();
-    }
-    builder
-        .build()
-        .await
-        .with_context(|| format!("{name}: failed to connect to vf-service via WilyNS"))
-        .map_err(VfChannelError::Connect)
 }
 
 async fn build_xds_channel(
-    params: &VfChannelParams<'_>,
+    params: &VfChannelParams,
 ) -> Result<RetryingChannel<LoadBalancedChannel>, VfChannelError> {
     let name = params.name;
     let listener = &params.listener;
-    let deterministic = deterministic_aperture();
+    let deterministic = std::env::var("APP_ENV").as_deref() == Ok("prod");
     let lb_policy = LbPolicy::penalized_peak_ewma();
     info!(
         channel = name,
@@ -301,8 +177,12 @@ async fn build_xds_channel(
         "building VF channel over xDS"
     );
 
+    let tls = TlsMode::mtls_from_env()
+        .context("failed to load mTLS certs (S2S cert env vars required)")
+        .map_err(VfChannelError::Config)?
+        .with_domain_override(params.tls_domain.clone());
     let mut builder = ChannelBuilder::new(name)
-        .tls(s2s_tls(&params.tls_domain)?)
+        .tls(tls)
         .xds(StartFrom::Lds(listener.to_string()))
         .await
         .map_err(|e| match e {
@@ -365,6 +245,13 @@ impl ClientRpc {
         requests: "vf_client_filter_notifications_requests",
         latency_ms: "vf_client_filter_notifications_latency_ms",
         batch_errors: "vf_client_filter_notifications_batch_errors",
+        batch_latency_ms: None,
+        failed_tweets: None,
+    };
+    pub(crate) const FILTER_SEARCH: Self = Self {
+        requests: "vf_client_filter_search_requests",
+        latency_ms: "vf_client_filter_search_latency_ms",
+        batch_errors: "vf_client_filter_search_batch_errors",
         batch_latency_ms: None,
         failed_tweets: None,
     };
@@ -574,25 +461,6 @@ mod tests {
     use crate::test_support::RecordingReceiver;
     use std::sync::Arc;
 
-    const ENV: &str = "VF_TEST_DISCOVERY";
-
-    #[test]
-    fn discovery_parse_uses_default_unless_mode_is_explicit() {
-        for default in [VfDiscovery::Wily, VfDiscovery::Xds] {
-            assert_eq!(VfDiscovery::parse(ENV, None, default), default);
-            assert_eq!(VfDiscovery::parse(ENV, Some(""), default), default);
-            assert_eq!(VfDiscovery::parse(ENV, Some("bogus"), default), default);
-        }
-        assert_eq!(
-            VfDiscovery::parse(ENV, Some("wily"), VfDiscovery::Xds),
-            VfDiscovery::Wily
-        );
-        assert_eq!(
-            VfDiscovery::parse(ENV, Some(" XDS "), VfDiscovery::Wily),
-            VfDiscovery::Xds
-        );
-    }
-
     #[test]
     fn xds_listener_matches_live_registration() {
         assert_eq!(
@@ -609,14 +477,6 @@ mod tests {
         assert_eq!(
             vf_xds_listener(Some("xai-vf-service.staging.visibility:grpc")),
             "xai-vf-service.staging.visibility:grpc"
-        );
-    }
-
-    #[test]
-    fn tls_domain_matches_wily_path_sni() {
-        assert_eq!(
-            vf_tls_domain("atla"),
-            "visibility.visibility-filtering-service.prod.atla.s2s.twttr.net"
         );
     }
 

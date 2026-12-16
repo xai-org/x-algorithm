@@ -113,6 +113,7 @@ pub struct HashTableConfig {
     pub viewer_author_count_features: bool,
     pub ad_side_fields: Vec<crate::util::ad_side::Field>,
     pub history_display_location: bool,
+    pub ranker_group_features: bool,
 }
 
 impl HashTableConfig {
@@ -366,6 +367,7 @@ impl ModelConfig {
                 viewer_author_count_features: false,
                 ad_side_fields: Vec::new(),
                 history_display_location: false,
+                ranker_group_features: false,
             },
             history_seq_len,
             candidate_seq_len,

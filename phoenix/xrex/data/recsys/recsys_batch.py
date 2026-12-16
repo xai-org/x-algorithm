@@ -83,6 +83,8 @@ from xrex.data.recsys.negative_word_match import (
     compute_author_match,
     compute_word_match,
 )
+from xrex.data.recsys.ranker_group_features import KEY as RANKER_GROUP_FEATURES_KEY
+from xrex.data.recsys.ranker_group_features import RankerGroupFeatureReader
 from xrex.data.recsys.teacher_distill import mask_bad_spans, read_teacher_slots
 from xrex.data.user_debias_feed import history_stats_from_batch
 from xrex.models.recsys_embedding import HashKeys, HashTable
@@ -447,12 +449,53 @@ class PostSeq(TypedDict):
     ad_side_ids: NotRequired[npt.NDArray[np.int32]]
     teacher_ad_emb: NotRequired[npt.NDArray[np.int8]]
     teacher_ad_src: NotRequired[npt.NDArray[np.int8]]
+    ranker_group_features: NotRequired[npt.NDArray[np.float32]]
     rl_served_slot: NotRequired[npt.NDArray[np.int32]]
     rl_weighted_score: NotRequired[npt.NDArray[np.float32]]
     rl_final_score: NotRequired[npt.NDArray[np.float32]]
     rl_rerank_prob: NotRequired[npt.NDArray[np.float32]]
     rl_decode_prob: NotRequired[npt.NDArray[np.float32]]
     rl_impressed: NotRequired[npt.NDArray[np.bool_]]
+    feed_position_rank: NotRequired[npt.NDArray[np.int32]]
+
+
+FEED_POSITION_COLUMN = "tweetPositionSeq"
+
+
+def _read_feed_position(
+    record_batch: pa.RecordBatch, shape: tuple[int, ...], alloc: ArrayAllocator
+) -> np.ndarray:
+    if FEED_POSITION_COLUMN not in record_batch.schema.names:
+        return alloc.full(shape, -1, dtype=np.int32)
+    position = _col(record_batch, FEED_POSITION_COLUMN, shape[0], np.int32, -1, alloc=alloc)
+    null_rows = ~record_batch.column(FEED_POSITION_COLUMN).is_valid().to_numpy(zero_copy_only=False)
+    position[null_rows] = -1
+    return position
+
+
+def feed_position_rank(raw: np.ndarray) -> np.ndarray:
+    unknown = np.iinfo(np.int32).max
+    smallest = np.where(raw > 0, raw, unknown).min(axis=1, keepdims=True)
+    top = (raw == 0) & ((smallest == 1) | (smallest == 2))
+    p = np.where(raw > 0, raw + 1, np.where(top, 1, unknown)).astype(np.int32)
+    order = np.argsort(p, axis=1, kind="stable")
+    sorted_p = np.take_along_axis(p, order, axis=1)
+    new_value = np.ones(sorted_p.shape, dtype=np.bool_)
+    new_value[:, 1:] = sorted_p[:, 1:] != sorted_p[:, :-1]
+    dense = np.cumsum(new_value & (sorted_p != unknown), axis=1, dtype=np.int32)
+    rank = np.empty_like(dense)
+    np.put_along_axis(rank, order, dense, axis=1)
+    rank[p == unknown] = 0
+    return rank
+
+
+def _extend_feed_position_rank(post_seq: PostSeq, num_slots: int) -> dict[str, np.ndarray]:
+    rank = post_seq.get("feed_position_rank")
+    if rank is None:
+        return {}
+    widened = np.zeros((rank.shape[0], num_slots), dtype=np.int32)
+    widened[:, : rank.shape[1]] = rank
+    return {"feed_position_rank": widened}
 
 
 PAGE_RECORD_COLUMNS: dict[str, tuple[str, type, float]] = {
@@ -1164,6 +1207,8 @@ def from_record_batch(
     teacher_ad_emb_cand: bool = False,
     teacher_ad_table: teacher_ad.TeacherAdTable | teacher_ad.TeacherAdChain | None = None,
     teacher_ad_table_lag_ms: int = teacher_ad.DEFAULT_LAG_MS,
+    ranker_group_reader: RankerGroupFeatureReader | None = None,
+    read_feed_position: bool = False,
 ) -> RecsysFeaturesBatch:
     if teacher_ad_emb_dim and not (
         teacher_ad_emb_hist or teacher_ad_emb_cand or teacher_ad_emb_hist_exact
@@ -1199,6 +1244,18 @@ def from_record_batch(
     if read_ads_ctr_features and (num_negatives_per_example or num_global_negatives_per_example):
         raise ValueError(
             "read_ads_ctr_features aligns CTR slots with candidates; negatives are unsupported"
+        )
+    if ranker_group_reader is not None and (
+        num_negatives_per_example
+        or num_global_negatives_per_example
+        or (
+            candidate_negative_filter is not None
+            and candidate_negative_filter != CandidateNegativeFilter.NONE
+        )
+    ):
+        raise ValueError(
+            "ranker_group_reader fills the impressed candidate slots in record order; negatives "
+            "and candidate_negative_filter are unsupported"
         )
     if read_ad_side_ids and (num_negatives_per_example or num_global_negatives_per_example):
         raise ValueError(
@@ -1360,6 +1417,9 @@ def from_record_batch(
     else:
         seq_len = actions.shape[1]
         client_app_id = alloc.zeros((batch_size, seq_len), dtype=np.int32)
+    feed_position = (
+        _read_feed_position(record_batch, actions.shape[:2], alloc) if read_feed_position else None
+    )
     if "isBroadcastSeq" in record_batch.schema.names:
         is_broadcast = _col(record_batch, "isBroadcastSeq", batch_size, np.bool_, alloc=alloc)
     else:
@@ -1673,6 +1733,9 @@ def from_record_batch(
     candidate_product_surface = alloc.zeros(cand_shape_2d, dtype=np.int32)
     candidate_client_app_id = alloc.zeros(cand_shape_2d, dtype=np.int32)
     candidate_is_broadcast = alloc.zeros(cand_shape_2d, dtype=np.bool_)
+    candidate_feed_position = (
+        alloc.full(cand_shape_2d, -1, dtype=np.int32) if feed_position is not None else None
+    )
     candidate_trained_actions_bits = alloc.full(
         cand_shape_2d, CONVERSION_KEEP_WEB | CONVERSION_KEEP_APP, dtype=np.uint8
     )
@@ -1916,6 +1979,8 @@ def from_record_batch(
             candidate_product_surface[*cslice] = product_surface[*dslice]
             candidate_client_app_id[*cslice] = client_app_id[*dslice]
             candidate_is_broadcast[*cslice] = is_broadcast[*dslice]
+            if candidate_feed_position is not None and feed_position is not None:
+                candidate_feed_position[*cslice] = feed_position[*dslice]
             if conversion_keep_bits is not None:
                 candidate_trained_actions_bits[*cslice] = conversion_keep_bits[*dslice]
             if conversion_eligible_types is not None:
@@ -2034,6 +2099,8 @@ def from_record_batch(
             candidate_product_surface[not_found] = 0
             candidate_client_app_id[not_found] = 0
             candidate_is_broadcast[not_found] = False
+            if candidate_feed_position is not None:
+                candidate_feed_position[not_found] = -1
             candidate_post_creation_ts_sec[not_found] = 0
             candidate_actions[not_found] = 0
             candidate_continuous_actions[not_found] = 0
@@ -2210,6 +2277,11 @@ def from_record_batch(
         post_creation_ts_sec=candidate_post_creation_ts_sec,
         post_sids=candidate_post_sids,
         **candidate_page,
+        **(
+            {}
+            if candidate_feed_position is None
+            else {"feed_position_rank": feed_position_rank(candidate_feed_position)}
+        ),
     )
     if candidate_set_attention:
         candidate_seq["candidate_set_key"] = _candidate_set_key(
@@ -2306,6 +2378,17 @@ def from_record_batch(
             teacher_ad_hist_pos,
             alloc=alloc,
             per_ad=hist_teacher_ad,
+        )
+    if ranker_group_reader is not None:
+        candidate_seq_with_negatives[RANKER_GROUP_FEATURES_KEY] = ranker_group_reader.read(
+            record_batch,
+            batch_size,
+            max_candidate_post_action_pairs,
+            new_event_mask=new_event_mask,
+            padding_mask=padding_mask,
+            tweet_ids=tweet_ids,
+            author_ids=author_ids,
+            impression_timestamps_ms=impression_timestamps_ms,
         )
     record_sample_weights = (
         dump_keep_sample_weights(actions, new_event_mask, dump_keep_rate_per_10000)
@@ -2538,16 +2621,15 @@ def apply_negative_sampling(
         new_embedding[:, positive_slice, :] = embedding
 
     all_indices = np.arange(batch_size)
-    neg_user_indices = np.array(
-        [
-            np.random.choice(
-                [i for i in all_indices if user_ids[i] != user_ids[user_idx]],
-                size=num_negatives_per_example,
-                replace=False,
-            )
-            for user_idx in range(batch_size)
-        ]
-    )
+
+    def negative_rows(user_idx: int) -> npt.NDArray[np.int64]:
+        pool = [i for i in all_indices if user_ids[i] != user_ids[user_idx]]
+        pool = pool or [i for i in all_indices if i != user_idx]
+        return np.random.choice(
+            pool, size=num_negatives_per_example, replace=len(pool) < num_negatives_per_example
+        )
+
+    neg_user_indices = np.array([negative_rows(user_idx) for user_idx in range(batch_size)])
 
     if has_search_query:
         q = search_query_embeddings[:, 0, :]
@@ -2735,6 +2817,7 @@ def apply_negative_sampling(
         post_creation_ts_sec=new_post_creation_ts_sec,
         post_sids=new_post_sids,
         **_extend_page_record_fields(post_seq, (batch_size, total_candidate_slots)),
+        **_extend_feed_position_rank(post_seq, total_candidate_slots),
     )
 
 
@@ -3002,6 +3085,7 @@ def apply_global_negative_sampling(
         post_creation_ts_sec=new_post_creation_ts_sec,
         post_sids=new_gn_post_sids,
         **_extend_page_record_fields(post_seq, (batch_size, expanded_candidate_slots)),
+        **_extend_feed_position_rank(post_seq, expanded_candidate_slots),
     )
 
 

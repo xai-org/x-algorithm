@@ -131,6 +131,7 @@ ADS_COUNT_BUCKETS_KEY = "candidate_seq.ads_count_buckets"
 ADS_CTR_BUCKETS_KEY = "candidate_seq.ads_ctr_buckets"
 VIEWER_AUTHOR_COUNT_BUCKETS_KEY = "candidate_seq.viewer_author_count_buckets"
 AD_SIDE_IDS_KEY = "candidate_seq.ad_side_ids"
+RANKER_GROUP_FEATURES_KEY = "candidate_seq.ranker_group_features"
 
 
 def viewer_author_counts_emb_dim(model_config: Any) -> int:
@@ -143,6 +144,7 @@ class SideInputs(NamedTuple):
     ad_side_fields: tuple[str, ...]
     ads_ctr_features: bool = False
     viewer_author_count_features: bool = False
+    ranker_group_features: bool = False
 
     @staticmethod
     def of(model_config: Any, *, two_tower: bool) -> SideInputs:
@@ -153,8 +155,13 @@ class SideInputs(NamedTuple):
         fields: tuple[str, ...] = ()
         if int(getattr(model_config, "ad_side_ids_emb_dim", 0) or 0) > 0:
             fields = parse_ad_side_fields(model_config.ad_side_fields)
+        ranker_group = bool(getattr(model_config, "slimper_enabled", False))
         return SideInputs(
-            ads_counts, fields, ads_ctr, viewer_author_counts_emb_dim(model_config) > 0
+            ads_counts,
+            fields,
+            ads_ctr,
+            viewer_author_counts_emb_dim(model_config) > 0,
+            ranker_group,
         )
 
     @property
@@ -168,6 +175,8 @@ class SideInputs(NamedTuple):
             keys.add(VIEWER_AUTHOR_COUNT_BUCKETS_KEY)
         if self.ad_side_fields:
             keys.add(AD_SIDE_IDS_KEY)
+        if self.ranker_group_features:
+            keys.add(RANKER_GROUP_FEATURES_KEY)
         return frozenset(keys)
 
 
@@ -574,11 +583,27 @@ def _token_feature_config(model_config: Any, *, two_tower: bool) -> Any:
 
 
 def _batch_template(
-    export_cfg: Any, bs: int, *, packed: bool, packed_seq_len: int | None = None
+    export_cfg: Any,
+    bs: int,
+    *,
+    packed: bool,
+    packed_seq_len: int | None = None,
+    candidate_seq_len: int | None = None,
 ) -> Any:
     model_config = export_cfg.model_config
     batch = export_cfg.dataset.example_data(bs)
     batch["candidate_seq"].pop("is_broadcast", None)
+    batch["candidate_seq"].pop("feed_position_rank", None)
+    if candidate_seq_len is not None:
+        full = batch["candidate_seq"]["post_hashes"].shape[1]
+        batch["candidate_seq"] = {
+            k: v[:, :candidate_seq_len]
+            if isinstance(v, np.ndarray) and v.ndim >= 2 and v.shape[1] == full
+            else v
+            for k, v in batch["candidate_seq"].items()
+        }
+        if batch.get("num_positive_candidates") is not None:
+            batch["num_positive_candidates"] = np.full((bs, 1), candidate_seq_len, dtype=np.int32)
 
     if packed:
         from xrex.data.recsys.sequence_packing import compact_candidate_layout, pack_batch
@@ -618,6 +643,39 @@ def _packed_seq_len_rungs(trainer: Any, bs: int, packed: bool) -> tuple[int | No
     if not lens or lens[-1] != full:
         raise AssertionError(f"bs={bs}: packed_seq_lens {lens} must end at the full row {full}")
     return tuple(None if n == full else n for n in lens)
+
+
+def _dense_candidate_len_rungs(
+    trainer: Any, packed: bool, retrieval: Any, candidate_seq_len: int
+) -> tuple[int | None, ...]:
+    if packed or retrieval is not None:
+        return (None,)
+    lens = tuple(int(n) for n in (getattr(trainer, "dense_candidate_lens", ()) or ()))
+    if not lens:
+        return (None,)
+    if int(trainer.candidate_seq_len) != candidate_seq_len:
+        raise ValueError(
+            f"dense_candidate_len_buckets: the runner sizes its buckets for candidate_seq_len "
+            f"{trainer.candidate_seq_len}, the export uses {candidate_seq_len} "
+            "(export_bundle_candidate_seq_len); they must be equal"
+        )
+    if lens[-1] != candidate_seq_len:
+        raise AssertionError(
+            f"dense_candidate_lens {lens} must end at candidate_seq_len {candidate_seq_len}"
+        )
+    return tuple(None if n == candidate_seq_len else n for n in lens)
+
+
+def _compact_outer_candidate_len(
+    trainer: Any, packed_seq_len: int, num_user_prefix_tokens: int, history_seq_len: int
+) -> int:
+    if int(trainer.history_seq_len) != history_seq_len:
+        raise ValueError(
+            f"seqpack_compact_outer_candidates: the runner sizes its rows for history_seq_len "
+            f"{trainer.history_seq_len}, the export uses {history_seq_len} "
+            "(export_bundle_history_seq_len); they must be equal"
+        )
+    return packed_seq_len - num_user_prefix_tokens - history_seq_len
 
 
 def _batch_avals(
@@ -725,15 +783,22 @@ def _recsys_embeddings_from_merged(
     merged_embeddings: jax.Array,
     sl: EmbeddingSlices,
     packed_geometry: PackedGeometry | None,
+    *,
+    cand_post_keep: int | None = None,
+    cand_auth_keep: int | None = None,
 ) -> RecsysEmbeddings:
     if packed_geometry is None:
+        cand_post_end = (
+            sl.hist_auth_end + cand_post_keep if cand_post_keep is not None else sl.cand_post_end
+        )
+        cand_auth_end = (
+            sl.cand_post_end + cand_auth_keep if cand_auth_keep is not None else sl.cand_auth_end
+        )
         return RecsysEmbeddings(
             history_post_embeddings=merged_embeddings[:, : sl.hist_post_end, :],
             history_author_embeddings=merged_embeddings[:, sl.hist_post_end : sl.hist_auth_end, :],
-            candidate_post_embeddings=merged_embeddings[:, sl.hist_auth_end : sl.cand_post_end, :],
-            candidate_author_embeddings=merged_embeddings[
-                :, sl.cand_post_end : sl.cand_auth_end, :
-            ],
+            candidate_post_embeddings=merged_embeddings[:, sl.hist_auth_end : cand_post_end, :],
+            candidate_author_embeddings=merged_embeddings[:, sl.cand_post_end : cand_auth_end, :],
             user_embeddings=merged_embeddings[:, sl.cand_auth_end : sl.user_end, :],
             user_ip_embeddings=(
                 merged_embeddings[:, sl.user_end : sl.user_ip_end, :]
@@ -773,18 +838,43 @@ def _make_forward_fn(
     embedding_slices: EmbeddingSlices,
     mesh: jax.sharding.Mesh,
     packed_geometry: PackedGeometry | None = None,
+    candidate_len: int | None = None,
+    full_candidate_seq_len: int | None = None,
 ):
     import haiku as hk
     import jax.numpy as jnp
 
     model_config = export_cfg.model_config
+    cand_post_keep: int | None = None
+    cand_auth_keep: int | None = None
+    if candidate_len is not None:
+        if packed_geometry is not None:
+            raise ValueError("candidate_len is a dense-layout option, not seqpack")
+        if full_candidate_seq_len is None or not 0 < candidate_len < full_candidate_seq_len:
+            raise ValueError(
+                f"candidate_len={candidate_len} must lie in (0, {full_candidate_seq_len})"
+            )
+        ht = export_cfg.dataset.hash_table
+        cand_post_keep = int(ht.num_item_hashes) * candidate_len
+        cand_auth_keep = int(ht.num_author_hashes) * candidate_len
 
     @hk.transform
     def forward_fn(
         batch: Any, merged_embeddings: jax.Array, page_decode: PageDecodeInputs | None = None
     ):
+        if candidate_len is not None:
+            batch = {
+                **batch,
+                "candidate_seq": jax.tree.map(
+                    lambda x: x[:, :candidate_len], batch["candidate_seq"]
+                ),
+            }
         recsys_embeddings = _recsys_embeddings_from_merged(
-            merged_embeddings, embedding_slices, packed_geometry
+            merged_embeddings,
+            embedding_slices,
+            packed_geometry,
+            cand_post_keep=cand_post_keep,
+            cand_auth_keep=cand_auth_keep,
         )
         model = model_config.make(sharding_context=make_legacy_sharding_context(mesh))
         outputs = model.forward(batch, recsys_embeddings, page_decode)
@@ -797,6 +887,17 @@ def _make_forward_fn(
             log_probs = compose_late_engagement_log_probs(log_probs)
         cont_preds = outputs[1].astype(jnp.bfloat16).astype(jnp.float32)
         has_nan = jnp.any(jnp.isnan(log_probs), axis=tuple(range(1, log_probs.ndim)))
+        if candidate_len is not None:
+            assert full_candidate_seq_len is not None
+
+            def _pad(x: jax.Array) -> jax.Array:
+                widths = [(0, 0)] * x.ndim
+                widths[1] = (0, full_candidate_seq_len - x.shape[1])
+                return jnp.pad(x, widths)
+
+            log_probs, cont_preds = _pad(log_probs), _pad(cont_preds)
+            if export:
+                export = tuple(_pad(x) for x in export)
         return log_probs, cont_preds, has_nan, *export, *outputs[2:]
 
     return forward_fn
@@ -1319,22 +1420,43 @@ def build_bundle(
     all_custom_call_targets: set[str] = set()
 
     compact_candidate_slots = packed and bool(getattr(trainer, "compact_candidate_slots", False))
+    compact_outer_candidates = compact_candidate_slots and bool(
+        getattr(trainer, "seqpack_compact_outer_candidates", False)
+    )
     serve_page_decoder = bool(getattr(trainer, "serve_page_decoder", False))
     if serve_page_decoder and retrieval is not None:
         raise NotImplementedError("page decode programs are exported for ranking bundles")
     if serve_page_decoder:
         ensure_page_decode_serialization_registered()
+    dense_cand_rungs = _dense_candidate_len_rungs(trainer, packed, retrieval, candidate_seq_len)
+    if len(dense_cand_rungs) > 1 and serve_page_decoder:
+        raise ValueError("dense_candidate_len_buckets does not support serve_page_decoder")
     rungs = [
-        (bs_per_device, packed_seq_len, decode)
+        (bs_per_device, packed_seq_len, dense_cand_len, decode)
         for bs_per_device in buckets
         for packed_seq_len in _packed_seq_len_rungs(trainer, bs_per_device * mesh_devices, packed)
+        for dense_cand_len in dense_cand_rungs
         for decode in ((False, True) if serve_page_decoder else (False,))
     ]
-    for bs_per_device, packed_seq_len, decode in rungs:
+    for bs_per_device, packed_seq_len, dense_cand_len, decode in rungs:
         start = time.perf_counter()
         bs = bs_per_device * mesh_devices
+        rung_cand_len = (
+            _compact_outer_candidate_len(
+                trainer,
+                packed_seq_len,
+                int(model_config.num_user_prefix_tokens),
+                history_seq_len,
+            )
+            if (compact_outer_candidates and packed_seq_len is not None and bs_per_device == 1)
+            else candidate_seq_len
+        )
         batch_template = _batch_template(
-            export_cfg, bs, packed=packed, packed_seq_len=packed_seq_len
+            export_cfg,
+            bs,
+            packed=packed,
+            packed_seq_len=packed_seq_len,
+            candidate_seq_len=rung_cand_len if rung_cand_len != candidate_seq_len else None,
         )
         batch_avals = _batch_avals(
             export_cfg, bs, packed=packed, template=batch_template, two_tower=two_tower
@@ -1351,9 +1473,16 @@ def build_bundle(
             model_config.embedding_dtype,
         )
         retrieval_inputs = retrieval.program_inputs(bs) if retrieval is not None else None
-        page_decode_avals = _page_decode_avals(bs, candidate_seq_len) if decode else None
+        page_decode_avals = _page_decode_avals(bs, rung_cand_len) if decode else None
         if retrieval is None:
-            forward_fn = _make_forward_fn(export_cfg, embedding_slices, mesh, packed_geometry)
+            forward_fn = _make_forward_fn(
+                export_cfg,
+                embedding_slices,
+                mesh,
+                packed_geometry,
+                candidate_len=dense_cand_len,
+                full_candidate_seq_len=candidate_seq_len,
+            )
             args = (
                 params_avals,
                 rng_aval,
@@ -1472,7 +1601,12 @@ def build_bundle(
                     hlo, len(aval.shape), mesh_devices, f"bs={bs} output {entry['name']}"
                 )
 
-        program_key = str(bs) if packed_seq_len is None else f"{bs}_len{packed_seq_len}"
+        if packed_seq_len is not None:
+            program_key = f"{bs}_len{packed_seq_len}"
+        elif dense_cand_len is not None:
+            program_key = f"{bs}_cand{dense_cand_len}"
+        else:
+            program_key = str(bs)
         file_stem = f"forward_bs{program_key}" + ("_decode" if decode else "")
         mlir_name = f"{BUNDLE_DIR}/{file_stem}.mlirbc"
         jax_export_name = f"{BUNDLE_DIR}/{file_stem}.jax_export"
@@ -1487,7 +1621,7 @@ def build_bundle(
                 f"bs={bs}: template row {row_len} != packed_seq_len {packed_seq_len}"
             )
 
-        (decode_programs if decode else programs)[program_key] = {
+        program_entry: dict[str, Any] = {
             "batch_size": bs,
             "mlir_module": {"file": mlir_name, "adler32": zlib.adler32(mlir_bytes)},
             "jax_export": {"file": jax_export_name, "adler32": zlib.adler32(jax_export_bytes)},
@@ -1507,13 +1641,17 @@ def build_bundle(
                 else None
             ),
         }
+        if dense_cand_len is not None:
+            program_entry["dense_candidate_len"] = dense_cand_len
+        (decode_programs if decode else programs)[program_key] = program_entry
         logger.info(
-            "Exported StableHLO %s forward bs=%d (%d/device, packed row %s) in %.1fs "
+            "Exported StableHLO %s forward bs=%d (%d/device, packed row %s%s) in %.1fs "
             "(%d inputs, %d kept, custom_calls=%s)",
             "retrieval" if retrieval is not None else "ranking decode" if decode else "ranking",
             bs,
             bs_per_device,
             row_len,
+            f", dense cand {dense_cand_len}" if dense_cand_len is not None else "",
             time.perf_counter() - start,
             len(spec),
             len(exported.module_kept_var_idx),
@@ -1627,6 +1765,7 @@ def _prep_spec(
             )
         ),
         "history_display_location": "ad_row_mask" in hist,
+        "ranker_group_features": side_inputs.ranker_group_features,
         "history_seq_len": history_seq_len,
         "candidate_seq_len": candidate_seq_len,
         "sid_num_levels": _leaf_width(hist, "post_sids", 2),
@@ -1637,6 +1776,7 @@ def _prep_spec(
         "seqpack_block_size": int(export_cfg._seqpack_block_size) if packed else 0,
         "num_user_prefix_tokens": (int(model_config.num_user_prefix_tokens) if packed else 0),
         "transformer_candidate_seq_len": transformer_candidate_seq_len,
+        "right_anchored_rope": bool(getattr(features, "right_anchored_rope", True)),
     }
 
 

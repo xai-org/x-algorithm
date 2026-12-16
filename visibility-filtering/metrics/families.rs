@@ -219,12 +219,6 @@ pub(crate) const REQUESTS_BY_COUNTRY: Counter<1, Plain> =
 pub(crate) const AGE_UNVERIFIED_REQUESTS: Counter<2, Plain> =
     Counter::plain("vf_age_unverified_requests", &["country", "age"]);
 
-pub(crate) const LABEL_LOOKUP_TWEETS: Counter<1, Plain> =
-    Counter::plain("vf_label_lookup_tweets", &["result"]);
-
-pub(crate) const LABEL_LOOKUP_FAILURES: Counter<1, Plain> =
-    Counter::plain("vf_label_lookup_failures", &["kind"]);
-
 pub(crate) const TWEETYPIE_REFERENCE_COMPARISONS: Counter<11, Plain> = Counter::plain(
     "vf_tweetypie_reference_comparisons",
     &[
@@ -300,14 +294,6 @@ pub(crate) const REQUEST_LABEL_EXEMPTIONS: &[(&Family, &str)] = &[
         "keeps its own rpc beside the caller",
     ),
     (
-        &LABEL_LOOKUP_TWEETS.family,
-        "GetSafetyLabels only, whose rpc and safety_level never vary",
-    ),
-    (
-        &LABEL_LOOKUP_FAILURES.family,
-        "GetSafetyLabels only, whose rpc and safety_level never vary",
-    ),
-    (
         &LIMITED_ACTIONS_POLICY_MISSES.family,
         "EvaluateTweets only; no reader",
     ),
@@ -346,8 +332,6 @@ pub(crate) const FAMILIES: &[Family] = &[
     HYDRATOR_LATENCY_MS.family,
     HYDRATOR_REQUESTS.family,
     HYDRATOR_UNASKED_KEYS.family,
-    LABEL_LOOKUP_FAILURES.family,
-    LABEL_LOOKUP_TWEETS.family,
     LIMITED_ACTIONS_COPY_DRIFT_CHECKS.family,
     LIMITED_ACTIONS_COPY_KEYS.family,
     LIMITED_ACTIONS_POLICY_MISSES.family,

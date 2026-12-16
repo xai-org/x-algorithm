@@ -106,3 +106,8 @@ pub(in crate::rules) const VIEWER_IS_NEITHER_ROOT_AUTHOR_NOR_INVITED: RuleCond =
             ViewerIsInvitedToConversation
         ]),
     });
+
+pub(in crate::rules) const SAFE_SEARCH_ACTIVE: RuleCond = RuleCond::Named(&NamedCond {
+    name: "safe_search_active",
+    condition: all![ViewerOptInSafeSearch, !SearchQueryScopedToAuthor],
+});

@@ -255,6 +255,11 @@ const fn author_label(value: LabelValue) -> Option<AuthorLabel> {
         LabelValue::ENGAGEMENT_SPAMMER => AuthorLabel::EngagementSpammer,
         LabelValue::BLINK_WORST => AuthorLabel::BlinkWorst,
         LabelValue::DOWNRANK_SPAM_REPLY => AuthorLabel::DownrankSpamReply,
+        LabelValue::SEARCH_BLACKLIST => AuthorLabel::SearchBlacklist,
+        LabelValue::NSFW_TEXT => AuthorLabel::NsfwText,
+        LabelValue::EGREGIOUS_NSFW => AuthorLabel::EgregiousNsfw,
+        LabelValue::SPAMMY_USER_MODEL_HIGH_PRECISION => AuthorLabel::SpammyUserModelHighPrecision,
+        LabelValue::DELAYED_REMEDIATION => AuthorLabel::DelayedRemediation,
         _ => return None,
     })
 }
@@ -387,6 +392,17 @@ mod tests {
                 LabelValue::DOWNRANK_SPAM_REPLY,
                 AuthorLabel::DownrankSpamReply,
             ),
+            (LabelValue::SEARCH_BLACKLIST, AuthorLabel::SearchBlacklist),
+            (LabelValue::NSFW_TEXT, AuthorLabel::NsfwText),
+            (LabelValue::EGREGIOUS_NSFW, AuthorLabel::EgregiousNsfw),
+            (
+                LabelValue::SPAMMY_USER_MODEL_HIGH_PRECISION,
+                AuthorLabel::SpammyUserModelHighPrecision,
+            ),
+            (
+                LabelValue::DELAYED_REMEDIATION,
+                AuthorLabel::DelayedRemediation,
+            ),
         ];
 
         let mut seen = AuthorLabelSet::default();
@@ -403,18 +419,14 @@ mod tests {
             );
         }
 
-        for unmodelled in [
-            LabelValue::EGREGIOUS_NSFW,
-            LabelValue::RECOMMENDATIONS_BLACKLIST,
-        ] {
-            let labels = author_features(user_with_labels(&[
-                unmodelled.0,
-                LabelValue::SPAM_HIGH_RECALL.0,
-            ]))
-            .labels;
-            let mut expected = AuthorLabelSet::default();
-            expected.insert(AuthorLabel::SpamHighRecall);
-            assert_eq!(labels, expected, "{unmodelled:?}");
-        }
+        let unmodelled = LabelValue::RECOMMENDATIONS_BLACKLIST;
+        let labels = author_features(user_with_labels(&[
+            unmodelled.0,
+            LabelValue::SPAM_HIGH_RECALL.0,
+        ]))
+        .labels;
+        let mut expected = AuthorLabelSet::default();
+        expected.insert(AuthorLabel::SpamHighRecall);
+        assert_eq!(labels, expected, "{unmodelled:?}");
     }
 }

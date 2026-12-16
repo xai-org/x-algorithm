@@ -13,6 +13,7 @@ mod golden_corpus;
 mod levels;
 mod rule_spec;
 mod safety_level;
+mod search_rules;
 mod tweet_rules;
 
 #[cfg(test)]

@@ -53,6 +53,9 @@ from xrex.data.recsys import long_term_author_profile as author_profile
 from xrex.data.recsys import teacher_ad_table as teacher_ad
 from xrex.data.recsys.array_allocator import ArrayAllocator
 from xrex.data.recsys.constants import CONVERSION_DELAY_NONE, SEARCH_TEACHER_LOGIT_COLUMNS
+from xrex.data.recsys.ranker_group_features import KEY as RANKER_GROUP_FEATURES_KEY
+from xrex.data.recsys.ranker_group_features import NUM_FEATURES as NUM_RANKER_GROUP_FEATURES
+from xrex.data.recsys.ranker_group_features import RankerGroupFeatureReader
 from xrex.data.recsys.recsys_batch import (
     EMBEDDING_CONFIG,
     NUM_ADS_COUNT_FEATURES,
@@ -1859,6 +1862,8 @@ def pad_batch(batch_unpadded: RecsysFeaturesBatch, batch_size: int) -> RecsysFea
             padded["teacher_ad_emb"] = pad_array(teacher_ad_emb)
         if (teacher_ad_src := post_seq.get("teacher_ad_src")) is not None:
             padded["teacher_ad_src"] = pad_array(teacher_ad_src)
+        if (group_features := post_seq.get(RANKER_GROUP_FEATURES_KEY)) is not None:
+            padded[RANKER_GROUP_FEATURES_KEY] = pad_array(group_features)
         if (delays := post_seq.get("conversion_delay_ms")) is not None:
             padded["conversion_delay_ms"] = np.pad(
                 delays,
@@ -1881,6 +1886,8 @@ def pad_batch(batch_unpadded: RecsysFeaturesBatch, batch_size: int) -> RecsysFea
             padded["rl_impressed"] = pad_array(impressed)
         if (is_broadcast := post_seq.get("is_broadcast")) is not None:
             padded["is_broadcast"] = pad_array(is_broadcast)
+        if (rank := post_seq.get("feed_position_rank")) is not None:
+            padded["feed_position_rank"] = pad_array(rank)
         return padded
 
     def _pad_post_seq_fields(post_seq: PostSeq) -> PostSeq:
@@ -1999,6 +2006,9 @@ class PhoenixDataset(Dataset):
     _alloc: ArrayAllocator = dataclasses.field(
         init=False, default_factory=ArrayAllocator, repr=False, compare=False
     )
+    _ranker_group_reader: RankerGroupFeatureReader | None = dataclasses.field(
+        init=False, default=None, repr=False, compare=False
+    )
     global_ids_file_path: Path = (
         PHOENIX_INDEX_BASE / "post_creation_snapshots/post_creation_1day.parquet"
     )
@@ -2017,6 +2027,7 @@ class PhoenixDataset(Dataset):
     ads_pixel_head_masking: bool = False
     ads_late_window_heads: bool = False
     page_records: bool = False
+    read_feed_position: bool = False
     drop_unimpressed_candidates: bool = False
     unimpressed_drop_counts: CandidateDropCounts = dataclasses.field(
         init=False, default_factory=CandidateDropCounts, repr=False, compare=False
@@ -2028,6 +2039,7 @@ class PhoenixDataset(Dataset):
     read_ads_engagement_counts: bool = False
     read_ads_ctr_features: bool = False
     per_candidate_sample_weight: bool = False
+    read_ranker_group_features: bool = False
     read_ad_side_ids: bool = False
     ad_side_fields: str = "campaign,line_item,creative"
     ad_fields_sidecar_root: str | None = None
@@ -2065,6 +2077,14 @@ class PhoenixDataset(Dataset):
     @property
     def ad_side_field_names(self) -> tuple[str, ...]:
         return ad_side.parse_ad_side_fields(self.ad_side_fields)
+
+    @property
+    def ranker_group_reader(self) -> RankerGroupFeatureReader | None:
+        if not self.read_ranker_group_features:
+            return None
+        if self._ranker_group_reader is None:
+            self._ranker_group_reader = RankerGroupFeatureReader()
+        return self._ranker_group_reader
 
     @property
     def multimodal_embedding_dim(self) -> int:
@@ -2731,6 +2751,7 @@ class PhoenixDataset(Dataset):
                         ads_late_window_heads=self.ads_late_window_heads,
                         reply_parent_mode=self.reply_parent_mode,
                         page_records=self.page_records,
+                        read_feed_position=self.read_feed_position,
                         id_list_specs=id_list_specs,
                         history_url_embedding_dim=self.history_url_embedding_dim,
                         read_ads_engagement_counts=self.read_ads_engagement_counts,
@@ -2742,6 +2763,7 @@ class PhoenixDataset(Dataset):
                         aux_value_events=self.aux_value_events,
                         read_ad_side_ids=self.read_ad_side_ids,
                         ad_side_fields=self.ad_side_field_names,
+                        ranker_group_reader=self.ranker_group_reader,
                         distill_teacher=self.distill_teacher,
                         distill_actions=self.distill_actions,
                         distill_bad_spans_ms=self.distill_bad_spans_ms,
@@ -3062,6 +3084,15 @@ class PhoenixDataset(Dataset):
                     if self.page_records
                     else {}
                 ),
+                **(
+                    {
+                        "feed_position_rank": np.zeros(
+                            (batch_size, candidate_seq_len), dtype=np.int32
+                        )
+                    }
+                    if self.read_feed_position
+                    else {}
+                ),
             ),
             **empty_user_feature_arrays(batch_size, user_int64_size),
             user_installed_apps_multihot=np.zeros(
@@ -3104,6 +3135,10 @@ class PhoenixDataset(Dataset):
                         (batch_size, seq_len, self.teacher_ad_emb_dim), dtype=np.int8
                     )
                     seq["teacher_ad_src"] = np.zeros((batch_size, seq_len), dtype=np.int8)
+        if self.read_ranker_group_features:
+            batch["candidate_seq"][RANKER_GROUP_FEATURES_KEY] = np.zeros(
+                (batch_size, candidate_seq_len, NUM_RANKER_GROUP_FEATURES), dtype=np.float32
+            )
         if specs := self.id_list_specs:
             ids, batch["user_id_list_mask"] = id_lists.empty_arrays(batch_size, specs)
             batch["user_id_list_hashes"] = id_lists.hash_id_lists(

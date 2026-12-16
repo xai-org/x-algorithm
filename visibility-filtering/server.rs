@@ -1,8 +1,8 @@
 use crate::dark_traffic_setup;
 use crate::evaluate_tweets::EvaluateTweetsEndpoint;
 use crate::filter_notifications::FilterNotificationsEndpoint;
+use crate::filter_search::FilterSearchEndpoint;
 use crate::filter_tweets::{FilterTweetsCodec, FilterTweetsEndpoint};
-use crate::get_safety_labels::{GetSafetyLabelsCodec, GetSafetyLabelsEndpoint};
 use crate::hydration::sources::test_users_metadata;
 use crate::server_deps;
 use std::convert::Infallible;
@@ -58,8 +58,8 @@ pub async fn serve<S: XService<Config = Option<MetadataMap>>>(
 pub struct VFServer {
     pub(crate) evaluate_tweets: EvaluateTweetsEndpoint,
     pub(crate) filter_notifications: FilterNotificationsEndpoint,
+    pub(crate) filter_search: FilterSearchEndpoint,
     pub(crate) filter_tweets: FilterTweetsEndpoint,
-    pub(crate) get_safety_labels: GetSafetyLabelsEndpoint,
 }
 
 #[tonic::async_trait]
@@ -84,8 +84,6 @@ impl XService for VFServer {
 const ACCEPTED_ENCODINGS: [CompressionEncoding; 2] =
     [CompressionEncoding::Zstd, CompressionEncoding::Gzip];
 
-const GET_SAFETY_LABELS_PATH: &str =
-    "/xai.visibility_filtering.v1.VisibilityFilteringService/GetSafetyLabels";
 const FILTER_TWEETS_PATH: &str =
     "/xai.visibility_filtering.v1.VisibilityFilteringService/FilterTweets";
 
@@ -99,14 +97,6 @@ impl NamedService for VFRouter {
     const NAME: &'static str = vf_pb::visibility_filtering_service_server::SERVICE_NAME;
 }
 
-fn unary_grpc<C: tonic::codec::Codec>(codec: C) -> Grpc<C> {
-    ACCEPTED_ENCODINGS
-        .into_iter()
-        .fold(Grpc::new(codec), |grpc, encoding| {
-            grpc.accept_compressed(encoding)
-        })
-}
-
 impl Service<http::Request<Body>> for VFRouter {
     type Response = http::Response<Body>;
     type Error = Infallible;
@@ -118,18 +108,6 @@ impl Service<http::Request<Body>> for VFRouter {
 
     fn call(&mut self, request: http::Request<Body>) -> Self::Future {
         match request.uri().path() {
-            GET_SAFETY_LABELS_PATH => {
-                let vf_server = Arc::clone(&self.vf_server);
-                Box::pin(async move {
-                    let method = tower::service_fn(move |request| {
-                        let vf_server = Arc::clone(&vf_server);
-                        async move { vf_server.get_safety_labels.handle(request).await }
-                    });
-                    Ok(unary_grpc(GetSafetyLabelsCodec)
-                        .unary(method, request)
-                        .await)
-                })
-            }
             FILTER_TWEETS_PATH => {
                 let vf_server = Arc::clone(&self.vf_server);
                 Box::pin(async move {
@@ -137,7 +115,12 @@ impl Service<http::Request<Body>> for VFRouter {
                         let vf_server = Arc::clone(&vf_server);
                         async move { vf_server.filter_tweets.handle_direct(request).await }
                     });
-                    Ok(unary_grpc(FilterTweetsCodec).unary(method, request).await)
+                    let mut grpc = ACCEPTED_ENCODINGS
+                        .into_iter()
+                        .fold(Grpc::new(FilterTweetsCodec), |grpc, encoding| {
+                            grpc.accept_compressed(encoding)
+                        });
+                    Ok(grpc.unary(method, request).await)
                 })
             }
             _ => self.generated_server.call(request),
@@ -170,6 +153,13 @@ impl vf_pb::VisibilityFilteringService for VFServer {
         self.filter_notifications.handle(request).await
     }
 
+    async fn filter_search(
+        &self,
+        request: Request<vf_pb::FilterSearchRequest>,
+    ) -> Result<Response<vf_pb::FilterSearchResponse>, Status> {
+        self.filter_search.handle(request).await
+    }
+
     async fn filter_tweets(
         &self,
         request: Request<vf_pb::VisibilityFilterRequest>,
@@ -182,39 +172,15 @@ impl vf_pb::VisibilityFilteringService for VFServer {
 mod tests {
     use super::*;
     use crate::hydration::sources::InMemorySources;
-    use crate::metrics::Metrics;
     use crate::params::ClientSwitches;
     use crate::scenario::{tweet_data, Wire};
     use std::collections::HashMap;
-    use xai_safety_label_source::testing::FakeLabels;
     use xai_visibility_filtering::evaluated::EvaluationResult;
     use xai_visibility_filtering::vf_client::XaiVfClient;
     use xai_visibility_filtering_proto::visibility_filtering_service_client::VisibilityFilteringServiceClient;
-    use xai_x_thrift::tweet_safety_label::{SafetyLabel, SafetyLabelType};
     use xai_x_thrift::tweet_service::{
         TweetFieldsResultFound, TweetFieldsResultNotFound, TweetFieldsResultState,
     };
-
-    fn post_one_label() -> SafetyLabel {
-        SafetyLabel {
-            score: Some(0.5.into()),
-            source: Some("botmaker".to_owned()),
-            ..Default::default()
-        }
-    }
-
-    fn post_one_labels() -> vf_pb::SafetyLabelMap {
-        vf_pb::SafetyLabelMap {
-            labels: HashMap::from([(
-                3,
-                vf_pb::SafetyLabel {
-                    score: Some(0.5),
-                    source: Some("botmaker".to_owned()),
-                    ..Default::default()
-                },
-            )]),
-        }
-    }
 
     fn server(sources: InMemorySources) -> VFServer {
         let wire = Wire::new(Arc::new(sources));
@@ -225,11 +191,11 @@ mod tests {
                 Arc::clone(&post_evaluator),
                 ClientSwitches::for_tests(),
             ),
-            filter_tweets: FilterTweetsEndpoint::new(post_evaluator, ClientSwitches::for_tests()),
-            get_safety_labels: GetSafetyLabelsEndpoint::new(
-                Arc::new(FakeLabels::default().into_source()),
-                Metrics::none(),
+            filter_search: FilterSearchEndpoint::new(
+                Arc::clone(&post_evaluator),
+                ClientSwitches::for_tests(),
             ),
+            filter_tweets: FilterTweetsEndpoint::new(post_evaluator, ClientSwitches::for_tests()),
         }
     }
 
@@ -293,40 +259,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_safety_labels_loopback() {
-        let (channel, handle) = serve(VFServer {
-            get_safety_labels: GetSafetyLabelsEndpoint::new(
-                Arc::new(
-                    FakeLabels::default()
-                        .label(1, SafetyLabelType::from(3), post_one_label())
-                        .failing(2)
-                        .into_source(),
-                ),
-                Metrics::none(),
-            ),
-            ..server(InMemorySources::default())
-        })
-        .await;
-        let mut client = VisibilityFilteringServiceClient::new(channel)
-            .send_compressed(CompressionEncoding::Zstd);
-        #[expect(
-            deprecated,
-            reason = "covers VF GetSafetyLabels handler until route removal"
-        )]
-        let response = client
-            .get_safety_labels(vf_pb::GetSafetyLabelsRequest {
-                tweet_ids: vec![1, 2, 1],
-            })
-            .await;
-        handle.abort();
-        assert!(handle.await.unwrap_err().is_cancelled());
-
-        let response = response.unwrap().into_inner();
-        assert_eq!(response.results, HashMap::from([(1, post_one_labels())]));
-        assert_eq!(response.failed_ids, vec![2]);
-    }
-
-    #[tokio::test]
     async fn filter_tweets_loopback() {
         let post_two_labels = vf_pb::SafetyLabelMap {
             labels: HashMap::from([(
@@ -382,6 +314,38 @@ mod tests {
                 (2, Some(allow), None, Some(post_two_labels.clone())),
                 (1, Some(drop), Some(unspecified), None),
                 (2, Some(allow), None, Some(post_two_labels)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn filter_search_loopback() {
+        use vf_pb::search_visibility_result::Outcome;
+
+        let (channel, handle) = serve(server(
+            InMemorySources::default().tweet(1, 100).authors(&[100]),
+        ))
+        .await;
+        let mut client = VisibilityFilteringServiceClient::new(channel)
+            .send_compressed(CompressionEncoding::Zstd)
+            .accept_compressed(CompressionEncoding::Zstd);
+        let response = client
+            .filter_search(vf_pb::FilterSearchRequest {
+                safety_level: 6,
+                viewer_id: None,
+                post_ids: vec![1, 2],
+                search_context: None,
+            })
+            .await;
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+
+        let results = response.unwrap().into_inner().results;
+        assert_eq!(
+            results.into_iter().map(|r| r.outcome).collect::<Vec<_>>(),
+            vec![
+                Some(Outcome::Allowed(vf_pb::Allowed {})),
+                Some(Outcome::NotFound(vf_pb::NotFound {})),
             ]
         );
     }

@@ -232,6 +232,11 @@ fn facts_of(user: &User) -> GizmoduckFacts {
             .as_ref()
             .and_then(|d| d.is_verified_organization_affiliate)
             .unwrap_or(false),
+        is_verified_organization: safety
+            .verified_organization_details
+            .as_ref()
+            .and_then(|d| d.is_verified_organization)
+            .unwrap_or(false),
         user_type: user
             .user_type
             .and_then(|t| user_type_name(t.0))
@@ -494,6 +499,7 @@ mod tests {
     use xai_core_entities::gizmoduck_client::{
         GizmoduckClient, LookupContext, QueryFields, UserFields, ViewerData,
     };
+    use xai_x_thrift::user::{Safety as ThriftSafety, VerifiedOrganizationDetails, VerifiedType};
 
     use super::test_support::{AccountShape, FixedUsers};
     use super::GizmoduckCoreClient;
@@ -851,6 +857,54 @@ mod tests {
                 .unwrap();
             assert!(facts.suspended);
             assert_eq!(facts.permanently_suspended, expected, "{permanently:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_lookup_reads_the_verified_organization_fields() {
+        for (verified_type, org, affiliate, want) in [
+            (Some(3), None, None, (Some("Business"), false, false)),
+            (Some(4), None, None, (Some("Government"), false, false)),
+            (Some(2), None, None, (Some("Notable"), false, false)),
+            (None, Some(true), None, (None, true, false)),
+            (None, None, Some(true), (None, false, true)),
+            (None, Some(false), Some(false), (None, false, false)),
+            (
+                Some(3),
+                Some(true),
+                Some(true),
+                (Some("Business"), true, true),
+            ),
+            (None, None, None, (None, false, false)),
+        ] {
+            let mut user = AccountShape::default().user(UID);
+            user.safety = Some(ThriftSafety {
+                verified_type: verified_type.map(VerifiedType),
+                verified_organization_details: (org.is_some() || affiliate.is_some()).then_some(
+                    VerifiedOrganizationDetails {
+                        is_verified_organization: org,
+                        is_verified_organization_affiliate: affiliate,
+                    },
+                ),
+                ..Default::default()
+            });
+            let users = Arc::new(FixedUsers {
+                users: [(UID, user)].into(),
+                ..Default::default()
+            });
+            let f = GizmoduckCoreClient::from_lookup(users)
+                .fetch_user(UID)
+                .await
+                .unwrap();
+            assert_eq!(
+                (
+                    f.verified_type.as_deref(),
+                    f.is_verified_organization,
+                    f.is_affiliate
+                ),
+                want,
+                "{verified_type:?} {org:?} {affiliate:?}"
+            );
         }
     }
 }

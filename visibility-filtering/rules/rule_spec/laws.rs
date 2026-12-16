@@ -252,6 +252,26 @@ pub(crate) const ACCEPTED_BEST_EFFORT_READS: &[(&str, Hydrator, &str)] = &[
         Hydrator::Follows,
         FAILS_THE_NOTIFICATION,
     ),
+    (
+        "spammy_user_model_high_precision_user_label/drop/unspecified",
+        Hydrator::Follows,
+        "the default drops the post for real followers",
+    ),
+    (
+        "safe_search_abusive_high_recall_user_label/drop/unspecified",
+        Hydrator::Follows,
+        "the default drops the post for real followers",
+    ),
+    (
+        "safe_search_not_graduated_user_label/drop/unspecified",
+        Hydrator::Follows,
+        "the default drops the post for real followers",
+    ),
+    (
+        "copypasta_spam_non_follower/drop/unspecified",
+        Hydrator::Follows,
+        "the default drops the post for real followers",
+    ),
 ];
 
 #[test]

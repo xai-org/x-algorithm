@@ -157,7 +157,11 @@ impl BestEffortCase {
             | SafetyLevel::ImmersiveExpandedRecommendations
             | SafetyLevel::QuotedTweetRules
             | SafetyLevel::NotificationsFollow
-            | SafetyLevel::NotificationsWriterV2 => false,
+            | SafetyLevel::NotificationsWriterV2
+            | SafetyLevel::SearchTop
+            | SafetyLevel::SearchLatest
+            | SafetyLevel::SearchPhoto
+            | SafetyLevel::SearchVideo => false,
         };
         if best_effort_viewer_edges && rng.weighted(1, 2) {
             let graph = if rng.bool() {

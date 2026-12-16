@@ -231,6 +231,7 @@ impl Scorer<ScoredPostsQuery, PostCandidate> for VMRanker {
                 score: Some(local.cold_start.scores[i]),
                 cold_start_lift_to_rank: local.cold_start.lift_to_rank(i),
                 negative_sentiment: candidates[i].negative_sentiment,
+                video_quality: candidates[i].video_quality,
                 slate_context: slate_contexts
                     .as_ref()
                     .map(|contexts| Box::new(contexts[i])),
@@ -262,6 +263,7 @@ impl Scorer<ScoredPostsQuery, PostCandidate> for VMRanker {
                 let (topics, labels) = tokio::join!(topics, labels);
                 for (out, labels) in scored.iter_mut().zip(&labels) {
                     out.negative_sentiment |= labels.negative_sentiment;
+                    out.video_quality = out.video_quality.union(labels.video_quality);
                 }
                 let cluster = VMRankerCluster::parse(&query.params.get(VMRankerClusterId));
                 let request = shape.build(query, candidates, &scored, &topics, &labels);
@@ -339,6 +341,7 @@ impl Scorer<ScoredPostsQuery, PostCandidate> for VMRanker {
         candidate.score = scored.score;
         candidate.cold_start_lift_to_rank = scored.cold_start_lift_to_rank;
         candidate.negative_sentiment = scored.negative_sentiment;
+        candidate.video_quality = scored.video_quality;
         candidate.slate_context = scored.slate_context;
         candidate.top_heads = scored.top_heads;
     }
@@ -450,11 +453,23 @@ mod tests {
             _tweet_ids: Vec<u64>,
         ) -> Result<SafetyLabelsBatch, Status> {
             *self.lookups.lock().unwrap() += 1;
+            let labeled = |types: &[SafetyLabelType]| {
+                types
+                    .iter()
+                    .map(|label| (*label, SafetyLabel::default()))
+                    .collect()
+            };
             Ok(SafetyLabelsBatch {
-                labels: HashMap::from([(
-                    1,
-                    HashMap::from([(SafetyLabelType::NEGATIVE_SENTIMENT, SafetyLabel::default())]),
-                )]),
+                labels: HashMap::from([
+                    (1, labeled(&[SafetyLabelType::NEGATIVE_SENTIMENT])),
+                    (
+                        2,
+                        labeled(&[
+                            SafetyLabelType::VIDEO_HAS_THIRD_PARTY_WATERMARK,
+                            SafetyLabelType::VIDEO_NOT_HIGH_RES,
+                        ]),
+                    ),
+                ]),
                 failures: HashMap::new(),
             })
         }
@@ -483,7 +498,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn negative_sentiment_label_is_sent_and_kept_on_cached_posts() {
+    async fn post_labels_are_sent_and_kept_on_cached_posts() {
         let (ranker, labels) = (Arc::new(Ranker::default()), Arc::new(Labels::default()));
         let scorer = VMRanker {
             client: ranker.clone(),
@@ -497,18 +512,25 @@ mod tests {
             strato_client: Arc::new(MockStratoClient::default()),
             safety_label_client: labels.clone(),
         };
-        let sent = || -> Vec<bool> {
+        let sent = || -> Vec<(bool, [bool; 3])> {
             let requests = ranker.requests.lock().unwrap();
             let last = requests.last().unwrap();
             last.candidates
                 .iter()
                 .map(|c| {
-                    CandidatePayload::decode(c.experiment_payload.as_ref())
-                        .unwrap()
-                        .negative_sentiment
+                    let payload = CandidatePayload::decode(c.experiment_payload.as_ref()).unwrap();
+                    (
+                        payload.negative_sentiment,
+                        [
+                            payload.video_third_party_watermark,
+                            payload.video_static_or_near_static,
+                            payload.video_not_high_res,
+                        ],
+                    )
                 })
                 .collect()
         };
+        let labeled = [(true, [false; 3]), (false, [true, false, true])];
         let mut candidates: Vec<PostCandidate> = [1, 2]
             .map(|tweet_id| PostCandidate {
                 tweet_id,
@@ -520,12 +542,12 @@ mod tests {
         for (candidate, scored) in candidates.iter_mut().zip(scored) {
             scorer.update(candidate, scored.unwrap());
         }
-        assert_eq!(sent(), [true, false]);
+        assert_eq!(sent(), labeled);
 
         let cached: Vec<PostCandidate> =
             serde_json::from_slice(&serde_json::to_vec(&candidates).unwrap()).unwrap();
         scorer.score(&query(true), &cached).await;
-        assert_eq!(sent(), [true, false]);
+        assert_eq!(sent(), labeled);
         assert_eq!(*labels.lookups.lock().unwrap(), 1);
     }
 }

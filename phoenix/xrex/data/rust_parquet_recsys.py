@@ -480,6 +480,9 @@ def _time_order_record_batches(
         next((end_id for end_id in initial_segment_ends if end_id > first), initial_end_batch_id),
     )
     segment_bulk, segment_discard = bulk, discard
+    provider = make_provider(
+        skip_rows=segment_bulk, start_batch_id=segment_start, end_batch_id=segment_end
+    )
     while True:
         rank_logger.info(
             "Rust reader: batch_ids [%d, %d), skipping %d rows per partition and %d reads",
@@ -489,10 +492,9 @@ def _time_order_record_batches(
             segment_discard,
         )
         bids = range(segment_start, segment_end)
+        next_segment = None
         for record_batch, f, in_file, n, exact in _sequence_reads(
-            make_provider(
-                skip_rows=segment_bulk, start_batch_id=segment_start, end_batch_id=segment_end
-            ),
+            provider,
             bids=bids,
             row_counts=row_counts,
             bulk=segment_bulk,
@@ -509,18 +511,33 @@ def _time_order_record_batches(
             if rows_in_file is not None:
                 position["rows_in_file"] = rows_in_file
             yield record_batch, position
+            next_segment = next_segment or _open_next_segment(
+                make_provider, get_segment_end_batch_ids, segment_end
+            )
 
-        if get_segment_end_batch_ids is None:
+        next_segment = next_segment or _open_next_segment(
+            make_provider, get_segment_end_batch_ids, segment_end
+        )
+        if next_segment is None:
             return
-
-        later_segment_ends = [
-            end_id for end_id in get_segment_end_batch_ids() if end_id > segment_end
-        ]
-        if not later_segment_ends:
-            return
-
-        segment_start, segment_end = segment_end, later_segment_ends[0]
+        segment_start = segment_end
+        segment_end, provider = next_segment
         segment_bulk, segment_discard = 0, 0
+
+
+def _open_next_segment(
+    make_provider: Callable[..., Iterable[pa.RecordBatch]],
+    get_segment_end_batch_ids: Callable[[], tuple[int, ...]] | None,
+    segment_end: int,
+) -> tuple[int, Iterable[pa.RecordBatch]] | None:
+    if get_segment_end_batch_ids is None:
+        return None
+    later_segment_ends = [end_id for end_id in get_segment_end_batch_ids() if end_id > segment_end]
+    if not later_segment_ends:
+        return None
+    next_segment_end = later_segment_ends[0]
+    provider = make_provider(skip_rows=0, start_batch_id=segment_end, end_batch_id=next_segment_end)
+    return next_segment_end, provider
 
 
 def _time_order_start(

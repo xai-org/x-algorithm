@@ -1,17 +1,19 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::future::{BoxFuture, Shared};
 use futures::{FutureExt, StreamExt};
 use serde_json::Value;
 use tracing::warn;
 use xai_abuse_invited_core::tweet_v3_json::{
-    parse_note_tweet_entity_set_json, parse_tweet_v3_json, ExpandableNoteTweet,
+    ExpandableNoteTweet, parse_note_tweet_entity_set_json, parse_tweet_v3_json,
 };
 use xai_abuse_invited_core::{
-    evaluate_invited_reply, merge_typed_mentions, ParentPostFacts, ReplyTarget, UnknownReason,
+    ChainPost, DEFAULT_MAX_CHAIN_HOPS, InvitedMatch, InvitedVerdict, ParentPostFacts, ReplyTarget,
+    UnknownReason, evaluate_ancestor_post, evaluate_invited_chain, evaluate_invited_reply,
+    merge_typed_mentions,
 };
 use xai_abuse_proto::enforcement::{EvidencePost, ScoreResult};
 #[allow(deprecated)]
@@ -22,23 +24,26 @@ use crate::metrics;
 
 const MAX_EVIDENCE_POSTS: usize = 64;
 const EVIDENCE_FETCH_CONCURRENCY: usize = 8;
+const DEFAULT_WALK_TIMEOUT: Duration = Duration::from_millis(2_000);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParentPost {
     pub facts: ParentPostFacts,
-    pub in_reply_to_post_id: Option<u64>,
+        pub in_reply_to_post_id: Option<u64>,
+        pub conversation_id: Option<u64>,
 }
 
 impl ParentPost {
-    pub fn parse(v: &Value) -> Option<Self> {
+            pub fn parse(v: &Value) -> Option<Self> {
         let parsed = parse_tweet_v3_json(v)?;
         Some(Self {
             facts: parsed.facts,
             in_reply_to_post_id: parsed.in_reply_to_post_id,
+            conversation_id: parsed.conversation_id,
         })
     }
 
-    pub fn answer(&self, replier: i64) -> InvitedReply {
+        pub fn answer(&self, replier: i64) -> InvitedReply {
         let replier_u64 = u64::try_from(replier).unwrap_or(0);
         evaluate_invited_reply(
             ReplyTarget::Reply {
@@ -88,11 +93,13 @@ impl Drop for InFlightGuard {
 pub struct ReplyParents {
     strato: Arc<Strato>,
     note_tweet_entities: Arc<Strato>,
-    known: moka::sync::Cache<i64, Option<Arc<ParentPost>>>,
+        known: moka::sync::Cache<i64, Option<Arc<ParentPost>>>,
     failed: moka::sync::Cache<i64, UnknownReason>,
     in_flight: InFlight,
     next_gen: Arc<AtomicU64>,
     timeout: Duration,
+    max_chain_hops: usize,
+    walk_timeout: Duration,
 }
 
 impl ReplyParents {
@@ -112,14 +119,22 @@ impl ReplyParents {
             in_flight: InFlight::default(),
             next_gen: Arc::new(AtomicU64::new(1)),
             timeout,
+            max_chain_hops: DEFAULT_MAX_CHAIN_HOPS,
+            walk_timeout: DEFAULT_WALK_TIMEOUT.min(timeout),
         }
     }
 
-    pub async fn invited(&self, parent_id: i64, replier: i64) -> InvitedReply {
+        pub fn with_ancestor_walk(mut self, max_chain_hops: usize, walk_timeout: Duration) -> Self {
+        self.max_chain_hops = max_chain_hops.max(1);
+        self.walk_timeout = walk_timeout;
+        self
+    }
+
+        pub async fn invited(&self, parent_id: i64, replier: i64) -> InvitedReply {
         self.invited_for_post(0, parent_id, 0, replier).await
     }
 
-    pub async fn invited_for_post(
+                        pub async fn invited_for_post(
         &self,
         post_id: i64,
         in_reply_to_post_id: i64,
@@ -141,7 +156,7 @@ impl ReplyParents {
         answer
     }
 
-    pub async fn verify_user_evidence(
+                pub async fn verify_user_evidence(
         &self,
         score: &ScoreResult,
         user_id: i64,
@@ -212,16 +227,9 @@ impl ReplyParents {
         let replier_u64 = u64::try_from(replier).unwrap_or(0);
         let verdict = match resolved_parent {
             Ok(parent_id) => {
-                let target = ReplyTarget::Reply {
-                    parent_post_id: Some(parent_id as u64),
-                };
-                match self.fetch_parent(parent_id).await {
-                    Ok(Some(parent)) => {
-                        evaluate_invited_reply(target, Ok(Some(&parent.facts)), replier_u64)
-                    }
-                    Ok(None) => evaluate_invited_reply(target, Ok(None), replier_u64),
-                    Err(reason) => evaluate_invited_reply(target, Err(reason), replier_u64),
-                }
+                self.evaluate_parent_chain(parent_id, replier_u64)
+                    .await
+                    .verdict
             }
             Err(UnknownReason::MissingParentId) => evaluate_invited_reply(
                 ReplyTarget::Reply {
@@ -241,7 +249,188 @@ impl ReplyParents {
         InvitedReply::from(verdict)
     }
 
-    async fn resolve_reply_parent_id(&self, post_id: i64) -> Result<i64, UnknownReason> {
+    async fn evaluate_parent_chain(&self, parent_id: i64, replier_u64: u64) -> InvitedMatch {
+        let parent_u64 = u64::try_from(parent_id).unwrap_or(0);
+        let target = ReplyTarget::Reply {
+            parent_post_id: Some(parent_u64),
+        };
+        let hop1 = match self.fetch_parent(parent_id).await {
+            Ok(Some(parent)) => parent,
+            Ok(None) => {
+                return evaluate_invited_chain(
+                    target,
+                    Ok(None),
+                    Some(parent_u64),
+                    &[],
+                    None,
+                    replier_u64,
+                );
+            }
+            Err(reason) => {
+                return evaluate_invited_chain(
+                    target,
+                    Err(reason),
+                    Some(parent_u64),
+                    &[],
+                    None,
+                    replier_u64,
+                );
+            }
+        };
+
+        let hop1_match = evaluate_invited_chain(
+            target,
+            Ok(Some(&hop1.facts)),
+            Some(parent_u64),
+            &[],
+            None,
+            replier_u64,
+        );
+        if hop1_match.verdict != InvitedVerdict::NotInvited
+            || hop1.facts.author_id == Some(replier_u64)
+        {
+            return hop1_match;
+        }
+
+        let mut visited = HashSet::new();
+        visited.insert(parent_id);
+        let mut conversation_id = hop1
+            .conversation_id
+            .and_then(|c| i64::try_from(c).ok())
+            .filter(|&c| c > 0);
+        let mut next_id = hop1
+            .in_reply_to_post_id
+            .and_then(|id| i64::try_from(id).ok())
+            .filter(|&id| id > 0);
+        let deadline = Instant::now() + self.walk_timeout;
+
+        let mut ancestors: Vec<(u64, Arc<ParentPost>, bool)> = Vec::new();
+        let mut hop_count: usize = 1;
+        let mut ancestor_lookup_error: Option<UnknownReason> = None;
+        let mut found_invite = false;
+        let mut walked_any = false;
+        let mut invited_via_root_jump = false;
+
+        while hop_count < self.max_chain_hops {
+            let Some(aid) = next_id else {
+                break;
+            };
+            if !visited.insert(aid) {
+                break;
+            }
+            walked_any = true;
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                ancestor_lookup_error.get_or_insert(UnknownReason::LookupError);
+                break;
+            };
+            if remaining.is_zero() {
+                ancestor_lookup_error.get_or_insert(UnknownReason::LookupError);
+                break;
+            }
+            let fetched = match tokio::time::timeout(remaining, self.fetch_parent(aid)).await {
+                Ok(res) => res,
+                Err(_) => Err(UnknownReason::LookupError),
+            };
+            match fetched {
+                Ok(Some(anc)) => {
+                    if conversation_id.is_none() {
+                        conversation_id = anc
+                            .conversation_id
+                            .and_then(|c| i64::try_from(c).ok())
+                            .filter(|&c| c > 0);
+                    }
+                    let aid_u64 = aid as u64;
+                    let is_root = anc.in_reply_to_post_id.is_none()
+                        || Some(aid_u64) == anc.conversation_id
+                        || conversation_id == Some(aid);
+                    let invited =
+                        evaluate_ancestor_post(&anc.facts, is_root, replier_u64).is_some();
+                    next_id = anc
+                        .in_reply_to_post_id
+                        .and_then(|id| i64::try_from(id).ok())
+                        .filter(|&id| id > 0);
+                    ancestors.push((aid_u64, anc, is_root));
+                    hop_count += 1;
+                    if invited {
+                        found_invite = true;
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    break;
+                }
+                Err(reason) => {
+                    ancestor_lookup_error.get_or_insert(reason);
+                    break;
+                }
+            }
+        }
+
+        if !found_invite
+            && let Some(root_id) = conversation_id
+            && visited.insert(root_id)
+        {
+            walked_any = true;
+            match deadline.checked_duration_since(Instant::now()) {
+                Some(remaining) if !remaining.is_zero() => {
+                    let fetched =
+                        match tokio::time::timeout(remaining, self.fetch_parent(root_id)).await {
+                            Ok(res) => res,
+                            Err(_) => Err(UnknownReason::LookupError),
+                        };
+                    match fetched {
+                        Ok(Some(root)) => {
+                            if evaluate_ancestor_post(&root.facts, true, replier_u64).is_some() {
+                                invited_via_root_jump = true;
+                            }
+                            ancestors.push((root_id as u64, root, true));
+                        }
+                        Ok(None) => {
+                        }
+                        Err(reason) => {
+                            ancestor_lookup_error.get_or_insert(reason);
+                        }
+                    }
+                }
+                _ => {
+                    ancestor_lookup_error.get_or_insert(UnknownReason::LookupError);
+                }
+            }
+        }
+
+        let chain_posts: Vec<ChainPost<'_>> = ancestors
+            .iter()
+            .map(|(post_id, post, is_root)| ChainPost {
+                post_id: *post_id,
+                facts: &post.facts,
+                is_root: *is_root,
+            })
+            .collect();
+        let result = evaluate_invited_chain(
+            target,
+            Ok(Some(&hop1.facts)),
+            Some(parent_u64),
+            &chain_posts,
+            ancestor_lookup_error,
+            replier_u64,
+        );
+
+        if walked_any {
+            let outcome = match result.verdict {
+                InvitedVerdict::Invited(_) if invited_via_root_jump => "invited_root_jump",
+                InvitedVerdict::Invited(_) => "invited_ancestor",
+                InvitedVerdict::Unknown(_) => "unknown_error",
+                InvitedVerdict::NotInvited | InvitedVerdict::NotAReply => "not_invited_walked",
+            };
+            metrics::INVITED_REPLY_ANCESTOR_TOTAL
+                .with_label_values(&[outcome])
+                .inc();
+        }
+
+        result
+    }
+
+            async fn resolve_reply_parent_id(&self, post_id: i64) -> Result<i64, UnknownReason> {
         if post_id <= 0 {
             return Err(UnknownReason::MissingParentId);
         }
@@ -273,6 +462,7 @@ impl ReplyParents {
                         Some(Arc::new(ParentPost {
                             facts: parsed.facts,
                             in_reply_to_post_id: parsed.in_reply_to_post_id,
+                            conversation_id: parsed.conversation_id,
                         })),
                     );
                 }
@@ -563,6 +753,7 @@ async fn read(
     Read::Found(Arc::new(ParentPost {
         facts: parsed.facts,
         in_reply_to_post_id: parsed.in_reply_to_post_id,
+        conversation_id: parsed.conversation_id,
     }))
 }
 
@@ -574,7 +765,7 @@ mod tests {
     const POSTER: i64 = 1_000_000_002;
     const OTHER: i64 = 1_000_000_003;
 
-    fn record(prefix: &[i64], typed: &[i64], reply_to: Option<i64>) -> Value {
+            fn record(prefix: &[i64], typed: &[i64], reply_to: Option<i64>) -> Value {
         let mut mentions = Vec::new();
         let mut at = 0;
         for u in prefix {
@@ -624,7 +815,7 @@ mod tests {
         );
     }
 
-    #[test]
+            #[test]
     fn a_thank_you_that_tags_the_replier_in_its_text_invites() {
         let v = serde_json::json!({
             "coreData": {
@@ -641,12 +832,12 @@ mod tests {
         assert_eq!(answer(&v), InvitedReply::Mentioned);
     }
 
-    fn by(author: i64, mut v: Value) -> Value {
+        fn by(author: i64, mut v: Value) -> Value {
         v["coreData"]["user"] = author.to_string().into();
         v
     }
 
-    #[test]
+            #[test]
     fn someone_elses_reply_to_the_replier_invites() {
         assert_eq!(
             answer(&record(&[REPLIER], &[], Some(REPLIER))),
@@ -667,7 +858,7 @@ mod tests {
         );
     }
 
-    #[test]
+            #[test]
     fn the_repliers_own_reply_to_themselves_does_not_invite() {
         assert_eq!(
             answer(&by(REPLIER, record(&[], &[], Some(REPLIER)))),
@@ -754,7 +945,7 @@ mod tests {
         assert_eq!(ParentPost::parse(&Value::Null), None);
     }
 
-    #[tokio::test]
+            #[tokio::test]
     #[allow(deprecated)]
     async fn concurrent_missing_and_failed_reads_reach_the_column_once() {
         use wiremock::matchers::{body_string_contains, method, path_regex};
@@ -1131,5 +1322,415 @@ mod tests {
         let summary = parents.verify_user_evidence(&score, REPLIER, false).await;
         assert_eq!(summary.verdict, InvitedReply::Unknown);
         assert_eq!(summary.detail.as_deref(), Some("evidence_limit_exceeded"));
+    }
+
+    fn chain_record(
+        author: i64,
+        in_reply_to_post: Option<i64>,
+        in_reply_to_user: Option<i64>,
+        conversation_id: Option<i64>,
+        prefix: &[i64],
+        typed: &[i64],
+    ) -> Value {
+        let mut mentions = Vec::new();
+        let mut at = 0;
+        for u in prefix {
+            mentions.push(
+                serde_json::json!({"fromIndex": at, "toIndex": at + 10, "user": u.to_string()}),
+            );
+            at += 11;
+        }
+        let visible = at;
+        for u in typed {
+            at += 5;
+            mentions.push(
+                serde_json::json!({"fromIndex": at, "toIndex": at + 10, "user": u.to_string()}),
+            );
+            at += 11;
+        }
+        let mut core = serde_json::json!({"user": author.to_string(), "text": "body"});
+        if let Some(cid) = conversation_id {
+            core["conversation"] = cid.to_string().into();
+        }
+        if let Some(pid) = in_reply_to_post {
+            let mut reply = serde_json::json!({"inReplyToStatus": pid.to_string()});
+            if let Some(uid) = in_reply_to_user {
+                reply["inReplyToUser"] = uid.to_string().into();
+            }
+            core["reply"] = reply;
+        }
+        serde_json::json!({
+            "coreData": core,
+            "mentions": mentions,
+            "visibleTextRange": {"fromIndex": visible, "toIndex": at + 20},
+        })
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn ancestor_walk_handles_self_reply_guard_cycles_hop_cap_root_jump_and_errors() {
+        use wiremock::matchers::{body_string_contains, method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+
+        let mount = |id: i64, status: u16, body: Value| {
+            let server = &server;
+            async move {
+                Mock::given(method("POST"))
+                    .and(path_regex("/reply_parent$"))
+                    .and(body_string_contains(id.to_string()))
+                    .respond_with(
+                        ResponseTemplate::new(status).set_body_json(serde_json::json!({"v": body})),
+                    )
+                    .mount(server)
+                    .await;
+            }
+        };
+
+        const SELF_H1: i64 = 7_300_101;
+        const SELF_ROOT: i64 = 7_300_100;
+        mount(
+            SELF_H1,
+            200,
+            chain_record(
+                REPLIER,
+                Some(SELF_ROOT),
+                Some(POSTER),
+                Some(SELF_ROOT),
+                &[],
+                &[],
+            ),
+        )
+        .await;
+        mount(
+            SELF_ROOT,
+            200,
+            chain_record(POSTER, None, None, Some(SELF_ROOT), &[], &[REPLIER]),
+        )
+        .await;
+
+        const CYC_A: i64 = 7_300_201;
+        const CYC_B: i64 = 7_300_202;
+        mount(
+            CYC_A,
+            200,
+            chain_record(POSTER, Some(CYC_B), Some(OTHER), None, &[], &[]),
+        )
+        .await;
+        mount(
+            CYC_B,
+            200,
+            chain_record(OTHER, Some(CYC_A), Some(POSTER), None, &[], &[]),
+        )
+        .await;
+
+        const CAP_ROOT: i64 = 7_300_300;
+        const CAP_4: i64 = 7_300_304;
+        const CAP_3: i64 = 7_300_303;
+        const CAP_2: i64 = 7_300_302;
+        const CAP_1: i64 = 7_300_301;
+        mount(
+            CAP_1,
+            200,
+            chain_record(OTHER, Some(CAP_2), Some(POSTER), Some(CAP_ROOT), &[], &[]),
+        )
+        .await;
+        mount(
+            CAP_2,
+            200,
+            chain_record(POSTER, Some(CAP_3), Some(OTHER), Some(CAP_ROOT), &[], &[]),
+        )
+        .await;
+        mount(
+            CAP_3,
+            200,
+            chain_record(OTHER, Some(CAP_4), Some(POSTER), Some(CAP_ROOT), &[], &[]),
+        )
+        .await;
+        mount(
+            CAP_4,
+            200,
+            chain_record(
+                POSTER,
+                Some(CAP_ROOT),
+                Some(OTHER),
+                Some(CAP_ROOT),
+                &[],
+                &[],
+            ),
+        )
+        .await;
+        mount(
+            CAP_ROOT,
+            200,
+            chain_record(POSTER, None, None, Some(CAP_ROOT), &[], &[REPLIER]),
+        )
+        .await;
+
+        const DEL_LIVE_H1: i64 = 7_300_401;
+        const DEL_LIVE_MID: i64 = 7_300_402;
+        const DEL_LIVE_ROOT: i64 = 7_300_400;
+        mount(
+            DEL_LIVE_H1,
+            200,
+            chain_record(
+                OTHER,
+                Some(DEL_LIVE_MID),
+                Some(POSTER),
+                Some(DEL_LIVE_ROOT),
+                &[],
+                &[],
+            ),
+        )
+        .await;
+        mount(DEL_LIVE_MID, 200, Value::Null).await;
+        mount(
+            DEL_LIVE_ROOT,
+            200,
+            chain_record(REPLIER, None, None, Some(DEL_LIVE_ROOT), &[], &[]),
+        )
+        .await;
+
+        const DEL_BOTH_H1: i64 = 7_300_501;
+        const DEL_BOTH_MID: i64 = 7_300_502;
+        const DEL_BOTH_ROOT: i64 = 7_300_500;
+        mount(
+            DEL_BOTH_H1,
+            200,
+            chain_record(
+                OTHER,
+                Some(DEL_BOTH_MID),
+                Some(POSTER),
+                Some(DEL_BOTH_ROOT),
+                &[],
+                &[],
+            ),
+        )
+        .await;
+        mount(DEL_BOTH_MID, 200, Value::Null).await;
+        mount(DEL_BOTH_ROOT, 200, Value::Null).await;
+
+        const ERR_H1: i64 = 7_300_601;
+        const ERR_H2: i64 = 7_300_602;
+        mount(
+            ERR_H1,
+            200,
+            chain_record(OTHER, Some(ERR_H2), Some(POSTER), None, &[], &[]),
+        )
+        .await;
+        mount(ERR_H2, 500, Value::Null).await;
+
+        let client = Strato::build_default_client(&Default::default()).unwrap();
+        let parents = ReplyParents::new(
+            Arc::new(Strato::with_client(
+                "reply_parent",
+                server.uri(),
+                client.clone(),
+            )),
+            Arc::new(Strato::with_client(
+                "note_tweet_entity_set",
+                server.uri(),
+                client,
+            )),
+            Duration::from_millis(500),
+        )
+        .with_ancestor_walk(3, Duration::from_secs(2));
+
+        let reads = |id: i64| {
+            let server = &server;
+            async move {
+                server
+                    .received_requests()
+                    .await
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|r| String::from_utf8_lossy(&r.body).contains(&id.to_string()))
+                    .count()
+            }
+        };
+
+        let m = parents.evaluate_parent_chain(SELF_H1, REPLIER as u64).await;
+        assert_eq!(m.verdict, InvitedVerdict::NotInvited);
+        assert_eq!(reads(SELF_ROOT).await, 0);
+
+        let m = parents.evaluate_parent_chain(CYC_A, REPLIER as u64).await;
+        assert_eq!(m.verdict, InvitedVerdict::NotInvited);
+        assert_eq!(reads(CYC_A).await, 1);
+        assert_eq!(reads(CYC_B).await, 1);
+
+        let m = parents.evaluate_parent_chain(CAP_1, REPLIER as u64).await;
+        assert_eq!(
+            m,
+            InvitedMatch {
+                verdict: InvitedVerdict::Invited(
+                    xai_abuse_invited_core::InvitedReason::TypedMention
+                ),
+                hop: 4,
+                inviting_post_id: Some(CAP_ROOT as u64),
+                inviting_author_id: Some(POSTER as u64),
+            }
+        );
+        assert_eq!(reads(CAP_4).await, 0);
+        assert_eq!(reads(CAP_ROOT).await, 1);
+
+        let m = parents
+            .evaluate_parent_chain(DEL_LIVE_H1, REPLIER as u64)
+            .await;
+        assert_eq!(
+            m,
+            InvitedMatch {
+                verdict: InvitedVerdict::Invited(
+                    xai_abuse_invited_core::InvitedReason::ThreadOwner
+                ),
+                hop: 2,
+                inviting_post_id: Some(DEL_LIVE_ROOT as u64),
+                inviting_author_id: Some(OTHER as u64),
+            }
+        );
+
+        assert_eq!(
+            parents.invited(DEL_BOTH_H1, REPLIER).await,
+            InvitedReply::NotInvited
+        );
+
+        assert_eq!(
+            parents.invited(ERR_H1, REPLIER).await,
+            InvitedReply::Unknown
+        );
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn ancestor_walk_timeout_and_ancestor_note_tweet_behave_deterministically() {
+        use wiremock::matchers::{body_string_contains, method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+
+        const SLOW_H1: i64 = 7_300_701;
+        const SLOW_H2: i64 = 7_300_702;
+        Mock::given(method("POST"))
+            .and(path_regex("/reply_parent$"))
+            .and(body_string_contains(SLOW_H1.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "v": chain_record(OTHER, Some(SLOW_H2), Some(POSTER), None, &[], &[])
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex("/reply_parent$"))
+            .and(body_string_contains(SLOW_H2.to_string()))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({
+                        "v": chain_record(POSTER, None, None, Some(SLOW_H2), &[], &[])
+                    }))
+                    .set_delay(Duration::from_millis(250)),
+            )
+            .mount(&server)
+            .await;
+
+        const NT_OK_H1: i64 = 7_300_801;
+        const NT_OK_H2: i64 = 7_300_802;
+        const NT_OK_NOTE: i64 = 7_300_850;
+        const NT_ERR_H1: i64 = 7_300_901;
+        const NT_ERR_H2: i64 = 7_300_902;
+        const NT_ERR_NOTE: i64 = 7_300_950;
+        Mock::given(method("POST"))
+            .and(path_regex("/reply_parent$"))
+            .and(body_string_contains(NT_OK_H1.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "v": chain_record(OTHER, Some(NT_OK_H2), Some(POSTER), Some(NT_OK_H2), &[], &[])
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex("/reply_parent$"))
+            .and(body_string_contains(NT_OK_H2.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "v": {
+                    "coreData": {"user": POSTER.to_string(), "conversation": NT_OK_H2.to_string()},
+                    "mentions": null,
+                    "noteTweet": {"note_tweet": NT_OK_NOTE.to_string(), "is_expandable": true},
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex("/note_tweet_entity_set$"))
+            .and(body_string_contains(NT_OK_NOTE.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "v": {"user_mentions": [{"id_str": REPLIER.to_string(), "user": REPLIER.to_string()}]}
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path_regex("/reply_parent$"))
+            .and(body_string_contains(NT_ERR_H1.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "v": chain_record(OTHER, Some(NT_ERR_H2), Some(POSTER), Some(NT_ERR_H2), &[], &[])
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex("/reply_parent$"))
+            .and(body_string_contains(NT_ERR_H2.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "v": {
+                    "coreData": {"user": POSTER.to_string(), "conversation": NT_ERR_H2.to_string()},
+                    "mentions": null,
+                    "noteTweet": {"note_tweet": NT_ERR_NOTE.to_string(), "is_expandable": true},
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex("/note_tweet_entity_set$"))
+            .and(body_string_contains(NT_ERR_NOTE.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"v": null})))
+            .mount(&server)
+            .await;
+
+        let client = Strato::build_default_client(&Default::default()).unwrap();
+        let fast_timeout_parents = ReplyParents::new(
+            Arc::new(Strato::with_client(
+                "reply_parent",
+                server.uri(),
+                client.clone(),
+            )),
+            Arc::new(Strato::with_client(
+                "note_tweet_entity_set",
+                server.uri(),
+                client.clone(),
+            )),
+            Duration::from_secs(1),
+        )
+        .with_ancestor_walk(DEFAULT_MAX_CHAIN_HOPS, Duration::from_millis(60));
+        assert_eq!(
+            fast_timeout_parents.invited(SLOW_H1, REPLIER).await,
+            InvitedReply::Unknown
+        );
+
+        let nt_parents = ReplyParents::new(
+            Arc::new(Strato::with_client(
+                "reply_parent",
+                server.uri(),
+                client.clone(),
+            )),
+            Arc::new(Strato::with_client(
+                "note_tweet_entity_set",
+                server.uri(),
+                client,
+            )),
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            nt_parents.invited(NT_OK_H1, REPLIER).await,
+            InvitedReply::Mentioned
+        );
+        assert_eq!(
+            nt_parents.invited(NT_ERR_H1, REPLIER).await,
+            InvitedReply::Unknown
+        );
     }
 }

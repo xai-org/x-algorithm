@@ -315,14 +315,18 @@ struct Fake;
 
 #[tonic::async_trait]
 impl WingmanClient for Fake {
-    async fn batch_exists_intersect(&self, _: u64, ids: &[u64]) -> HashMap<u64, Exists> {
+    async fn batch_exists_intersect(
+        &self,
+        _: u64,
+        ids: &[u64],
+    ) -> Result<HashMap<u64, Exists>, Status> {
         let exists = |id| match id {
             MISSING => Exists::NotFound,
             FAILED => Exists::ItemError,
             ABSENT => Exists::Incomplete,
             _ => Exists::Found,
         };
-        ids.iter().map(|&id| (id, exists(id))).collect()
+        Ok(ids.iter().map(|&id| (id, exists(id))).collect())
     }
 }
 
@@ -982,7 +986,7 @@ async fn a_safety_label_answered_from_its_expired_entry_counts_as_its_lookups_fa
     let stale = Arc::new(vf_pb::SafetyLabelMap {
         labels: HashMap::from([(1, vf_pb::SafetyLabel::default())]),
     });
-    let metrics = Metrics::none().request(Endpoint::FilterTweets, RequestLevel::Absent);
+    let metrics = Metrics::none().request(Endpoint::FilterTweets, RequestLevel::Unknown);
     let context = CallContext {
         metrics: &metrics,
         label: ("safety_labels", "safety_labels"),
@@ -1196,4 +1200,170 @@ async fn tweet_for_visibility_fetch_uses_its_own_hedge_budget_at_35ms() {
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(start.elapsed(), Duration::from_millis(40));
+}
+
+#[tokio::test(start_paused = true)]
+async fn strato_budget_exhaustion_expires_and_records_timeout_not_error() {
+    use crate::hydration::decode::tweet::tweet_fallback_cache;
+    use crate::hydration::fallback_cache::FallbackCaches;
+    use crate::hydration::{HydrationPlan, HydrationRequest, Hydrator, Hydrators, RequestRows};
+    use crate::metrics::families::HYDRATOR_REQUESTS;
+    use crate::models::{RequestFacts, RetweetMerge, TweetId};
+    use crate::rules::SafetyLevel;
+    use crate::scenario::raw;
+
+    let prod = prod_sources();
+    let exhausted = Duration::from_millis(4);
+
+    assert!(Fetches::<source::ArticleLifecycle>::fetch(
+        &prod,
+        &input(FetcherId::from(Source::ArticleLifecycle), &[ARTICLE]),
+    )
+    .with_budget(exhausted)
+    .await
+    .expect("exhausted")
+    .is_err());
+    assert!(Fetches::<source::ViewerCountry>::fetch(
+        &prod,
+        &input(FetcherId::from(Source::ViewerCountry), &[VIEWER]),
+    )
+    .with_budget(exhausted)
+    .await
+    .expect("exhausted")
+    .is_err());
+
+    let level = SafetyLevel::TimelineHomeHydration;
+    let plan = HydrationPlan::with_rows(level, RequestRows::Posts, Hydrators::of(Hydrator::Tweet));
+    let caches = FallbackCaches {
+        tweets: Some(tweet_fallback_cache(8)),
+        ..FallbackCaches::default()
+    };
+    let request = |req| {
+        HydrationRequest::new(
+            RequestFacts::logged_in(VIEWER),
+            vec![raw(TWEET, Some(AUTHOR))],
+            RetweetMerge::Unmerged,
+            &caches,
+            req,
+        )
+    };
+    let warm = Metrics::none().request(Endpoint::EvaluateTweets, RequestLevel::Named(level));
+    plan.hydrate(&prod, request(&warm)).await;
+
+    let (metrics, recording) = Metrics::recording();
+    let req = metrics.request(Endpoint::EvaluateTweets, RequestLevel::Named(level));
+    let hydration = plan
+        .hydrate(&prod, request(&req))
+        .with_budget(exhausted)
+        .await
+        .expect("exhausted budget finishes via Expired");
+
+    assert!(
+        hydration
+            .tweet(TweetId(TWEET))
+            .and_then(|tweet| tweet.candidate())
+            .is_some()
+            && hydration.failed_nodes(TweetId(TWEET)).is_empty(),
+        "stale tweet_row fallback must rescue the candidate on Expired"
+    );
+    assert_eq!(
+        recording.take_rendered(&HYDRATOR_REQUESTS.family),
+        [
+            "vf_hydrator_requests{backend=tes,call=tweet_for_visibility,outcome=timeout,rpc=evaluate_tweets,safety_level=timeline_home_hydration} 1",
+            "vf_hydrator_requests{backend=tes,call=tweet_pure_core_data,outcome=success,rpc=evaluate_tweets,safety_level=timeline_home_hydration} 1",
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn hedged_and_wingman_expiry_classification() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SlowErrFastDeadlineStrato {
+        calls: Arc<AtomicUsize>,
+        primary_code: tonic::Code,
+    }
+
+    #[tonic::async_trait]
+    impl Rpc for SlowErrFastDeadlineStrato {
+        async fn issue3(&self, _: Request<Issue3>) -> Result<Response<ResultList>, Status> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Err(Status::new(self.primary_code, "primary"))
+            } else {
+                Err(Status::deadline_exceeded("hedge"))
+            }
+        }
+    }
+
+    for (primary_code, expect_expired) in [
+        (tonic::Code::Internal, false),
+        (tonic::Code::DeadlineExceeded, true),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let grpc = StratoGrpc::from_boxed_service(BoxCloneSyncService::new(ServiceExt::<
+            tonic::codegen::http::Request<tonic::body::Body>,
+        >::map_err(
+            RpcServer::new(SlowErrFastDeadlineStrato {
+                calls: Arc::clone(&calls),
+                primary_code,
+            }),
+            |never| match never {},
+        )));
+        let hedged_prod = ProdSources::new(Backends {
+            tweet_for_visibility_hedge: HedgeBudget::funded(1),
+            tweets: TweetSource {
+                grpc_client: Arc::new(grpc),
+            },
+            ..prod_sources().backends
+        });
+        let reply = Fetches::<source::TesTweetForVisibility>::fetch(
+            &hedged_prod,
+            &input(FetcherId::from(Source::TesTweetForVisibility), &[TWEET]),
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(reply.is_err(), expect_expired, "{primary_code:?}");
+    }
+
+    struct FailingWingman(fn() -> Status);
+
+    #[tonic::async_trait]
+    impl WingmanClient for FailingWingman {
+        async fn batch_exists_intersect(
+            &self,
+            _: u64,
+            _: &[u64],
+        ) -> Result<HashMap<u64, Exists>, Status> {
+            Err((self.0)())
+        }
+    }
+
+    for (label, status_fn, expect_expired) in [
+        (
+            "deadline",
+            (|| Status::deadline_exceeded("wingman")) as fn() -> Status,
+            true,
+        ),
+        (
+            "client_timer",
+            || Status::from_error(Box::new(tonic::TimeoutExpired(()))),
+            true,
+        ),
+        ("unavailable", || Status::unavailable("wingman"), false),
+    ] {
+        let wingman_prod = ProdSources::new(Backends {
+            wingman: Arc::new(FailingWingman(status_fn)),
+            ..prod_sources().backends
+        });
+        let reply = Fetches::<source::Wingman>::fetch(
+            &wingman_prod,
+            &input(FetcherId::from(Source::Wingman), &[ROOT]),
+        )
+        .await;
+        assert_eq!(reply.is_err(), expect_expired, "{label}");
+        if let Ok(batch) = reply {
+            assert_eq!(batch.hydrated(&ROOT), Some(&Hydrated::Failed));
+        }
+    }
 }

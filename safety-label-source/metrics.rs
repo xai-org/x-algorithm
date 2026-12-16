@@ -4,7 +4,6 @@ use enum_map::EnumMap;
 use xai_stats_receiver::StatsReceiverExt;
 
 use super::consistency::{ConsistencyClass, L1AgeBucket};
-use super::probe::{StaleAgeCounts, StaleRefetchCounts};
 use super::remote::{FailureKind, FallbackReason, LabelSource};
 
 const SOURCE_REQUESTS: &str = "vf_label_source_requests";
@@ -14,28 +13,17 @@ const MANHATTAN_KEYS: &str = "vf_label_source_manhattan_keys";
 const CACHE_FALLBACK_KEYS: &str = "vf_label_source_cache_fallback_keys";
 const CACHE_WARM_KEYS: &str = "vf_label_source_cache_warm_keys";
 const EXPIRED_LABELS: &str = "vf_label_source_expired_labels";
-const CACHE_FILL_KEYS: &str = "vf_label_source_cache_fill_keys";
-const CACHE_REFRESH_KEYS: &str = "vf_label_source_cache_refresh_keys";
-const SHADOW_KEYS: &str = "vf_label_source_shadow_keys";
-const SHADOW_MANHATTAN_KEYS: &str = "vf_label_source_shadow_manhattan_keys";
-const SHADOW_MANHATTAN_CHECK_KEYS: &str = "vf_label_source_shadow_manhattan_check_keys";
 const OUTAGE_KEYS: &str = "vf_label_source_outage_keys";
-const COALESCE_KEYS: &str = "vf_label_source_coalesce_keys";
-const STALE_AGE_KEYS: &str = "vf_label_source_stale_age_keys";
-const STALE_REFETCH_KEYS: &str = "vf_label_source_stale_refetch_keys";
 const L1_INVALIDATIONS: &str = "vf_label_source_l1_invalidations";
 const CONSISTENCY_CHECK_KEYS: &str = "vf_label_source_consistency_check_keys";
 const CONSISTENCY_CHECK_DROPPED_KEYS: &str = "vf_label_source_consistency_check_dropped_keys";
 const CONSISTENCY_LAG_MS: &str = "vf_label_source_consistency_lag_ms";
-const DELETES: &str = "vf_label_store_deletes";
 
 #[derive(Clone, Copy, strum::IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
 pub(crate) enum CacheTier {
     Local,
     Twemcache,
-    Dragonfly,
-    DragonflyShadow,
 }
 
 #[derive(Default)]
@@ -44,34 +32,6 @@ pub(crate) struct CacheKeyCounts {
     pub(crate) not_found: usize,
     pub(crate) miss: usize,
     pub(crate) expired: usize,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, strum::IntoStaticStr)]
-#[strum(serialize_all = "snake_case")]
-pub(crate) enum RefreshResult {
-    Unchanged,
-        Rewritten,
-        Changed,
-        Added,
-        Removed,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, strum::IntoStaticStr)]
-#[strum(serialize_all = "snake_case")]
-pub(crate) enum MhCheckClass {
-        AllEqual,
-        TwemcacheDiffers,
-        DragonflyDiffers,
-        AllDiffer,
-        ManhattanDiffers,
-    ManhattanFailed,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, strum::IntoStaticStr)]
-#[strum(serialize_all = "snake_case")]
-pub(crate) enum MhCheckSample {
-    Mismatch,
-    Match,
 }
 
 #[derive(Clone, Default)]
@@ -156,114 +116,6 @@ impl LabelMetrics {
         self.incr_result(CACHE_WARM_KEYS, "fetch_failed", failed);
     }
 
-    pub(crate) fn fill_queued(&self, enqueued: usize, deduped: usize, dropped: usize) {
-        self.incr_result(CACHE_FILL_KEYS, "enqueued", enqueued);
-        self.incr_result(CACHE_FILL_KEYS, "deduped", deduped);
-        self.incr_result(CACHE_FILL_KEYS, "dropped_queue_full", dropped);
-    }
-
-    pub(crate) fn fill_completed(&self, written: usize, old_reads: usize, failed: usize) {
-        self.incr_result(CACHE_FILL_KEYS, "written", written);
-        self.incr_result(CACHE_FILL_KEYS, "dropped_old_read", old_reads);
-        self.incr_result(CACHE_FILL_KEYS, "failed", failed);
-    }
-
-    pub(crate) fn cache_refresh_keys(
-        &self,
-        step: u8,
-        status: &'static str,
-        result: RefreshResult,
-        count: usize,
-    ) {
-        let step = match step {
-            0 => "0",
-            1 => "1",
-            _ => "2_plus",
-        };
-        self.incr(
-            CACHE_REFRESH_KEYS,
-            &[
-                ("step", step),
-                ("status", status),
-                ("result", result.into()),
-            ],
-            count,
-        );
-    }
-
-    pub(crate) fn shadow_compared(
-        &self,
-        matched: usize,
-        mismatched: usize,
-        failed: usize,
-        would_read: usize,
-    ) {
-        self.incr_result(SHADOW_KEYS, "match", matched);
-        self.incr_result(SHADOW_KEYS, "mismatch", mismatched);
-        self.incr_result(SHADOW_KEYS, "failed", failed);
-        self.incr(SHADOW_MANHATTAN_KEYS, &[], would_read + failed);
-    }
-
-    pub(crate) fn shadow_shed(&self, count: usize) {
-        self.incr_result(SHADOW_KEYS, "shed", count);
-        self.incr(SHADOW_MANHATTAN_KEYS, &[], count);
-    }
-
-    pub(crate) fn shadow_mh_check_keys(
-        &self,
-        class: MhCheckClass,
-        sample: MhCheckSample,
-        filtered: bool,
-        count: usize,
-    ) {
-        let view = if filtered { "filtered" } else { "raw" };
-        self.incr(
-            SHADOW_MANHATTAN_CHECK_KEYS,
-            &[
-                ("class", class.into()),
-                ("sample", sample.into()),
-                ("view", view),
-            ],
-            count,
-        );
-    }
-
-    pub(crate) fn first_deletes(&self, deleted: usize, failed: usize, dropped_repeats: usize) {
-        self.incr(
-            DELETES,
-            &[("attempt", "first"), ("result", "deleted")],
-            deleted,
-        );
-        self.incr(
-            DELETES,
-            &[("attempt", "first"), ("result", "failed")],
-            failed,
-        );
-        self.incr(
-            DELETES,
-            &[("attempt", "repeat"), ("result", "dropped_queue_full")],
-            dropped_repeats,
-        );
-    }
-
-    pub(crate) fn repeat_delete(&self, deleted: bool) {
-        let result = if deleted { "deleted" } else { "failed" };
-        self.incr(DELETES, &[("attempt", "repeat"), ("result", result)], 1);
-    }
-
-    pub(crate) fn retry_delete(&self, deleted: bool) {
-        let result = if deleted { "deleted" } else { "failed" };
-        self.incr(DELETES, &[("attempt", "retry"), ("result", result)], 1);
-    }
-
-    pub(crate) fn retry_dropped(&self, count: usize) {
-        self.incr(
-            DELETES,
-            &[("attempt", "retry"), ("result", "dropped_queue_full")],
-            count,
-        );
-    }
-
     pub(crate) fn outage_manhattan(&self, kind: FailureKind, count: usize) {
         self.incr(
             OUTAGE_KEYS,
@@ -280,40 +132,6 @@ impl LabelMetrics {
 
     pub(crate) fn expired_labels(&self, count: usize) {
         self.incr(EXPIRED_LABELS, &[], count);
-    }
-
-    pub(crate) fn coalesce_keys(&self, led: usize, joined: usize) {
-        self.incr(COALESCE_KEYS, &[("role", "led")], led);
-        self.incr(COALESCE_KEYS, &[("role", "joined")], joined);
-    }
-
-    pub(crate) fn stale_age_keys(&self, counts: &StaleAgeCounts) {
-        for (tweet_age, buckets) in counts {
-            let tweet_age = ("tweet_age", tweet_age.into());
-            for (bucket, &count) in buckets {
-                self.incr(
-                    STALE_AGE_KEYS,
-                    &[("bucket", bucket.into()), tweet_age],
-                    count,
-                );
-            }
-        }
-    }
-
-    pub(crate) fn stale_refetch_keys(&self, counts: &StaleRefetchCounts) {
-        for (tweet_age, count) in counts {
-            let tweet_age = ("tweet_age", tweet_age.into());
-            self.incr(
-                STALE_REFETCH_KEYS,
-                &[("result", "unchanged"), tweet_age],
-                count.unchanged,
-            );
-            self.incr(
-                STALE_REFETCH_KEYS,
-                &[("result", "changed"), tweet_age],
-                count.changed,
-            );
-        }
     }
 
     pub(crate) fn l1_invalidations(&self, received: usize, evicted: usize) {

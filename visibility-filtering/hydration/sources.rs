@@ -1,4 +1,4 @@
-use crate::clients::hedge::HedgeBudget;
+use crate::clients::hedge::{HedgeBatch, HedgeBudget};
 use crate::clients::socialgraph_client::{EdgeQuery, SocialgraphClient};
 use crate::clients::wingman_client::WingmanClient;
 use crate::hydration::batch::{Hydrated, HydrationBatch, RawHydrationBatch};
@@ -17,6 +17,7 @@ use rustc_hash::FxHashMap;
 use std::collections::HashSet;
 use std::future::Future;
 use std::hash::Hash;
+use std::iter;
 use std::sync::Arc;
 use strum::VariantArray;
 use tonic::metadata::{MetadataMap, MetadataValue};
@@ -329,6 +330,114 @@ fn held_by(keys: &[u64], holders: Option<&HashSet<u64>>) -> RawHydrationBatch<bo
 
 fn one_viewer_batch<V, E>(viewer_id: u64, answer: Result<Option<V>, E>) -> RawHydrationBatch<V> {
     HydrationBatch::from_hydrated(FxHashMap::from_iter([(viewer_id, Hydrated::from(answer))]))
+}
+
+fn status_expired(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::DeadlineExceeded
+        || iter::successors(std::error::Error::source(status), |err| err.source())
+            .any(|err| err.is::<tonic::TimeoutExpired>())
+}
+
+fn error_expired(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<tonic::TimeoutExpired>()
+            || cause
+                .downcast_ref::<tonic::Status>()
+                .is_some_and(|status| status.code() == tonic::Code::DeadlineExceeded)
+    })
+}
+
+fn all_expired<T>(expected: usize, results: &[anyhow::Result<T>]) -> bool {
+    expected > 0
+        && results.len() == expected
+        && results
+            .iter()
+            .all(|result| result.as_ref().is_err_and(error_expired))
+}
+
+fn all_map_expired<K: Eq + Hash, T, S: std::hash::BuildHasher>(
+    keys: impl IntoIterator<Item = K>,
+    results: &std::collections::HashMap<K, anyhow::Result<T>, S>,
+) -> bool {
+    let mut keys = keys.into_iter();
+    let Some(first) = keys.next() else {
+        return false;
+    };
+    let is_expired = |key| {
+        results
+            .get(&key)
+            .is_some_and(|result| result.as_ref().is_err_and(error_expired))
+    };
+    is_expired(first) && keys.all(is_expired)
+}
+
+struct BatchAttempt<B> {
+    batch: B,
+    all_expired: bool,
+}
+
+impl<B> BatchAttempt<B> {
+    fn into_result(self) -> Result<B, Expired> {
+        if self.all_expired {
+            Err(Expired)
+        } else {
+            Ok(self.batch)
+        }
+    }
+}
+
+impl<K, B: HedgeBatch<K>> HedgeBatch<K> for BatchAttempt<B> {
+    fn is_complete(&self, keys: &[K]) -> bool {
+        self.batch.is_complete(keys)
+    }
+
+    fn has_any_ok(&self) -> bool {
+        self.batch.has_any_ok()
+    }
+
+    fn merge(self, second: Self) -> Self {
+        Self {
+            batch: self.batch.merge(second.batch),
+            all_expired: self.all_expired && second.all_expired,
+        }
+    }
+}
+
+#[cfg(test)]
+mod expiry_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use tonic::Status;
+
+    #[test]
+    fn error_and_batch_expiry_classification() {
+        let deadline = || anyhow::Error::new(Status::deadline_exceeded("budget exhausted"));
+        let client_timer =
+            || anyhow::Error::new(Status::from_error(Box::new(tonic::TimeoutExpired(()))));
+        let unavailable = || anyhow::Error::new(Status::unavailable("backend down"));
+
+        assert!(error_expired(&deadline()));
+        assert!(error_expired(&client_timer()));
+        assert!(!error_expired(&unavailable()));
+
+        let empty: [anyhow::Result<()>; 0] = [];
+        assert!(!all_expired(0, &empty));
+        assert!(!all_expired(2, &[Err::<(), _>(deadline())]));
+        assert!(!all_expired(2, &[Ok(()), Err(deadline())]));
+        assert!(!all_expired(
+            2,
+            &[Err::<(), _>(deadline()), Err(unavailable())]
+        ));
+        assert!(all_expired(
+            2,
+            &[Err::<(), _>(deadline()), Err(client_timer())]
+        ));
+
+        let partial_map = HashMap::from([(1u64, Err::<(), _>(deadline()))]);
+        assert!(!all_map_expired([1u64, 2u64], &partial_map));
+        assert!(all_map_expired([1u64], &partial_map));
+        assert!(!all_map_expired(std::iter::empty::<u64>(), &partial_map));
+    }
 }
 
 #[cfg(test)]

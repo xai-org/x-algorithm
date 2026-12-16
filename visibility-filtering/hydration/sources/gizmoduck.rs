@@ -1,4 +1,7 @@
-use super::{one_viewer_batch, source, Backends, CallContext, Expired, Input, SourceFetch};
+use super::{
+    all_map_expired, error_expired, one_viewer_batch, source, Backends, BatchAttempt, CallContext,
+    Expired, Input, SourceFetch,
+};
 use crate::clients::gizmoduck_client::{get_users, get_viewer};
 use crate::clients::hedge::{HedgeBatch, HedgeBudget};
 use crate::hydration::batch::{Hydrated, HydrationBatch, RawHydrationBatch};
@@ -23,6 +26,12 @@ struct ViewerAttempt {
     error: Option<anyhow::Error>,
 }
 
+impl ViewerAttempt {
+    fn is_expired(&self) -> bool {
+        self.error.as_ref().is_some_and(error_expired)
+    }
+}
+
 impl HedgeBatch<u64> for ViewerAttempt {
     fn is_complete(&self, _: &[u64]) -> bool {
         matches!(self.hydrated, Hydrated::Found(_))
@@ -36,7 +45,11 @@ impl HedgeBatch<u64> for ViewerAttempt {
     }
 
     fn merge(self, second: Self) -> Self {
-        if second.hydrated.hedge_rank() > self.hydrated.hedge_rank() {
+        let rank_self = self.hydrated.hedge_rank();
+        let rank_second = second.hydrated.hedge_rank();
+        if rank_second > rank_self
+            || (rank_second == rank_self && self.is_expired() && !second.is_expired())
+        {
             second
         } else {
             self
@@ -69,7 +82,7 @@ async fn fetch_viewer(
     budget: &HedgeBudget,
     viewer_id: u64,
     fields: &[QueryFields],
-) -> RawHydrationBatch<DecodedViewer> {
+) -> Result<RawHydrationBatch<DecodedViewer>, Expired> {
     let attempt = budget
         .run_batch(GIZMODUCK_HEDGE_DELAY, &[viewer_id], || async {
             match get_viewer(gizmoduck, viewer_id, fields).await {
@@ -84,6 +97,9 @@ async fn fetch_viewer(
             }
         })
         .await;
+    if attempt.is_expired() {
+        return Err(Expired);
+    }
     let viewer = match attempt.hydrated {
         Hydrated::Found(viewer) | Hydrated::Partial(viewer) => Ok(Some(viewer)),
         Hydrated::NotFound => Ok(Some(DecodedViewer::default())),
@@ -94,7 +110,7 @@ async fn fetch_viewer(
             Err(())
         }
     };
-    one_viewer_batch(viewer_id, viewer)
+    Ok(one_viewer_batch(viewer_id, viewer))
 }
 
 async fn fetch_users<T: Send>(
@@ -103,10 +119,11 @@ async fn fetch_users<T: Send>(
     keys: &[u64],
     fields: &[QueryFields],
     decode: fn(Hydrated<GizmoduckUserResult>) -> Hydrated<T>,
-) -> RawHydrationBatch<T> {
+) -> Result<RawHydrationBatch<T>, Expired> {
     budget
         .run_batch(GIZMODUCK_HEDGE_DELAY, keys, || async {
             let mut users = get_users(gizmoduck, keys, fields).await;
+            let all_expired = all_map_expired(keys.iter().map(|&key| key.cast_signed()), &users);
             let mut results = FxHashMap::with_capacity_and_hasher(keys.len(), Default::default());
             for &key in keys {
                 results.entry(key).or_insert_with(|| {
@@ -115,9 +132,13 @@ async fn fetch_users<T: Send>(
                         .map_or(Hydrated::Unanswered, |user| decode(user.into()))
                 });
             }
-            HydrationBatch::from_hydrated(results)
+            BatchAttempt {
+                batch: HydrationBatch::from_hydrated(results),
+                all_expired,
+            }
         })
         .await
+        .into_result()
 }
 
 impl SourceFetch for source::GizmoduckViewer {
@@ -129,13 +150,13 @@ impl SourceFetch for source::GizmoduckViewer {
         let Some(viewer_id) = input.viewer_id else {
             return Ok(HydrationBatch::default());
         };
-        Ok(fetch_viewer(
+        fetch_viewer(
             &*backends.gizmoduck,
             &backends.gizmoduck_viewer_hedge,
             viewer_id,
             input.fields,
         )
-        .await)
+        .await
     }
 
     #[cfg(test)]
@@ -155,14 +176,14 @@ impl SourceFetch for source::GizmoduckAuthor {
     type Reply = RawHydrationBatch<DecodedAuthor>;
 
     async fn fetch(backends: &Backends, input: &Input<'_>) -> Result<Self::Reply, Expired> {
-        Ok(fetch_users(
+        fetch_users(
             &*backends.gizmoduck,
             &backends.gizmoduck_users_hedge,
             input.keys,
             input.fields,
             decoded_author,
         )
-        .await)
+        .await
     }
 
     fn fall_back(
@@ -197,14 +218,14 @@ impl SourceFetch for source::GizmoduckActor {
     type Reply = RawHydrationBatch<DecodedActor>;
 
     async fn fetch(backends: &Backends, input: &Input<'_>) -> Result<Self::Reply, Expired> {
-        Ok(fetch_users(
+        fetch_users(
             &*backends.gizmoduck,
             &backends.gizmoduck_users_hedge,
             input.keys,
             input.fields,
             decoded_actor,
         )
-        .await)
+        .await
     }
 
     #[cfg(test)]
@@ -787,7 +808,9 @@ country_specific_nsfw_content_gating:
             ]);
             let start = Instant::now();
 
-            let batch = fetch_viewer(&client, &budget, VIEWER, &[QueryFields::ACCOUNT]).await;
+            let batch = fetch_viewer(&client, &budget, VIEWER, &[QueryFields::ACCOUNT])
+                .await
+                .unwrap();
 
             assert_eq!(client.calls.load(Ordering::SeqCst), 2);
             assert_eq!(
@@ -817,7 +840,8 @@ country_specific_nsfw_content_gating:
                 for _ in 0..25 {
                     let batch =
                         fetch_viewer(&degraded_only, &unfunded, VIEWER, &[QueryFields::ACCOUNT])
-                            .await;
+                            .await
+                            .unwrap();
                     assert!(
                         batch.hydrated(&VIEWER).and_then(Hydrated::value).is_some(),
                         "unrescued {state:?} viewer still decodes"
@@ -830,7 +854,9 @@ country_specific_nsfw_content_gating:
                         user_result(VIEWER, UserResponseState::Found, false, true),
                     )],
                 }]);
-                let _ = fetch_viewer(&slow, &unfunded, VIEWER, &[QueryFields::ACCOUNT]).await;
+                fetch_viewer(&slow, &unfunded, VIEWER, &[QueryFields::ACCOUNT])
+                    .await
+                    .unwrap();
                 assert_eq!(
                     slow.calls.load(Ordering::SeqCst),
                     1,
@@ -852,7 +878,9 @@ country_specific_nsfw_content_gating:
                     },
                 ]);
                 let start = Instant::now();
-                let batch = fetch_viewer(&client, &budget, VIEWER, &[QueryFields::ACCOUNT]).await;
+                let batch = fetch_viewer(&client, &budget, VIEWER, &[QueryFields::ACCOUNT])
+                    .await
+                    .unwrap();
                 assert_eq!(client.calls.load(Ordering::SeqCst), 2);
                 assert_eq!(
                     start.elapsed(),
@@ -890,7 +918,8 @@ country_specific_nsfw_content_gating:
                         &[QueryFields::SAFETY],
                         decoded_author,
                     )
-                    .await;
+                    .await
+                    .unwrap();
                     assert!(
                         !batch.hydrated(&10).is_some_and(Hydrated::is_complete),
                         "{state:?} must not be treated as complete"
@@ -900,14 +929,15 @@ country_specific_nsfw_content_gating:
                     delay: Duration::from_millis(50),
                     users: vec![(10, user_result(10, UserResponseState::Found, true, false))],
                 }]);
-                let _ = fetch_users(
+                fetch_users(
                     &slow,
                     &unfunded,
                     &[10],
                     &[QueryFields::SAFETY],
                     decoded_author,
                 )
-                .await;
+                .await
+                .unwrap();
                 assert_eq!(
                     slow.calls.load(Ordering::SeqCst),
                     1,
@@ -943,7 +973,8 @@ country_specific_nsfw_content_gating:
                     &[QueryFields::SAFETY],
                     decoded_author,
                 )
-                .await;
+                .await
+                .unwrap();
                 assert_eq!(author_client.calls.load(Ordering::SeqCst), 2);
                 assert_eq!(
                     start.elapsed(),
@@ -970,7 +1001,8 @@ country_specific_nsfw_content_gating:
                     &[QueryFields::SAFETY],
                     decoded_actor,
                 )
-                .await;
+                .await
+                .unwrap();
                 assert_eq!(actor_client.calls.load(Ordering::SeqCst), 2);
                 assert_eq!(
                     start.elapsed(),
@@ -1057,7 +1089,8 @@ country_specific_nsfw_content_gating:
                     &[QueryFields::SAFETY],
                     decoded_author,
                 )
-                .await;
+                .await
+                .unwrap();
                 assert_eq!(client.calls.load(Ordering::SeqCst), 2);
                 assert_eq!(
                     start.elapsed(),
@@ -1107,7 +1140,8 @@ country_specific_nsfw_content_gating:
                 &[QueryFields::SAFETY],
                 decoded_author,
             )
-            .await;
+            .await
+            .unwrap();
             assert_eq!(both_not_found.calls.load(Ordering::SeqCst), 2);
             assert_eq!(
                 start.elapsed(),
@@ -1128,8 +1162,9 @@ country_specific_nsfw_content_gating:
                 )],
             }]);
             let start = Instant::now();
-            let viewer =
-                fetch_viewer(&viewer_client, &budget, VIEWER, &[QueryFields::ACCOUNT]).await;
+            let viewer = fetch_viewer(&viewer_client, &budget, VIEWER, &[QueryFields::ACCOUNT])
+                .await
+                .unwrap();
             assert_eq!(viewer_client.calls.load(Ordering::SeqCst), 1);
             assert_eq!(start.elapsed(), Duration::from_millis(50));
             assert!(viewer
@@ -1149,7 +1184,8 @@ country_specific_nsfw_content_gating:
                 &[QueryFields::SAFETY],
                 decoded_author,
             )
-            .await;
+            .await
+            .unwrap();
             assert_eq!(author_client.calls.load(Ordering::SeqCst), 1);
             assert_eq!(start.elapsed(), Duration::from_millis(50));
             assert!(
@@ -1159,6 +1195,31 @@ country_specific_nsfw_content_gating:
                 ),
                 "author should return primary Found when budget is exhausted"
             );
+        }
+
+        #[test]
+        fn viewer_attempt_merge_requires_both_failed_attempts_to_expire() {
+            use super::super::{DecodedViewer, ViewerAttempt};
+            use crate::clients::hedge::HedgeBatch;
+            use tonic::Status;
+
+            let failed = |status| ViewerAttempt {
+                hydrated: Hydrated::Failed,
+                error: Some(anyhow::Error::new(status)),
+            };
+            let expired = || failed(Status::deadline_exceeded("deadline"));
+            let unavailable = || failed(Status::unavailable("down"));
+
+            assert!(expired().merge(expired()).is_expired());
+            assert!(!expired().merge(unavailable()).is_expired());
+            assert!(!unavailable().merge(expired()).is_expired());
+            let found = ViewerAttempt {
+                hydrated: Hydrated::Found(DecodedViewer::default()),
+                error: None,
+            };
+            let merged = expired().merge(found);
+            assert!(!merged.is_expired());
+            assert!(matches!(merged.hydrated, Hydrated::Found(_)));
         }
     }
 }

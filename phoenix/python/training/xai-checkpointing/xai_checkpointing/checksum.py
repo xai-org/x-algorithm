@@ -358,13 +358,23 @@ def verify_at_save(
         return e
 
 
-def compare_checksum_dicts(fn, computed, rename=None, names=None):
+def compare_checksum_dicts(
+    fn,
+    computed,
+    rename=None,
+    names=None,
+    *,
+    allow_saved_replica_inconsistency: bool = False,
+):
     with open(fn) as f:
         loaded = json.load(f)
 
     version = loaded.get("version", 1)
     if version < 2:
         return False
+
+    if allow_saved_replica_inconsistency:
+        check_internal_consistency(computed, "restored state", names=set(names) if names else None)
 
     if rename:
         for field in ("dtypes", "shapes", "shard_checksums", "shardings"):
@@ -408,7 +418,16 @@ def compare_checksum_dicts(fn, computed, rename=None, names=None):
             tuple(lshape), tuple(lsharding["spec"]), tuple(lsharding["mesh"].items())
         )
 
-        check_consistent(lslices2devices, lchecksums, fn, key, lshape)
+        try:
+            check_consistent(lslices2devices, lchecksums, fn, key, lshape)
+        except ChecksumInconsistencyError as e:
+            if not allow_saved_replica_inconsistency:
+                raise
+            rank_logger.warning(
+                "%s — continuing restore verification against canonical serialized shard "
+                "(lowest replica rank per slice)",
+                e,
+            )
 
         cdevice2slices = {}
         for device, slices in _get_slices(

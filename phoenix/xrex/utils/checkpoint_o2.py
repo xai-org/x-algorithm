@@ -127,6 +127,11 @@ def end_of_run_wait_secs(checkpoint_dir: Optional[str]) -> float:
 LOCAL_SCRATCH_DIR_ENV = "XREX_O2_LOCAL_SCRATCH_DIR"
 USE_RUST_UPLOAD_ENV = "XREX_O2_USE_RUST_UPLOAD"
 
+_DEFAULT_RUST_O2_S3_BACKEND = "xai-o2"
+_DEFAULT_RUST_O2_WRITE_CHUNK_SIZE_MIB = "64"
+_DEFAULT_RUST_O2_MAX_CONCURRENT_WRITE_REQUESTS = "4"
+_DEFAULT_RUST_O2_WRITE_CHUNK_CONCURRENCY = "4"
+
 
 DIRECT_RESTORE_ENV = "XREX_O2_DIRECT_RESTORE"
 
@@ -601,15 +606,80 @@ def _cleanup_failed_upload(fs: pafs.FileSystem, key: str) -> bool:
         return False
 
 
-def _can_use_rust_o2_upload(fs: pafs.FileSystem) -> bool:
-    if os.environ.get(USE_RUST_UPLOAD_ENV, "0").lower() not in ("1", "true", "yes"):
+def _rust_o2_upload_enabled() -> bool:
+    raw = os.environ.get(USE_RUST_UPLOAD_ENV)
+    if raw is None or not raw.strip():
+        return True
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+def _setdefault_env(name: str, value: str) -> None:
+    if not (os.environ.get(name) or "").strip():
+        os.environ[name] = value
+
+
+def _prepare_rust_o2_upload(fs: pafs.FileSystem) -> bool:
+    if not _rust_o2_upload_enabled():
         return False
     if not isinstance(fs, pafs.S3FileSystem):
         return False
-    return bool(
-        (os.environ.get("XAI_O2_ENDPOINT_URL") or os.environ.get("O2_ENDPOINT_URL"))
-        and (os.environ.get("XAI_O2_ACCESS_KEY_ID") or os.environ.get("O2_ACCESS_KEY_ID"))
+
+    endpoint = (
+        os.environ.get("XAI_O2_ENDPOINT_URL")
+        or os.environ.get("O2_ENDPOINT_URL")
+        or settings.CHECKPOINT_OBJECT_STORE_ENDPOINT
+    ).strip()
+    if not endpoint:
+        return False
+    if "://" not in endpoint:
+        endpoint = f"https://{endpoint}"
+
+    has_mtls = bool((os.environ.get("XAI_RECSYS_O2_MTLS_ROLE") or "").strip())
+    has_any_o2_cred = bool(
+        (
+            os.environ.get("XAI_O2_ACCESS_KEY_ID")
+            or os.environ.get("O2_ACCESS_KEY_ID")
+            or os.environ.get("XAI_O2_SECRET_ACCESS_KEY")
+            or os.environ.get("O2_SECRET_ACCESS_KEY")
+            or ""
+        ).strip()
     )
+    has_o2_keys = bool(
+        (os.environ.get("XAI_O2_ACCESS_KEY_ID") or os.environ.get("O2_ACCESS_KEY_ID") or "").strip()
+        and (
+            os.environ.get("XAI_O2_SECRET_ACCESS_KEY")
+            or os.environ.get("O2_SECRET_ACCESS_KEY")
+            or ""
+        ).strip()
+    )
+    aws_key = (os.environ.get("AWS_ACCESS_KEY_ID") or "").strip()
+    aws_secret = (os.environ.get("AWS_SECRET_ACCESS_KEY") or "").strip()
+    has_session_token = bool((os.environ.get("AWS_SESSION_TOKEN") or "").strip())
+    has_static_aws_keys = bool(aws_key and aws_secret and not has_session_token)
+
+    if not (has_mtls or has_o2_keys or (not has_any_o2_cred and has_static_aws_keys)):
+        return False
+
+    if not (
+        (os.environ.get("XAI_O2_ENDPOINT_URL") or "").strip()
+        or (os.environ.get("O2_ENDPOINT_URL") or "").strip()
+    ):
+        os.environ["XAI_O2_ENDPOINT_URL"] = endpoint
+    if not has_mtls and not has_o2_keys and not has_any_o2_cred and has_static_aws_keys:
+        os.environ["XAI_O2_ACCESS_KEY_ID"] = aws_key
+        os.environ["XAI_O2_SECRET_ACCESS_KEY"] = aws_secret
+
+    _setdefault_env("XAI_RECSYS_S3_BACKEND", _DEFAULT_RUST_O2_S3_BACKEND)
+    _setdefault_env("XAI_RECSYS_O2_WRITE_CHUNK_SIZE_MIB", _DEFAULT_RUST_O2_WRITE_CHUNK_SIZE_MIB)
+    _setdefault_env(
+        "XAI_RECSYS_O2_MAX_CONCURRENT_WRITE_REQUESTS",
+        _DEFAULT_RUST_O2_MAX_CONCURRENT_WRITE_REQUESTS,
+    )
+    _setdefault_env(
+        "XAI_RECSYS_O2_WRITE_CHUNK_CONCURRENCY",
+        _DEFAULT_RUST_O2_WRITE_CHUNK_CONCURRENCY,
+    )
+    return True
 
 
 def _finalize_ocdbt_on_o2(url: str, tag: str, process_count: int) -> None:
@@ -682,19 +752,18 @@ def upload_checkpoint(
             size_map[rel] = len(data)
 
         remaining = list(sizes)
-        if remaining and _can_use_rust_o2_upload(fs):
-            large_rels = sorted(rel for rel in remaining if sizes[rel] > _SMALL_FILE_BYTES)
-            if large_rels:
-                try:
-                    import xai_recsys_engine
+        large_rels = sorted(rel for rel in remaining if sizes[rel] > _SMALL_FILE_BYTES)
+        if large_rels and _prepare_rust_o2_upload(fs):
+            try:
+                import xai_recsys_engine
 
-                    xai_recsys_engine.upload_files_to_storage(local_path, large_rels, url)
-                    large_set = set(large_rels)
-                    remaining = [rel for rel in remaining if rel not in large_set]
-                except Exception as exc:
-                    rank_logger.warning(
-                        "Rust O2 upload failed (%s); falling back to PyArrow uploader", exc
-                    )
+                xai_recsys_engine.upload_files_to_storage(local_path, large_rels, url)
+                large_set = set(large_rels)
+                remaining = [rel for rel in remaining if rel not in large_set]
+            except Exception as exc:
+                rank_logger.warning(
+                    "Rust O2 upload failed (%s); falling back to PyArrow uploader", exc
+                )
         if remaining:
             _run_all(
                 [functools.partial(upload, rel, sizes) for rel in remaining],

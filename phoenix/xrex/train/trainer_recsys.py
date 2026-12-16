@@ -2,6 +2,7 @@
 # Copyright 2026 X.AI Corp.
 import collections
 import concurrent.futures
+import copy
 import enum
 import functools
 import gc
@@ -113,6 +114,8 @@ from xrex.optimizers.optim import (
     partition_grad_norms,
 )
 from xrex.optimizers.recsys import RecsysEmbeddingOptimConfig
+from xrex.optimizers.recsys.dense_optim import RecsysDenseOptimConfig
+from xrex.optimizers.recsys.muon_h import MuonHOptimizer
 from xrex.optimizers.recsys.protocol import AsyncEmbOptimizer
 from xrex.train import retrieval_corpus_stager as corpus_stager
 from xrex.train.follow_data_end import (
@@ -149,6 +152,11 @@ from xrex.utils.metrics import norm_metrics
 from xrex.utils.utils import (
     cast_bfloat16,
 )
+
+
+def _all_finite(tree: typing.Any) -> jax.Array:
+    return jnp.all(jnp.stack([jnp.all(jnp.isfinite(x)) for x in jax.tree.leaves(tree)]))
+
 
 logger = logging.getLogger(__name__)
 rank_logger = logging.getLogger("rank")
@@ -796,6 +804,8 @@ class RecsysTrainer(Trainer):
     recent_history_dropout_rate: float = 0.0
     recent_history_dropout_window_secs: int = 900
 
+    eval_full_history: bool = False
+
     split_home_checkpoint: bool = False
 
     export_stablehlo_bundle: bool = False
@@ -883,6 +893,7 @@ class RecsysTrainer(Trainer):
     _post_table_ids_generation: int | None = field(default=None, init=False, repr=False)
     _post_table_lookup_jit: typing.Any = field(default=None, init=False, repr=False)
     _eval_lookup_jit: typing.Any = field(default=None, init=False, repr=False)
+    _full_history_eval_confs: dict = field(default_factory=dict, init=False, repr=False)
     _eval_post_table: jax.Array | None = field(default=None, init=False, repr=False)
     dense_params_ema_decay: float = 0.0
     dense_params_ema_in_checkpoint: bool = False
@@ -1644,18 +1655,55 @@ class RecsysTrainer(Trainer):
     def dataset_without_prepare(
         self,
         dataset: Iterator[tuple[RecsysFeaturesBatch, dict[int, int] | None]],
-    ) -> Iterator[tuple[RecsysFeaturesBatch, dict[int, int] | None]]:
+        full_history_users: int = 0,
+    ) -> Iterator[tuple[typing.Any, dict[int, int] | None]]:
         assert isinstance(self.dataset, PhoenixDataset)
         for batch, offsets in dataset:
-            if self.using_seqpack:
-                batch = self._pack_batch(batch, np.random.default_rng(0), None)
-            yield batch, offsets
+            if not self.using_seqpack:
+                yield batch, offsets
+                continue
+            packed = self._pack_batch(batch, np.random.default_rng(0), None)
+            if full_history_users > 0:
+                yield (packed, self._pack_full_history(batch, full_history_users)), offsets
+            else:
+                yield packed, offsets
+
+    def _pack_full_history(
+        self, batch: RecsysFeaturesBatch, users_per_device: int
+    ) -> RecsysFeaturesBatch:
+        assert isinstance(self.model_config, RecsysTwoTowerModelConfig)
+        num_devices = self.parallel_config.num_devices_per_process
+        read_bsz = batch["user_hashes"].shape[0]
+        bs_per_device = read_bsz // num_devices
+        keep = min(users_per_device, bs_per_device)
+        index = (
+            np.arange(num_devices)[:, None] * bs_per_device + np.arange(keep)[None, :]
+        ).reshape(-1)
+        sliced = jax.tree.map(
+            lambda x: x[index]
+            if isinstance(x, np.ndarray) and x.ndim > 0 and x.shape[0] == read_bsz
+            else x,
+            batch,
+        )
+        packed = pack_batch(
+            batch=sliced,
+            num_devices_per_process=num_devices,
+            num_user_prefix_tokens=self.model_config.num_user_prefix_tokens,
+            dist=None,
+            rng=None,
+            empty_history_min_slot=self.seqpack_empty_history_min_slot,
+            alloc=self._alloc,
+        )
+        if self.using_fa4:
+            packed = self.add_block_sparse_layout(packed)
+        return packed
 
     def dataset_thread_iterator(
         self,
         dataset: Iterator[tuple[RecsysFeaturesBatch, dict[int, int] | None]],
         stop=object(),
         prepare_data=True,
+        full_history_users: int = 0,
     ):
         assert isinstance(self.dataset, PhoenixDataset)
         if prepare_data:
@@ -1667,7 +1715,7 @@ class RecsysTrainer(Trainer):
                     if len(group) == self.num_microbatch
                 )
         else:
-            it = self.dataset_without_prepare(dataset)
+            it = self.dataset_without_prepare(dataset, full_history_users)
         future = self.dataloading_thread.submit(next, it, stop)
         while True:
             result = future.result()
@@ -1900,9 +1948,10 @@ class RecsysTrainer(Trainer):
         if not raw_progress:
             return res
         progress = json.loads(raw_progress)
+        if not isinstance(self.dataset, PhoenixKafkaDataset):
+            return res
 
-        if isinstance(self.dataset, PhoenixKafkaDataset):
-            self.dataset.seek_to_offset = None
+        self.dataset.seek_to_offset = None
         assert isinstance(self.state, RecsysTrainingState)
         rce_ema = self.state.rce_ema
         calib_ema = self.state.calib_ema
@@ -1966,6 +2015,15 @@ class RecsysTrainer(Trainer):
 
     def override_model_config(self) -> None:
         super().override_model_config()
+        if (
+            isinstance(self.model_config, RecsysAggregatedModelConfig)
+            and self.model_config.ft_position_debias_slots
+            and not (isinstance(self.dataset, PhoenixDataset) and self.dataset.read_feed_position)
+        ):
+            raise ValueError(
+                "ft_position_debias_slots needs a dataset with read_feed_position=True; without "
+                "feed positions the position bias never trains"
+            )
         if self.follow_data_end:
             self._prepare_follow_data_end()
 
@@ -2523,7 +2581,8 @@ class RecsysTrainer(Trainer):
         )
 
         emb_valid_step, emb_grad_norm = self.is_valid_step(emb_gradients)
-        keep_step = valid_step & emb_valid_step
+        update_valid_step = _all_finite(updates)
+        keep_step = valid_step & emb_valid_step & update_valid_step
 
         def _update(updated, original):
             return jnp.where(keep_step, updated, original)
@@ -2567,6 +2626,7 @@ class RecsysTrainer(Trainer):
 
         metrics["emb_grad_norm"] = emb_grad_norm
         metrics["emb_valid_step"] = emb_valid_step
+        metrics["update_valid_step"] = update_valid_step
         metrics.update(emb_optim_metrics)
         if self.track_norm_metrics:
             metrics["emb_table_norm"] = jnp.linalg.norm(new_emb_table.x.astype(jnp.float32))
@@ -2988,7 +3048,8 @@ class RecsysTrainer(Trainer):
 
         emb_gradients = jax.tree.map(lambda x: x.astype(jnp.bfloat16), emb_gradients)
         deferred_emb_valid_step, deferred_emb_grad_norm = self.is_valid_step(emb_gradients)
-        keep_step = valid_step & deferred_emb_valid_step
+        update_valid_step = _all_finite(updates)
+        keep_step = valid_step & deferred_emb_valid_step & update_valid_step
 
         def _update(updated, original):
             return jnp.where(keep_step, updated, original)
@@ -3008,6 +3069,7 @@ class RecsysTrainer(Trainer):
             "b2": new_opt_state.hyperparams["b2"],
             "emb_grad_norm": emb_grad_norm,
             "emb_valid_step": emb_valid_step,
+            "update_valid_step": update_valid_step,
             "deferred_emb_grad_norm": deferred_emb_grad_norm,
             "deferred_emb_valid_step": deferred_emb_valid_step,
         }
@@ -3716,7 +3778,10 @@ class RecsysTrainer(Trainer):
             )
             model = self.model_config.make(sharding_context=make_legacy_sharding_context(self.mesh))
             smoothing_windows = tuple(self.smoothing_windows) if rce_ema is not None else None
-            if type(model) in (RecsysAggregatedModel, RecsysOverArchModel):
+            if type(model) in (
+                RecsysAggregatedModel,
+                RecsysOverArchModel,
+            ):
                 loss, (stats, metric_inputs) = model.loss(batch, recsys_embeddings, True)
                 return loss, model.metrics(
                     metric_inputs, batch, stats, rce_ema, rce_alpha, smoothing_windows, calib_ema
@@ -3737,7 +3802,10 @@ class RecsysTrainer(Trainer):
                 self.model_config, (RecsysAggregatedModelConfig, RecsysTwoTowerModelConfig)
             )
             model = self.model_config.make(sharding_context=make_legacy_sharding_context(self.mesh))
-            if type(model) in (RecsysAggregatedModel, RecsysOverArchModel):
+            if type(model) in (
+                RecsysAggregatedModel,
+                RecsysOverArchModel,
+            ):
                 loss, (stats, metric_inputs) = model.loss(batch, recsys_embeddings, False)
                 return loss, model.metrics(metric_inputs, batch, stats)
             return model.loss(None, batch, recsys_embeddings, is_training=False)
@@ -4895,14 +4963,24 @@ class RecsysTrainer(Trainer):
     def _with_dense_params_ema(self, update_fn):
         decay = self.dense_params_ema_decay
         params_sharding = self.state_sharding.params
+        opt_state_sharding = self.state_sharding.opt_state
+        muon_h_config = (
+            self.optim_config.muon_h
+            if isinstance(self.optim_config, RecsysDenseOptimConfig)
+            and self.optim_config.optim == "muon_h"
+            else None
+        )
 
         def ema_init(params):
             return jax.tree.map(lambda p: jnp.copy(p.astype(jnp.float32)), params)
 
-        def ema_update(ema, params):
-            return jax.tree.map(
+        def ema_update(ema, params, opt_state):
+            ema = jax.tree.map(
                 lambda e, p: decay * e + (1.0 - decay) * p.astype(jnp.float32), ema, params
             )
+            if muon_h_config is not None:
+                ema = MuonHOptimizer(muon_h_config).project_to_sphere(ema, opt_state)
+            return ema
 
         def ema_gap(ema, params):
             pairs = zip(jax.tree.leaves(ema), jax.tree.leaves(params))
@@ -4917,7 +4995,7 @@ class RecsysTrainer(Trainer):
         )
         self._dense_params_ema_update_jit = jax.jit(
             ema_update,
-            in_shardings=(params_sharding, params_sharding),
+            in_shardings=(params_sharding, params_sharding, opt_state_sharding),
             out_shardings=params_sharding,
             donate_argnums=(0,),
         )
@@ -4941,7 +5019,7 @@ class RecsysTrainer(Trainer):
                 )
             else:
                 self._dense_params_ema = self._dense_params_ema_update_jit(
-                    self._dense_params_ema, state.params
+                    self._dense_params_ema, state.params, state.opt_state
                 )
             return state, metrics, extras
 
@@ -5536,12 +5614,8 @@ class RecsysTrainer(Trainer):
                 eval_head_idx = head_dataset_mapping.get(eval_conf.target_dataset_type.name, 0)
             eval_cand_fn = _make_candidate_tower_eval_fn(eval_head_idx)
             query_head_weights = eval_conf.query_head_weights
-
-            eval_results = run_recsys_evals(
-                evals=[(eval_name, eval_conf)],
-                train_dataset=self.dataset_thread_iterator(self._eval_dataset, prepare_data=False),
+            eval_kwargs = dict(
                 forward_fn=functools.partial(_two_tower_eval_forward_fn, query_head_weights),
-                loss_fn=_loss_fn,
                 mesh=self.mesh,
                 rng=rng,
                 candidate_tower_forward_fn=eval_cand_fn,
@@ -5556,10 +5630,45 @@ class RecsysTrainer(Trainer):
                 user_emb_fn=_user_emb_fn,
             )
 
+            full_history_batch = None
+            full_history = self.eval_full_history and self.using_seqpack
+            eval_batches = self.dataset_thread_iterator(
+                self._eval_dataset,
+                prepare_data=False,
+                full_history_users=(eval_bs_per_device or sys.maxsize) if full_history else 0,
+            )
+            if full_history:
+                sampled_batch, full_history_batch = next(eval_batches)
+                eval_batches = iter([sampled_batch])
+            eval_results = run_recsys_evals(
+                evals=[(eval_name, eval_conf)],
+                train_dataset=eval_batches,
+                loss_fn=_loss_fn,
+                **eval_kwargs,
+            )
+
             eval_metrics = report_forward_eval_results(results=eval_results)
             eval_metrics = merge_report_extras(eval_results, eval_metrics)
             for k, v in (getattr(eval_conf, "train_metrics", None) or {}).items():
                 eval_metrics[f"{eval_name}/train/{k}"] = v
+            if full_history_batch is not None:
+                full_name = f"{eval_name}_full_history"
+                if full_name not in self._full_history_eval_confs:
+                    full_conf = copy.copy(eval_conf)
+                    full_conf.metrics = None
+                    full_conf.metric_groups = ["global_recall"]
+                    full_conf.metadata_stats_unique_groups = []
+                    full_conf.metadata_stats_median_groups = []
+                    full_conf.metadata_stats_mean_groups = []
+                    self._full_history_eval_confs[full_name] = full_conf
+                full_results = run_recsys_evals(
+                    evals=[(full_name, self._full_history_eval_confs[full_name])],
+                    train_dataset=iter([full_history_batch]),
+                    loss_fn=lambda _batch: (jnp.zeros((), jnp.float32), {}),
+                    **eval_kwargs,
+                )
+                full_metrics = report_forward_eval_results(results=full_results)
+                eval_metrics.update(merge_report_extras(full_results, full_metrics))
             rank_logger.info(f"eval_metrics: {eval_metrics}")
             all_eval_metrics.update(eval_metrics)
         return all_eval_metrics

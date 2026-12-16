@@ -10,7 +10,12 @@ const ELEMENT_FRAME: &str = "frame";
 const INJECTION_TYPE: &str = "JetfuelFrame";
 const COMPONENT_FRAME: &str = "for_you_jetfuel_frame";
 
-pub(super) fn marshal_frame(f: &Frame, sort_index: i64, page: i64) -> TimelineEntry {
+pub(super) fn marshal_frame(
+    f: &Frame,
+    sort_index: i64,
+    page: i64,
+    post_entry_id: Option<&str>,
+) -> TimelineEntry {
     let item = TimelineItem {
         content: TimelineItemContent::Frame(frame::Frame::new(
             f.payload.clone(),
@@ -25,16 +30,19 @@ pub(super) fn marshal_frame(f: &Frame, sort_index: i64, page: i64) -> TimelineEn
     };
 
     TimelineEntry {
-        entry_id: frame_entry_id(f, page),
+        entry_id: frame_entry_id(f, page, post_entry_id),
         sort_index,
         content: TimelineEntryContent::Item(item),
         expiry_time: None,
     }
 }
 
-fn frame_entry_id(f: &Frame, page: i64) -> String {
+fn frame_entry_id(f: &Frame, page: i64, post_entry_id: Option<&str>) -> String {
     let slug = f.route.trim_start_matches('/').replace('/', "-");
-    format!("{ENTRY_NAMESPACE_FRAME}-{slug}-{page}-{}", f.occurrence)
+    match post_entry_id {
+        Some(post) => format!("{ENTRY_NAMESPACE_FRAME}-{slug}-{post}"),
+        None => format!("{ENTRY_NAMESPACE_FRAME}-{slug}-{page}-{}", f.occurrence),
+    }
 }
 
 fn build_frame_client_event_info(component: &str) -> ClientEventInfo {
@@ -71,7 +79,7 @@ mod tests {
 
     #[test]
     fn marshals_frame_entry() {
-        let entry = marshal_frame(&frame(0), 0, 7000);
+        let entry = marshal_frame(&frame(0), 0, 7000, None);
         assert_eq!(entry.entry_id, "frame-cards-soccer-timelineCarousel-7000-0");
         match entry.content {
             TimelineEntryContent::Item(item) => {
@@ -86,7 +94,7 @@ mod tests {
     #[test]
     fn repeated_occurrences_get_distinct_entry_ids() {
         let ids: Vec<String> = (0..3)
-            .map(|n| marshal_frame(&frame(n), 0, 7000).entry_id)
+            .map(|n| marshal_frame(&frame(n), 0, 7000, None).entry_id)
             .collect();
         assert_eq!(
             ids,
@@ -100,8 +108,8 @@ mod tests {
 
     #[test]
     fn the_same_frame_gets_distinct_entry_ids_across_pages() {
-        let first_page = marshal_frame(&frame(0), 0, 7000).entry_id;
-        let next_page = marshal_frame(&frame(0), 0, 6960).entry_id;
+        let first_page = marshal_frame(&frame(0), 0, 7000, None).entry_id;
+        let next_page = marshal_frame(&frame(0), 0, 6960, None).entry_id;
         assert_ne!(first_page, next_page);
     }
 }

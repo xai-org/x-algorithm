@@ -520,6 +520,10 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
 
     seqpack_packed_len_buckets: list[int] = field(default_factory=list)
 
+    dense_candidate_len_buckets: list[int] = field(default_factory=list)
+
+    seqpack_compact_outer_candidates: bool = False
+
     history_seq_len: int = 1000
     candidate_seq_len: int = 1400
 
@@ -642,11 +646,45 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
             return (full,)
         block = self._seqpack_block_size
         lens = {full}
+        compact_outer = (
+            self.seqpack_compact_outer_candidates
+            and bs // self.parallel_config.num_devices_per_process == 1
+        )
         for frac in self.seqpack_packed_len_fractions:
             n = int(math.ceil(full * float(frac) / block)) * block
+            if compact_outer:
+                history = self.model_config.num_user_prefix_tokens + self.history_seq_len
+                candidates = n - history if n > history + block else n // 2
+                n = history + max(block, candidates // block * block)
+                n = int(math.ceil(n / block)) * block
             if 0 < n < full:
                 lens.add(n)
         return tuple(sorted(lens))
+
+    @property
+    def dense_candidate_lens(self) -> tuple[int, ...]:
+        if not self.dense_candidate_len_buckets:
+            return ()
+        if self.using_seqpack:
+            raise ValueError("dense_candidate_len_buckets needs the dense layout, not seqpack")
+        full = int(self.candidate_seq_len)
+        bad = [n for n in self.dense_candidate_len_buckets if not 0 < n < full or n % 128]
+        if bad:
+            raise ValueError(
+                f"dense_candidate_len_buckets {bad} must be multiples of 128 below {full}"
+            )
+        return tuple(sorted({int(n) for n in self.dense_candidate_len_buckets} | {full}))
+
+    def compiled_lens(self, bs: int) -> tuple[int | None, ...]:
+        if self.compact_candidate_slots:
+            return self.packed_seq_lens(bs)
+        return self.dense_candidate_lens or (None,)
+
+    def select_candidate_len(self, used: int) -> int:
+        for n in self.dense_candidate_lens:
+            if used <= n:
+                return n
+        raise ValueError(f"{used} candidates > candidate_seq_len {self.candidate_seq_len}")
 
     def select_packed_seq_len(self, bs: int, used: int) -> int:
         for n in self.packed_seq_lens(bs):
@@ -3566,10 +3604,7 @@ class BaseModelRunner(RecsysTrainer, Generic[RequestBatch, ModelConfig], ABC):
     def _warmup_buckets(self, rng: jax.Array) -> None:
         assert isinstance(self.state, RecsysInferenceState)
         for bs in self.sorted_buckets:
-            lens: tuple[int | None, ...] = (
-                self.packed_seq_lens(bs) if self.compact_candidate_slots else (None,)
-            )
-            for n in lens:
+            for n in self.compiled_lens(bs):
                 batch = self._get_persistent_buffer(0, bs)
                 if self.using_seqpack:
                     batch = self._pack_inference_batch(batch, packed_seq_len=n)
@@ -4315,13 +4350,15 @@ class RankingModelRunner(
         self.forward_jit_by_bs_len = {}
         self.forward_no_decoder_jit_by_bs = {}
         self.forward_no_decoder_jit_by_bs_len = {}
+        dense_lens = self.dense_candidate_lens
+        if dense_lens and self.serve_page_decoder:
+            raise ValueError("dense_candidate_len_buckets does not support serve_page_decoder")
         for bs in self.sorted_buckets:
-            lens: tuple[int | None, ...] = (
-                self.packed_seq_lens(bs) if self.compact_candidate_slots else (None,)
-            )
-            for n in lens:
+            for n in self.compiled_lens(bs):
+                cand_len = n if dense_lens and n < self.candidate_seq_len else None
+                packed = None if dense_lens else n
                 jit_fn = self._build_and_register_forward_jit(
-                    bs, compiler_options, packed_seq_len=n
+                    bs, compiler_options, packed_seq_len=packed, candidate_len=cand_len
                 )
                 self.forward_jit_by_bs_len[(bs, n)] = jit_fn
                 if self.serve_page_decoder:
@@ -4341,6 +4378,8 @@ class RankingModelRunner(
                 "compact candidate slots: compiled packed lengths per bucket %s",
                 {bs: self.packed_seq_lens(bs) for bs in self.sorted_buckets},
             )
+        if dense_lens:
+            logger.info("dense candidate buckets: compiled candidate lengths %s", dense_lens)
 
     def _build_and_register_forward_jit(
         self,
@@ -4348,10 +4387,13 @@ class RankingModelRunner(
         compiler_options: dict[str, Any] | None,
         packed_seq_len: int | None = None,
         run_decoder: bool = True,
+        candidate_len: int | None = None,
     ) -> JittedOrCompiled:
         assert isinstance(self.model_config, RecsysAggregatedModelConfig)
 
+        _cand_post_keep = _cand_auth_keep = 0
         if self.using_seqpack:
+            assert candidate_len is None, "candidate_len is a dense-layout option"
             trace_batch = self.example_data(bs, packed_seq_len=packed_seq_len)
             _hist_post_seq = int(np.prod(trace_batch["history_seq"]["post_hashes"].shape[1:]))
             _hist_auth_seq = int(np.prod(trace_batch["history_seq"]["auth_hashes"].shape[1:]))
@@ -4430,6 +4472,8 @@ class RankingModelRunner(
             _use_ip = self.model_config.use_ip_address
             _ip_seq = _ht.num_ip_hashes if _use_ip else 0
             merged_batch = bs
+            _cand_post_keep = _ht.num_item_hashes * (candidate_len or self.candidate_seq_len)
+            _cand_auth_keep = _ht.num_author_hashes * (candidate_len or self.candidate_seq_len)
 
         _user_end = _hist_post_seq + _hist_auth_seq + _cand_post_seq + _cand_auth_seq + _user_seq
         embedding_slices = EmbeddingSlices(
@@ -4452,16 +4496,23 @@ class RankingModelRunner(
             if self.using_seqpack:
                 recsys_embeddings = _packed_recsys_embeddings(merged_embeddings, sl)
             else:
+                if candidate_len is not None:
+                    batch = {
+                        **batch,
+                        "candidate_seq": jax.tree.map(
+                            lambda x: x[:, :candidate_len], batch["candidate_seq"]
+                        ),
+                    }
                 recsys_embeddings = RecsysEmbeddings(
                     history_post_embeddings=merged_embeddings[:, : sl.hist_post_end, :],
                     history_author_embeddings=merged_embeddings[
                         :, sl.hist_post_end : sl.hist_auth_end, :
                     ],
                     candidate_post_embeddings=merged_embeddings[
-                        :, sl.hist_auth_end : sl.cand_post_end, :
+                        :, sl.hist_auth_end : sl.hist_auth_end + _cand_post_keep, :
                     ],
                     candidate_author_embeddings=merged_embeddings[
-                        :, sl.cand_post_end : sl.cand_auth_end, :
+                        :, sl.cand_post_end : sl.cand_post_end + _cand_auth_keep, :
                     ],
                     user_embeddings=merged_embeddings[:, sl.cand_auth_end : sl.user_end, :],
                     user_ip_embeddings=(
@@ -4479,6 +4530,14 @@ class RankingModelRunner(
                 log_probs = compose_late_engagement_log_probs(log_probs)
             cont_preds = outputs[1].astype(jnp.float32)
             has_nan = jnp.any(jnp.isnan(log_probs), axis=tuple(range(1, log_probs.ndim)))
+            if candidate_len is not None:
+
+                def _pad(x: jax.Array) -> jax.Array:
+                    widths = [(0, 0)] * x.ndim
+                    widths[1] = (0, self.candidate_seq_len - x.shape[1])
+                    return jnp.pad(x, widths)
+
+                log_probs, cont_preds = _pad(log_probs), _pad(cont_preds)
             return log_probs, cont_preds, *outputs[2:], has_nan
 
         self.forward_fn = forward_fn
@@ -4506,6 +4565,7 @@ class RankingModelRunner(
             ),
             name=f"forward_fn_bs{bs}"
             + (f"_len{packed_seq_len}" if packed_seq_len is not None else "")
+            + (f"_cand{candidate_len}" if candidate_len is not None else "")
             + ("" if run_decoder else "_no_decoder"),
         )
 

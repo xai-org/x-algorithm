@@ -34,15 +34,14 @@ const UNKNOWN_IDENTITY: &str = "unknown";
 pub(crate) enum Endpoint {
     FilterTweets,
     EvaluateTweets,
-    GetSafetyLabels,
     FilterNotifications,
+    FilterSearch,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum RequestLevel {
     Named(SafetyLevel),
     Unknown,
-    Absent,
 }
 
 impl RequestLevel {
@@ -56,7 +55,6 @@ impl From<RequestLevel> for &'static str {
         match level {
             RequestLevel::Named(level) => level.into(),
             RequestLevel::Unknown => "unknown",
-            RequestLevel::Absent => "none",
         }
     }
 }
@@ -240,10 +238,10 @@ pub(crate) fn record_sent<'a>(
             .chain(std::iter::repeat_n(&LOOKUP_FAILED, unevaluated)),
     );
     match metrics.endpoint() {
-        Endpoint::FilterTweets | Endpoint::EvaluateTweets => {
+        Endpoint::FilterTweets | Endpoint::EvaluateTweets | Endpoint::FilterSearch => {
             record_unresolved(metrics, evaluations.clone());
         }
-        Endpoint::GetSafetyLabels | Endpoint::FilterNotifications => {}
+        Endpoint::FilterNotifications => {}
     }
     record_fail_open_defaults(metrics, evaluations.map(Evaluation::fail_open_defaults));
 }
@@ -526,7 +524,6 @@ mod tests {
                 "timeline_home",
             ),
             (Endpoint::EvaluateTweets, RequestLevel::Unknown, "unknown"),
-            (Endpoint::GetSafetyLabels, RequestLevel::Absent, "none"),
             (
                 Endpoint::FilterNotifications,
                 RequestLevel::Named(SafetyLevel::NotificationsWriterV2),

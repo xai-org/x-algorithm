@@ -19,6 +19,7 @@ mod post_notifications;
 mod quoted_tweet_rules;
 mod reaction_video;
 mod relationship;
+mod search;
 mod takedown;
 mod trusted_friends;
 mod tweet_label;
@@ -744,6 +745,7 @@ fn rows() -> Vec<Row> {
         quoted_tweet_rules::rows(),
         reaction_video::rows(),
         relationship::rows(),
+        search::rows(),
         takedown::rows(),
         trusted_friends::rows(),
         tweet_label::rows(),

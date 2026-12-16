@@ -96,6 +96,7 @@ from xrex.models.loss_recsys import (
     egmn_mixture_from_raw,
     multihot_loss_compute,
     multihot_loss_weights,
+    request_relative,
     tweedie_loss_compute,
     weighted_ce_loss_compute,
 )
@@ -281,6 +282,101 @@ def recency_time_features(x: jax.Array, k: int = RECENCY_FOURIER) -> jax.Array:
     return jnp.concatenate([x, jnp.sin(x * freqs), jnp.cos(x * freqs)], axis=-1)
 
 
+RECENCY_HIST_GAPS = ("request", "prev")
+
+
+def previous_event_gaps(hist_ts: jax.Array, hist_valid: jax.Array) -> tuple[jax.Array, jax.Array]:
+    key = jnp.where(hist_valid, hist_ts, jnp.iinfo(jnp.int32).max)
+    order = jnp.argsort(key, axis=1)
+    sorted_ts = jnp.take_along_axis(key, order, axis=1)
+    sorted_valid = jnp.take_along_axis(hist_valid, order, axis=1)
+    prev_ts = jnp.pad(sorted_ts[:, :-1], ((0, 0), (1, 0)))
+    prev_valid = jnp.pad(sorted_valid[:, :-1], ((0, 0), (1, 0)))
+    has = sorted_valid & prev_valid
+    gap = jnp.where(has, sorted_ts - prev_ts, 0)
+    inverse = jnp.argsort(order, axis=1)
+    return (
+        jnp.take_along_axis(gap, inverse, axis=1),
+        jnp.take_along_axis(has, inverse, axis=1),
+    )
+
+
+def wallclock_recency_features(
+    batch: RecsysFeaturesBatch,
+    layout: SequencePackedLayout | None = None,
+    *,
+    hist_fourier: bool = True,
+    hist_cap_secs: int = 0,
+    hist_levels: int = 0,
+    hist_gap: str = "request",
+) -> tuple[jax.Array, jax.Array]:
+    f32 = jnp.float32
+    hist_impr = batch["history_seq"]["impr_ts"]
+    cand_impr = batch["candidate_seq"]["impr_ts"]
+    hist_act = batch["history_seq"]["actions"]
+    assert hist_impr is not None and cand_impr is not None and hist_act is not None, (
+        "wallclock_recency needs impression timestamps and history actions"
+    )
+    hist_ts = cast_jax(hist_impr).astype(jnp.int32)
+    cand_ts = cast_jax(cand_impr).astype(jnp.int32)
+    rows = hist_ts.shape[0]
+    if layout is None:
+        num_users = 1
+        hist_user = jnp.zeros(hist_ts.shape, jnp.int32)
+    else:
+        cu = cast_jax(layout.cu_seqlens).astype(jnp.int32)
+        num_users = cu.shape[1] - 1
+        pos = cast_jax(layout.history_positions).astype(jnp.int32)
+        hist_user = jax.vmap(lambda c, p: jnp.searchsorted(c[1:], p, side="right"))(cu, pos)
+        hist_user = jnp.clip(hist_user, 0, num_users - 1).astype(jnp.int32)
+    t_req = jnp.max(cand_ts.reshape(rows, num_users, -1), axis=2)
+    t_tok = jnp.take_along_axis(t_req, hist_user, axis=1)
+    hist_valid = (hist_ts > 0) & (t_tok > 0) & (hist_ts <= t_tok + 60)
+    hist_secs = jnp.where(hist_valid, jnp.maximum(t_tok - hist_ts, 0), 0)
+    dt = hist_secs.astype(f32)
+    has_gap = hist_valid
+    if hist_gap == "prev":
+        assert layout is None, "recency_hist_gap=prev supports the unpacked layout only"
+        hist_secs, has_gap = previous_event_gaps(hist_ts, hist_valid)
+    if hist_cap_secs > 0:
+        hist_secs = jnp.minimum(hist_secs, hist_cap_secs)
+    x = (jnp.log1p(hist_secs.astype(f32)) / RECENCY_LOG_DT_SCALE)[..., None]
+    if hist_gap == "prev":
+        x = jnp.where(has_gap[..., None], x, 1.0)
+    if hist_levels > 0:
+        x = jnp.round(x * hist_levels) / hist_levels
+    hist_feat = recency_time_features(x)
+    if not hist_fourier:
+        hist_feat = hist_feat.at[..., 1:].set(0.0)
+    hist_feat = hist_feat * hist_valid[..., None].astype(f32)
+
+    owner = hist_user[..., None] == jnp.arange(num_users, dtype=jnp.int32)
+
+    def per_user_max(v: jax.Array) -> jax.Array:
+        return jnp.max(jnp.where(owner, v[..., None], jnp.asarray(-1, v.dtype)), axis=1)
+
+    def per_user_sum(v: jax.Array) -> jax.Array:
+        return jnp.sum(jnp.where(owner, v[..., None], jnp.asarray(0, v.dtype)), axis=1)
+
+    def since(mask: jax.Array) -> tuple[jax.Array, jax.Array]:
+        last = per_user_max(jnp.where(mask, hist_ts, -1))[..., None]
+        has = last > 0
+        age = jnp.maximum(t_req[..., None] - last, 0).astype(f32)
+        gap = jnp.where(has, jnp.log1p(age) / RECENCY_LOG_DT_SCALE, 1.0)
+        return gap, has.astype(f32)
+
+    hist_actions = cast_jax(hist_act)
+    gap_any, has_any = since(hist_valid)
+    parts = [gap_any, recency_time_features(gap_any, 4), has_any]
+    for idx in RECENCY_ACTIONS:
+        g, h = since(hist_valid & hist_actions[:, :, idx].astype(jnp.bool_))
+        parts += [g, h]
+    for window_s in (300.0, 3600.0, 86400.0):
+        n = per_user_sum((hist_valid & (dt <= window_s)).astype(jnp.int32))
+        parts.append(jnp.log1p(n.astype(f32))[..., None] / math.log(1024.0))
+    return hist_feat, jnp.concatenate(parts, axis=-1)
+
+
 _DPA_PRODUCT_KEY_SLOTS: list[int] = [
     Int64Feature.firstDpaProductKey.value,
     Int64Feature.firstDpaProductKeyHash2.value,
@@ -397,6 +493,7 @@ def compute_author_name_overlap_bucket(overlap: jax.Array) -> jax.Array:
 def right_anchored_rope_positions(
     padding_mask: jax.Array, history_seq_len: int, num_user_prefix_tokens: int
 ):
+
     history_start = num_user_prefix_tokens
     history_end = num_user_prefix_tokens + history_seq_len
 
@@ -653,42 +750,71 @@ _dpa_sid_lookup_sum.defvjp(_dpa_sid_lookup_sum_fwd, _dpa_sid_lookup_sum_bwd)
 
 @configclass
 class NormConfig(Config):
+
     norm_scale: float = 30.0
+    """Clamp ceiling in original units, and the linear scaling denominator."""
 
     use_log: bool = False
+    """Map with log1p(x) / log1p(norm_scale) instead of x / norm_scale, giving small values
+    more resolution."""
 
 
 @configclass
 class ContinuousActionLossConfig(Config):
     action_index: int = 0
+    """Index in the continuous_actions tensor (0=reserved, 1=dwell_time, etc.)"""
 
     loss_weight: float = 0.0
+    """0 disables the loss."""
 
     loss_type: Literal[
         "mse", "mae", "huber", "weighted_ce", "tweedie", "binary", "cread", "egmn"
     ] = "mae"
+    """Loss type:
+    - "mse", "mae", "huber": regression on normalized targets; activation defaults to sigmoid.
+    - "weighted_ce": t = clip(label, 0, norm_scale) positive samples and one negative
+      sample, L = -[t log p + log(1 - p)]. The slot serves exp(logit) = p / (1 - p),
+      which matches t.
+    - "tweedie": compound Poisson-Gamma loss for non-negative targets; activation defaults
+      to softplus.
+    - "binary": BCE against y = (value > binary_threshold). The slot output is
+      sigmoid(logit) = P(value > binary_threshold), NOT a value in original units;
+      an active binary config owns its slot's decode exclusively.
+    - "cread": BCE at log-spaced thresholds plus a restoration term (arXiv 2401.07521); its
+      own [emb_size, K] head serves the expected value in original units.
+    """
 
     tweedie_power: float = 1.5
+    """Tweedie power p, 1 <= p <= 2 (loss_type="tweedie" only)."""
 
     binary_threshold: float = 10.0
+    """Threshold in original units (e.g. seconds) for loss_type="binary"."""
 
     cread_log_min_threshold: float = 2.0
+    """First log-grid threshold; dwell at or below it is masked or noise."""
 
     cread_log_num_thresholds: int = 30
+    """Number of thresholds K (the head width)."""
 
     cread_restoration_weight: float = 0.5
+    """Weight of the restoration term relative to the BCE."""
 
     cread_restoration_loss: Literal["mae", "huber"] = "huber"
+    """Huber self-limits at the cap; MAE can cause logit runaway."""
 
     cread_huber_delta_sec: float = 5.0
+    """Huber switch point in seconds."""
 
     cread_mask_sentinel_labels: bool = True
+    """Exclude the 0s and 2s placeholder dwell labels from the loss."""
 
     cread_serve_power: float = 1.0
 
     cread_serve_scale: float = 1.0
 
     cread_add_click_dwell: bool = False
+    """Add CLICK_DWELL_TIME to the label of rows with a real dwell, so the head predicts
+    total time spent. Requires loss_type="cread" or "egmn" on DWELL_TIME."""
 
     egmn_num_gaussians: int = 10
     egmn_entropy_weight: float = 0.1
@@ -697,25 +823,47 @@ class ContinuousActionLossConfig(Config):
     egmn_unit_secs: float = 10.0
     egmn_min_sigma_secs: float = 1.0
 
-    activation: Literal["sigmoid", "softplus"] | None = None
+    activation: Literal["sigmoid", "softplus", "linear"] | None = None
+    """None derives it from loss_type."""
 
     output_cap: float = -1.0
+    """Soft cap applied after activation, output_cap * tanh(x / output_cap), avoiding the
+    gradient cliff of a hard clip. <= 0 disables it."""
 
     norm_config: NormConfig = NormConfig()
 
     metric_name: str | None = None
+    """Stats key prefix (e.g. 'dwell-time' -> 'dwell-time-loss'). None derives it from the
+    ContinuousActionName of action_index."""
 
     mask_negatives: bool = True
+    """Exclude synthetic negative samples from the loss. False trains them toward 0."""
 
     product_surfaces: tuple[int, ...] = ()
+    """Product surfaces to include. Empty = all surfaces."""
 
     exclude_product_surfaces: tuple[int, ...] = ()
+    """Product surfaces to EXCLUDE. Ignored if product_surfaces is non-empty."""
     condition_action_index: int | None = None
     zero_label_unless_action_indices: tuple[int, ...] = ()
+    """Keep every sample. Where any of these action labels is not positive, the continuous
+    label is 0."""
     mask_label_at: float | None = None
+    """A label equal to this value, in the label's own units, is left out of the loss."""
+    mask_label_below: float | None = None
+    """Leaves out rows whose action_index value is below this, e.g. 0 when -1 marks a masked
+    label."""
+    relative: bool = False
+    """Trains on the label minus the mean label of the request's other labelled candidates
+    (request_relative); requests with fewer than 2 labelled candidates leave the loss. Needs a
+    linear mse/mae/huber head; the label may be negative."""
     stop_backbone_gradient: bool = False
+    """Train this head as a readout z = h·w + b. The loss updates w and b, not the
+    transformer or the candidate embeddings."""
     numerator_action_index: int | None = None
     denominator_action_index: int | None = None
+    """Ratio label, see continuous_action_label. Weighted cross entropy then serves
+    min(exp(logit), norm_scale)."""
 
     def __post_init__(self):
         if self.numerator_action_index is not None and self.denominator_action_index is None:
@@ -750,6 +898,10 @@ class ContinuousActionLossConfig(Config):
             raise ValueError(
                 "cread_add_click_dwell requires loss_type='cread' or 'egmn' on DWELL_TIME"
             )
+        if self.relative and (
+            self.loss_type not in ("mse", "mae", "huber") or self.activation != "linear"
+        ):
+            raise ValueError("relative requires a linear mse, mae or huber head")
 
         if self.loss_type == "cread":
             _ = self.cread_threshold_values
@@ -812,22 +964,46 @@ def continuous_action_label(
     return jnp.where(is_sentinel, label, label + click_dwell)
 
 
+def relative_label(
+    label: jax.Array,
+    head_valid_mask: jax.Array,
+    negative_sample_mask: jax.Array,
+    loss_config: ContinuousActionLossConfig,
+    users: int,
+) -> tuple[jax.Array, jax.Array]:
+    labelled, _ = continuous_loss_weights(
+        head_valid_mask > 0, negative_sample_mask, loss_config.mask_negatives, None
+    )
+    return request_relative(label, labelled, users)
+
+
 @configclass
 class AuxValueHeadConfig(Config):
+
     event: str = "content_view"
+    """Snake name in recsys_batch.AUX_VALUE_EVENTS; selects the label columns."""
 
     loss_weight: float = 0.0
+    """0 = head absent (no parameters, no loss, no metrics)."""
 
     bin_edges: tuple[float, ...] = VALUE_BIN_EDGES
     bin_values: tuple[float, ...] = ()
+    """Soft bin means of this event's labels; the readout for metrics. Empty = the
+    event's table in value_bin_tables.AUX_VALUE_BIN_TABLES."""
     bin_prior: tuple[float, ...] = ()
+    """Bin mass of this event's labels; initial bias = log(prior). Empty = the event's
+    table in value_bin_tables.AUX_VALUE_BIN_TABLES."""
     bin_smoothing: float = VALUE_BIN_SMOOTHING
 
     smoothing_windows: tuple[int, ...] = (1 << 26, 1 << 28)
+    """EMA windows (samples) for the smoothed metrics; denser than purchases."""
 
     lanes: tuple[int, ...] = (EARLY_RELABEL_STREAM_ID,)
+    """sample_source stream ids whose labels train the head; add LATE_SPLIT_STREAM_ID
+    once the split lane writes these columns."""
 
     include_view_through: bool = False
+    """Admit unclicked rows; only once the lane sums view-through conversions."""
 
     def __post_init__(self):
         table = AUX_VALUE_BIN_TABLES.get(self.event)
@@ -903,6 +1079,7 @@ def parse_aux_value_heads(
 
 @dataclass(frozen=True)
 class ValueHead:
+
     metric_prefix: str
     ema_key: str
     loss_weight: float
@@ -969,10 +1146,14 @@ class CategoricalFeatureConfig(Config):
     feature_name: str = ""
 
     cardinality: int = 1
+    """Number of distinct values including the 0/UNKNOWN sentinel."""
 
     embedding_dim: int = 0
+    """Learned embedding dimension. 0 = skip this feature."""
 
     embedding_name: str = ""
+    """Full haiku parameter name for the embedding table.
+    If empty (default), uses ``ctx_cat_{feature_name}_emb``."""
 
     @property
     def resolved_embedding_name(self) -> str:
@@ -993,19 +1174,39 @@ def search_candidate_feature_configs(embedding_dim: int) -> list[CategoricalFeat
 
 @configclass
 class ContextFeaturesConfig(Config):
+
     enabled: bool = False
 
     categorical_features: list[CategoricalFeatureConfig] = field(default_factory=list)
+    """Only features with embedding_dim > 0 are active."""
 
     enable_engagement_counts: bool = False
+    """Log2-bucket fav/reply/repost/quote/view counts into categorical embeddings."""
 
     enable_author_nsfw: bool = False
+    """Embed author_is_nsfw on history and candidate positions. Off in the shared recsys
+    config; the search run opts in via the CLI override ``enable_author_nsfw=True``. When
+    False the feature has no param and no projection dim."""
 
     enable_day_of_week: bool = True
+    """Whether to embed the local_day_of_week feature; the ads 24h-conversion
+    run opts out via the CLI override ``enable_day_of_week=False``. When False
+    the feature is not embedded for either history or candidates (no param, no
+    projection dim), so warm-starting from a checkpoint trained with it on needs
+    ``no_loading='unified_ctx_history_proj|unified_ctx_cand_proj'``."""
 
     enable_search_lexical_match: bool = False
+    """Embed exact_phrase and matched_word_fraction_bucket on candidate positions.
+    Warm-starting from a checkpoint trained without it needs
+    ``no_loading='unified_ctx_cand_proj'``."""
 
     enable_web_conv_tracking_integration: bool = False
+    """Embed web_conv_tracking_integration (webConvTrackingIntegrationSeq: the
+    pixel / Shopify / CAPI code of a web-conversion history row, 0 elsewhere) on
+    history positions only; candidates carry no web-conversion rows. The ads
+    lineage reading the Rust web_conversion_history store opts in via the CLI
+    override ``enable_web_conv_tracking_integration=True``. Warm-starting from a
+    checkpoint trained without it needs ``no_loading='unified_ctx_history_proj'``."""
 
     enable_dwell_bucket_table: bool = False
 
@@ -1019,6 +1220,8 @@ class ContextFeaturesConfig(Config):
             for name, feature in SEARCH_CANDIDATE_FEATURES.items()
             if getattr(self, feature.enabled_by)
         }
+
+
 
 
 def metric_num_tokens(y: jnp.ndarray, valid_mask: jnp.ndarray) -> jnp.ndarray:
@@ -1088,6 +1291,14 @@ def metric_rce(p: jnp.ndarray, y: jnp.ndarray, valid_mask: jnp.ndarray) -> jnp.n
     )
 
 
+FT_POSITION_BUCKET_STARTS = (1, 2, 3, 4, 5, 7, 9, 13, 17, 25)
+FT_POSITION_BUCKET_NAMES = ("1", "2", "3", "4", "5-6", "7-8", "9-12", "13-16", "17-24", "25+")
+
+
+def ft_position_bucket(rank: jax.Array) -> jax.Array:
+    return jnp.searchsorted(jnp.asarray(FT_POSITION_BUCKET_STARTS), rank, side="right")
+
+
 def ne_from_rce(rce: jax.Array) -> jax.Array:
     return 1.0 - rce / 100.0
 
@@ -1125,6 +1336,7 @@ def metric_ratio_pos(p: jnp.ndarray, y: jnp.ndarray, valid_mask: jnp.ndarray) ->
 
 
 def metric_ndcg(p: jnp.ndarray, y: jnp.ndarray, valid_mask: jnp.ndarray) -> jnp.ndarray:
+
     def compute_single_ndcg(p_row: jnp.ndarray, y_row: jnp.ndarray, mask_row: jnp.ndarray):
         valid_p = p_row * mask_row
         valid_y = y_row * mask_row
@@ -1297,6 +1509,7 @@ CONVERSION_DELAY_BASE_MASK = "delayed_website_clicked"
 
 @dataclass(frozen=True)
 class ConversionDelaySlice:
+
     head: str
     name: str
     column_index: int
@@ -1677,6 +1890,10 @@ class RecsysAggregatedModelConfig(Config):
             )
         )
 
+    @property
+    def recency_hist_proj_name(self) -> str:
+        return "recency_hist_prev_proj" if self.recency_hist_gap == "prev" else "recency_hist_proj"
+
     def validate_side_inputs(self) -> None:
         if self.has_side_inputs and self.feature_prep_enabled:
             raise ValueError(
@@ -1687,6 +1904,22 @@ class RecsysAggregatedModelConfig(Config):
             parse_ad_side_fields(self.ad_side_fields)
         if self.teacher_ad_emb_dim < 0:
             raise ValueError(f"teacher_ad_emb_dim={self.teacher_ad_emb_dim} must be >= 0")
+        if self.recency_hist_cap_secs < 0 or self.recency_hist_levels < 0:
+            raise ValueError("recency_hist_cap_secs and recency_hist_levels must be >= 0")
+        if self.recency_hist_gap not in RECENCY_HIST_GAPS:
+            raise ValueError(
+                f"recency_hist_gap must be one of {RECENCY_HIST_GAPS}, got {self.recency_hist_gap!r}"
+            )
+        history_recency = self.wallclock_recency and self.recency_history
+        if self.recency_hist_gap == "prev" and not (history_recency and not self.use_seqpack):
+            raise ValueError(
+                "recency_hist_gap=prev needs wallclock_recency, recency_history and the unpacked "
+                "layout"
+            )
+        if self.wallclock_recency and not (self.recency_history or self.recency_session):
+            raise ValueError(
+                "recency_history and recency_session are both off: set wallclock_recency=False"
+            )
 
     @property
     def recent_positive_enabled(self) -> bool:
@@ -1745,6 +1978,12 @@ class RecsysAggregatedModelConfig(Config):
     teacher_ad_emb_hist: bool = False
     teacher_ad_emb_hist_exact: bool = False
     teacher_ad_emb_cand: bool = False
+    recency_history: bool = True
+    recency_session: bool = True
+    recency_hist_fourier: bool = True
+    recency_hist_cap_secs: int = 0
+    recency_hist_levels: int = 0
+    recency_hist_gap: str = "request"
 
     recent_positive_value_scale: float = 1.0
     dwell_cread_decode_from_request: bool = False
@@ -1781,6 +2020,8 @@ class RecsysAggregatedModelConfig(Config):
     metric_own_slice: bool = False
     metrics_ndcg_shared_sorts: bool = False
     metrics_per_user_ndcg: bool = False
+    ft_position_debias_slots: tuple[int, ...] = ()
+
 
     conversion_delay_slice_thresholds_s: tuple[int, ...] = ()
 
@@ -1857,6 +2098,7 @@ class RecsysAggregatedModelConfig(Config):
     context_features: ContextFeaturesConfig = ContextFeaturesConfig()
 
     unified_context_dwell_time_dim: int = 64
+    """Output dim for dwell time MLP in the unified context (1 → hidden → this dim)."""
 
     safety_filter_mode: Literal["off", "hard", "soft"] = "off"
     safety_filter_bits: int = 0b11
@@ -1881,14 +2123,12 @@ class RecsysAggregatedModelConfig(Config):
         return {**engagement_to_ids(self.metric_group), **self.extra_metric_heads()}
 
     def validate_search_distill(self) -> None:
-        if self.search_distill and (self.use_seqpack or self.page_rl.enabled):
-            raise ValueError("search_distill needs the dense path without page_rl")
+        if self.search_distill and self.page_rl.enabled:
+            raise ValueError("search_distill is not supported with page_rl")
 
     def validate_candidate_set_attention(self) -> None:
-        if self.candidate_set_attention and (self.use_seqpack or self.candidate_seq_len < 2):
-            raise ValueError(
-                "candidate_set_attention needs the dense candidate layout and candidate_seq_len > 1"
-            )
+        if self.candidate_set_attention and self.candidate_seq_len < 2:
+            raise ValueError("candidate_set_attention needs candidate_seq_len > 1")
 
     def make(self, sharding_context: ShardingContext) -> RecsysAggregatedModel:
         self.validate()
@@ -1898,9 +2138,29 @@ class RecsysAggregatedModelConfig(Config):
             sharding_context=sharding_context,
         )
 
+    def ft_position_debias_heads(self) -> list[ContinuousActionLossConfig]:
+        heads = []
+        for slot in self.ft_position_debias_slots:
+            active = [
+                lc
+                for lc in self.continuous_action_losses
+                if lc.action_index == slot and lc.loss_weight > 0
+            ]
+            if len(active) != 1 or not (
+                active[0].loss_type in ("mse", "mae", "huber")
+                and active[0].activation == "linear"
+                and active[0].output_cap <= 0
+            ):
+                raise ValueError(
+                    f"ft_position_debias_slots: slot {slot} needs one active linear scalar head"
+                )
+            heads.append(active[0])
+        return heads
+
     def validate(self) -> None:
         self.validate_purchase_value()
         self.validate_aux_value_heads()
+        self.ft_position_debias_heads()
         self.validate_ads_head_masking()
         self.validate_side_inputs()
         self.validate_recent_positive()
@@ -2355,7 +2615,9 @@ def embed_entity_sid(
         hash_code = jnp.where(is_missing, 0, hash_code)
         all_raw_codes = jnp.concatenate([all_raw_codes, hash_code[..., None]], axis=-1)
 
-    all_onehot = jax.nn.one_hot(all_raw_codes, table_size, dtype=combined_table.dtype)
+    all_onehot = jax.nn.one_hot(
+        all_raw_codes, table_size, dtype=combined_table.dtype
+    )
     unigram_embs = jnp.einsum("...lc,lcd->...ld", all_onehot, table_3d)
 
     if sid_cross_attn:
@@ -3064,6 +3326,7 @@ def build_metric_masks(
 
 
 class CandidateInputs(NamedTuple):
+
     targets: jax.Array
     target_padding_mask: jax.Array
     negative_sample_mask: jax.Array
@@ -3083,10 +3346,12 @@ class CandidateInputs(NamedTuple):
     continuous_heads: dict[int, tuple[jax.Array, jax.Array | None]]
     value_heads: dict[str, tuple[jax.Array, jax.Array, jax.Array]]
     search_distill: tuple[jax.Array, jax.Array] | None
+    feed_position_rank: jax.Array | None = None
 
 
 @dataclass
 class RecsysAggregatedModel(hk.Module):
+
     config: RecsysAggregatedModelConfig
     model: Transformer
     sharding_context: ShardingContext
@@ -3684,14 +3949,20 @@ class RecsysAggregatedModel(hk.Module):
         if not enabled_features:
             return stats
         cand = batch["candidate_seq"]
-        request_candidates = slice(0, self.config.candidate_seq_len)
-        rows = cast_jax(cand["post_hashes"])[:, request_candidates, 0] != 0
-        num_rows = jnp.maximum(jnp.sum(rows, dtype=jnp.float32), 1.0)
+        post_hashes = cast_jax(cand["post_hashes"])
         raw_float = cand.get("float_features")
         categorical = self.set_author_name_overlap_bucket(
             cast_jax(cand["categorical_features"]),
             None if raw_float is None else cast_jax(raw_float),
         )
+        if self.config.use_seqpack:
+            bs_per_device = batch["user_hashes"].shape[1]
+            packed_cand_len = post_hashes.shape[1] // bs_per_device
+            post_hashes = post_hashes.reshape(-1, packed_cand_len, post_hashes.shape[-1])
+            categorical = categorical.reshape(-1, packed_cand_len, categorical.shape[-1])
+        request_candidates = slice(0, self.config.candidate_seq_len)
+        rows = post_hashes[:, request_candidates, 0] != 0
+        num_rows = jnp.maximum(jnp.sum(rows, dtype=jnp.float32), 1.0)
         for name, feature in enabled_features.items():
             is_set = (categorical[:, request_candidates, feature.index] != 0) & rows
             stats[f"search_candidate_features/frac_{name}_candidate"] = (
@@ -4075,6 +4346,22 @@ class RecsysAggregatedModel(hk.Module):
     def readout_width(self) -> int:
         return self.config.model_config.emb_size
 
+    def candidate_token_multimodal(
+        self, multimodal_embeddings: jax.Array | None
+    ) -> jax.Array | None:
+        return multimodal_embeddings
+
+    def extra_user_feature_parts(self, batch: RecsysFeaturesBatch) -> list[jax.Array]:
+        return []
+
+    def sequence_outputs_hook(
+        pass
+        self,
+        out_embeddings: jax.Array,
+        padding_mask: jax.Array | None,
+        candidate_start_offset: int | None,
+    ) -> None:
+
     @hk.transparent
     def readout_inputs(self, out_embeddings: jax.Array) -> jax.Array:
         return out_embeddings
@@ -4311,6 +4598,67 @@ class RecsysAggregatedModel(hk.Module):
         return decode
 
     @hk.transparent
+    def _ft_position_bias(self) -> jax.Array:
+        return get_parameter(
+            "ft_position_bias",
+            [len(FT_POSITION_BUCKET_STARTS), len(self.config.ft_position_debias_slots)],
+            dtype=jnp.float32,
+            init=hk.initializers.Constant(0.0),
+            pspec=P(None, None),
+            dtype_unwrap=jnp.float32,
+        )
+
+    def _ft_position_trained_rows(
+        self, c: CandidateInputs, head: ContinuousActionLossConfig
+    ) -> jax.Array:
+        head_valid_mask, _ = c.continuous_heads[self.config.continuous_action_losses.index(head)]
+        trained, _ = continuous_loss_weights(
+            head_valid_mask > 0, c.negative_sample_mask, head.mask_negatives, None
+        )
+        return trained
+
+    def _training_position_shifts(
+        self, c: CandidateInputs, is_training: bool, users: int
+    ) -> dict[int, jax.Array] | None:
+        if not is_training or c.feed_position_rank is None:
+            return None
+        known = c.feed_position_rank > 0
+        bias = jnp.pad(self._ft_position_bias(), ((1, 0), (0, 0)))
+        bias = bias[ft_position_bucket(c.feed_position_rank)]
+        shifts = {}
+        for k, head in enumerate(self.config.ft_position_debias_heads()):
+            shift = bias[..., k]
+            applied = known & self._ft_position_trained_rows(c, head)
+            applied = applied.reshape(shift.shape[0], users, -1)
+            by_request = shift.reshape(applied.shape)
+            mean = jnp.sum(jnp.where(applied, by_request, 0.0), -1, keepdims=True) / jnp.maximum(
+                jnp.sum(applied, -1, keepdims=True), 1
+            )
+            shift = jnp.where(known, (by_request - mean).reshape(shift.shape), 0.0)
+            shifts[head.action_index] = shift[..., None]
+        return shifts
+
+    def _ft_position_bias_stats(
+        self, loss_normalizers: dict[str, jax.Array] | None
+    ) -> dict[str, jax.Array]:
+        share = 1.0 if loss_normalizers is None else 1.0 / loss_normalizers["num_partials"]
+        bias = self._ft_position_bias()
+        return {
+            f"ftpos/{head.metric_name}/bias_{bucket}": bias[b, k] * share
+            for k, head in enumerate(self.config.ft_position_debias_heads())
+            for b, bucket in enumerate(FT_POSITION_BUCKET_NAMES)
+        }
+
+    def _ft_position_coverage(self, c: CandidateInputs) -> jax.Array:
+        trained = jnp.zeros(c.target_padding_mask.shape, jnp.bool_)
+        for head in self.config.ft_position_debias_heads():
+            trained = trained | self._ft_position_trained_rows(c, head)
+        known = (
+            jnp.zeros_like(trained) if c.feed_position_rank is None else c.feed_position_rank > 0
+        )
+        return jnp.sum(trained & known) / jnp.maximum(jnp.sum(trained), 1)
+
+    @hk.transparent
     def _decode_cread(
         self,
         inputs: jax.Array,
@@ -4401,11 +4749,15 @@ class RecsysAggregatedModel(hk.Module):
         product_surface: jax.Array | None = None,
         purchase_value_features: jax.Array | None = None,
         cread_decode: dict[str, tuple[jax.Array, jax.Array]] | None = None,
+        ft_position_shifts: dict[int, jax.Array] | None = None,
     ) -> tuple[jax.Array, dict[int, jax.Array]]:
         self.cread_logits: dict[str, jax.Array] = {}
         self.egmn_mixtures: dict[str, EgmnMixture] = {}
         unembeddings = self._get_continuous_unembedding()
         logits = jnp.dot(inputs.astype(unembeddings.dtype), unembeddings).astype(inputs.dtype)
+        if self.config.ft_position_debias_slots:
+            self._ft_position_bias()
+        position_shifts = ft_position_shifts or {}
 
         configs_by_index: dict[int, list[ContinuousActionLossConfig]] = {}
         owner_by_index: dict[int, ContinuousActionLossConfig] = {}
@@ -4454,6 +4806,8 @@ class RecsysAggregatedModel(hk.Module):
                     ).astype(inputs.dtype)
                 assert readout_bias is not None
                 head_logits = head_logits + readout_bias[i].astype(head_logits.dtype)
+            if i in position_shifts:
+                head_logits = head_logits + position_shifts[i].astype(head_logits.dtype)
 
             if i == PURCHASE_VALUE_ACTION_INDEX and self.config.purchase_value_enabled:
                 if self.config.purchase_value_binned:
@@ -4615,6 +4969,20 @@ class RecsysAggregatedModel(hk.Module):
             return user_embeddings, user_padding_mask
 
     @hk.transparent
+    def _add_side_input(self, emb: jax.Array, feat: jax.Array, name: str) -> jax.Array:
+        cfg = self.config
+        din = feat.shape[-1]
+        w = get_parameter(
+            name,
+            [din, cfg.emb_table_width],
+            dtype=jnp.float32,
+            init=hk.initializers.Constant(0.0),
+            pspec=P(None, None),
+            lr_multiplier=cfg.model_config.scale_config.emb_lr_multiplier(din),
+        )
+        return emb + jnp.dot(feat.astype(w.dtype), w).astype(emb.dtype)
+
+    @hk.transparent
     def _add_side_inputs(
         self,
         batch: RecsysFeaturesBatch,
@@ -4623,22 +4991,10 @@ class RecsysAggregatedModel(hk.Module):
         layout: SequencePackedLayout | None = None,
     ) -> tuple[jax.Array, jax.Array]:
         cfg = self.config
-        D = cfg.emb_table_width
         scale = cfg.embed_init_scale
-        lr_multiplier_func = cfg.model_config.scale_config.emb_lr_multiplier
         f32 = jnp.float32
 
-        def add(emb: jax.Array, feat: jax.Array, name: str) -> jax.Array:
-            din = feat.shape[-1]
-            w = get_parameter(
-                name,
-                [din, D],
-                dtype=f32,
-                init=hk.initializers.Constant(0.0),
-                pspec=P(None, None),
-                lr_multiplier=lr_multiplier_func(din),
-            )
-            return emb + jnp.dot(feat.astype(w.dtype), w).astype(emb.dtype)
+        add = self._add_side_input
 
         def add_teacher_ad_emb(emb: jax.Array, seq: PostSeq, side: str) -> jax.Array:
             raw_q, raw_src = seq.get("teacher_ad_emb"), seq.get("teacher_ad_src")
@@ -4658,7 +5014,7 @@ class RecsysAggregatedModel(hk.Module):
             emb = add(emb, x, f"teacher_ad_{side}_proj")
             table = get_parameter(
                 f"teacher_ad_src_{side}_table",
-                [teacher_ad.NUM_SOURCES, D],
+                [teacher_ad.NUM_SOURCES, cfg.emb_table_width],
                 dtype=f32,
                 init=hk.initializers.Constant(0.0),
                 pspec=P(None, None),
@@ -4744,62 +5100,23 @@ class RecsysAggregatedModel(hk.Module):
             candidate_embeddings = add(candidate_embeddings, emb, "ad_side_proj")
 
         if cfg.wallclock_recency:
-            hist_impr = batch["history_seq"]["impr_ts"]
-            cand_impr = batch["candidate_seq"]["impr_ts"]
-            hist_act = batch["history_seq"]["actions"]
-            assert hist_impr is not None and cand_impr is not None and hist_act is not None, (
-                "wallclock_recency needs impression timestamps and history actions"
+            hist_feat, sess = wallclock_recency_features(
+                batch,
+                layout,
+                hist_fourier=cfg.recency_hist_fourier,
+                hist_cap_secs=cfg.recency_hist_cap_secs,
+                hist_levels=cfg.recency_hist_levels,
+                hist_gap=cfg.recency_hist_gap,
             )
-            hist_ts = cast_jax(hist_impr).astype(jnp.int32)
-            cand_ts = cast_jax(cand_impr).astype(jnp.int32)
-            rows = hist_ts.shape[0]
-            if layout is None:
-                num_users = 1
-                hist_user = jnp.zeros(hist_ts.shape, jnp.int32)
-            else:
-                cu = cast_jax(layout.cu_seqlens).astype(jnp.int32)
-                num_users = cu.shape[1] - 1
-                pos = cast_jax(layout.history_positions).astype(jnp.int32)
-                hist_user = jax.vmap(lambda c, p: jnp.searchsorted(c[1:], p, side="right"))(cu, pos)
-                hist_user = jnp.clip(hist_user, 0, num_users - 1).astype(jnp.int32)
-            t_req = jnp.max(cand_ts.reshape(rows, num_users, -1), axis=2)
-            t_tok = jnp.take_along_axis(t_req, hist_user, axis=1)
-            hist_valid = (hist_ts > 0) & (t_tok > 0) & (hist_ts <= t_tok + 60)
-            dt = jnp.where(hist_valid, jnp.maximum(t_tok - hist_ts, 0), 0).astype(f32)
-            x = (jnp.log1p(dt) / RECENCY_LOG_DT_SCALE)[..., None]
-            hist_feat = recency_time_features(x) * hist_valid[..., None].astype(f32)
-            history_embeddings = add(history_embeddings, hist_feat, "recency_hist_proj")
-
-            owner = hist_user[..., None] == jnp.arange(num_users, dtype=jnp.int32)
-
-            def per_user_max(v: jax.Array) -> jax.Array:
-                return jnp.max(jnp.where(owner, v[..., None], jnp.asarray(-1, v.dtype)), axis=1)
-
-            def per_user_sum(v: jax.Array) -> jax.Array:
-                return jnp.sum(jnp.where(owner, v[..., None], jnp.asarray(0, v.dtype)), axis=1)
-
-            def since(mask: jax.Array) -> tuple[jax.Array, jax.Array]:
-                last = per_user_max(jnp.where(mask, hist_ts, -1))[..., None]
-                has = last > 0
-                age = jnp.maximum(t_req[..., None] - last, 0).astype(f32)
-                gap = jnp.where(has, jnp.log1p(age) / RECENCY_LOG_DT_SCALE, 1.0)
-                return gap, has.astype(f32)
-
-            hist_actions = cast_jax(hist_act)
-            gap_any, has_any = since(hist_valid)
-            parts = [gap_any, recency_time_features(gap_any, 4), has_any]
-            for idx in RECENCY_ACTIONS:
-                g, h = since(hist_valid & hist_actions[:, :, idx].astype(jnp.bool_))
-                parts += [g, h]
-            for window_s in (300.0, 3600.0, 86400.0):
-                n = per_user_sum((hist_valid & (dt <= window_s)).astype(jnp.int32))
-                parts.append(jnp.log1p(n.astype(f32))[..., None] / math.log(1024.0))
-            sess = jnp.concatenate(parts, axis=-1)
-            per_user = candidate_embeddings.shape[1] // num_users
-            sess = jnp.broadcast_to(
-                sess[:, :, None, :], (rows, num_users, per_user, sess.shape[-1])
-            ).reshape(rows, num_users * per_user, sess.shape[-1])
-            candidate_embeddings = add(candidate_embeddings, sess, "recency_cand_proj")
+            if cfg.recency_history:
+                history_embeddings = add(history_embeddings, hist_feat, cfg.recency_hist_proj_name)
+            if cfg.recency_session:
+                rows, num_users = sess.shape[:2]
+                per_user = candidate_embeddings.shape[1] // num_users
+                sess = jnp.broadcast_to(
+                    sess[:, :, None, :], (rows, num_users, per_user, sess.shape[-1])
+                ).reshape(rows, num_users * per_user, sess.shape[-1])
+                candidate_embeddings = add(candidate_embeddings, sess, "recency_cand_proj")
 
         if cfg.teacher_ad_emb_dim > 0 and (
             cfg.teacher_ad_emb_hist or cfg.teacher_ad_emb_hist_exact
@@ -5161,11 +5478,53 @@ class RecsysAggregatedModel(hk.Module):
         candidate_post_hashes = cast_jax(recsys_features_batch["candidate_seq"]["post_hashes"])
         candidate_auth_hashes = cast_jax(recsys_features_batch["candidate_seq"]["auth_hashes"])
 
-        if _config.use_seqpack:
-            assert not _config.use_post_sid, (
-                "use_post_sid is not yet supported with use_seqpack; "
-                "SID embeddings would need reshape into the packed layout."
+        def _embed_post_sid(seq_name: str) -> jnp.ndarray | None:
+            seq = recsys_features_batch[seq_name]
+            sids_in = seq.get("post_sids")
+            if sids_in is None:
+                assert hk.running_init(), (
+                    f"use_post_sid=True but {seq_name}.post_sids is missing from batch; "
+                    "verify the upstream kafka topic emits `semanticIdSeq`."
+                )
+                hashes = cast_jax(seq["post_hashes"])
+                sids_jax: jax.Array = jnp.zeros(
+                    (hashes.shape[0], hashes.shape[1], _config.sid_num_levels),
+                    dtype=jnp.uint16,
+                )
+            else:
+                sids_jax = cast_jax(sids_in)
+            if _config.sid_embedding_mode == "recon":
+                return reconstruct_entity_sid(
+                    sids_jax,
+                    _config.emb_table_width,
+                    _config.sid_decoder_path,
+                    self.config.model_config.scale_config.emb_lr_multiplier,
+                    self.config.embed_init_scale,
+                    DTYPE_BY_NAME[_config.fprop_dtype],
+                    "post",
+                )
+            needs_hashes = _config.sid_hash_level
+            return embed_entity_sid(
+                sids_jax,
+                _config.emb_table_width,
+                _config.sid_embed_dim,
+                _config.sid_num_levels,
+                _config.sid_codebook_size,
+                self.config.model_config.scale_config.emb_lr_multiplier,
+                self.config.embed_init_scale,
+                DTYPE_BY_NAME[_config.fprop_dtype],
+                "post",
+                sid_hash_level=_config.sid_hash_level,
+                entity_hashes=cast_jax(seq["post_hashes"]) if needs_hashes else None,
+                sid_cross_attn=_config.sid_cross_attn,
+                sid_prefix2_embed_dim=_config.sid_prefix2_embed_dim,
+                sid_prefix3_embed_dim=_config.sid_prefix3_embed_dim,
+                sid_prefix3_rows=_config.sid_prefix3_rows,
             )
+
+        _sid_recon = _config.use_post_sid and _config.sid_embedding_mode == "recon"
+
+        if _config.use_seqpack:
             layout = recsys_features_batch.get("packing_layout")
             assert layout is not None
 
@@ -5178,14 +5537,19 @@ class RecsysAggregatedModel(hk.Module):
                 reshape_for_seqpack=(num_devices, bs_per_device),
             )
             user_embeddings = user_emb_result[0] if user_emb_result is not None else None
+            _sid_post_emb_h = _embed_post_sid("history_seq") if _config.use_post_sid else None
+            _sid_post_emb_c = _embed_post_sid("candidate_seq") if _config.use_post_sid else None
 
-            assert recsys_embeddings.history_post_embeddings is not None
+            def _packed_post_emb(emb: jax.Array | None) -> jax.Array | None:
+                if not _config.use_post_embedding:
+                    return None
+                assert emb is not None
+                return emb.reshape(num_devices, -1, emb.shape[-1])
+
             history_embeddings, history_padding_mask = block_history_reduce(
                 history_post_hashes,
                 history_auth_hashes,
-                recsys_embeddings.history_post_embeddings.reshape(
-                    num_devices, -1, recsys_embeddings.history_post_embeddings.shape[-1]
-                ),
+                _packed_post_emb(recsys_embeddings.history_post_embeddings),
                 recsys_embeddings.history_author_embeddings.reshape(
                     num_devices, -1, recsys_embeddings.history_author_embeddings.shape[-1]
                 ),
@@ -5195,6 +5559,7 @@ class RecsysAggregatedModel(hk.Module):
                 self.config.model_config.scale_config.emb_lr_multiplier,
                 self.config.embed_init_scale,
                 history_unified_context is not None,
+                sid_post_embeddings=None if _sid_recon else _sid_post_emb_h,
                 history_bridge_prob=(
                     None
                     if history_bridge_prob is None
@@ -5218,14 +5583,13 @@ class RecsysAggregatedModel(hk.Module):
                     else history_web_conv_value.reshape(num_devices, -1, 2)
                 ),
             )
+            if _sid_recon and _sid_post_emb_h is not None:
+                history_embeddings += _sid_post_emb_h.astype(history_embeddings.dtype)
 
-            assert recsys_embeddings.candidate_post_embeddings is not None
             candidate_embeddings, candidate_padding_mask = block_candidate_reduce(
                 candidate_post_hashes,
                 candidate_auth_hashes,
-                recsys_embeddings.candidate_post_embeddings.reshape(
-                    num_devices, -1, recsys_embeddings.candidate_post_embeddings.shape[-1]
-                ),
+                _packed_post_emb(recsys_embeddings.candidate_post_embeddings),
                 recsys_embeddings.candidate_author_embeddings.reshape(
                     num_devices, -1, recsys_embeddings.candidate_author_embeddings.shape[-1]
                 ),
@@ -5234,11 +5598,14 @@ class RecsysAggregatedModel(hk.Module):
                 self.config.model_config.scale_config.emb_lr_multiplier,
                 self.config.embed_init_scale,
                 use_product_surface=candidate_unified_context is not None,
-                multimodal_embeddings=multimodal_embeddings,
+                multimodal_embeddings=self.candidate_token_multimodal(multimodal_embeddings),
                 candidate_search_query_embeddings=candidate_search_query_embeddings,
                 search_query_embedding_dim=self.config.search_query_embedding_dim,
                 fprop_dtype=DTYPE_BY_NAME[self.config.fprop_dtype],
+                sid_post_embeddings=None if _sid_recon else _sid_post_emb_c,
             )
+            if _sid_recon and _sid_post_emb_c is not None:
+                candidate_embeddings += _sid_post_emb_c.astype(candidate_embeddings.dtype)
             candidate_embeddings = self._maybe_add_dpa_input_embedding(
                 candidate_embeddings, recsys_features_batch
             )
@@ -5322,53 +5689,8 @@ class RecsysAggregatedModel(hk.Module):
                 sequence_parts.append(user_emb)
                 mask_parts.append(user_mask)
 
-            def _embed_post_sid(seq_name: str) -> jnp.ndarray | None:
-                seq = recsys_features_batch[seq_name]
-                sids_in = seq.get("post_sids")
-                if sids_in is None:
-                    assert hk.running_init(), (
-                        f"use_post_sid=True but {seq_name}.post_sids is missing from batch; "
-                        "verify the upstream kafka topic emits `semanticIdSeq`."
-                    )
-                    hashes = cast_jax(seq["post_hashes"])
-                    sids_jax: jax.Array = jnp.zeros(
-                        (hashes.shape[0], hashes.shape[1], _config.sid_num_levels),
-                        dtype=jnp.uint16,
-                    )
-                else:
-                    sids_jax = cast_jax(sids_in)
-                if _config.sid_embedding_mode == "recon":
-                    return reconstruct_entity_sid(
-                        sids_jax,
-                        _config.emb_table_width,
-                        _config.sid_decoder_path,
-                        self.config.model_config.scale_config.emb_lr_multiplier,
-                        self.config.embed_init_scale,
-                        DTYPE_BY_NAME[_config.fprop_dtype],
-                        "post",
-                    )
-                needs_hashes = _config.sid_hash_level
-                return embed_entity_sid(
-                    sids_jax,
-                    _config.emb_table_width,
-                    _config.sid_embed_dim,
-                    _config.sid_num_levels,
-                    _config.sid_codebook_size,
-                    self.config.model_config.scale_config.emb_lr_multiplier,
-                    self.config.embed_init_scale,
-                    DTYPE_BY_NAME[_config.fprop_dtype],
-                    "post",
-                    sid_hash_level=_config.sid_hash_level,
-                    entity_hashes=cast_jax(seq["post_hashes"]) if needs_hashes else None,
-                    sid_cross_attn=_config.sid_cross_attn,
-                    sid_prefix2_embed_dim=_config.sid_prefix2_embed_dim,
-                    sid_prefix3_embed_dim=_config.sid_prefix3_embed_dim,
-                    sid_prefix3_rows=_config.sid_prefix3_rows,
-                )
-
             _sid_post_emb_h = _embed_post_sid("history_seq") if _config.use_post_sid else None
             _sid_post_emb_c = _embed_post_sid("candidate_seq") if _config.use_post_sid else None
-            _sid_recon = _config.use_post_sid and _config.sid_embedding_mode == "recon"
 
             history_embeddings, history_padding_mask = block_history_reduce(
                 history_post_hashes,
@@ -5414,7 +5736,7 @@ class RecsysAggregatedModel(hk.Module):
                 self.config.model_config.scale_config.emb_lr_multiplier,
                 self.config.embed_init_scale,
                 use_product_surface=candidate_unified_context is not None,
-                multimodal_embeddings=multimodal_embeddings,
+                multimodal_embeddings=self.candidate_token_multimodal(multimodal_embeddings),
                 candidate_search_query_embeddings=candidate_search_query_embeddings,
                 search_query_embedding_dim=self.config.search_query_embedding_dim,
                 fprop_dtype=DTYPE_BY_NAME[self.config.fprop_dtype],
@@ -5437,6 +5759,7 @@ class RecsysAggregatedModel(hk.Module):
                 feature_parts = build_user_feature_parts(
                     recsys_features_batch, _config.user_features, self.sharding_context
                 )
+                feature_parts.extend(self.extra_user_feature_parts(recsys_features_batch))
                 user_features_token = build_user_features_token(
                     feature_parts,
                     _config.user_features.user_features_concat_dim,
@@ -5480,6 +5803,7 @@ class RecsysAggregatedModel(hk.Module):
         purchase_value_features: jax.Array | None = None,
         cread_decode: dict[str, tuple[jax.Array, jax.Array]] | None = None,
         candidate_set_key: jax.Array | None = None,
+        ft_position_shifts: dict[int, jax.Array] | None = None,
     ) -> tuple[jax.Array, ...]:
         _debug_dir = self.config.model_config.debug_tensor_dump_output_folder
         dump_to_file(_debug_dir, "input_embeddings", input_embeddings)
@@ -5538,6 +5862,8 @@ class RecsysAggregatedModel(hk.Module):
 
         assert candidate_start_offset is None or seqpack_layout is None
 
+        self.sequence_outputs_hook(out_embeddings, padding_mask, candidate_start_offset)
+
         if return_candidate_embeddings:
             if seqpack_layout is not None:
                 user_positions = cast_jax(packed_prefix_positions(seqpack_layout)).astype(jnp.int32)
@@ -5562,13 +5888,27 @@ class RecsysAggregatedModel(hk.Module):
             out_embeddings = out_embeddings[:, candidate_start_offset:, :]
 
         if config.candidate_set_attention:
-            assert candidate_start_offset is not None and padding_mask is not None
-            candidate_padding = padding_mask[:, candidate_start_offset:].astype(jnp.bool_)
-            out_embeddings = self.candidate_set_block(
-                out_embeddings,
-                candidate_padding,
-                candidate_padding if candidate_set_key is None else candidate_set_key,
-            )
+            assert padding_mask is not None
+            if seqpack_layout is not None:
+                assert candidate_set_key is not None
+                bs_per_device = seqpack_layout.cu_seqlens.shape[1] - 1
+                per_user = (-1, out_embeddings.shape[1] // bs_per_device)
+                candidate_padding = jnp.take_along_axis(
+                    padding_mask, cast_jax(seqpack_layout.candidate_positions), axis=1
+                ).astype(jnp.bool_)
+                out_embeddings = self.candidate_set_block(
+                    out_embeddings.reshape(*per_user, out_embeddings.shape[-1]),
+                    candidate_padding.reshape(per_user),
+                    candidate_set_key.reshape(per_user),
+                ).reshape(out_embeddings.shape)
+            else:
+                assert candidate_start_offset is not None
+                candidate_padding = padding_mask[:, candidate_start_offset:].astype(jnp.bool_)
+                out_embeddings = self.candidate_set_block(
+                    out_embeddings,
+                    candidate_padding,
+                    candidate_padding if candidate_set_key is None else candidate_set_key,
+                )
 
         readout = self.readout_inputs(out_embeddings)
         logits = self.decode(readout)
@@ -5581,7 +5921,11 @@ class RecsysAggregatedModel(hk.Module):
             logits = config.final_logit_cap * jnp.tanh(logits / config.final_logit_cap)
 
         continuous_predictions, head_logits_by_index = self.decode_continuous(
-            readout, product_surface, purchase_value_features, cread_decode=cread_decode
+            readout,
+            product_surface,
+            purchase_value_features,
+            cread_decode=cread_decode,
+            ft_position_shifts=ft_position_shifts,
         )
         aux_value_logits = self.decode_aux_value_heads(readout) if with_aux_value_heads else {}
         if config.serve_teacheremb_export_dim and not is_training:
@@ -5652,14 +5996,22 @@ class RecsysAggregatedModel(hk.Module):
         assert candidate_set_key is not None, (
             "candidate_set_attention needs the dataset's candidate_set_key"
         )
-        return page_key_mask(
-            cast_jax(candidate_set_key), self.config.candidate_seq_len, num_candidates
-        )
+        raw = cast_jax(candidate_set_key)
+        if self.config.use_seqpack:
+            bs_per_device = batch["user_hashes"].shape[1]
+            per_user = page_key_mask(
+                raw.reshape(raw.shape[0] * bs_per_device, -1),
+                self.config.candidate_seq_len,
+                num_candidates,
+            )
+            return per_user.reshape(raw.shape[0], bs_per_device * num_candidates)
+        return page_key_mask(raw, self.config.candidate_seq_len, num_candidates)
 
     @hk.transparent
     def loss_inputs_and_normalizers(
         self, batches: Sequence[RecsysFeaturesBatch], num_partials: int | None = None
     ) -> tuple[CandidateInputs, dict[str, jax.Array]]:
+
         negatives = []
         for batch in batches:
             actions = batch["candidate_seq"]["actions"]
@@ -5730,6 +6082,12 @@ class RecsysAggregatedModel(hk.Module):
             )
             candidate_safety_mask = (
                 cast_jax(candidate_safety_mask) if candidate_safety_mask is not None else None
+            )
+            raw_feed_position_rank = batch["candidate_seq"].get("feed_position_rank")
+            feed_position_rank = (
+                cast_jax(raw_feed_position_rank)
+                if self.config.ft_position_debias_slots and raw_feed_position_rank is not None
+                else None
             )
             raw_weights: jax.Array | None = None
             if self.config.use_seqpack:
@@ -5843,6 +6201,12 @@ class RecsysAggregatedModel(hk.Module):
                             head_mask = (
                                 condition_mask if head_mask is None else head_mask & condition_mask
                             )
+                        if loss_config.mask_label_below is not None:
+                            labelled = (
+                                candidate_continuous_actions[..., loss_config.action_index]
+                                >= loss_config.mask_label_below
+                            )
+                            head_mask = labelled if head_mask is None else head_mask & labelled
                         if head_mask is not None:
                             head_valid_mask = head_valid_mask * head_mask.astype(
                                 head_valid_mask.dtype
@@ -5859,6 +6223,18 @@ class RecsysAggregatedModel(hk.Module):
                             label = candidate_continuous_actions[:, :, loss_config.action_index]
                             keep = label != loss_config.mask_label_at
                             head_valid_mask = head_valid_mask * keep.astype(head_valid_mask.dtype)
+                        if loss_config.relative:
+                            _, has_others = relative_label(
+                                continuous_action_label(candidate_continuous_actions, loss_config),
+                                head_valid_mask,
+                                negative_sample_mask,
+                                loss_config,
+                                batch["user_hashes"].shape[1] if self.config.use_seqpack else 1,
+                            )
+                            head_mask = has_others if head_mask is None else head_mask & has_others
+                            head_valid_mask = head_valid_mask * has_others.astype(
+                                head_valid_mask.dtype
+                            )
                         continuous_heads[index] = (head_valid_mask, head_mask)
                         valid_mask = head_valid_mask
                         if loss_config.loss_type in ("cread", "egmn"):
@@ -5949,6 +6325,7 @@ class RecsysAggregatedModel(hk.Module):
                     continuous_heads=continuous_heads,
                     value_heads=value_heads,
                     search_distill=search_distill,
+                    feed_position_rank=feed_position_rank,
                 )
             )
             totals.append(total)
@@ -5965,6 +6342,7 @@ class RecsysAggregatedModel(hk.Module):
         candidate_inputs: CandidateInputs | None = None,
         loss_normalizers: dict[str, jax.Array] | None = None,
     ) -> tuple[jax.Array, tuple[dict[str, Any], dict[str, Any]]]:
+
         assert self.config.model_config.output_vocab_size is not None, (
             "RecsysAggregatedModel output_vocab_size is None"
         )
@@ -6043,6 +6421,10 @@ class RecsysAggregatedModel(hk.Module):
                     return_candidate_embeddings=self.config.page_rl.enabled,
                     act_l2_mask=act_l2_mask,
                     with_aux_value_heads=True,
+                    candidate_set_key=self.page_candidate_set_key(batch, packed_candidate_seq_len),
+                    ft_position_shifts=self._training_position_shifts(
+                        c, is_training, bs_per_device
+                    ),
                 )
         else:
             assert candidate_start_offset is not None
@@ -6091,6 +6473,9 @@ class RecsysAggregatedModel(hk.Module):
                     continuous_actions=continuous_actions,
                     client_app_id=client_app_id,
                     is_broadcast=None if c.is_broadcast is None else pad(c.is_broadcast),
+                    feed_position_rank=None
+                    if c.feed_position_rank is None
+                    else pad(c.feed_position_rank),
                     line_item_objective=line_item_objective,
                     safety_label_mask=safety_label_mask,
                     dpa_product_key=dpa_product_key,
@@ -6164,6 +6549,7 @@ class RecsysAggregatedModel(hk.Module):
                     candidate_set_key=self.page_candidate_set_key(
                         batch, padding_mask.shape[1] - candidate_start_offset
                     ),
+                    ft_position_shifts=self._training_position_shifts(c, is_training, 1),
                 )
 
             history_padding = padding_mask[
@@ -6283,6 +6669,14 @@ class RecsysAggregatedModel(hk.Module):
                 gt_raw = zero_label_on_negative_feedback(gt_raw, targets)
             pred_raw = candidate_continuous_preds[:, :, loss_config.action_index]
             head_normalizer = normalizer(f"continuous/{index}")
+            if loss_config.relative:
+                gt_raw = relative_label(
+                    gt_raw,
+                    head_valid_mask,
+                    c.negative_sample_mask,
+                    loss_config,
+                    batch["user_hashes"].shape[1] if self.config.use_seqpack else 1,
+                )[0]
 
             if loss_config.loss_type == "cread":
                 assert loss_config.metric_name is not None
@@ -6422,6 +6816,7 @@ class RecsysAggregatedModel(hk.Module):
                     mask_negatives=loss_config.mask_negatives,
                     raw_weights=loss_weights,
                     normalizer=head_normalizer,
+                    signed=loss_config.relative,
                 )
             continuous_action_loss_total += loss_config.loss_weight * action_loss
             continuous_metric_inputs[index] = {
@@ -6438,6 +6833,8 @@ class RecsysAggregatedModel(hk.Module):
             stats = {key: value / loss_normalizers["num_partials"] for key, value in stats.items()}
         stats["origin-loss"] = loss
         stats.update(cread_stats)
+        if self.config.ft_position_debias_slots:
+            stats.update(self._ft_position_bias_stats(loss_normalizers))
         stats.update(extra_stats)
         value_heads = self.config.value_heads()
         value_loss_denominator = None
@@ -6533,50 +6930,34 @@ class RecsysAggregatedModel(hk.Module):
             stats.update(page_stats)
             stats["page_rl/total_loss"] = page_loss
 
-        embedding_norms: dict[str, tuple[jax.Array, jax.Array]] = {}
-        if self.config.multimodal_embedding_type is not None and mm_emb is not None:
+        def _positive_candidate_norms(emb: jax.Array) -> tuple[jax.Array, jax.Array]:
+            pos_len = self.config.candidate_seq_len
             if self.config.use_seqpack:
-                packed_candidate_seq_len = mm_emb.shape[1] // batch["user_hashes"].shape[1]
-                candidate_seq_len = self.config.candidate_seq_len
-                num_devices, _, emb_dim = mm_emb.shape
-
-                mm_emb_by_user = mm_emb.reshape(num_devices, -1, packed_candidate_seq_len, emb_dim)
-                padding_by_user = loss_padding_mask.reshape(
-                    loss_padding_mask.shape[0], -1, packed_candidate_seq_len
+                packed_cand_len = emb.shape[1] // batch["user_hashes"].shape[1]
+                num_devices, _, emb_dim = emb.shape
+                emb_by_user = emb.reshape(num_devices, -1, packed_cand_len, emb_dim)
+                pad_by_user = loss_padding_mask.reshape(
+                    loss_padding_mask.shape[0], -1, packed_cand_len
                 )
-
-                mm_emb_positives = mm_emb_by_user[:, :, :candidate_seq_len, :].reshape(
-                    num_devices, -1, emb_dim
-                )
-                candidate_padding = padding_by_user[:, :, :candidate_seq_len].reshape(
-                    loss_padding_mask.shape[0], -1
-                )
+                emb_pos = emb_by_user[:, :, :pos_len, :].reshape(num_devices, -1, emb_dim)
+                cand_pad = pad_by_user[:, :, :pos_len].reshape(loss_padding_mask.shape[0], -1)
             else:
                 assert candidate_start_offset is not None
-
-                mm_emb_positives = mm_emb[:, : self.config.candidate_seq_len, :]
-                candidate_padding = padding_mask[
-                    :,
-                    candidate_start_offset : candidate_start_offset + self.config.candidate_seq_len,
+                emb_pos = emb[:, :pos_len, :]
+                cand_pad = padding_mask[
+                    :, candidate_start_offset : candidate_start_offset + pos_len
                 ]
-            embedding_norms["mm_embedding"] = (
-                jnp.sqrt(jnp.sum(mm_emb_positives.astype(jnp.float32) ** 2, axis=-1)),
-                candidate_padding,
-            )
+            return jnp.sqrt(jnp.sum(emb_pos.astype(jnp.float32) ** 2, axis=-1)), cand_pad
+
+        embedding_norms: dict[str, tuple[jax.Array, jax.Array]] = {}
+        if self.config.multimodal_embedding_type is not None and mm_emb is not None:
+            embedding_norms["mm_embedding"] = _positive_candidate_norms(mm_emb)
 
         if self.config.search_query_embedding_dim > 0:
             sq_emb_raw = batch["candidate_seq"]["search_query_embeddings"]
             if sq_emb_raw is not None:
-                assert candidate_start_offset is not None
-                sq_emb = cast_jax(sq_emb_raw)
-                sq_emb_positives = sq_emb[:, : self.config.candidate_seq_len, :]
-                sq_candidate_padding = padding_mask[
-                    :,
-                    candidate_start_offset : candidate_start_offset + self.config.candidate_seq_len,
-                ]
-                embedding_norms["search_query_embedding"] = (
-                    jnp.sqrt(jnp.sum(sq_emb_positives.astype(jnp.float32) ** 2, axis=-1)),
-                    sq_candidate_padding,
+                embedding_norms["search_query_embedding"] = _positive_candidate_norms(
+                    cast_jax(sq_emb_raw)
                 )
 
         line_item_id = batch["candidate_seq"].get(VALUE_LINE_ITEM_KEY)
@@ -6770,12 +7151,17 @@ class RecsysAggregatedModel(hk.Module):
         stats = self.compute_search_candidate_feature_metrics(batch=batch, stats=stats)
         if self.config.search_distill:
             assert c.search_distill is not None
-            stats.update(
-                search_distill_metrics(
-                    metric_inputs["logits"][:, :, jnp.array(SEARCH_DISTILL_ACTION_INDICES)],
-                    *c.search_distill,
+            distill_preds = metric_inputs["logits"][:, :, jnp.array(SEARCH_DISTILL_ACTION_INDICES)]
+            teacher_logits, distill_valid = c.search_distill
+            if self.config.use_seqpack:
+                bs_per_device = batch["user_hashes"].shape[1]
+                packed_cand_len = distill_preds.shape[1] // bs_per_device
+                distill_preds = distill_preds.reshape(-1, packed_cand_len, distill_preds.shape[-1])
+                teacher_logits = teacher_logits.reshape(
+                    -1, packed_cand_len, teacher_logits.shape[-1]
                 )
-            )
+                distill_valid = distill_valid.reshape(-1, packed_cand_len, distill_valid.shape[-1])
+            stats.update(search_distill_metrics(distill_preds, teacher_logits, distill_valid))
 
         history_len = metric_inputs["history_len"]
         if history_len is not None:
@@ -6903,6 +7289,8 @@ class RecsysAggregatedModel(hk.Module):
                 gt=xauc_gt,
                 valid_mask=xauc_mask,
             )
+        if self.config.ft_position_debias_slots:
+            stats["ftpos/coverage"] = self._ft_position_coverage(c)
 
         history_sums = {
             prefix: stats.pop(f"_{prefix}-history-sums")
@@ -7031,6 +7419,11 @@ class RecsysAggregatedModel(hk.Module):
                 product_surface=product_surface,
                 return_candidate_embeddings=decode or serve_debias,
                 cread_decode=self._request_cread_decode(batch, layout),
+                candidate_set_key=(
+                    cast_jax(batch["candidate_seq"]["post_hashes"])[:, :, 0] != 0
+                    if self.config.candidate_set_attention
+                    else None
+                ),
             )
         else:
             assert candidate_start_offset is not None

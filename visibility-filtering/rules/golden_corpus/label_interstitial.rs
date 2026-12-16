@@ -163,7 +163,24 @@ pub(super) fn rows() -> Vec<Row> {
                     .build(),
             ),
             expect: vec![(Role::NonFollower, allow())],
-            at: vec![],
+            at: vec![
+                (
+                    crate::rules::SafetyLevel::SearchTop,
+                    Role::NonFollower,
+                    dropped(
+                        FilteredReason::UnspecifiedReason,
+                        "low_quality/drop/unspecified",
+                    ),
+                ),
+                (
+                    crate::rules::SafetyLevel::SearchLatest,
+                    Role::NonFollower,
+                    dropped(
+                        FilteredReason::UnspecifiedReason,
+                        "low_quality/drop/unspecified",
+                    ),
+                ),
+            ],
         },
         Row {
             name: "misinfo_civic_label_without_source",

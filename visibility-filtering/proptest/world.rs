@@ -36,7 +36,9 @@ pub(crate) fn post_levels() -> Vec<SafetyLevel> {
         .iter()
         .copied()
         .filter(|level| {
-            level.is_carried_by(Rpc::FilterTweets) || level.is_carried_by(Rpc::EvaluateTweets)
+            level.is_carried_by(Rpc::FilterTweets)
+                || level.is_carried_by(Rpc::EvaluateTweets)
+                || level.is_carried_by(Rpc::FilterSearch)
         })
         .collect()
 }
@@ -1565,6 +1567,19 @@ pub(crate) fn thrift_level_for(level: SafetyLevel) -> Option<i32> {
         .copied()
         .find(|&thrift| {
             SafetyLevel::parse(crate::rules::WireLevel::EvaluateTweets(thrift.0)) == Ok(level)
+        })
+        .map(|thrift| thrift.0)
+}
+
+pub(crate) fn search_level_for(level: SafetyLevel) -> Option<i32> {
+    if !level.is_carried_by(Rpc::FilterSearch) {
+        return None;
+    }
+    xai_x_thrift::safety_level::SafetyLevel::ENUM_VALUES
+        .iter()
+        .copied()
+        .find(|&thrift| {
+            SafetyLevel::parse(crate::rules::WireLevel::FilterSearch(thrift.0)) == Ok(level)
         })
         .map(|thrift| thrift.0)
 }

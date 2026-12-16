@@ -1259,6 +1259,7 @@ async fn lifting_a_skip_a_running_backfill_reads_needs_the_confirm() {
             rollout_bp: None,
             follower_threshold: Some(Some(Account::BetweenLimits.followers() as u32 + 1)),
             skip_high_credibility: None,
+            verified_organization_skips: None,
         };
         let save = |req| {
             b.ctx.action_control.set(

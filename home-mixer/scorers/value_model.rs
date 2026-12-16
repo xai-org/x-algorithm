@@ -41,6 +41,7 @@ pub(crate) fn weights_for(query: &ScoredPostsQuery) -> ValueModelWeights {
         video_continuation: 0.0,
         user_video_continuation: 0.0,
         profile_visit_secs: 0.0,
+        future_time_5m: 0.0,
         min_video_duration_ms: params.get(MinVideoDurationMs),
         enable_quoted_vqv_duration_check: params.get(EnableQuotedVqvDurationCheck),
         bidirectional_follow_reply_weight_boost: params.get(BidirectionalFollowReplyWeightBoost),
@@ -88,6 +89,7 @@ pub(crate) fn scoring_inputs(
         weighted_score: None,
         author_exploration_bonus: 0.0,
         user_video_continuation_secs: None,
+        future_time_5m_centered_secs: None,
     }
 }
 
@@ -131,5 +133,6 @@ fn shared_phoenix_scores(s: &PhoenixScores) -> xai_value_model::PhoenixScores {
         click_dwell_time: s.click_dwell_time,
         home_video_continuation_secs: s.home_video_continuation_secs,
         home_profile_visit_secs: s.home_profile_visit_secs,
+        home_future_time_5m_secs: s.home_future_time_5m_secs,
     }
 }

@@ -30,4 +30,5 @@ pub struct PhoenixScores {
     pub click_dwell_time: Option<f64>,
     pub home_video_continuation_secs: Option<f64>,
     pub home_profile_visit_secs: Option<f64>,
+    pub home_future_time_5m_secs: Option<f64>,
 }

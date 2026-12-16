@@ -43,7 +43,7 @@ impl QueryHydrator<ScoredPostsQuery> for ImpressionBloomFilterQueryHydrator {
     }
 }
 
-fn thrift_entry_to_proto(
+pub(crate) fn thrift_entry_to_proto(
     entry: &xai_x_thrift::impression_bloom_filter::ImpressionBloomFilterEntry,
 ) -> ImpressionBloomFilterEntry {
     ImpressionBloomFilterEntry {

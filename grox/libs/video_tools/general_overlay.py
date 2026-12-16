@@ -44,6 +44,7 @@ _SKIN_AXIS_MAX_DISTANCE = 12.0
 _FLOW_MAX_DIM = 320
 
 _MIN_RESIDUAL_P99 = 7.5
+_MIN_LOCALIZED_RESIDUAL_P995 = 10.5
 _MAX_RESIDUAL_P99 = 135.0
 _MIN_SCORE = -1.5
 _MAX_OPAQUE_MOTION_SHARE = 0.48
@@ -99,6 +100,18 @@ def _residual_magnitude(stack: np.ndarray, median: np.ndarray) -> np.ndarray:
         np.abs(buf, out=buf)
         np.mean(buf, axis=-1, out=out[i])
     return out
+
+
+def _residual_tail_percentiles(
+    stack: np.ndarray, median: np.ndarray
+) -> tuple[float, float]:
+    flat = _residual_magnitude(stack, median).reshape(len(stack), -1)
+    p99, p995 = np.percentile(flat, (99.0, 99.5), axis=1)
+    return float(np.median(p99)), float(np.median(p995))
+
+
+def _above_static_noise_floor(p99: float, p995: float) -> bool:
+    return p99 >= _MIN_RESIDUAL_P99 or p995 >= _MIN_LOCALIZED_RESIDUAL_P995
 
 
 def _stretch_to_u8(arr: np.ndarray) -> np.ndarray:
@@ -464,7 +477,8 @@ def _drop_fade_outliers(
             corr = dot / (float(np.sqrt((r * r).sum())) * cg_norm + 1e-6)
             if abs(corr) > _FADE_COVER_CORR:
                 ortho = r - (dot / (cg_norm * cg_norm)) * cg
-                if float(np.percentile(np.abs(ortho), 99)) < _MIN_RESIDUAL_P99:
+                ortho_p99, ortho_p995 = np.percentile(np.abs(ortho), (99.0, 99.5))
+                if not _above_static_noise_floor(float(ortho_p99), float(ortho_p995)):
                     continue
         keep.append(i)
     if len(keep) < len(stack) and len(keep) >= _MIN_FRAMES:
@@ -488,18 +502,8 @@ def _render_reveal_stills(
     max_paired_denoised: int = _PAIRED_DENOISED_STILLS,
 ) -> tuple[list[bytes], list[str]]:
     originals_u8, raw_median = _drop_fade_outliers(originals_u8, raw_median)
-    clean_p99 = float(
-        np.median(
-            np.percentile(
-                _residual_magnitude(originals_u8, raw_median).reshape(
-                    len(originals_u8), -1
-                ),
-                99,
-                axis=1,
-            )
-        )
-    )
-    if clean_p99 < _MIN_RESIDUAL_P99:
+    clean_p99, clean_p995 = _residual_tail_percentiles(originals_u8, raw_median)
+    if not _above_static_noise_floor(clean_p99, clean_p995):
         return [], []
 
     reference_gray = _to_gray_u8(raw_median)
@@ -663,16 +667,8 @@ def _shot_overlay_score_with_radius(
     if score < min_score:
         return None
     raw_median = _temporal_median(sub_u8)
-    raw_p99 = float(
-        np.median(
-            np.percentile(
-                _residual_magnitude(sub_u8, raw_median).reshape(len(sub_u8), -1),
-                99,
-                axis=1,
-            )
-        )
-    )
-    if raw_p99 < _MIN_RESIDUAL_P99 or raw_p99 > max_residual_p99:
+    raw_p99, raw_p995 = _residual_tail_percentiles(sub_u8, raw_median)
+    if not _above_static_noise_floor(raw_p99, raw_p995) or raw_p99 > max_residual_p99:
         return None
     cover_radius = (
         _OVERLAY_LOCAL_RADIUS
@@ -711,18 +707,14 @@ def build_general_overlay_exhibits(
 
     stack = np.stack(decoded, axis=0)
     raw_median = _temporal_median(stack)
-    raw_p99 = float(
-        np.median(
-            np.percentile(
-                _residual_magnitude(stack, raw_median).reshape(len(stack), -1),
-                99,
-                axis=1,
-            )
-        )
-    )
+    raw_p99, raw_p995 = _residual_tail_percentiles(stack, raw_median)
     whole_score, whole_cover_radius = _overlay_score_and_radius(stack)
 
-    if _MIN_RESIDUAL_P99 <= raw_p99 <= _MAX_RESIDUAL_P99 and whole_score >= _MIN_SCORE:
+    if (
+        _above_static_noise_floor(raw_p99, raw_p995)
+        and raw_p99 <= _MAX_RESIDUAL_P99
+        and whole_score >= _MIN_SCORE
+    ):
         opaque_share = _opaque_motion_share(stack, whole_cover_radius)
         if opaque_share <= _MAX_OPAQUE_MOTION_SHARE:
             stills, labels = _render_reveal_stills(

@@ -69,6 +69,12 @@ pub struct ScoredPostsQuery {
     #[serde(skip)]
     pub bloom_filter_entries: Vec<ImpressionBloomFilterEntry>,
     #[serde(skip)]
+    pub cross_account_bloom_filter_entries: Vec<ImpressionBloomFilterEntry>,
+    #[serde(skip)]
+    pub device_account_seen_ms: Option<i64>,
+    #[serde(skip)]
+    pub device_accounts_read: bool,
+    #[serde(skip)]
     pub scoring_sequence: Option<xai_recsys_proto::UserActionSequence>,
     #[serde(skip)]
     pub columnar_scoring_sequence: Option<bytes::Bytes>,
@@ -229,6 +235,9 @@ impl ScoredPostsQuery {
             is_bottom_request,
             is_top_request: false,
             bloom_filter_entries: vec![],
+            cross_account_bloom_filter_entries: vec![],
+            device_account_seen_ms: None,
+            device_accounts_read: false,
             scoring_sequence: None,
             columnar_scoring_sequence: None,
             history_topics: None,

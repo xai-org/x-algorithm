@@ -94,6 +94,13 @@ fn lower_leaf(pred: Predicate) -> Option<DemandLeaf> {
     match pred {
         Predicate::User(UserLeaf::ViewerLoggedOut) => Some(DemandLeaf::ViewerLoggedOut),
         Predicate::User(UserLeaf::ClientHas(switch)) => Some(DemandLeaf::ClientHas(switch)),
+        Predicate::User(UserLeaf::ViewerOptInSafeSearch) => Some(DemandLeaf::ViewerOptInSafeSearch),
+        Predicate::User(UserLeaf::ViewerOptInHideBlockedAndMuted) => {
+            Some(DemandLeaf::ViewerOptInHideBlockedAndMuted)
+        }
+        Predicate::User(UserLeaf::SearchQueryScopedToAuthor) => {
+            Some(DemandLeaf::SearchQueryScopedToAuthor)
+        }
         Predicate::User(UserLeaf::ViewerIsAuthor) => Some(DemandLeaf::ViewerIsAuthor),
         Predicate::User(UserLeaf::AuthorIsProtected) => Some(DemandLeaf::AuthorIsProtected),
         Predicate::User(UserLeaf::AuthorHasLabel(label)) => Some(DemandLeaf::AuthorHasLabel(label)),

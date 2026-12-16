@@ -400,7 +400,7 @@ pub(super) fn resolve_run(
         factory: m.factory,
         unlisted: false,
         unknown: false,
-        author_skips: snap.author_skips(entity, &names, m.factory),
+        author_skips: snap.author_skips(entity, &names, classifier, claim.row, m.factory),
     }
 }
 
@@ -855,6 +855,7 @@ impl ActionControl {
                 rollout_bp: rollout_bp.filter(|&bp| bp < ROLLOUT_ALL_BP),
                 follower_threshold: None,
                 skip_high_credibility: None,
+                verified_organization_skips: None,
             };
             rec.v = rec.schema_version();
             rec
@@ -893,17 +894,29 @@ impl ActionControl {
             }
             let (mode, actions, evidence, rollout_bp) =
                 setting.unwrap_or((ControlMode::Recording, Vec::new(), None, None));
+            let mut after = record(
+                Some(row),
+                mode,
+                actions,
+                evidence,
+                rollout_bp,
+                version.unwrap_or(0) + 1,
+            );
+            let skips = if moving {
+                before
+                    .as_ref()
+                    .map_or_else(AuthorSkips::default, AuthorSkips::of)
+            } else {
+                author_skips_after(&req, before.as_ref())
+            };
+            after.follower_threshold = skips.follower_threshold;
+            after.skip_high_credibility = skips.skip_high_credibility;
+            after.verified_organization_skips = skips.verified_organization_skips;
+            after.v = after.schema_version();
             writes.push(RowWrite {
                 row,
                 lkey,
-                after: record(
-                    Some(row),
-                    mode,
-                    actions,
-                    evidence,
-                    rollout_bp,
-                    version.unwrap_or(0) + 1,
-                ),
+                after,
                 prior,
             });
             befores.push(before);
@@ -958,6 +971,7 @@ impl ActionControl {
                 admit_unlisted_labels: admits_unlisted_after(&req, scope_before.as_ref(), unknown),
                 follower_threshold: skips.follower_threshold,
                 skip_high_credibility: skips.skip_high_credibility,
+                verified_organization_skips: skips.verified_organization_skips,
                 ..record(
                     None,
                     mode,
@@ -1044,6 +1058,33 @@ impl ActionControl {
             for why in author_skips_harsher(scope_before.as_ref(), after) {
                 if !harsher.contains(&why) {
                     harsher.push(why);
+                }
+            }
+        }
+        let mut changed: Vec<&str> = writes.iter().map(|w| w.lkey.as_str()).collect();
+        if scope_write.is_some() {
+            changed.push(&scope_lkey);
+        }
+        let removed: Vec<String> = LevelRow::ALL
+            .into_iter()
+            .filter(|_| leaving)
+            .map(|row| level_lkey(entity, &req.head, classifier, row))
+            .collect();
+        changed.extend(removed.iter().map(String::as_str));
+        let mut after = Snapshot::of_rows(&rows, &changed);
+        for w in &writes {
+            after.records.insert(w.lkey.clone(), w.after.clone());
+        }
+        if let Some(rec) = &scope_write {
+            after.records.insert(scope_lkey.clone(), rec.clone());
+        }
+        for row in LevelRow::ALL {
+            let was = snap.author_skips(entity, &names, classifier, row, factory);
+            let now = after.author_skips(entity, &names, classifier, row, factory);
+            for why in now.harsher_than(was) {
+                let reason = format!("{} row: {why}", row.as_str());
+                if !harsher.contains(&why) && !harsher.contains(&reason) {
+                    harsher.push(reason);
                 }
             }
         }

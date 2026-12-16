@@ -65,6 +65,9 @@ pub(crate) fn candidate_payload(
     payload.share_ineligible = labels.ineligible.share;
     payload.click_ineligible = labels.ineligible.click;
     payload.negative_sentiment = labels.negative_sentiment;
+    payload.video_third_party_watermark = labels.video_quality.third_party_watermark;
+    payload.video_static_or_near_static = labels.video_quality.static_or_near_static;
+    payload.video_not_high_res = labels.video_quality.not_high_res;
     if content_dedup_inputs {
         for media in [&candidate.content_media, &candidate.quoted_content_media]
             .into_iter()

@@ -64,6 +64,14 @@ fn product(probability: Option<f64>, conditional_value: Option<f64>) -> Option<f
     Some(probability? * conditional_value?)
 }
 
+fn future_time_5m_term(weights: &ValueModelWeights, candidate: &CandidateScoringInputs) -> f64 {
+    let term = apply(
+        candidate.future_time_5m_centered_secs,
+        weights.future_time_5m,
+    );
+    if term.is_finite() { term } else { 0.0 }
+}
+
 pub fn fuse_heads(weights: &ValueModelWeights, candidate: &CandidateScoringInputs) -> f64 {
     if weights.multiplicative {
         multiplicative_score(weights, candidate)
@@ -122,7 +130,7 @@ pub fn compute_weighted_score(
 pub fn weighted_terms(
     weights: &ValueModelWeights,
     candidate: &CandidateScoringInputs,
-) -> [(&'static str, f64); 30] {
+) -> [(&'static str, f64); 31] {
     let scores = &candidate.phoenix_scores;
 
     let completion = scores
@@ -266,6 +274,7 @@ pub fn weighted_terms(
             "grok_analyze",
             apply(scores.grok_analyze_score, weights.grok_analyze),
         ),
+        ("future_time_5m", future_time_5m_term(weights, candidate)),
     ]
 }
 
@@ -285,6 +294,22 @@ pub fn set_user_video_continuation(candidates: &mut [CandidateScoringInputs]) {
     let user_secs = (opens > 0.0).then(|| open_weighted_secs / opens);
     for c in candidates {
         c.user_video_continuation_secs = user_secs;
+    }
+}
+
+pub fn set_future_time_5m_centered_secs(candidates: &mut [CandidateScoringInputs]) {
+    let (sum, count) = candidates
+        .iter()
+        .filter_map(|c| c.phoenix_scores.home_future_time_5m_secs)
+        .filter(|secs| secs.is_finite())
+        .fold((0.0, 0u32), |(sum, count), secs| (sum + secs, count + 1));
+    let mean = (count > 0).then(|| sum / f64::from(count));
+    for c in candidates {
+        let secs = c
+            .phoenix_scores
+            .home_future_time_5m_secs
+            .filter(|secs| secs.is_finite());
+        c.future_time_5m_centered_secs = secs.zip(mean).map(|(secs, mean)| secs - mean);
     }
 }
 
@@ -702,6 +727,43 @@ mod tests {
                     .unwrap();
                 assert_eq!(term.to_bits(), (0.5 * 12.0 * 0.003_f64).to_bits());
             }
+        }
+    }
+
+    #[test]
+    fn future_time_5m_term_scales_the_centered_secs_and_is_zero_without_them() {
+        let candidate = |future_time_5m_centered_secs| CandidateScoringInputs {
+            phoenix_scores: PhoenixScores {
+                favorite_score: Some(0.2),
+                ..Default::default()
+            },
+            future_time_5m_centered_secs,
+            ..Default::default()
+        };
+        let weights = ValueModelWeights {
+            favorite: 2.0,
+            cont_dwell_time: 0.1,
+            future_time_5m: 3.0,
+            ..Default::default()
+        };
+        for (secs, want) in [
+            (Some(8.0), 3.0 * 8.0),
+            (Some(-8.0), -3.0 * 8.0),
+            (None, 0.0),
+            (Some(f64::INFINITY), 0.0),
+            (Some(f64::NAN), 0.0),
+        ] {
+            let c = candidate(secs);
+            let (_, term) = weighted_terms(&weights, &c)
+                .into_iter()
+                .find(|(name, _)| *name == "future_time_5m")
+                .unwrap();
+            assert!(
+                (term - want).abs() < 1e-12,
+                "secs={secs:?}: got {term} want {want}"
+            );
+            let total = compute_weighted_score(&weights, &c);
+            assert!((total - (2.0 * 0.2 + want)).abs() < 1e-12);
         }
     }
 

@@ -552,6 +552,22 @@ pub fn kafka_message_buckets() -> Vec<f64> {
     exponential_buckets(0.001, 2.0, 18).unwrap()
 }
 
+lazy_static! {
+            pub static ref VERIFIED_ORGANIZATION_SKIPS_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "abuse_enforcement_verified_organization_skips_total",
+            "Page-driven decisions skipped because the account is a verified organization of a kind the head or row skips.",
+            &["kind"])
+            .unwrap();
+
+        pub static ref INVITED_REPLY_ANCESTOR_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "abuse_enforcement_invited_reply_ancestor_total",
+            "Outcomes of invited-reply ancestor-chain walks beyond hop 1.",
+            &["outcome"])
+            .unwrap();
+}
+
 pub fn init() {
     let _ = &*ENFORCEMENT_TOTAL;
     let _ = &*FIRED_HEADS_TOTAL;
@@ -577,7 +593,9 @@ pub fn init() {
     let _ = &*GIZMODUCK_CHECK_TOTAL;
     let _ = &*GIZMODUCK_LOGIN_EMAIL_TOTAL;
     let _ = &*TEST_ACCOUNT_SKIPS_TOTAL;
+    let _ = &*VERIFIED_ORGANIZATION_SKIPS_TOTAL;
     let _ = &*INVITED_REPLY_TOTAL;
+    let _ = &*INVITED_REPLY_ANCESTOR_TOTAL;
     let _ = &*GIZMODUCK_LATENCY;
     let _ = &*STRATO_RETRIES;
     let _ = &*STRATO_CACHE_TOTAL;

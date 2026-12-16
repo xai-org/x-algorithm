@@ -1558,6 +1558,8 @@ message UserActionMeta {
   optional uint64 fair_view_time_ms = 29;
   optional bool is_broadcast = 30;
   optional uint64 kafka_timestamp_ms = 31;
+  optional uint64 playback_progress_bar_watch_time_ms = 32;
+  optional uint64 real_watch_time_ms = 33;
 }
 
 message TweetInfo {
@@ -2179,6 +2181,7 @@ enum UserActionAggregationType {
   IMMERSIVE_LONG_DWELL_HOME_POSITIVES = 39;
   IMMERSIVE_LONG_DWELL_GALLERY_3S_VIEWER_AUTHOR = 40;
   DENSE_WITH_LONG_DWELL_HOME_EXCURSION_ALL_COVERED = 41;
+  IMMERSIVE_HOME_POSITIVES_PROFILE_VISIT = 44;
   reserved 33, 35;
 }
 

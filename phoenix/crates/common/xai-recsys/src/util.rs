@@ -274,6 +274,10 @@ pub mod ad_side {
     }
 
     pub fn hash_id(id: i64) -> i32 {
+        hash_id_into(id, ID_BUCKETS)
+    }
+
+    pub fn hash_id_into(id: i64, buckets: u64) -> i32 {
         if id == 0 {
             return 0;
         }
@@ -281,7 +285,7 @@ pub mod ad_side {
         x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         x ^= x >> 31;
-        (x % (ID_BUCKETS - 1)) as i32 + 1
+        (x % (buckets - 1)) as i32 + 1
     }
 
     pub fn creative_format(card_type: i32, media_type: i32, impressed_time_ms: i64) -> i32 {
@@ -300,6 +304,336 @@ pub mod ad_side {
 
     pub fn objective(objective: i64) -> i32 {
         objective.clamp(0, OBJECTIVES - 1) as i32
+    }
+}
+
+pub mod ranker_group {
+    use std::collections::HashMap;
+    use std::sync::LazyLock;
+
+    use arrow::array::{Array, AsArray};
+    use arrow::datatypes::Int64Type;
+    use arrow::ipc::reader::StreamReader;
+    use xai_recsys_proto as pb;
+
+    use super::{ad_side, ads_counts};
+
+    pub const CAMPAIGN: usize = 0;
+    pub const LINE_ITEM: usize = 1;
+    pub const URL_DOMAIN: usize = 2;
+    pub const TAXONOMY: usize = 3;
+    pub const CREATIVE: usize = 4;
+    pub const OBJECTIVE: usize = 5;
+    pub const FOLLOW: usize = 6;
+    pub const REQUEST_CONTEXT: usize = 7;
+    pub const CURSOR_DIRECTION: usize = 8;
+    pub const VALID: usize = 9;
+    pub const BUDGET: usize = 10;
+    pub const WEB_CONV: usize = 12;
+    pub const LONG_TERM: usize = WEB_CONV + ads_counts::WINDOWS_SECS.len() + 1;
+    pub const SESSION: usize = LONG_TERM + 2 * LONG_TERM_LISTS.len();
+    pub const NUM_FEATURES: usize = SESSION + 2 * SESSION_LISTS.len();
+
+    const TAXONOMY_BUCKETS: u64 = 4096;
+    const REQUEST_CONTEXT_VOCAB: i32 = 16;
+    const CURSOR_DIRECTION_VOCAB: i32 = 8;
+    const WEB_CONVERSION_COUNTER: i32 = 100;
+    const WEB_CONV_SCALE_COUNT: f64 = 3e6;
+    const BUDGET_SCALE: f64 = 8.0;
+    const AGE_SUFFIX: &str = "_AGE_S";
+
+    pub const LONG_TERM_LISTS: [&str; 48] = [
+        "latest_au_10_7d_BRAND_ENGAGE",
+        "latest_au_15_28d_BRAND_ENGAGE",
+        "latest_au_30_7d_ENGAGE",
+        "latest_au_50_28d_ENGAGE",
+        "latest_au_5_28d_DPA_CLICK",
+        "latest_au_5_4hr_CLIENT_TWEET_OPEN_LINK",
+        "latest_au_5_90d_CLIENT_TWEET_TAKE_SCREENSHOT",
+        "latest_au_65_180d_CLIENT_TWEET_CLICK",
+        "latest_p_10_7d_CLIENT_TWEET_CLICK",
+        "latest_p_10_90d_CLIENT_EXTERNAL_LINK_SESSION",
+        "latest_p_10_90d_CLIENT_TWEET_OPEN_LINK",
+        "latest_p_15_7d_CLIENT_TWEET_VIDEO_QUALITY_VIEW",
+        "latest_p_15_7d_ENGAGE",
+        "latest_p_25_28d_CLIENT_TWEET_CLICK",
+        "latest_p_30_1d_CLIENT_TWEET_RECAP_DWELLED",
+        "latest_p_30_28d_CLIENT_TWEET_VIDEO_QUALITY_VIEW",
+        "latest_p_30_28d_ENGAGE",
+        "latest_p_50_180d_ENGAGE",
+        "latest_p_5_1d_CLIENT_TWEET_CLICK",
+        "latest_p_5_1d_CLIENT_TWEET_OPEN_LINK",
+        "latest_p_5_28d_DPA_CLICK",
+        "latest_p_5_2d_CLIENT_TWEET_CLICK",
+        "latest_p_5_4hr_CLIENT_TWEET_OPEN_LINK",
+        "latest_p_5_7d_CLIENT_EXTERNAL_LINK_SESSION",
+        "latest_p_5_7d_CLIENT_TWEET_OPEN_LINK",
+        "latest_p_65_7d_CLIENT_TWEET_RECAP_DWELLED",
+        "latest_p_80_28d_CLIENT_TWEET_RECAP_DWELLED",
+        "top_au_25_28d_POST_CLICK",
+        "top_p_50_28d_LINGER_VIEW",
+        "top_p_50_2d_VIEW",
+        "top_p_50_7d_LINGER_VIEW",
+        "top_cau_10_180d_CONVERSION_CONTENT_VIEW_CLICK_THROUGH",
+        "top_cau_10_180d_CONVERSION_PURCHASE_CLICK_THROUGH",
+        "top_cau_10_28d_CONVERSION_LANDING_PAGE_CLICK_THROUGH",
+        "top_cau_10_28d_CONVERSION_LANDING_PAGE_VIEW_CLICK_THROUGH",
+        "top_cau_15_28d_CONVERSION_SESSION_CLICK_THROUGH",
+        "top_cau_15_7d_CONVERSION_SESSION_CLICK_THROUGH",
+        "top_cau_25_180d_CONVERSION_LANDING_PAGE_CLICK_THROUGH",
+        "top_cau_25_180d_CONVERSION_LANDING_PAGE_VIEW_CLICK_THROUGH",
+        "top_cau_5_180d_CONVERSION_ADD_TO_CART_CLICK_THROUGH",
+        "top_cau_5_180d_CONVERSION_CUSTOM_CLICK_THROUGH",
+        "top_cau_5_180d_CONVERSION_OTHER_CLICK_THROUGH",
+        "top_cau_5_180d_CONVERSION_SIGN_UP_CLICK_THROUGH",
+        "top_cau_5_28d_CONVERSION_PURCHASE_CLICK_THROUGH",
+        "top_cau_65_180d_CONVERSION_SESSION_CLICK_THROUGH",
+        "top_cp_10_28d_CONVERSION_ALL_CLICK_THROUGH",
+        "top_cp_25_180d_CONVERSION_ALL_CLICK_THROUGH",
+        "top_cp_5_180d_CONVERSION_PURCHASE_CLICK_THROUGH",
+    ];
+    pub const SESSION_LISTS: [&str; 16] = [
+        "latest_au_20_5m_AD_SERVE",
+        "latest_p_20_5m_AD_SERVE",
+        "latest_au_10_10m_AD_BLOCK",
+        "latest_au_10_10m_AD_CAROUSEL_SWIPE",
+        "latest_au_10_10m_AD_DETAIL",
+        "latest_au_10_10m_AD_DPA_CLICK",
+        "latest_au_10_10m_AD_FAV",
+        "latest_au_10_10m_AD_LINK_LONG_DWELL",
+        "latest_au_10_10m_AD_MUTE",
+        "latest_au_10_10m_AD_NOT_INTERESTED",
+        "latest_au_10_10m_AD_PROFILE_CLICK",
+        "latest_au_10_10m_AD_REPORT",
+        "latest_au_10_10m_AD_URL",
+        "latest_au_10_10m_AD_VIDEO_COMPLETE",
+        "latest_au_10_10m_AD_VIDEO_MRC",
+        "latest_au_10_10m_AD_VIDEO_QUALITY",
+    ];
+
+    fn capacity(name: &str) -> usize {
+        name.split('_')
+            .nth(2)
+            .and_then(|k| k.parse().ok())
+            .expect("list names carry their size")
+    }
+
+    fn is_author(name: &str) -> bool {
+        matches!(name.split('_').nth(1), Some("au" | "cau"))
+    }
+
+    fn window_secs(name: &str) -> f64 {
+        let minutes: f64 = name
+            .split('_')
+            .nth(3)
+            .and_then(|w| w.strip_suffix('m'))
+            .and_then(|m| m.parse().ok())
+            .expect("in-session list names carry their window in minutes");
+        60.0 * minutes
+    }
+
+    #[derive(Clone, Copy)]
+    enum Slot {
+        LongTerm(usize),
+        Session(usize),
+        SessionAge(usize),
+    }
+
+    struct Spec {
+        slots: HashMap<String, Slot>,
+        long_term_width: usize,
+        session_width: usize,
+        long_term: Vec<(bool, f64)>,
+        session: Vec<(bool, f64)>,
+    }
+
+    static SPEC: LazyLock<Spec> = LazyLock::new(|| {
+        let mut slots = HashMap::new();
+        for (i, name) in LONG_TERM_LISTS.iter().enumerate() {
+            slots.insert((*name).to_owned(), Slot::LongTerm(i));
+        }
+        for (i, name) in SESSION_LISTS.iter().enumerate() {
+            slots.insert((*name).to_owned(), Slot::Session(i));
+            slots.insert(format!("{name}{AGE_SUFFIX}"), Slot::SessionAge(i));
+        }
+        Spec {
+            slots,
+            long_term_width: LONG_TERM_LISTS
+                .iter()
+                .map(|n| capacity(n))
+                .max()
+                .unwrap_or(0),
+            session_width: SESSION_LISTS.iter().map(|n| capacity(n)).max().unwrap_or(0),
+            long_term: LONG_TERM_LISTS
+                .iter()
+                .map(|n| (is_author(n), capacity(n) as f64))
+                .collect(),
+            session: SESSION_LISTS
+                .iter()
+                .map(|n| (is_author(n), window_secs(n)))
+                .collect(),
+        }
+    });
+
+    pub struct Lists {
+        long_term: Vec<Vec<i64>>,
+        session: Vec<Vec<i64>>,
+        session_ages: Vec<Vec<i64>>,
+    }
+
+    impl Lists {
+        fn empty() -> Self {
+            Self {
+                long_term: vec![Vec::new(); LONG_TERM_LISTS.len()],
+                session: vec![Vec::new(); SESSION_LISTS.len()],
+                session_ages: vec![Vec::new(); SESSION_LISTS.len()],
+            }
+        }
+
+        pub fn decode(ipc: &[u8]) -> Self {
+            let mut lists = Self::empty();
+            if ipc.is_empty() {
+                return lists;
+            }
+            let Some(Ok(batch)) = StreamReader::try_new(ipc, None)
+                .ok()
+                .and_then(|mut reader| reader.next())
+            else {
+                return lists;
+            };
+            if batch.num_columns() == 0 || batch.num_rows() == 0 {
+                return lists;
+            }
+            let Some(rows) = batch.column(0).as_list_opt::<i32>() else {
+                return lists;
+            };
+            if rows.is_null(0) {
+                return lists;
+            }
+            let features = rows.value(0);
+            let Some(features) = features.as_struct_opt() else {
+                return lists;
+            };
+            let (Some(names), Some(ids)) = (
+                features
+                    .column_by_name("name")
+                    .and_then(|c| c.as_string_opt::<i32>()),
+                features
+                    .column_by_name("ids")
+                    .and_then(|c| c.as_list_opt::<i32>()),
+            ) else {
+                return lists;
+            };
+            for i in 0..features.len() {
+                if features.is_null(i) || names.is_null(i) || ids.is_null(i) {
+                    continue;
+                }
+                let Some(slot) = SPEC.slots.get(names.value(i)) else {
+                    continue;
+                };
+                let values = ids.value(i);
+                let Some(values) = values.as_primitive_opt::<Int64Type>() else {
+                    continue;
+                };
+                let (dest, width) = match *slot {
+                    Slot::LongTerm(k) => (&mut lists.long_term[k], SPEC.long_term_width),
+                    Slot::Session(k) => (&mut lists.session[k], SPEC.session_width),
+                    Slot::SessionAge(k) => (&mut lists.session_ages[k], SPEC.session_width),
+                };
+                *dest = (0..values.len().min(width))
+                    .map(|j| {
+                        if values.is_null(j) {
+                            0
+                        } else {
+                            values.value(j)
+                        }
+                    })
+                    .collect();
+            }
+            lists
+        }
+
+        fn fill(&self, post_id: i64, author_id: i64, row: &mut [f32]) {
+            let entity = |author: bool| if author { author_id } else { post_id };
+            let first = |list: &[i64], id: i64| {
+                if id == 0 {
+                    None
+                } else {
+                    list.iter().position(|&v| v == id)
+                }
+            };
+            for (k, &(author, capacity)) in SPEC.long_term.iter().enumerate() {
+                if let Some(pos) = first(&self.long_term[k], entity(author)) {
+                    row[LONG_TERM + 2 * k] = 1.0;
+                    row[LONG_TERM + 2 * k + 1] = (1.0 - pos as f64 / capacity) as f32;
+                }
+            }
+            for (k, &(author, window)) in SPEC.session.iter().enumerate() {
+                if let Some(pos) = first(&self.session[k], entity(author)) {
+                    row[SESSION + 2 * k] = 1.0;
+                    if let Some(&age) = self.session_ages[k].get(pos) {
+                        let fresh = 1.0 - age as f64 / window;
+                        row[SESSION + 2 * k + 1] = fresh.clamp(0.0, 1.0) as f32;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn fill_request(feed_request_context: i32, feed_cursor_direction: i32, row: &mut [f32]) {
+        if (0..REQUEST_CONTEXT_VOCAB).contains(&feed_request_context) {
+            row[REQUEST_CONTEXT] = feed_request_context as f32;
+        }
+        if (0..CURSOR_DIRECTION_VOCAB).contains(&feed_cursor_direction) {
+            row[CURSOR_DIRECTION] = feed_cursor_direction as f32;
+        }
+    }
+
+    pub fn fill_candidate(
+        candidate: &pb::TweetInfo,
+        url_domain_id: i64,
+        impressed_time_ms: i64,
+        lists: &Lists,
+        row: &mut [f32],
+    ) {
+        let ad = candidate.ad_info.as_ref();
+        row[VALID] = 1.0;
+        row[CAMPAIGN] = ad_side::hash_id(ad.map_or(0, |a| a.campaign_id)) as f32;
+        row[LINE_ITEM] = ad_side::hash_id(ad.map_or(0, |a| a.line_item_id)) as f32;
+        row[URL_DOMAIN] = ad_side::hash_id(url_domain_id) as f32;
+        row[TAXONOMY] =
+            ad_side::hash_id_into(ad.map_or(0, |a| a.ad_taxonomy_id), TAXONOMY_BUCKETS) as f32;
+        row[CREATIVE] = ad_side::creative_format(
+            ad.map_or(0, |a| a.unified_card_type),
+            ad.map_or(0, |a| a.media_content_type),
+            impressed_time_ms,
+        ) as f32;
+        row[OBJECTIVE] = ad_side::objective(ad.map_or(0, |a| a.line_item_objective)) as f32;
+        row[FOLLOW] = f32::from(candidate.is_author_followed_by_user);
+
+        let budget_units = ad
+            .map_or(0, |a| a.line_item_daily_budget_local_micro)
+            .max(0) as f64
+            / 1e6;
+        if budget_units > 0.0 {
+            row[BUDGET] = ((1.0 + budget_units).log10() / BUDGET_SCALE) as f32;
+        } else {
+            row[BUDGET + 1] = 1.0;
+        }
+
+        let scale = WEB_CONV_SCALE_COUNT.ln_1p();
+        if let Some(counts) = ad.and_then(|a| a.engagement_counts.as_ref()) {
+            let mut present = false;
+            for (w, secs) in ads_counts::WINDOWS_SECS.iter().enumerate() {
+                if let Some(count) = ads_counts::count_in(counts, WEB_CONVERSION_COUNTER, *secs) {
+                    row[WEB_CONV + w] = (f64::from(count).ln_1p() / scale) as f32;
+                    present = true;
+                }
+            }
+            row[WEB_CONV + ads_counts::WINDOWS_SECS.len()] = f32::from(present);
+        }
+
+        lists.fill(candidate.tweet_id as i64, candidate.author_id as i64, row);
     }
 }
 
@@ -329,7 +663,7 @@ pub mod ads_counts {
         }
     }
 
-    fn count_in(counts: &pb::EngagementCounts, counter: i32, window_secs: u32) -> Option<u32> {
+    pub fn count_in(counts: &pb::EngagementCounts, counter: i32, window_secs: u32) -> Option<u32> {
         if !counts.present {
             return None;
         }
@@ -1171,6 +1505,7 @@ pub struct InputBuffer {
     pub candidate_viewer_author_count_buckets: Vec<u8>,
     pub candidate_ad_side_ids: Vec<i32>,
     pub history_ad_row_mask: Vec<bool>,
+    pub candidate_ranker_group_features: Vec<f32>,
     pub history_post_ids: Vec<i64>,
     pub history_web_conv_url_ids: Vec<(u32, i64)>,
     pub history_web_conv_ranked_url_ids: Vec<(u32, i64)>,
@@ -1339,6 +1674,54 @@ impl InputBuffer {
             }
         }
         self.candidate_ad_side_ids = out;
+    }
+
+    pub fn stamp_candidate_ranker_group_features(
+        &mut self,
+        model_config: &ModelConfig,
+        candidate_set: &pb::CandidateSet,
+        user_context: Option<&pb::UserContext>,
+        feed_request_context: i32,
+        feed_cursor_direction: i32,
+        url_domain_id: impl Fn(&str) -> i64,
+    ) {
+        use ranker_group::{Lists, NUM_FEATURES};
+        if !model_config.hash_table.ranker_group_features {
+            return;
+        }
+        let num_item_hashes = model_config.hash_table.num_item_hashes().max(1);
+        let lists = Lists::decode(user_context.map_or(&[][..], |u| &u.id_list_features_ipc));
+        let mut out = vec![0f32; model_config.candidate_seq_len * NUM_FEATURES];
+        for row in out.as_chunks_mut::<NUM_FEATURES>().0 {
+            ranker_group::fill_request(feed_request_context, feed_cursor_direction, row);
+        }
+        for (j, (row, candidate)) in out
+            .as_chunks_mut::<NUM_FEATURES>()
+            .0
+            .iter_mut()
+            .zip(&candidate_set.candidates)
+            .enumerate()
+        {
+            if self
+                .candidate_post_hashes
+                .get(j * num_item_hashes)
+                .is_none_or(|&h| h == 0)
+            {
+                continue;
+            }
+            let domain = candidate
+                .ad_info
+                .as_ref()
+                .map_or("", |a| a.url_domain.as_str());
+            ranker_group::fill_candidate(
+                candidate,
+                url_domain_id(domain),
+                i64::from(self.candidate_impr_ts[j]) * 1000,
+                &lists,
+                row,
+            );
+        }
+        self.candidate_ranker_group_features = out;
     }
 
     pub fn drop_recent_history(
@@ -2252,6 +2635,7 @@ impl InputBuffer {
             ),
             candidate_ad_side_ids: Vec::new(),
             history_ad_row_mask,
+            candidate_ranker_group_features: Vec::new(),
             history_post_ids,
             history_web_conv_url_ids: Vec::new(),
             history_web_conv_ranked_url_ids: Vec::new(),
@@ -2435,6 +2819,7 @@ impl InputBuffer {
                     } else {
                         Vec::new()
                     },
+                    candidate_ranker_group_features: Vec::new(),
                     history_post_ids: vec![0i64; history_seq_len],
                     history_web_conv_url_ids: Vec::new(),
                     history_web_conv_ranked_url_ids: Vec::new(),
@@ -2810,6 +3195,7 @@ impl InputBuffer {
             ),
             candidate_ad_side_ids: Vec::new(),
             history_ad_row_mask,
+            candidate_ranker_group_features: Vec::new(),
             history_post_ids,
             history_web_conv_url_ids,
             history_web_conv_ranked_url_ids,
@@ -3014,6 +3400,7 @@ mod tests {
                 viewer_author_count_features: false,
                 ad_side_fields: Vec::new(),
                 history_display_location: false,
+                ranker_group_features: false,
             },
             history_seq_len: 4,
             candidate_seq_len: 3,
@@ -5385,6 +5772,401 @@ mod tests {
             if i % n_cat != PRODUCT_SURFACE_SEQ {
                 assert_eq!(a, b, "categorical feature {i}");
             }
+        }
+    }
+
+    fn ranker_group_lists_ipc(lists: &[(String, Vec<i64>)]) -> Vec<u8> {
+        use arrow::array::{ArrayRef, ListArray, RecordBatch, StringArray, StructArray};
+        use arrow::buffer::OffsetBuffer;
+        use arrow::datatypes::{DataType, Field, Int64Type, Schema};
+        use std::sync::Arc;
+
+        let names: ArrayRef = Arc::new(StringArray::from_iter_values(lists.iter().map(|l| &l.0)));
+        let ids: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(
+            lists.iter().map(|l| Some(l.1.iter().map(|&v| Some(v)))),
+        ));
+        let features = StructArray::from(vec![
+            (Arc::new(Field::new("name", DataType::Utf8, false)), names),
+            (
+                Arc::new(Field::new("ids", ids.data_type().clone(), false)),
+                ids,
+            ),
+        ]);
+        let item = Arc::new(Field::new("item", features.data_type().clone(), false));
+        let column = ListArray::new(
+            item,
+            OffsetBuffer::from_lengths([lists.len()]),
+            Arc::new(features),
+            None,
+        );
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "userIdListFeatures",
+            column.data_type().clone(),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(column)]).unwrap();
+        let mut out = Vec::new();
+        let mut writer = arrow::ipc::writer::StreamWriter::try_new(&mut out, &schema).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+        out
+    }
+
+    fn ranker_group_model_config(candidate_seq_len: usize) -> ModelConfig {
+        let mut model_config = test_history_model_config();
+        model_config.candidate_seq_len = candidate_seq_len;
+        model_config.hash_table.ranker_group_features = true;
+        model_config
+    }
+
+    fn ranker_group_rows(
+        model_config: &ModelConfig,
+        candidates: Vec<pb::TweetInfo>,
+        request_ms: i64,
+        lists_ipc: Vec<u8>,
+        feed_request_context: i32,
+        feed_cursor_direction: i32,
+    ) -> Vec<f32> {
+        let candidate_set = pb::CandidateSet {
+            candidates,
+            request_timestamp_ms: Some(request_ms),
+            ..Default::default()
+        };
+        let user_context = pb::UserContext {
+            id_list_features_ipc: lists_ipc.into(),
+            ..Default::default()
+        };
+        let mut input = InputBuffer::compute_for_item(
+            model_config,
+            &None,
+            &candidate_set,
+            None,
+            None,
+            None,
+            None,
+        );
+        input.stamp_candidate_ranker_group_features(
+            model_config,
+            &candidate_set,
+            Some(&user_context),
+            feed_request_context,
+            feed_cursor_direction,
+            |domain| domain.parse().unwrap_or(0),
+        );
+        input.candidate_ranker_group_features
+    }
+
+    fn web_conversion_counts(windows: &[(u32, u32)]) -> pb::EngagementCounts {
+        pb::EngagementCounts {
+            present: true,
+            window_secs: windows.iter().map(|w| w.0).collect(),
+            rows: vec![pb::EngagementCountRow {
+                action: 100,
+                counts: windows.iter().map(|w| w.1).collect(),
+            }],
+            collected_actions: vec![100],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ranker_group_list_names_match_the_trainer() {
+        let names: Vec<&str> = ranker_group::LONG_TERM_LISTS
+            .iter()
+            .chain(&ranker_group::SESSION_LISTS)
+            .copied()
+            .collect();
+        assert_eq!(crc32fast::hash(names.join("\n").as_bytes()), 768_705_543);
+        assert_eq!(ranker_group::NUM_FEATURES, 149);
+    }
+
+    #[test]
+    fn ranker_group_features_match_the_trainer() {
+        use ranker_group::{
+            BUDGET, CAMPAIGN, CREATIVE, CURSOR_DIRECTION, FOLLOW, LINE_ITEM, LONG_TERM,
+            LONG_TERM_LISTS, NUM_FEATURES, OBJECTIVE, REQUEST_CONTEXT, SESSION, SESSION_LISTS,
+            TAXONOMY, URL_DOMAIN, VALID, WEB_CONV,
+        };
+        let first = pb::TweetInfo {
+            tweet_id: 101,
+            author_id: 201,
+            is_author_followed_by_user: true,
+            ad_info: Some(pb::AdInfo {
+                campaign_id: 11,
+                line_item_id: 21,
+                url_domain: "31".into(),
+                ad_taxonomy_id: 41,
+                unified_card_type: 3,
+                line_item_objective: 5,
+                line_item_daily_budget_local_micro: 99_000_000,
+                engagement_counts: Some(web_conversion_counts(&[(2_419_200, 7)])),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let second = pb::TweetInfo {
+            tweet_id: 103,
+            author_id: 203,
+            ad_info: Some(pb::AdInfo {
+                campaign_id: 13,
+                line_item_id: 23,
+                url_domain: "33".into(),
+                line_item_objective: 1,
+                line_item_daily_budget_local_micro: 5_000_000,
+                engagement_counts: Some(web_conversion_counts(&[(2_419_200, 9)])),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let lists = ranker_group_lists_ipc(&[
+            ("top_p_50_2d_VIEW".into(), vec![7, 103, 101]),
+            ("top_au_25_28d_POST_CLICK".into(), vec![203]),
+            ("latest_au_20_5m_AD_SERVE".into(), vec![9, 201, 201]),
+            ("latest_au_20_5m_AD_SERVE_AGE_S".into(), vec![0, 30, 290]),
+            ("latest_au_10_10m_AD_URL".into(), vec![203]),
+            ("latest_au_10_10m_AD_URL_AGE_S".into(), vec![0]),
+            ("not_a_list_we_read".into(), vec![101, 201]),
+        ]);
+        let model_config = ranker_group_model_config(4);
+        let served_ms = 1_793_750_400_000;
+        let out = ranker_group_rows(&model_config, vec![first, second], served_ms, lists, 3, 2);
+        assert_eq!(out.len(), 4 * NUM_FEATURES);
+        let rows: Vec<&[f32]> = out
+            .as_chunks::<NUM_FEATURES>()
+            .0
+            .iter()
+            .map(|r| &r[..])
+            .collect();
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-6;
+
+        assert_eq!(
+            rows[0][..10],
+            [353_680., 34_929., 323_194., 19., 3., 5., 1., 3., 2., 1.]
+        );
+        assert_eq!(
+            rows[1][..10],
+            [467_796., 228_842., 43_487., 0., 48., 1., 0., 3., 2., 1.]
+        );
+        assert!(close(rows[0][BUDGET], 0.25) && rows[0][BUDGET + 1] == 0.0);
+        assert!(close(rows[1][BUDGET], 0.097_268_91) && rows[1][BUDGET + 1] == 0.0);
+        assert!(rows[0][WEB_CONV..WEB_CONV + 7].iter().all(|&v| v == 0.0));
+        assert!(close(rows[0][WEB_CONV + 7], 0.139_427_68) && rows[0][WEB_CONV + 8] == 1.0);
+        assert!(close(rows[1][WEB_CONV + 7], 0.154_389_58));
+
+        let long_term = |row: &[f32], name: &str| {
+            let k = LONG_TERM_LISTS.iter().position(|n| *n == name).unwrap();
+            (row[LONG_TERM + 2 * k], row[LONG_TERM + 2 * k + 1])
+        };
+        let session = |row: &[f32], name: &str| {
+            let k = SESSION_LISTS.iter().position(|n| *n == name).unwrap();
+            (row[SESSION + 2 * k], row[SESSION + 2 * k + 1])
+        };
+        assert_eq!(long_term(rows[0], "top_p_50_2d_VIEW"), (1.0, 0.96));
+        assert_eq!(long_term(rows[1], "top_p_50_2d_VIEW"), (1.0, 0.98));
+        assert_eq!(long_term(rows[0], "top_au_25_28d_POST_CLICK"), (0.0, 0.0));
+        assert_eq!(long_term(rows[1], "top_au_25_28d_POST_CLICK"), (1.0, 1.0));
+        assert_eq!(session(rows[0], "latest_au_20_5m_AD_SERVE"), (1.0, 0.9));
+        assert_eq!(session(rows[1], "latest_au_10_10m_AD_URL"), (1.0, 1.0));
+        let hits = |row: &[f32]| row[LONG_TERM..].iter().step_by(2).sum::<f32>();
+        assert_eq!((hits(rows[0]), hits(rows[1])), (2.0, 3.0));
+
+        for row in &rows[2..] {
+            assert_eq!((row[REQUEST_CONTEXT], row[CURSOR_DIRECTION]), (3.0, 2.0));
+            assert_eq!(row.iter().filter(|&&v| v != 0.0).count(), 2);
+        }
+        for column in [
+            CAMPAIGN, LINE_ITEM, URL_DOMAIN, TAXONOMY, CREATIVE, OBJECTIVE, FOLLOW, VALID,
+        ] {
+            assert_eq!(rows[2][column], 0.0);
+        }
+
+        let bare = pb::TweetInfo {
+            tweet_id: 101,
+            author_id: 201,
+            ..Default::default()
+        };
+        let out = ranker_group_rows(&model_config, vec![bare], served_ms, Vec::new(), 99, -1);
+        let row = &out[..NUM_FEATURES];
+        assert_eq!(
+            (row[VALID], row[CREATIVE], row[BUDGET + 1]),
+            (1.0, 48.0, 1.0)
+        );
+        assert_eq!(row.iter().filter(|&&v| v != 0.0).count(), 3);
+
+        let mut off = model_config.clone();
+        off.hash_table.ranker_group_features = false;
+        assert!(ranker_group_rows(&off, Vec::new(), served_ms, Vec::new(), 3, 2).is_empty());
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn ranker_group_fixture() -> Option<
+        Vec<(
+            Vec<pb::TweetInfo>,
+            Vec<Option<Vec<f32>>>,
+            Vec<u8>,
+            i32,
+            i32,
+            i64,
+        )>,
+    > {
+        let path = std::env::var("RANKER_GROUP_FIXTURE").ok()?;
+        let fixture: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(fixture["num_features"], ranker_group::NUM_FEATURES);
+        let int = |v: &serde_json::Value| v.as_i64().unwrap();
+        let mut requests = Vec::new();
+        for request in fixture["requests"].as_array().unwrap() {
+            let lists: Vec<(String, Vec<i64>)> = request["lists"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|l| {
+                    let ids = l[1].as_array().unwrap().iter().map(int).collect();
+                    (l[0].as_str().unwrap().to_owned(), ids)
+                })
+                .collect();
+            let mut candidates = Vec::new();
+            let mut expected = Vec::new();
+            let mut request_ms = 0;
+            for c in request["candidates"].as_array().unwrap() {
+                let windows: Vec<(u32, u32)> = ads_counts::WINDOWS_SECS
+                    .iter()
+                    .zip(c["web_conversion_counts"].as_array().unwrap())
+                    .filter_map(|(secs, count)| Some((*secs, count.as_i64()? as u32)))
+                    .collect();
+                candidates.push(pb::TweetInfo {
+                    tweet_id: int(&c["tweet_id"]) as u64,
+                    author_id: int(&c["author_id"]) as u64,
+                    is_author_followed_by_user: int(&c["followed"]) != 0,
+                    ad_info: Some(pb::AdInfo {
+                        campaign_id: int(&c["campaign_id"]),
+                        line_item_id: int(&c["line_item_id"]),
+                        url_domain: int(&c["url_domain_id"]).to_string(),
+                        ad_taxonomy_id: int(&c["ad_taxonomy_id"]),
+                        unified_card_type: int(&c["unified_card_type"]) as i32,
+                        media_content_type: int(&c["media_content_type"]) as i32,
+                        line_item_objective: int(&c["line_item_objective"]),
+                        line_item_daily_budget_local_micro: int(&c["daily_budget_micro"]),
+                        engagement_counts: (!windows.is_empty())
+                            .then(|| web_conversion_counts(&windows)),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+                expected.push(c.get("expected").map(|row| {
+                    row.as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_f64().unwrap() as f32)
+                        .collect()
+                }));
+                request_ms = request_ms.max(int(&c["impressed_ms"]));
+            }
+            requests.push((
+                candidates,
+                expected,
+                ranker_group_lists_ipc(&lists),
+                int(&request["feed_request_context"]) as i32,
+                int(&request["feed_cursor_direction"]) as i32,
+                request_ms,
+            ));
+        }
+        Some(requests)
+    }
+
+    #[test]
+    #[ignore = "needs RANKER_GROUP_FIXTURE, a fixture of real records; run with --release"]
+    fn ranker_group_features_match_training_records() {
+        use ranker_group::NUM_FEATURES;
+        let requests = ranker_group_fixture().expect("set RANKER_GROUP_FIXTURE");
+        let model_config = ranker_group_model_config(64);
+        let (mut rows_checked, mut worst) = (0usize, 0f32);
+        for (candidates, expected, lists, context, cursor, request_ms) in requests {
+            let (impressed, rows): (Vec<_>, Vec<_>) = candidates
+                .into_iter()
+                .zip(expected)
+                .filter_map(|(c, e)| Some((c, e?)))
+                .unzip();
+            let out =
+                ranker_group_rows(&model_config, impressed, request_ms, lists, context, cursor);
+            for (got, want) in out.as_chunks::<NUM_FEATURES>().0.iter().zip(&rows) {
+                for (column, (g, w)) in got.iter().zip(want).enumerate() {
+                    let diff = (g - w).abs();
+                    assert!(diff <= 1e-6, "column {column}: served {g}, trained {w}");
+                    worst = worst.max(diff);
+                }
+                rows_checked += 1;
+            }
+        }
+        assert!(rows_checked > 0);
+        println!("ranker_group parity: {rows_checked} rows, largest difference {worst:e}");
+    }
+
+    #[test]
+    #[ignore = "benchmark; needs RANKER_GROUP_FIXTURE"]
+    fn ranker_group_stamp_latency() {
+        let requests = ranker_group_fixture().expect("set RANKER_GROUP_FIXTURE");
+        let model_config = ranker_group_model_config(64);
+        let mut prepared: Vec<_> = requests
+            .into_iter()
+            .map(|(candidates, _, lists, context, cursor, request_ms)| {
+                let candidate_set = pb::CandidateSet {
+                    candidates,
+                    request_timestamp_ms: Some(request_ms),
+                    ..Default::default()
+                };
+                let user_context = pb::UserContext {
+                    id_list_features_ipc: lists.into(),
+                    ..Default::default()
+                };
+                let input = InputBuffer::compute_for_item(
+                    &model_config,
+                    &None,
+                    &candidate_set,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                (candidate_set, user_context, input, context, cursor)
+            })
+            .collect();
+        let n = prepared.len();
+        let candidates: usize = prepared.iter().map(|p| p.0.candidates.len()).sum();
+        let ipc_bytes: usize = prepared
+            .iter()
+            .map(|p| p.1.id_list_features_ipc.len())
+            .sum();
+        println!(
+            "ranker_group stamp: {n} requests, {:.1} candidates and {:.0} list bytes per request",
+            candidates as f64 / n as f64,
+            ipc_bytes as f64 / n as f64
+        );
+        let mut time = |with_lists: bool| {
+            let mut micros: Vec<f64> = Vec::new();
+            for _ in 0..20 {
+                for (candidate_set, user_context, input, context, cursor) in &mut prepared {
+                    let start = std::time::Instant::now();
+                    input.stamp_candidate_ranker_group_features(
+                        &model_config,
+                        candidate_set,
+                        with_lists.then_some(&*user_context),
+                        *context,
+                        *cursor,
+                        |domain| domain.parse().unwrap_or(0),
+                    );
+                    micros.push(start.elapsed().as_secs_f64() * 1e6);
+                    std::hint::black_box(&input.candidate_ranker_group_features);
+                }
+            }
+            micros.sort_by(|a, b| a.total_cmp(b));
+            let at = |q: f64| micros[((micros.len() - 1) as f64 * q) as usize];
+            (at(0.5), at(0.99), micros[micros.len() - 1])
+        };
+        for (label, with_lists) in [("with id lists", true), ("without id lists", false)] {
+            let (p50, p99, max) = time(with_lists);
+            println!("  {label}: p50 {p50:.1} us, p99 {p99:.1} us, max {max:.1} us per request");
         }
     }
 }

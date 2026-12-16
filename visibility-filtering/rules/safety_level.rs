@@ -37,6 +37,7 @@ pub(crate) const fn judged_notification(kind: NotificationKind) -> Judged {
 pub enum Rpc {
     FilterTweets,
     EvaluateTweets,
+    FilterSearch,
 }
 
 #[derive(
@@ -62,12 +63,17 @@ pub enum SafetyLevel {
     QuotedTweetRules,
     NotificationsFollow,
     NotificationsWriterV2,
+    SearchTop,
+    SearchLatest,
+    SearchPhoto,
+    SearchVideo,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum WireLevel {
     FilterTweets(vf_pb::SafetyLevel),
     EvaluateTweets(i32),
+    FilterSearch(i32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +96,7 @@ pub(crate) enum LevelSpec {
 pub(crate) struct PostLevel {
     proto: Option<vf_pb::SafetyLevel>,
     evaluate_tweets: Option<ThriftLevel>,
+    filter_search: Option<ThriftLevel>,
     rules: PostRules,
     unspecified_drop_is_exact: bool,
     quote_entries: QuoteEntries,
@@ -148,6 +155,7 @@ impl SafetyLevel {
             SafetyLevel::FilterAll => LevelSpec::Posts(PostLevel {
                 proto: Some(vf_pb::SafetyLevel::FilterAll),
                 evaluate_tweets: Some(ThriftLevel::FILTER_ALL),
+                filter_search: None,
                 rules: levels::FILTER_ALL,
                 unspecified_drop_is_exact: true,
                 quote_entries: QuoteEntries::NotJudged,
@@ -155,6 +163,7 @@ impl SafetyLevel {
             SafetyLevel::TimelineHome => LevelSpec::Posts(PostLevel {
                 proto: Some(vf_pb::SafetyLevel::TimelineHome),
                 evaluate_tweets: Some(ThriftLevel::TIMELINE_HOME),
+                filter_search: None,
                 rules: levels::TIMELINE_HOME,
                 unspecified_drop_is_exact: false,
                 quote_entries: QuoteEntries::NotJudged,
@@ -162,6 +171,7 @@ impl SafetyLevel {
             SafetyLevel::TimelineHomeRecommendations => LevelSpec::Posts(PostLevel {
                 proto: Some(vf_pb::SafetyLevel::TimelineHomeRecommendations),
                 evaluate_tweets: Some(ThriftLevel::TIMELINE_HOME_RECOMMENDATIONS),
+                filter_search: None,
                 rules: levels::TIMELINE_HOME_RECOMMENDATIONS,
                 unspecified_drop_is_exact: false,
                 quote_entries: QuoteEntries::NotJudged,
@@ -169,6 +179,7 @@ impl SafetyLevel {
             SafetyLevel::TimelineHomeHydration => LevelSpec::Posts(PostLevel {
                 proto: None,
                 evaluate_tweets: Some(ThriftLevel::TIMELINE_HOME_HYDRATION),
+                filter_search: None,
                 rules: levels::TIMELINE_HOME_HYDRATION,
                 unspecified_drop_is_exact: false,
                 quote_entries: QuoteEntries::JudgedWithQuotePass {
@@ -178,6 +189,7 @@ impl SafetyLevel {
             SafetyLevel::TimelineHomePromotedHydration => LevelSpec::Posts(PostLevel {
                 proto: None,
                 evaluate_tweets: Some(ThriftLevel::TIMELINE_HOME_PROMOTED_HYDRATION),
+                filter_search: None,
                 rules: levels::TIMELINE_HOME_PROMOTED_HYDRATION,
                 unspecified_drop_is_exact: false,
                 quote_entries: QuoteEntries::Judged,
@@ -185,6 +197,7 @@ impl SafetyLevel {
             SafetyLevel::DesTweetDetail => LevelSpec::Posts(PostLevel {
                 proto: None,
                 evaluate_tweets: Some(ThriftLevel::DES_TWEET_DETAIL),
+                filter_search: None,
                 rules: levels::DES_TWEET_DETAIL,
                 unspecified_drop_is_exact: false,
                 quote_entries: QuoteEntries::JudgedWithQuotePass {
@@ -194,6 +207,7 @@ impl SafetyLevel {
             SafetyLevel::ImmersiveExpandedRecommendations => LevelSpec::Posts(PostLevel {
                 proto: Some(vf_pb::SafetyLevel::ImmersiveExpandedRecommendations),
                 evaluate_tweets: None,
+                filter_search: None,
                 rules: levels::IMMERSIVE_EXPANDED_RECOMMENDATIONS,
                 unspecified_drop_is_exact: false,
                 quote_entries: QuoteEntries::NotJudged,
@@ -209,6 +223,38 @@ impl SafetyLevel {
                 thrift: ThriftLevel::NOTIFICATIONS_WRITER_V2,
                 rules: levels::NOTIFICATIONS_WRITER_V2,
             },
+            SafetyLevel::SearchTop => LevelSpec::Posts(PostLevel {
+                proto: None,
+                evaluate_tweets: None,
+                filter_search: Some(ThriftLevel::SEARCH_TOP),
+                rules: levels::SEARCH_TOP,
+                unspecified_drop_is_exact: false,
+                quote_entries: QuoteEntries::NotJudged,
+            }),
+            SafetyLevel::SearchLatest => LevelSpec::Posts(PostLevel {
+                proto: None,
+                evaluate_tweets: None,
+                filter_search: Some(ThriftLevel::SEARCH_LATEST),
+                rules: levels::SEARCH_LATEST,
+                unspecified_drop_is_exact: false,
+                quote_entries: QuoteEntries::NotJudged,
+            }),
+            SafetyLevel::SearchPhoto => LevelSpec::Posts(PostLevel {
+                proto: None,
+                evaluate_tweets: None,
+                filter_search: Some(ThriftLevel::SEARCH_PHOTO),
+                rules: levels::SEARCH_PHOTO,
+                unspecified_drop_is_exact: false,
+                quote_entries: QuoteEntries::NotJudged,
+            }),
+            SafetyLevel::SearchVideo => LevelSpec::Posts(PostLevel {
+                proto: None,
+                evaluate_tweets: None,
+                filter_search: Some(ThriftLevel::SEARCH_VIDEO),
+                rules: levels::SEARCH_VIDEO,
+                unspecified_drop_is_exact: false,
+                quote_entries: QuoteEntries::NotJudged,
+            }),
         }
     }
 
@@ -222,6 +268,13 @@ impl SafetyLevel {
                 let number = known_thrift(number)?;
                 Self::served_where(|spec| match spec {
                     LevelSpec::Posts(post) => post.evaluate_tweets == Some(number),
+                    LevelSpec::QuotePass { .. } | LevelSpec::Notifications { .. } => false,
+                })
+            }
+            WireLevel::FilterSearch(number) => {
+                let number = known_thrift(number)?;
+                Self::served_where(|spec| match spec {
+                    LevelSpec::Posts(post) => post.filter_search == Some(number),
                     LevelSpec::QuotePass { .. } | LevelSpec::Notifications { .. } => false,
                 })
             }
@@ -299,6 +352,7 @@ impl SafetyLevel {
         match (rpc, self.spec()) {
             (Rpc::FilterTweets, LevelSpec::Posts(post)) => post.proto.is_some(),
             (Rpc::EvaluateTweets, LevelSpec::Posts(post)) => post.evaluate_tweets.is_some(),
+            (Rpc::FilterSearch, LevelSpec::Posts(post)) => post.filter_search.is_some(),
             (_, LevelSpec::QuotePass { .. } | LevelSpec::Notifications { .. }) => false,
         }
     }
@@ -428,7 +482,12 @@ mod tests {
 
     fn wire_ids(spec: &LevelSpec) -> (Option<vf_pb::SafetyLevel>, Option<i32>) {
         match spec {
-            LevelSpec::Posts(post) => (post.proto, post.evaluate_tweets.map(|thrift| thrift.0)),
+            LevelSpec::Posts(post) => (
+                post.proto,
+                post.evaluate_tweets
+                    .or(post.filter_search)
+                    .map(|thrift| thrift.0),
+            ),
             LevelSpec::QuotePass { .. } => (None, None),
             LevelSpec::Notifications { thrift, .. } => (None, Some(thrift.0)),
         }
@@ -452,7 +511,11 @@ mod tests {
                 None,
                 None,
                 Some(246),
-                Some(72)
+                Some(72),
+                Some(6),
+                Some(7),
+                Some(93),
+                Some(94),
             ]
         );
     }

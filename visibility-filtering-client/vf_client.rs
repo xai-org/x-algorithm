@@ -3,7 +3,7 @@ use crate::models::{Action, DropReason, FilteredReason, SafetyResult};
 use crate::tweet_safety_label::{proto_to_safety_label_map, SafetyLabelFailure};
 use crate::vf_rpc::{
     connect_vf_client, decode_exact, make_vf_client, CallConfig, ClientRpc, VfChannel,
-    VfChannelParams, VfDiscovery, DEFAULT_VF_TIMEOUT_MS,
+    VfChannelParams, DEFAULT_VF_TIMEOUT_MS,
 };
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -222,7 +222,6 @@ impl VfClient for StratoVfClient {
 }
 
 pub(crate) const XAI_VF_MAX_BATCH_SIZE: usize = 50;
-const VF_FILTER_TWEETS_DISCOVERY_ENV: &str = "VF_FILTER_TWEETS_DISCOVERY";
 
 pub struct XaiVfClient {
     client: VisibilityFilteringServiceClient<VfChannel>,
@@ -282,14 +281,13 @@ impl XaiVfClient {
 
     pub fn from_channel(channel: Channel) -> Self {
         Self {
-            client: make_vf_client(VfChannel::Wily(channel)),
+            client: make_vf_client(VfChannel::Direct(channel)),
             config: CallConfig::new(Duration::from_millis(DEFAULT_VF_TIMEOUT_MS)),
         }
     }
 
     pub async fn connect(datacenter: &str) -> Result<Self> {
-        let discovery = VfDiscovery::from_env(VF_FILTER_TWEETS_DISCOVERY_ENV, VfDiscovery::Xds);
-        let params = VfChannelParams::vf_from_env("vf-filter-tweets", datacenter, discovery);
+        let params = VfChannelParams::vf_from_env("vf-filter-tweets", datacenter);
         Ok(Self {
             client: connect_vf_client(&params).await?,
             config: CallConfig::new(Duration::from_millis(DEFAULT_VF_TIMEOUT_MS)),
@@ -793,7 +791,7 @@ mod rust_vf_tests {
         .await;
         let mut rpc = tonic::Request::new(vf_pb::EvaluateTweetsRequest::default());
         rpc.set_timeout(Duration::from_millis(50));
-        let status = make_vf_client(VfChannel::Wily(channel))
+        let status = make_vf_client(VfChannel::Direct(channel))
             .evaluate_tweets(rpc)
             .await
             .unwrap_err();

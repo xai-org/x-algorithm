@@ -1,4 +1,4 @@
-// mirrored from config feature-switch defaults; last sync 2026-12-14T16:00:36Z
+// mirrored from config feature-switch defaults; last sync 2026-12-15T16:00:45Z
 use xai_feature_switches::param;
 
 param!(
@@ -86,6 +86,12 @@ param!(
     f64,
     "rust_home_mixer_profile_visit_secs_weight",
     0.01
+);
+param!(
+    FutureTime5mWeight,
+    f64,
+    "rust_home_mixer_future_time_5m_weight",
+    0.0
 );
 param!(
     FollowAuthorWeight,

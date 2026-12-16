@@ -40,6 +40,7 @@ pub struct ValueModelWeights {
     pub video_continuation: f64,
     pub user_video_continuation: f64,
     pub profile_visit_secs: f64,
+    pub future_time_5m: f64,
     pub min_video_duration_ms: i32,
     pub enable_quoted_vqv_duration_check: bool,
     pub bidirectional_follow_reply_weight_boost: f64,

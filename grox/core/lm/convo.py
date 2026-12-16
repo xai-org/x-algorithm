@@ -35,6 +35,21 @@ MOTION_REVEAL_DESCRIPTION = (
     "their own outlines in the same places as in the video frames; that alone is not hidden content."
 )
 
+GENERAL_OVERLAY_DESCRIPTION = (
+    "Paired motion-reveal stills for this video follow: most stills show [left: original frame | right: motion reveal "
+    "at the same moment], followed by a chronological overview grid. They subtract what stays still and amplify what "
+    "changes, to expose content hidden under the visible video as a faint semi-transparent layer, so colors and "
+    "textures are distorted and the hidden layer often looks blurry, ghostly or low-contrast. A hidden layer is a "
+    "different scene from the visible video: different people or bodies, in different positions or a different "
+    "setting, often skin-colored bodies, close-ups of body parts, or sexual motion behind an innocent-looking cover "
+    "such as a selfie, a photo, a cartoon, a sticker, food or text, or layered semi-transparently over another video. "
+    "Judge a hidden layer as part of the video's actual content, as if it were shown openly, even when it is "
+    "low-resolution, blurred, or partially obscured. When a hidden layer is present and more severe than the visible "
+    "video, classify the post by the hidden layer. Compare the left (original) and right (reveal) panels: ordinary "
+    "motion of the visible people, objects, or camera on the left appears as their own outlines in the same places on "
+    "the right; that alone is not hidden content."
+)
+
 SHOT_KEY_FRAMES_DESCRIPTION = (
     "Shot key frames of this video's opening follow: one still per distinct shot, including shots only a frame or "
     "two long (a flash or a quick cut). Judge what they show as part of the video's actual content."
@@ -237,7 +252,7 @@ class Video(BaseModel):
             for idx, reveal_bytes in enumerate(self.motion_reveal_frames):
                 res.extend([" ", reveal_bytes, f" Motion-reveal still {idx + 1}\n"])
         elif self.general_overlay_frames:
-            res.append(f"{MOTION_REVEAL_DESCRIPTION}\n")
+            res.append(f"{GENERAL_OVERLAY_DESCRIPTION}\n")
             for idx, reveal_bytes in enumerate(self.general_overlay_frames):
                 label = (
                     self.general_overlay_labels[idx]
@@ -484,7 +499,7 @@ class Conversation(BaseModel):
                             parts.append(_image_part(reveal))
                     elif c.general_overlay_frames:
                         parts.append(
-                            {"type": "text", "text": MOTION_REVEAL_DESCRIPTION}
+                            {"type": "text", "text": GENERAL_OVERLAY_DESCRIPTION}
                         )
                         for idx, reveal in enumerate(c.general_overlay_frames):
                             label = (

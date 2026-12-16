@@ -1,18 +1,73 @@
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::num::{NonZeroU32, NonZeroU64};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
+use rustc_hash::FxHashSet;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::warn;
+use xai_safety_label_store::types::safety_label_metas;
 use xai_visibility_filtering_proto as vf_pb;
 
-use super::dragonfly::{is_served_label, millis, serving_labels_equal};
 use super::encoded::EncodedLabelMap;
 use super::metrics::LabelMetrics;
 use super::remote::{RemoteLabels, TwemcacheRead};
 use super::source::label_is_live;
+
+fn is_served_label(label_type: i32, label: &vf_pb::SafetyLabel, now_ms: i64) -> bool {
+    static DECODED: LazyLock<FxHashSet<i32>> = LazyLock::new(|| {
+        safety_label_metas()
+            .iter()
+            .map(|meta| i32::from(meta.label_type))
+            .collect()
+    });
+    DECODED.contains(&label_type) && label_is_live(label.expires_at_msec, now_ms)
+}
+
+fn label_serving_equal(a: &vf_pb::SafetyLabel, b: &vf_pb::SafetyLabel) -> bool {
+    let vf_pb::SafetyLabel {
+        score,
+        applicable_users,
+        holdback_experiment,
+        source,
+        created_at_msec: _,
+        expires_at_msec,
+        applicable_countries,
+        safety_label_source,
+    } = a;
+    score == &b.score
+        && applicable_users == &b.applicable_users
+        && holdback_experiment == &b.holdback_experiment
+        && source == &b.source
+        && expires_at_msec == &b.expires_at_msec
+        && applicable_countries == &b.applicable_countries
+        && safety_label_source == &b.safety_label_source
+}
+
+fn serving_labels_equal(
+    a: &HashMap<i32, vf_pb::SafetyLabel>,
+    b: &HashMap<i32, vf_pb::SafetyLabel>,
+    now_ms: i64,
+) -> bool {
+    let mut count_a = 0usize;
+    for (&k, v) in a {
+        if is_served_label(k, v, now_ms) {
+            if !b.get(&k).is_some_and(|bv| {
+                label_is_live(bv.expires_at_msec, now_ms) && label_serving_equal(v, bv)
+            }) {
+                return false;
+            }
+            count_a += 1;
+        }
+    }
+    let count_b = b
+        .iter()
+        .filter(|&(&k, v)| is_served_label(k, v, now_ms))
+        .count();
+    count_a == count_b
+}
 
 const MAX_KEYS_PER_SEC: u32 = 50;
 const CONCURRENCY: usize = 4;
@@ -194,7 +249,7 @@ impl ConsistencyChecker {
                     warn!(
                         tweet_id,
                         class = <&'static str>::from(class),
-                        l1_age_ms = millis(l1_age),
+                        l1_age_ms = u64::try_from(l1_age.as_millis()).unwrap_or(u64::MAX),
                         l1 = ?live_label_types(&served, now),
                         twemcache = ?tc_ids,
                         manhattan = ?live_label_types(mh, now),

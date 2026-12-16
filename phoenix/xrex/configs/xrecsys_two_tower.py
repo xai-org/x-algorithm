@@ -187,8 +187,10 @@ def _make_cfg(
     cfg["user_hash_scales"] = [196_742_702, 1_852_108_266]
     cfg["user_biases"] = [193_5840_681, 16_7407_236]
     cfg["user_modulus"] = 2_859_568_897
-    cfg["item_hash_scales"] = [2_161_410_491, 1_754_358_832]
-    cfg["item_biases"] = [1_935_840_681, 167_407_236]
+    num_item_hashes = cfg.get("num_item_hashes", 2)
+    assert num_item_hashes in (1, 2), f"num_item_hashes must be 1 or 2, got {num_item_hashes}"
+    cfg["item_hash_scales"] = [2_161_410_491, 1_754_358_832][:num_item_hashes]
+    cfg["item_biases"] = [1_935_840_681, 167_407_236][:num_item_hashes]
     cfg["item_modulus"] = 2_361_375_383
     cfg["author_hash_scales"] = [371_965_780, 328_930_218]
     cfg["author_biases"] = [139_686_260, 37_755_056]
@@ -527,6 +529,45 @@ MODEL_CFGS = {
         _immersive_only_base(),
         user_vocab_size=0,
         item_vocab_size=0,
+        item_hash_vocab_size=100_000_000,
+        author_vocab_size=30_000_000,
+    ),
+    "xrecsys_two_tower_immersive_only_post_id": _make_cfg(
+        {
+            **_immersive_only_base(),
+            "bs_per_device": 256,
+            "ep": 3 * 8,
+            "use_post_embedding": True,
+            "num_item_hashes": 1,
+            "sid_cross_attn": False,
+            "empty_history_user_dropout_rate": 0.0,
+            "eval_full_history": True,
+            "positive_actions": [
+                *_immersive_only_base()["positive_actions"],
+                recsys_pb2.ActionName.CLIENT_TWEET_CLICK_PROFILE,
+            ],
+            "learning_rate": 7.1e-4,
+            "optim_config": RecsysDenseOptimConfig(
+                optim="muon",
+                muon_consistent_rms=0.2,
+                muon_matrix_weight_decay=0.014,
+                muon_split_fused="qkv:128",
+                muon_ns_shard_group_size=8,
+                adam_embedding_weight_decay=0.014,
+                b1=0.95,
+                b2=0.98,
+            ),
+            "emb_optim_config": RecsysEmbeddingOptimConfig(
+                rowwise_adagrad=RecsysRowwiseAdagradConfig(
+                    learning_rate=0.198,
+                    half_life_steps=2500,
+                    lazy_decay=True,
+                    weight_decay=2.8e-4,
+                ),
+            ),
+        },
+        user_vocab_size=0,
+        item_vocab_size=100_000_000,
         item_hash_vocab_size=100_000_000,
         author_vocab_size=30_000_000,
     ),
@@ -986,23 +1027,30 @@ for config in configs:
         overlap_step_host_work=mparams.get("overlap_step_host_work", False),
         dataset=dataset,
         empty_history_user_dropout_rate=mparams.get("empty_history_user_dropout_rate", 0.0),
+        eval_full_history=mparams.get("eval_full_history", False),
         seqpack_distribution=mparams.get("seqpack_distribution"),
         parallel_config=ParallelConfig(
             ep=mparams["ep"],
             dp=mparams["dp"],
         ),
-        optim_config=RecsysDenseOptimConfig(
-            optim="adam",
-            weight_decay=1e-3,
-            b1=0.95,
-            b2=0.98,
+        optim_config=mparams.get(
+            "optim_config",
+            RecsysDenseOptimConfig(
+                optim="adam",
+                weight_decay=1e-3,
+                b1=0.95,
+                b2=0.98,
+            ),
         ),
         lr_schedule_in_samples_config=ConstantSampleSchedule(
             learning_rate=mparams["learning_rate"],
         ),
-        emb_optim_config=RecsysEmbeddingOptimConfig(
-            rowwise_adagrad=RecsysRowwiseAdagradConfig(
-                learning_rate=mparams.get("emb_learning_rate", 0.1),
+        emb_optim_config=mparams.get(
+            "emb_optim_config",
+            RecsysEmbeddingOptimConfig(
+                rowwise_adagrad=RecsysRowwiseAdagradConfig(
+                    learning_rate=mparams.get("emb_learning_rate", 0.1),
+                ),
             ),
         ),
         max_steps=int(mparams["total_samples"] / mparams["base_batch_size"]) - 100,

@@ -9,7 +9,7 @@ use crate::rules::fixtures::{
     sensitive_opt_in_viewer, tweet_candidate, viewer_with_age, AUTHOR_ID,
 };
 use crate::rules::SafetyLevel::{
-    ImmersiveExpandedRecommendations, TimelineHome, TimelineHomeHydration,
+    ImmersiveExpandedRecommendations, SearchLatest, SearchTop, TimelineHome, TimelineHomeHydration,
     TimelineHomeRecommendations,
 };
 use std::num::NonZeroU64;
@@ -153,10 +153,26 @@ pub(super) fn rows() -> Vec<Row> {
                 ),
                 (
                     ImmersiveExpandedRecommendations,
-                    age_gated_viewers,
+                    age_gated_viewers.clone(),
                     dropped(
                         FilteredReason::ContainNsfwMedia,
                         "nsfw_sensitive_viewer_user/drop/nsfw_media",
+                    ),
+                ),
+                (
+                    SearchTop,
+                    age_gated_viewers.clone(),
+                    dropped(
+                        FilteredReason::ContainNsfwMedia,
+                        "safe_search_nsfw_user_author/drop/nsfw_media",
+                    ),
+                ),
+                (
+                    SearchLatest,
+                    age_gated_viewers,
+                    dropped(
+                        FilteredReason::ContainNsfwMedia,
+                        "safe_search_nsfw_user_author/drop/nsfw_media",
                     ),
                 ),
             ]);

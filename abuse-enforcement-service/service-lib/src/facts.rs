@@ -291,6 +291,8 @@ pub struct GizmoduckFacts {
     pub is_blue_verified: bool,
     pub verified_type: Option<String>,
     pub is_affiliate: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_verified_organization: bool,
     pub user_type: Option<String>,
     #[serde(default)]
     pub test_user_status: Option<String>,
@@ -319,6 +321,7 @@ impl std::fmt::Debug for GizmoduckFacts {
             .field("is_blue_verified", &self.is_blue_verified)
             .field("verified_type", &self.verified_type)
             .field("is_affiliate", &self.is_affiliate)
+            .field("is_verified_organization", &self.is_verified_organization)
             .field("user_type", &self.user_type)
             .field("test_user_status", &self.test_user_status)
             .field("roles", &self.roles.len())
@@ -454,6 +457,9 @@ fn emit_user_signals(m: &mut BTreeMap<String, String>, s: &UserFacts) {
             "gizmoduck_is_affiliate".into(),
             s.user.is_affiliate.to_string(),
         );
+        if s.user.is_verified_organization {
+            m.insert("gizmoduck_is_verified_organization".into(), "true".into());
+        }
         if s.user.permanently_suspended {
             m.insert("gizmoduck_permanently_suspended".into(), "true".into());
         }
@@ -590,6 +596,7 @@ fn reconstruct_user_signals(map: &BTreeMap<String, String>) -> UserFacts {
             is_blue_verified: parse_bool(map.get("gizmoduck_is_blue_verified")),
             verified_type: parse_dbg_opt_string(map.get("gizmoduck_verified_type")),
             is_affiliate: parse_bool(map.get("gizmoduck_is_affiliate")),
+            is_verified_organization: parse_bool(map.get("gizmoduck_is_verified_organization")),
             permanently_suspended: parse_bool(map.get("gizmoduck_permanently_suspended")),
             ..Default::default()
         }

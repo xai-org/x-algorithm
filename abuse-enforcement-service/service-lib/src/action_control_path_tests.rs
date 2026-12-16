@@ -1569,6 +1569,7 @@ async fn a_first_page_save_keeps_an_unknown_heads_decisions_admitted() {
                     rollout_bp: None,
                     follower_threshold: None,
                     skip_high_credibility: None,
+                    verified_organization_skips: None,
                 },
                 "operator@example.com",
                 "page",

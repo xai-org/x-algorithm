@@ -8,7 +8,7 @@ use xai_x_thrift::safety_level::SafetyLevel;
 
 use crate::vf_rpc::{
     connect_vf_client, decode_exact, CallConfig, ClientRpc, VfChannel, VfChannelParams,
-    VfDiscovery, DEFAULT_VF_TIMEOUT_MS,
+    DEFAULT_VF_TIMEOUT_MS,
 };
 
 #[derive(
@@ -208,7 +208,7 @@ pub struct NotificationsClient {
 
 impl NotificationsClient {
     pub async fn connect(datacenter: &str) -> Result<Self> {
-        let params = VfChannelParams::vf_from_env("vf-notifications", datacenter, VfDiscovery::Xds);
+        let params = VfChannelParams::vf_from_env("vf-notifications", datacenter);
         Ok(Self {
             client: connect_vf_client(&params).await?,
             config: CallConfig::new(Duration::from_millis(DEFAULT_VF_TIMEOUT_MS)),
@@ -221,7 +221,7 @@ impl NotificationsClient {
         timeout: Duration,
     ) -> Self {
         Self {
-            client: crate::vf_rpc::make_vf_client(VfChannel::Wily(channel)),
+            client: crate::vf_rpc::make_vf_client(VfChannel::Direct(channel)),
             config: CallConfig::new(timeout),
         }
     }

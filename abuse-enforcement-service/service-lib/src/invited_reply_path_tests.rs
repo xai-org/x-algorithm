@@ -693,3 +693,244 @@ fn invited_reply_skips_never_hold_full_dedup() {
     assert!(!outcome_holds_full_dedup("invited_reply_skipped"));
     assert!(!outcome_holds_full_dedup("invited_reply_unknown_skipped"));
 }
+
+#[tokio::test]
+async fn ancestor_walk_post_hide_handles_multi_hop_root_jump_self_reply_and_errors() {
+    let _serial = overturn_hold::tests::METRICS_LOCK.lock().await;
+    let r = Account::Clean.user_id();
+    const ROOT_ID: i64 = 9_310_000_001;
+    const MID_ID: i64 = 9_310_000_002;
+    const HOP1_ID: i64 = 9_310_000_003;
+
+    let reply_to_hop1 = || ScoreResult {
+        in_reply_to_post_id: HOP1_ID,
+        in_reply_to_user_id: POSTER,
+        ..message(
+            EntityType::Post,
+            BB1.0,
+            BB1.1,
+            &[POST_SUSPEND_AUTHOR_LABEL],
+            Account::Clean,
+        )
+    };
+
+    for records in [Vec::new(), page_records()] {
+        let b = bed(records.clone()).await;
+        b.answer_reply_parent(
+            HOP1_ID,
+            200,
+            serde_json::json!({
+                "id": HOP1_ID.to_string(),
+                "coreData": {
+                    "user": POSTER.to_string(),
+                    "conversation": ROOT_ID.to_string(),
+                    "reply": {"inReplyToStatus": ROOT_ID.to_string(), "inReplyToUser": POSTER.to_string()}
+                },
+                "mentions": [{"fromIndex": 0, "toIndex": 10, "user": r.to_string()}],
+                "visibleTextRange": {"fromIndex": 12, "toIndex": 40},
+            }),
+        )
+        .await;
+        b.answer_reply_parent(
+            ROOT_ID,
+            200,
+            serde_json::json!({
+                "id": ROOT_ID.to_string(),
+                "coreData": {"user": POSTER.to_string(), "conversation": ROOT_ID.to_string()},
+                "mentions": [{"fromIndex": 4, "toIndex": 14, "user": r.to_string()}],
+                "visibleTextRange": {"fromIndex": 0, "toIndex": 40},
+            }),
+        )
+        .await;
+        let t = b.run_fresh(&reply_to_hop1()).await;
+        assert_skipped(
+            &t,
+            "invited_reply_skipped",
+            "invited_reply",
+            "mentioned",
+            "hop-2 root typed mention rescues prefix-only self-reply",
+        );
+
+        let b = bed(records.clone()).await;
+        b.answer_reply_parent(
+            HOP1_ID,
+            200,
+            serde_json::json!({
+                "id": HOP1_ID.to_string(),
+                "coreData": {
+                    "user": OTHER.to_string(),
+                    "conversation": ROOT_ID.to_string(),
+                    "reply": {"inReplyToStatus": MID_ID.to_string(), "inReplyToUser": POSTER.to_string()}
+                },
+                "mentions": [],
+            }),
+        )
+        .await;
+        b.answer_reply_parent(MID_ID, 200, serde_json::Value::Null)
+            .await;
+        b.answer_reply_parent(
+            ROOT_ID,
+            200,
+            serde_json::json!({
+                "id": ROOT_ID.to_string(),
+                "coreData": {"user": r.to_string(), "conversation": ROOT_ID.to_string()},
+                "mentions": [],
+            }),
+        )
+        .await;
+        let t = b.run_fresh(&reply_to_hop1()).await;
+        assert_skipped(
+            &t,
+            "invited_reply_skipped",
+            "invited_reply",
+            "thread_owner",
+            "deleted mid-chain rescued by root jump thread_owner",
+        );
+
+        let b = bed(records.clone()).await;
+        b.answer_reply_parent(
+            HOP1_ID,
+            200,
+            serde_json::json!({
+                "id": HOP1_ID.to_string(),
+                "coreData": {
+                    "user": OTHER.to_string(),
+                    "conversation": ROOT_ID.to_string(),
+                    "reply": {"inReplyToStatus": MID_ID.to_string(), "inReplyToUser": POSTER.to_string()}
+                },
+                "mentions": [],
+            }),
+        )
+        .await;
+        b.answer_reply_parent(MID_ID, 200, serde_json::Value::Null)
+            .await;
+        b.answer_reply_parent(ROOT_ID, 200, serde_json::Value::Null)
+            .await;
+        assert_acted(
+            &b.run_fresh(&reply_to_hop1()).await,
+            "deleted mid-chain + deleted root fails open",
+        );
+
+        let b = bed(records.clone()).await;
+        b.answer_reply_parent(
+            HOP1_ID,
+            200,
+            serde_json::json!({
+                "id": HOP1_ID.to_string(),
+                "coreData": {
+                    "user": OTHER.to_string(),
+                    "reply": {"inReplyToStatus": MID_ID.to_string(), "inReplyToUser": POSTER.to_string()}
+                },
+                "mentions": [],
+            }),
+        )
+        .await;
+        b.answer_reply_parent(MID_ID, 500, serde_json::Value::Null)
+            .await;
+        let t = b.run_fresh(&reply_to_hop1()).await;
+        assert_skipped(
+            &t,
+            "invited_reply_unknown_skipped",
+            "invited_reply_unknown",
+            "unknown",
+            "transient hop-2 error fails closed",
+        );
+
+        let b = bed(records.clone()).await;
+        b.answer_reply_parent(
+            HOP1_ID,
+            200,
+            serde_json::json!({
+                "id": HOP1_ID.to_string(),
+                "coreData": {
+                    "user": r.to_string(),
+                    "conversation": ROOT_ID.to_string(),
+                    "reply": {"inReplyToStatus": ROOT_ID.to_string(), "inReplyToUser": POSTER.to_string()}
+                },
+                "mentions": [],
+            }),
+        )
+        .await;
+        b.answer_reply_parent(
+            ROOT_ID,
+            200,
+            serde_json::json!({
+                "id": ROOT_ID.to_string(),
+                "coreData": {"user": POSTER.to_string(), "conversation": ROOT_ID.to_string()},
+                "mentions": [{"fromIndex": 0, "toIndex": 10, "user": r.to_string()}],
+                "visibleTextRange": {"fromIndex": 0, "toIndex": 40},
+            }),
+        )
+        .await;
+        assert_acted(
+            &b.run_fresh(&reply_to_hop1()).await,
+            "hop-1 self-reply does not walk ancestors",
+        );
+    }
+}
+
+#[tokio::test]
+async fn user_evidence_multi_hop_ancestor_triggers_hard_veto() {
+    use xai_abuse_proto::enforcement::EvidencePost;
+    let _serial = overturn_hold::tests::METRICS_LOCK.lock().await;
+    let r = Account::Clean.user_id();
+
+    for records in [Vec::new(), user_page_records()] {
+        let b = bed(records.clone()).await;
+        let mut evs = Vec::new();
+        for i in 0..6_i64 {
+            let pid = 9_910_000_000 + i;
+            b.answer_reply_parent(pid, 200, parent(&[], &[OTHER], None))
+                .await;
+            evs.push(EvidencePost {
+                post_id: 8_910_000_000 + i,
+                in_reply_to_post_id: pid,
+                is_trigger: i == 0,
+            });
+        }
+        const EV_HOP1: i64 = 9_910_000_101;
+        const EV_ROOT: i64 = 9_910_000_100;
+        b.answer_reply_parent(
+            EV_HOP1,
+            200,
+            serde_json::json!({
+                "id": EV_HOP1.to_string(),
+                "coreData": {
+                    "user": POSTER.to_string(),
+                    "conversation": EV_ROOT.to_string(),
+                    "reply": {"inReplyToStatus": EV_ROOT.to_string(), "inReplyToUser": POSTER.to_string()}
+                },
+                "mentions": [{"fromIndex": 0, "toIndex": 10, "user": r.to_string()}],
+                "visibleTextRange": {"fromIndex": 12, "toIndex": 40},
+            }),
+        )
+        .await;
+        b.answer_reply_parent(
+            EV_ROOT,
+            200,
+            serde_json::json!({
+                "id": EV_ROOT.to_string(),
+                "coreData": {"user": POSTER.to_string(), "conversation": EV_ROOT.to_string()},
+                "mentions": [{"fromIndex": 4, "toIndex": 14, "user": r.to_string()}],
+                "visibleTextRange": {"fromIndex": 0, "toIndex": 40},
+            }),
+        )
+        .await;
+        evs.push(EvidencePost {
+            post_id: 8_910_000_101,
+            in_reply_to_post_id: EV_HOP1,
+            is_trigger: false,
+        });
+
+        let t = b.run_fresh(&user_with_evidence(evs, 6)).await;
+        assert_skipped(
+            &t,
+            "invited_reply_skipped",
+            "invited_reply",
+            "mentioned",
+            "repeat-offender user evidence hard veto via hop-2 ancestor",
+        );
+        assert_eq!(info(&t)["user_invited_matched_post_id"], "8910000101");
+        assert_eq!(info(&t)["user_invited_matched_parent_id"], "9910000101");
+    }
+}

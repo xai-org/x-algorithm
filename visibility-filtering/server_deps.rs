@@ -3,8 +3,8 @@ use crate::clients::socialgraph_client::ProdSocialgraphClient;
 use crate::clients::wingman_client::ProdWingmanClient;
 use crate::evaluate_tweets::{EntryComparator, EvaluateTweetsEndpoint};
 use crate::filter_notifications::FilterNotificationsEndpoint;
+use crate::filter_search::FilterSearchEndpoint;
 use crate::filter_tweets::FilterTweetsEndpoint;
-use crate::get_safety_labels::GetSafetyLabelsEndpoint;
 use crate::hydration::community_source::CommunitySource;
 use crate::hydration::fallback_cache::FallbackCaches;
 use crate::hydration::sources::{Backends, ProdSources};
@@ -30,8 +30,7 @@ use xai_core_entities::rpc_constants::{GizmoduckRpcConstants, RpcConstants, TESR
 use xai_core_entities::s2s::{S2S_CHAIN_PATH, S2S_CLIENT_ID, S2S_CRT_PATH, S2S_KEY_PATH};
 use xai_core_entities::tweet_entity_service_client::ProdTESClient;
 use xai_safety_label_source::{
-    LabelClients, LabelSourceConfig, RampSwitches, S2sPaths, SafetyLabelSource, ServingMode,
-    StratoWarmFetcher, WarmFetcher,
+    LabelClients, LabelSourceConfig, S2sPaths, StratoWarmFetcher, WarmFetcher,
 };
 use xai_stats_receiver::StatsReceiverExt;
 use xai_strato::StratoGrpc;
@@ -106,7 +105,6 @@ pub(crate) struct ServerDeps {
     pub(crate) init_deadline: tokio::time::Instant,
     pub(crate) post_evaluator: Arc<PostEvaluator>,
     pub(crate) client_switches: ClientSwitches,
-    safety_label_source: Arc<SafetyLabelSource>,
     pub(crate) metrics: Metrics,
 }
 
@@ -126,20 +124,12 @@ impl CacheWarming {
             Self::Off => None,
         }
     }
-
-    fn label_cache_eds(self) -> Option<String> {
-        match self {
-            Self::AsConfigured => crate::config::label_cache_eds(),
-            Self::Off => None,
-        }
-    }
 }
 
 pub(crate) struct Serving {
     pub(crate) init_deadline: tokio::time::Instant,
     pub(crate) sources: ProdSources,
     pub(crate) fallback_caches: FallbackCaches,
-    pub(crate) safety_label_source: Arc<SafetyLabelSource>,
     pub(crate) client_switches: ClientSwitches,
     pub(crate) country_lists: Arc<CountryLists>,
     pub(crate) metrics: Metrics,
@@ -157,7 +147,7 @@ pub(crate) async fn serving(
     let init_deadline = tokio::time::Instant::now() + CLIENT_INIT_RETRY_BUDGET;
     let author_cache_capacity = crate::config::author_cache_capacity();
     let tweet_cache_capacity = crate::config::tweet_cache_capacity();
-    let (sources, safety_label_source) = prod_sources(
+    let sources = prod_sources(
         datacenter,
         init_deadline,
         deterministic_aperture(),
@@ -173,7 +163,6 @@ pub(crate) async fn serving(
     };
     let (feature_switches, country_lists) = crate::params::serve(
         crate::params::SwitchFiles::beside(&crate::config::fs_path(), experiments),
-        Arc::clone(&safety_label_source),
         copy_drift,
         metrics.clone(),
     );
@@ -182,7 +171,6 @@ pub(crate) async fn serving(
         init_deadline,
         sources,
         fallback_caches,
-        safety_label_source,
         client_switches,
         country_lists,
         metrics,
@@ -195,7 +183,6 @@ pub(crate) async fn build(datacenter: &str, metadata: Option<&MetadataMap>) -> S
         init_deadline,
         sources,
         fallback_caches,
-        safety_label_source,
         client_switches,
         country_lists,
         metrics,
@@ -220,7 +207,6 @@ pub(crate) async fn build(datacenter: &str, metadata: Option<&MetadataMap>) -> S
         init_deadline,
         post_evaluator,
         client_switches,
-        safety_label_source,
         metrics,
     }
 }
@@ -241,8 +227,11 @@ impl ServerDeps {
                 Arc::clone(&self.post_evaluator),
                 self.client_switches.clone(),
             ),
+            filter_search: FilterSearchEndpoint::new(
+                Arc::clone(&self.post_evaluator),
+                self.client_switches.clone(),
+            ),
             filter_tweets: FilterTweetsEndpoint::new(self.post_evaluator, self.client_switches),
-            get_safety_labels: GetSafetyLabelsEndpoint::new(self.safety_label_source, self.metrics),
         }
     }
 }
@@ -255,7 +244,7 @@ pub(crate) async fn prod_sources(
     metadata: Option<&MetadataMap>,
     cache_warming: CacheWarming,
     stats: Option<Arc<dyn StatsReceiverExt>>,
-) -> (ProdSources, Arc<SafetyLabelSource>) {
+) -> ProdSources {
     let tes = init_client_with_retry("tes", init_deadline, || async move {
         let strato = build_xds_strato(
             XdsStratoParams {
@@ -351,8 +340,7 @@ pub(crate) async fn prod_sources(
                 ca_chain: S2S_CHAIN_PATH.clone(),
             },
             deterministic_aperture,
-            twemcache_client_name: Some(crate::config::twemcache_client_name()),
-            label_cache_eds: cache_warming.label_cache_eds(),
+            twemcache_client_name: crate::config::twemcache_client_name(),
             cache_capacity: crate::config::safety_label_cache_capacity(),
             outage_manhattan_keys_per_sec: None,
             stats,
@@ -397,15 +385,13 @@ pub(crate) async fn prod_sources(
     let communities = CommunitySource {
         grpc_client: stratoserver.clone(),
     };
-    let safety_label_source = Arc::new(labels.into_source(
-        cache_warming.warmer(|| warm_fetcher(stratoserver.clone())),
-        ServingMode::Ramp(RampSwitches::default()),
-    ));
+    let safety_label_source =
+        Arc::new(labels.into_source(cache_warming.warmer(|| warm_fetcher(stratoserver.clone()))));
 
     let tweet_source = TweetSource {
         grpc_client: Arc::clone(&tes_client.grpc_client),
     };
-    let sources = ProdSources::new(Backends {
+    ProdSources::new(Backends {
         tes: tes_client,
         conversation_control_hedge: HedgeBudget::new(),
         tweet_for_visibility_hedge: HedgeBudget::new(),
@@ -416,10 +402,9 @@ pub(crate) async fn prod_sources(
         socialgraph: sg_client,
         strato: stratoserver,
         wingman: wingman_client,
-        safety_labels: Arc::clone(&safety_label_source),
+        safety_labels: safety_label_source,
         communities,
-    });
-    (sources, safety_label_source)
+    })
 }
 
 fn warm_fetcher(stratoserver: StratoGrpc) -> Option<Arc<dyn WarmFetcher>> {

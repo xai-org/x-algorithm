@@ -92,6 +92,7 @@ fn every_evaluation_arm_obeys_each_rpcs_failure_and_projection_contract() {
     use crate::rules::fixtures::fosnr;
     use strum::VariantArray;
     use vf_pb::notification_visibility_result::Outcome as NotifOutcome;
+    use vf_pb::search_visibility_result::Outcome as SearchOutcome;
 
     let verdicts = [
         allow(),
@@ -187,6 +188,32 @@ fn every_evaluation_arm_obeys_each_rpcs_failure_and_projection_contract() {
             }
             Evaluation::Complete { .. } | Evaluation::Partial { .. } | Evaluation::Failed(_) => {
                 assert!(matches!(notif.outcome, Some(NotifOutcome::Failed(_))));
+            }
+        }
+
+        let search = search_result(evaluation);
+        match evaluation {
+            Evaluation::Complete { verdict, .. } => match verdict {
+                Verdict::Withheld(_) => {
+                    assert!(matches!(search.outcome, Some(SearchOutcome::Dropped(_))));
+                }
+                Verdict::Fosnr(_) | Verdict::Shown { .. } => {
+                    assert!(matches!(search.outcome, Some(SearchOutcome::Allowed(_))));
+                }
+            },
+            Evaluation::NotFound(Lookup::Tweet | Lookup::SharedTweet) | Evaluation::Deleted(_) => {
+                assert!(matches!(search.outcome, Some(SearchOutcome::NotFound(_))));
+            }
+            Evaluation::NotFound(Lookup::Author | Lookup::SharedAuthor) => {
+                assert_eq!(
+                    search.outcome,
+                    Some(SearchOutcome::Dropped(vf_pb::SearchDropped {
+                        reason: Some(SearchDropReason::AuthorInactive.into()),
+                    }))
+                );
+            }
+            Evaluation::Partial { .. } | Evaluation::Failed(_) => {
+                assert!(matches!(search.outcome, Some(SearchOutcome::Failed(_))));
             }
         }
     }

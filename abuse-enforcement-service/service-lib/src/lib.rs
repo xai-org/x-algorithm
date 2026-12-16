@@ -37,6 +37,8 @@ pub mod test_user;
 #[cfg(test)]
 mod action_control_path_tests;
 #[cfg(test)]
+mod author_skips_path_tests;
+#[cfg(test)]
 mod backfill_path_tests;
 #[cfg(test)]
 mod concurrent_decisions_path_tests;
@@ -1042,6 +1044,14 @@ async fn run_enforcement_inner(
         extra.insert("test_account_signal".into(), kind.into());
         metrics::TEST_ACCOUNT_SKIPS_TOTAL
             .with_label_values(&[kind])
+            .inc();
+    }
+    if rule_id == safety_checks::VERIFIED_ORGANIZATION.id
+        && let Some(kind) = safety_checks::verified_organization_kind(&facts, control.author_skips)
+    {
+        extra.insert("verified_organization_kind".into(), kind.as_str().into());
+        metrics::VERIFIED_ORGANIZATION_SKIPS_TOTAL
+            .with_label_values(&[kind.as_str()])
             .inc();
     }
     if [
@@ -4833,6 +4843,7 @@ mod dedup_retention_tests {
             "gizmoduck_skipped",
             "user_not_found",
             "test_user_skipped",
+            "verified_organization_skipped",
             "invited_reply_skipped",
             "invited_reply_unknown_skipped",
             "user_in_allowlist",

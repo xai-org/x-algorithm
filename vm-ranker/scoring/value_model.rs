@@ -7,7 +7,8 @@ use prost::Message;
 use xai_feature_switches::{AuthorRulesEvaluator, Params};
 use xai_value_model::{
     CandidateScoringInputs, ClassFactors, PhoenixScores, QueryScoringContext, ValueModelWeights,
-    ValueScores, compute_value_scores, set_user_video_continuation, weighted_terms,
+    ValueScores, compute_value_scores, set_future_time_5m_centered_secs,
+    set_user_video_continuation, weighted_terms,
 };
 use xai_vm_ranker_proto::experiment::CandidatePayload;
 use xai_vm_ranker_proto::{HeadContribution, RankCandidate, RankRequest};
@@ -107,6 +108,7 @@ pub fn weights_from_params(params: &Params, viewer_id: u64) -> ValueModelWeights
         video_continuation: params.get(VideoContinuationWeight),
         user_video_continuation: params.get(UserVideoContinuationWeight),
         profile_visit_secs: params.get(ProfileVisitSecsWeight),
+        future_time_5m: params.get(FutureTime5mWeight),
         min_video_duration_ms: params.get(MinVideoDurationMs),
         enable_quoted_vqv_duration_check: params.get(EnableQuotedVqvDurationCheck),
         bidirectional_follow_reply_weight_boost: params.get(BidirectionalFollowReplyWeightBoost),
@@ -259,6 +261,9 @@ fn compute_or_fallback(
         }
     }
     let mut inputs = candidate_inputs(req, params, &weights);
+    if weights.future_time_5m != 0.0 {
+        set_future_time_5m_centered_secs(&mut inputs);
+    }
     if weights.user_video_continuation != 0.0 {
         set_user_video_continuation(&mut inputs);
     }

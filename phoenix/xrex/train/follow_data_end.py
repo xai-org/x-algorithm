@@ -15,6 +15,10 @@ COORDINATION_TIMEOUT_MS = 2 * 60 * 60 * 1000
 
 MAX_FAILED_COUNTS = 3
 
+EXTEND_WITHIN_CHECKS = 5
+
+LAST_CHECK_WAIT_SECONDS = 10 * 60
+
 
 _MAX_CATCHUP_SECONDS = 10 * 365 * 86400.0
 
@@ -243,6 +247,9 @@ class _Probe:
     def done(self) -> bool:
         return self._done.is_set()
 
+    def wait(self, timeout_seconds: float) -> bool:
+        return self._done.wait(timeout_seconds)
+
 
 @final
 class DataEndFollower:
@@ -278,7 +285,7 @@ class DataEndFollower:
         self._frozen = False
         self._failed_counts = 0
         self._probe: _Probe | None = None
-        if is_process_0:
+        if is_process_0 and freeze_at_remaining_steps is None:
             self._probe = _Probe(probe, data_end.end_batch_id)
 
     @property
@@ -360,15 +367,31 @@ class DataEndFollower:
             old.max_steps,
             new.max_steps,
         )
-        if self._is_process_0:
+        self._probe = None
+        if self._is_process_0 and self._freeze_at_remaining_steps is None:
             self._probe = _Probe(self._probe_fn, new.end_batch_id)
         return new
 
     def _decide(self, furthest_window_start: int, *, current_step: int | None = None) -> dict:
         if self._freeze_at_remaining_steps is not None:
             assert current_step is not None
-            if self._data_end.max_steps - current_step <= self._freeze_at_remaining_steps:
+            remaining_steps = self._data_end.max_steps - current_step
+            steps_until_freeze = remaining_steps - self._freeze_at_remaining_steps
+            if steps_until_freeze <= 0:
                 return {"frozen": True}
+            if steps_until_freeze > EXTEND_WITHIN_CHECKS * self._check_every_n:
+                return {}
+            is_last_check_before_freeze = steps_until_freeze <= self._check_every_n
+            if self._probe is None:
+                self._probe = _Probe(self._probe_fn, self._data_end.end_batch_id)
+                if not is_last_check_before_freeze:
+                    return {}
+            if is_last_check_before_freeze and not self._probe.wait(LAST_CHECK_WAIT_SECONDS):
+                logger.warning(
+                    "follow_data_end: the count of new data did not finish within %ds of the "
+                    "last check before the data end",
+                    LAST_CHECK_WAIT_SECONDS,
+                )
         else:
             if furthest_window_start == WINDOW_UNKNOWN:
                 return {}

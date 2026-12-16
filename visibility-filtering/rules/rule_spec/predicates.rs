@@ -3,7 +3,7 @@ use crate::hydration::{Hydrator, Hydrators};
 use crate::models::region::allows_country;
 use crate::models::{
     tweet_timestamp_ms, ArticleLifecycle, AuthorLabel, ClientSwitch, Placement, RuleSwitch,
-    SafetyLabelType, VerifyBlurSupport, Viewer, ViewerProfile,
+    SafetyLabelType, SearchQueryScope, VerifyBlurSupport, Viewer, ViewerProfile,
 };
 use crate::params::CountryList;
 use crate::rules::RuleContext;
@@ -33,6 +33,9 @@ pub enum UserLeaf {
     ClientVerifyBlurSupportIs(VerifyBlurSupport),
     ClientHas(ClientSwitch),
     RuleSwitchEnabled(RuleSwitch),
+    ViewerOptInSafeSearch,
+    ViewerOptInHideBlockedAndMuted,
+    SearchQueryScopedToAuthor,
 
     ViewerUnderage,
     ViewerNoStatedAge,
@@ -148,6 +151,9 @@ impl UserLeaf {
             | Self::ClientVerifyBlurSupportIs(_)
             | Self::ClientHas(_)
             | Self::RuleSwitchEnabled(_)
+            | Self::ViewerOptInSafeSearch
+            | Self::ViewerOptInHideBlockedAndMuted
+            | Self::SearchQueryScopedToAuthor
             | Self::ViewerIsAuthor
             | Self::IsSelfQuote => Hydrators::empty(),
             Self::ViewerUnderage | Self::ViewerNoStatedAge => {
@@ -210,6 +216,11 @@ impl UserLeaf {
             }
             Self::ClientHas(switch) => ctx.client_capability().has(switch),
             Self::RuleSwitchEnabled(switch) => ctx.rule_switches().contains(switch),
+            Self::ViewerOptInSafeSearch => ctx.search().preferences.safe_search,
+            Self::ViewerOptInHideBlockedAndMuted => ctx.search().preferences.hide_blocked_and_muted,
+            Self::SearchQueryScopedToAuthor => {
+                ctx.search().query_scope == SearchQueryScope::FromAuthor
+            }
 
             Self::ViewerUnderage => extended().is_some_and(ViewerProfile::is_underage),
             Self::ViewerNoStatedAge => extended().is_some_and(ViewerProfile::has_no_stated_age),
@@ -296,6 +307,9 @@ impl UserLeaf {
             Self::ViewerLoggedOut
             | Self::IsQuotedInnerTweet
             | Self::IsSourceTweet
+            | Self::ViewerOptInSafeSearch
+            | Self::ViewerOptInHideBlockedAndMuted
+            | Self::SearchQueryScopedToAuthor
             | Self::ViewerUnderage
             | Self::ViewerNoStatedAge
             | Self::ViewerAllowsSensitiveMedia

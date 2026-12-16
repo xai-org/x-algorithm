@@ -1,4 +1,7 @@
-use super::{source, Backends, CallContext, Expired, Input, SourceFetch};
+use super::{
+    all_expired, all_map_expired, source, Backends, BatchAttempt, CallContext, Expired, Input,
+    SourceFetch,
+};
 use crate::hydration::batch::{Hydrated, HydrationBatch, RawHydrationBatch};
 use crate::hydration::decode::tweet::{pure_core, PureCoreColumn, TweetRowColumn};
 use crate::hydration::execute::fall_back;
@@ -22,6 +25,9 @@ impl SourceFetch for source::TesPureCoreData {
 
     async fn fetch(backends: &Backends, input: &Input<'_>) -> Result<Self::Reply, Expired> {
         let cores = backends.tes.get_tweet_core_datas(input.keys.to_vec()).await;
+        if all_map_expired(input.keys.iter().copied(), &cores) {
+            return Err(Expired);
+        }
         Ok(HydrationBatch::from_results_with(
             input.keys.iter().copied(),
             cores,
@@ -50,10 +56,16 @@ impl SourceFetch for source::TesTweetForVisibility {
     async fn fetch(backends: &Backends, input: &Input<'_>) -> Result<Self::Reply, Expired> {
         let values = backends
             .tweet_for_visibility_hedge
-            .run_batch(TWEET_FOR_VISIBILITY_HEDGE_DELAY, input.keys, || {
-                backends.tweets.get_tweet_values(input.keys)
+            .run_batch(TWEET_FOR_VISIBILITY_HEDGE_DELAY, input.keys, || async {
+                let values = backends.tweets.get_tweet_values(input.keys).await;
+                let all_expired = all_expired(input.keys.len(), &values);
+                BatchAttempt {
+                    batch: values,
+                    all_expired,
+                }
             })
-            .await;
+            .await
+            .into_result()?;
         Ok(tweet_batch(input.keys, values, decode_tweet))
     }
 
@@ -78,10 +90,19 @@ impl SourceFetch for source::TesConversationControl {
     async fn fetch(backends: &Backends, input: &Input<'_>) -> Result<Self::Reply, Expired> {
         let controls = backends
             .conversation_control_hedge
-            .run_batch(CONVERSATION_CONTROL_HEDGE_DELAY, input.keys, || {
-                backends.tes.get_conversation_controls(input.keys.to_vec())
+            .run_batch(CONVERSATION_CONTROL_HEDGE_DELAY, input.keys, || async {
+                let controls = backends
+                    .tes
+                    .get_conversation_controls(input.keys.to_vec())
+                    .await;
+                let all_expired = all_map_expired(input.keys.iter().copied(), &controls);
+                BatchAttempt {
+                    batch: controls,
+                    all_expired,
+                }
             })
-            .await;
+            .await
+            .into_result()?;
         Ok(HydrationBatch::from_results(
             input.keys.iter().copied(),
             controls,
@@ -104,6 +125,9 @@ impl SourceFetch for source::TesQuotedTweet {
 
     async fn fetch(backends: &Backends, input: &Input<'_>) -> Result<Self::Reply, Expired> {
         let quoted = backends.tes.get_quoted_tweets(input.keys.to_vec()).await;
+        if all_map_expired(input.keys.iter().copied(), &quoted) {
+            return Err(Expired);
+        }
         Ok(HydrationBatch::from_results(
             input.keys.iter().copied(),
             quoted,
@@ -126,6 +150,9 @@ impl SourceFetch for source::TesTweetState {
 
     async fn fetch(backends: &Backends, input: &Input<'_>) -> Result<Self::Reply, Expired> {
         let values = backends.tweets.get_tweet_states(input.keys).await;
+        if all_expired(input.keys.len(), &values) {
+            return Err(Expired);
+        }
         Ok(tweet_batch(input.keys, values, decode_tweet_state))
     }
 

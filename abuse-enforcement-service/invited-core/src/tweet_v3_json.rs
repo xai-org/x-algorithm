@@ -1,6 +1,7 @@
 use serde_json::Value;
 
-use crate::{filter_visible_mentions, ParentPostFacts, RawMention};
+use crate::filter_visible_mentions;
+use crate::{ParentPostFacts, RawMention};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpandableNoteTweet {
@@ -13,6 +14,7 @@ pub enum ExpandableNoteTweet {
 pub struct ParsedTweetV3 {
     pub facts: ParentPostFacts,
     pub in_reply_to_post_id: Option<u64>,
+    pub conversation_id: Option<u64>,
     pub expandable_note_tweet: ExpandableNoteTweet,
 }
 
@@ -43,6 +45,11 @@ pub fn parse_tweet_v3_json(v: &Value) -> Option<ParsedTweetV3> {
     let reply = core.get("reply");
     let in_reply_to_user_id = parse_u64_pos(reply.and_then(|r| r.get("inReplyToUser")));
     let in_reply_to_post_id = parse_u64_pos(reply.and_then(|r| r.get("inReplyToStatus")));
+    let conversation_id = parse_u64_pos(
+        core.get("conversation")
+            .or_else(|| core.get("conversationId"))
+            .or_else(|| core.get("conversation_id")),
+    );
 
     let quoted_user_id = v.get("quotedTweet").and_then(|qt| {
         parse_u64_pos(
@@ -68,6 +75,7 @@ pub fn parse_tweet_v3_json(v: &Value) -> Option<ParsedTweetV3> {
             typed_mentions,
         },
         in_reply_to_post_id,
+        conversation_id,
         expandable_note_tweet,
     })
 }
@@ -226,6 +234,43 @@ mod tests {
             assert_eq!(p.facts.quoted_user_id, Some(1001));
             assert_eq!(p.facts.root_author_id, Some(1009), "variant={variant}");
         }
+    }
+
+    #[test]
+    fn parses_conversation_id_from_canonical_and_fallback_keys() {
+        let canonical = json!({
+            "coreData": { "user": "1002", "conversation": "9001" }
+        });
+        assert_eq!(
+            parse_tweet_v3_json(&canonical).unwrap().conversation_id,
+            Some(9001)
+        );
+
+        let camel = json!({
+            "coreData": { "user": "1002", "conversationId": 9002 }
+        });
+        assert_eq!(
+            parse_tweet_v3_json(&camel).unwrap().conversation_id,
+            Some(9002)
+        );
+
+        let snake = json!({
+            "coreData": { "user": "1002", "conversation_id": "9003" }
+        });
+        assert_eq!(
+            parse_tweet_v3_json(&snake).unwrap().conversation_id,
+            Some(9003)
+        );
+
+        let invalid = json!({
+            "coreData": { "user": "1002", "conversation": "0" }
+        });
+        assert_eq!(parse_tweet_v3_json(&invalid).unwrap().conversation_id, None);
+
+        let missing = json!({
+            "coreData": { "user": "1002" }
+        });
+        assert_eq!(parse_tweet_v3_json(&missing).unwrap().conversation_id, None);
     }
 
     #[test]

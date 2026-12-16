@@ -73,6 +73,7 @@ use crate::clients::user_action_aggregation_client::{
 use crate::clients::user_history_labels_client::{
     ManhattanUserHistoryLabelsClient, NoopUserHistoryLabelsClient, UserHistoryLabelsClient,
 };
+use crate::clients::valkey_cluster_client::ValkeyClusterClient;
 use crate::clients::vm_ranker_client::{MockVMRankerClient, ProdVMRankerClient, VMRankerClient};
 use crate::filters::age_filter::AgeFilter;
 use crate::filters::ancestor_video_filter::AncestorVideoFilter;
@@ -106,6 +107,7 @@ use crate::models::query::ScoredPostsQuery;
 use crate::params;
 use crate::query_hydrators::blocked_user_ids_query_hydrator::BlockedUserIdsQueryHydrator;
 use crate::query_hydrators::cached_posts_query_hydrator::CachedPostsQueryHydrator;
+use crate::query_hydrators::cross_account_seen_query_hydrator::CrossAccountSeenQueryHydrator;
 use crate::query_hydrators::explicit_engagement_signals_query_hydrator::ExplicitEngagementSignalsQueryHydrator;
 use crate::query_hydrators::followed_grok_topics_query_hydrator::FollowedGrokTopicsQueryHydrator;
 use crate::query_hydrators::followed_starter_packs_query_hydrator::FollowedStarterPacksQueryHydrator;
@@ -143,6 +145,7 @@ use crate::side_effects::debug_side_effect::DebugSideEffect;
 use crate::side_effects::mutual_follow_stats_side_effect::MutualFollowStatsSideEffect;
 use crate::side_effects::phoenix_experiments_side_effect::PhoenixExperimentsSideEffect;
 use crate::side_effects::phoenix_request_cache_side_effect::PhoenixRequestCacheSideEffect;
+use crate::side_effects::record_device_account_side_effect::RecordDeviceAccountSideEffect;
 use crate::side_effects::redis_post_candidate_cache_side_effect::RedisPostCandidateCacheSideEffect;
 use crate::side_effects::reranking_kafka_side_effect::RerankingKafkaSideEffect;
 use crate::side_effects::response_diversity_stats_side_effect::ResponseDiversityStatsSideEffect;
@@ -233,7 +236,7 @@ use xai_candidate_pipeline::side_effect::SideEffect;
 use xai_candidate_pipeline::source::Source;
 use xai_feature_switches::FeatureSwitches;
 use xai_geo_ip::GeoIpLocationClient;
-use xai_redis_client::{XdsRedisClient, XdsRedisConfig};
+use xai_redis_client::{NoopRedisClient, XdsRedisClient, XdsRedisConfig};
 use xai_visibility_filtering::tweet_safety_label::{
     MockTweetSafetyLabelClient, TweetSafetyLabelClient,
 };
@@ -302,6 +305,7 @@ impl PhoenixCandidatePipeline {
         author_brand_safety_client: Arc<dyn AuthorBrandSafetyClient>,
         post_v8_search_embedding_client: Arc<dyn PostV8SearchEmbeddingClient>,
         video_carousel_seen_redis_client: Arc<dyn RedisClient + Send + Sync>,
+        device_accounts_redis_client: Arc<dyn RedisClient + Send + Sync>,
         user_history_labels_client: Arc<dyn UserHistoryLabelsClient>,
     ) -> PhoenixCandidatePipeline {
         let query_hydrators: Vec<Box<dyn QueryHydrator<ScoredPostsQuery>>> = vec![
@@ -364,7 +368,11 @@ impl PhoenixCandidatePipeline {
                 engagement_signals_client,
             )),
             Box::new(ImpressionBloomFilterQueryHydrator {
-                client: impression_bloom_filter_client,
+                client: impression_bloom_filter_client.clone(),
+            }),
+            Box::new(CrossAccountSeenQueryHydrator {
+                redis_client: device_accounts_redis_client.clone(),
+                bloom_filter_client: impression_bloom_filter_client,
             }),
             Box::new(IpQueryHydrator { client: ip_client }),
             Box::new(VideoCarouselSeeLessOftenQueryHydrator {
@@ -599,6 +607,9 @@ impl PhoenixCandidatePipeline {
                     phoenix_request_cache_redis_pdxa_client,
                 )),
                 Box::new(TeacherScoreSideEffect::new(teacher_cache_redis_client)),
+                Box::new(RecordDeviceAccountSideEffect::new(
+                    device_accounts_redis_client,
+                )),
             ]);
 
         PhoenixCandidatePipeline {
@@ -992,6 +1003,23 @@ impl PhoenixCandidatePipeline {
             };
         let video_carousel_seen_redis_client =
             super::shared_video_carousel_seen_redis_client(datacenter).await;
+        let device_accounts_redis_client: Arc<dyn RedisClient + Send + Sync> =
+            match ValkeyClusterClient::connect(
+                "home-mixer-device-accounts",
+                datacenter,
+                Duration::from_millis(30),
+            )
+            .await
+            {
+                Ok(client) => Arc::new(client),
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        "device accounts cache unavailable; cross-account seen filter is a no-op"
+                    );
+                    Arc::new(NoopRedisClient)
+                }
+            };
         let user_history_labels_client: Arc<dyn UserHistoryLabelsClient> =
             match ManhattanUserHistoryLabelsClient::new(datacenter).await {
                 Ok(client) => Arc::new(client),
@@ -1053,6 +1081,7 @@ impl PhoenixCandidatePipeline {
             author_brand_safety_client,
             post_v8_search_embedding_client,
             video_carousel_seen_redis_client,
+            device_accounts_redis_client,
             user_history_labels_client,
         )
         .await
@@ -1172,6 +1201,7 @@ impl PhoenixCandidatePipeline {
             ))),
             Arc::new(MockAuthorBrandSafetyClient::default()) as Arc<dyn AuthorBrandSafetyClient>,
             Arc::new(NoopPostV8SearchEmbeddingClient) as Arc<dyn PostV8SearchEmbeddingClient>,
+            Arc::new(MockRedisClient::default()),
             Arc::new(MockRedisClient::default()),
             Arc::new(NoopUserHistoryLabelsClient) as Arc<dyn UserHistoryLabelsClient>,
         )

@@ -1,8 +1,7 @@
 use crate::vf_rpc::{
-    build_vf_channel, env_override, make_vf_client, visibility_tls_domain, CallConfig, ClientRpc,
-    VfChannel, VfChannelError, VfChannelParams, VfDiscovery,
+    build_vf_channel, env_override, visibility_tls_domain, CallConfig, ClientRpc, VfChannel,
+    VfChannelError, VfChannelParams,
 };
-use anyhow::anyhow;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::time::Duration;
@@ -12,7 +11,6 @@ use tracing::warn;
 use xai_safety_label_store::types::SafetyLabelMap;
 use xai_visibility_filtering_proto as vf_pb;
 use xai_visibility_filtering_proto::safety_label_store_service_client::SafetyLabelStoreServiceClient;
-use xai_visibility_filtering_proto::visibility_filtering_service_client::VisibilityFilteringServiceClient;
 use xai_x_thrift::tweet_safety_label::{
     AgentTool, BotMakerAction, GrokAnnotationAction, GrokAnnotationSource, SafetyLabel,
     SafetyLabelSource, SafetyLabelType, ToolAction,
@@ -39,102 +37,33 @@ pub trait TweetSafetyLabelClient: Send + Sync {
 }
 
 pub struct ProdTweetSafetyLabelClient {
-    client: SafetyLabelsRpc,
+    client: SafetyLabelStoreServiceClient<VfChannel>,
     max_batch_size: NonZeroUsize,
     config: CallConfig,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SafetyLabelsBackend {
-    Vf,
-    Store,
+fn make_store_client(channel: VfChannel) -> SafetyLabelStoreServiceClient<VfChannel> {
+    SafetyLabelStoreServiceClient::new(channel)
+        .send_compressed(CompressionEncoding::Zstd)
+        .accept_compressed(CompressionEncoding::Zstd)
 }
 
-#[derive(Clone)]
-enum SafetyLabelsRpc {
-    Vf(VisibilityFilteringServiceClient<VfChannel>),
-    Store(SafetyLabelStoreServiceClient<VfChannel>),
-}
-
-impl SafetyLabelsRpc {
-    fn new(backend: SafetyLabelsBackend, channel: VfChannel) -> Self {
-        match backend {
-            SafetyLabelsBackend::Vf => Self::Vf(make_vf_client(channel)),
-            SafetyLabelsBackend::Store => Self::Store(
-                SafetyLabelStoreServiceClient::new(channel)
-                    .send_compressed(CompressionEncoding::Zstd)
-                    .accept_compressed(CompressionEncoding::Zstd),
-            ),
-        }
-    }
-
-    async fn get_safety_labels(
-        &mut self,
-        request: tonic::Request<vf_pb::GetSafetyLabelsRequest>,
-    ) -> Result<tonic::Response<vf_pb::GetSafetyLabelsResponse>, Status> {
-        match self {
-            #[expect(
-                deprecated,
-                reason = "VF GetSafetyLabels rollback path until route removal"
-            )]
-            Self::Vf(c) => c.get_safety_labels(request).await,
-            Self::Store(c) => c.get_safety_labels(request).await,
-        }
-    }
-}
-
-const VF_SAFETY_LABELS_BACKEND_ENV: &str = "VF_SAFETY_LABELS_BACKEND";
-const VF_SAFETY_LABELS_DISCOVERY_ENV: &str = "VF_SAFETY_LABELS_DISCOVERY";
 const STORE_XDS_LISTENER_ENV: &str = "SAFETY_LABEL_STORE_CLIENT_XDS_LISTENER";
 const STORE_TLS_NAME_ENV: &str = "SAFETY_LABEL_STORE_CLIENT_TLS_NAME";
 const DEFAULT_STORE_XDS_LISTENER: &str = "xai-safety-label-store.prod.visibility:grpc";
 
-pub(crate) fn channel_params(
-    dc: &str,
-    env: impl Fn(&str) -> Option<String>,
-) -> Result<(SafetyLabelsBackend, VfChannelParams<'_>), VfChannelError> {
-    let backend = match env(VF_SAFETY_LABELS_BACKEND_ENV)
-        .map(|v| v.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        None | Some("" | "store") => SafetyLabelsBackend::Store,
-        Some("vf") => SafetyLabelsBackend::Vf,
-        Some(other) => {
-            return Err(VfChannelError::Config(anyhow!(
-                "unknown {VF_SAFETY_LABELS_BACKEND_ENV} value {other:?}; expected store or vf"
-            )));
-        }
-    };
-    let discovery = VfDiscovery::parse(
-        VF_SAFETY_LABELS_DISCOVERY_ENV,
-        env(VF_SAFETY_LABELS_DISCOVERY_ENV).as_deref(),
-        VfDiscovery::Xds,
-    );
-    let params = match backend {
-        SafetyLabelsBackend::Vf => VfChannelParams::vf("vf-safety-labels", dc, discovery, &env),
-        SafetyLabelsBackend::Store => {
-            if discovery == VfDiscovery::Wily {
-                return Err(VfChannelError::Config(anyhow!(
-                    "{VF_SAFETY_LABELS_BACKEND_ENV}=store is reached only over xDS; \
-                     unset {VF_SAFETY_LABELS_DISCOVERY_ENV} or set it to xds"
-                )));
-            }
-            VfChannelParams {
-                name: "safety-label-store",
-                dc,
-                discovery: VfDiscovery::Xds,
-                listener: env_override(
-                    env(STORE_XDS_LISTENER_ENV).as_deref(),
-                    DEFAULT_STORE_XDS_LISTENER.to_string(),
-                ),
-                tls_domain: env_override(
-                    env(STORE_TLS_NAME_ENV).as_deref(),
-                    visibility_tls_domain("xai-safety-label-store", dc),
-                ),
-            }
-        }
-    };
-    Ok((backend, params))
+pub(crate) fn channel_params(dc: &str, env: impl Fn(&str) -> Option<String>) -> VfChannelParams {
+    VfChannelParams {
+        name: "safety-label-store",
+        listener: env_override(
+            env(STORE_XDS_LISTENER_ENV).as_deref(),
+            DEFAULT_STORE_XDS_LISTENER.to_string(),
+        ),
+        tls_domain: env_override(
+            env(STORE_TLS_NAME_ENV).as_deref(),
+            visibility_tls_domain("xai-safety-label-store", dc),
+        ),
+    }
 }
 
 pub(crate) fn channel_error_to_status(e: VfChannelError) -> Status {
@@ -146,13 +75,12 @@ pub(crate) fn channel_error_to_status(e: VfChannelError) -> Status {
 
 impl ProdTweetSafetyLabelClient {
     pub async fn new(dc: &str) -> Result<Self, Status> {
-        let (backend, params) =
-            channel_params(dc, |name| std::env::var(name).ok()).map_err(channel_error_to_status)?;
+        let params = channel_params(dc, |name| std::env::var(name).ok());
         let channel = build_vf_channel(&params)
             .await
             .map_err(channel_error_to_status)?;
         Ok(Self {
-            client: SafetyLabelsRpc::new(backend, channel),
+            client: make_store_client(channel),
             max_batch_size: DEFAULT_MAX_BATCH_SIZE,
             config: CallConfig::new(Duration::from_millis(DEFAULT_TIMEOUT_MS)),
         })
@@ -169,12 +97,9 @@ impl ProdTweetSafetyLabelClient {
     }
 
     #[cfg(test)]
-    pub(crate) fn from_channel_for_test(
-        backend: SafetyLabelsBackend,
-        channel: tonic::transport::Channel,
-    ) -> Self {
+    pub(crate) fn from_channel_for_test(channel: tonic::transport::Channel) -> Self {
         Self {
-            client: SafetyLabelsRpc::new(backend, VfChannel::Wily(channel)),
+            client: make_store_client(VfChannel::Direct(channel)),
             max_batch_size: DEFAULT_MAX_BATCH_SIZE,
             config: CallConfig::new(Duration::from_millis(DEFAULT_TIMEOUT_MS)),
         }
@@ -311,25 +236,21 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::Mutex;
     use tokio_stream::wrappers::TcpListenerStream;
-    use tonic::service::Routes;
     use tonic::transport::Server;
     use tonic::{Request, Response};
     use xai_visibility_filtering_proto::safety_label_store_service_server::{
         SafetyLabelStoreService, SafetyLabelStoreServiceServer,
     };
-    use xai_visibility_filtering_proto::visibility_filtering_service_server::{
-        VisibilityFilteringService, VisibilityFilteringServiceServer,
-    };
 
     #[derive(Clone, Default)]
-    struct TestVisibilityFilteringService {
+    struct TestSafetyLabelStoreService {
         requests: Arc<Mutex<Vec<Vec<u64>>>>,
         responses: Arc<Mutex<Vec<Result<vf_pb::GetSafetyLabelsResponse, Status>>>>,
         hang: bool,
     }
 
     #[tonic::async_trait]
-    impl VisibilityFilteringService for TestVisibilityFilteringService {
+    impl SafetyLabelStoreService for TestSafetyLabelStoreService {
         async fn get_safety_labels(
             &self,
             request: Request<vf_pb::GetSafetyLabelsRequest>,
@@ -356,23 +277,19 @@ mod tests {
         }
     }
 
-    #[tonic::async_trait]
-    impl SafetyLabelStoreService for TestVisibilityFilteringService {
-        async fn get_safety_labels(
-            &self,
-            request: Request<vf_pb::GetSafetyLabelsRequest>,
-        ) -> Result<Response<vf_pb::GetSafetyLabelsResponse>, Status> {
-            VisibilityFilteringService::get_safety_labels(self, request).await
-        }
-    }
-
-    async fn serve(routes: Routes) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    async fn start_test_server(
+        service: TestSafetyLabelStoreService,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let incoming = TcpListenerStream::new(listener);
         let handle = tokio::spawn(async move {
             Server::builder()
-                .add_routes(routes)
+                .add_service(
+                    SafetyLabelStoreServiceServer::new(service)
+                        .accept_compressed(CompressionEncoding::Zstd)
+                        .send_compressed(CompressionEncoding::Zstd),
+                )
                 .serve_with_incoming(incoming)
                 .await
                 .unwrap();
@@ -380,39 +297,14 @@ mod tests {
         (addr, handle)
     }
 
-    async fn start_test_server(
-        service: TestVisibilityFilteringService,
-    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-        serve(Routes::new(
-            VisibilityFilteringServiceServer::new(service)
-                .accept_compressed(CompressionEncoding::Zstd)
-                .send_compressed(CompressionEncoding::Zstd),
-        ))
-        .await
-    }
-
-    async fn test_client_for(
-        backend: SafetyLabelsBackend,
-        addr: SocketAddr,
-    ) -> ProdTweetSafetyLabelClient {
+    async fn test_client(addr: SocketAddr) -> ProdTweetSafetyLabelClient {
         let endpoint = format!("http://{addr}");
         let channel = tonic::transport::Endpoint::from_shared(endpoint)
             .unwrap()
             .connect()
             .await
             .unwrap();
-        client_over(backend, channel)
-    }
-
-    fn client_over(
-        backend: SafetyLabelsBackend,
-        channel: tonic::transport::Channel,
-    ) -> ProdTweetSafetyLabelClient {
-        ProdTweetSafetyLabelClient::from_channel_for_test(backend, channel)
-    }
-
-    async fn test_client(addr: SocketAddr) -> ProdTweetSafetyLabelClient {
-        test_client_for(SafetyLabelsBackend::Vf, addr).await
+        ProdTweetSafetyLabelClient::from_channel_for_test(channel)
     }
 
     fn env_of<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
@@ -424,46 +316,16 @@ mod tests {
     }
 
     #[test]
-    fn channel_params_pick_the_backend_discovery_and_target_from_env() {
-        let vf_listener = "xai-vf-service.prod.visibility:grpc";
-        let vf_tls = "visibility.visibility-filtering-service.prod.atla.s2s.twttr.net";
-        for vars in [
-            &[("VF_SAFETY_LABELS_BACKEND", "vf")][..],
-            &[("VF_SAFETY_LABELS_BACKEND", " VF ")][..],
-        ] {
-            let (backend, params) = channel_params("atla", env_of(vars)).unwrap();
-            assert_eq!(backend, SafetyLabelsBackend::Vf);
-            assert_eq!(params.name, "vf-safety-labels");
-            assert_eq!(params.discovery, VfDiscovery::Xds);
-            assert_eq!(params.listener, vf_listener);
-            assert_eq!(params.tls_domain, vf_tls);
-        }
-        let (_, params) = channel_params(
-            "atla",
-            env_of(&[
-                ("VF_SAFETY_LABELS_BACKEND", "vf"),
-                ("VF_SAFETY_LABELS_DISCOVERY", "wily"),
-            ]),
-        )
-        .unwrap();
-        assert_eq!(params.discovery, VfDiscovery::Wily);
-
+    fn channel_params_target_the_safety_label_store_over_xds() {
         for vars in [
             &[][..],
-            &[("VF_SAFETY_LABELS_BACKEND", "store")][..],
-            &[
-                ("VF_SAFETY_LABELS_BACKEND", "store"),
-                ("VF_SAFETY_LABELS_DISCOVERY", "xds"),
-                (
-                    "VF_CLIENT_XDS_LISTENER",
-                    "xai-vf-service.staging.visibility:grpc",
-                ),
-            ][..],
+            &[(
+                "VF_CLIENT_XDS_LISTENER",
+                "xai-vf-service.staging.visibility:grpc",
+            )][..],
         ] {
-            let (backend, params) = channel_params("pdxa", env_of(vars)).unwrap();
-            assert_eq!(backend, SafetyLabelsBackend::Store);
+            let params = channel_params("pdxa", env_of(vars));
             assert_eq!(params.name, "safety-label-store");
-            assert_eq!(params.discovery, VfDiscovery::Xds);
             assert_eq!(
                 params.listener,
                 "xai-safety-label-store.prod.visibility:grpc"
@@ -475,58 +337,15 @@ mod tests {
         }
         let store_listener = "xai-safety-label-store.staging.visibility:grpc";
         let store_tls = "visibility.xai-safety-label-store.staging.atla.s2s.twttr.net";
-        let (_, params) = channel_params(
+        let params = channel_params(
             "atla",
             env_of(&[
                 ("SAFETY_LABEL_STORE_CLIENT_XDS_LISTENER", store_listener),
                 ("SAFETY_LABEL_STORE_CLIENT_TLS_NAME", store_tls),
             ]),
-        )
-        .unwrap();
+        );
         assert_eq!(params.listener, store_listener);
         assert_eq!(params.tls_domain, store_tls);
-
-        let Err(VfChannelError::Config(e)) =
-            channel_params("atla", env_of(&[("VF_SAFETY_LABELS_BACKEND", "stroe")]))
-        else {
-            panic!("an unknown backend is a config error");
-        };
-        let message = format!("{e:#}");
-        assert!(message.contains("VF_SAFETY_LABELS_BACKEND"), "{message}");
-        assert!(message.contains("stroe"), "{message}");
-
-        for vars in [
-            &[("VF_SAFETY_LABELS_DISCOVERY", "wily")][..],
-            &[
-                ("VF_SAFETY_LABELS_BACKEND", "store"),
-                ("VF_SAFETY_LABELS_DISCOVERY", "wily"),
-            ][..],
-        ] {
-            let Err(VfChannelError::Config(e)) = channel_params("atla", env_of(vars)) else {
-                panic!("the store is reached only over xDS");
-            };
-            assert!(format!("{e:#}").contains("xDS"), "{e:#}");
-        }
-    }
-
-    #[tokio::test]
-    async fn store_backend_calls_safety_label_store_service() {
-        let store = TestVisibilityFilteringService::default();
-        let requests = store.requests.clone();
-        let (addr, handle) = serve(Routes::new(
-            SafetyLabelStoreServiceServer::new(store)
-                .accept_compressed(CompressionEncoding::Zstd)
-                .send_compressed(CompressionEncoding::Zstd),
-        ))
-        .await;
-        let client = test_client_for(SafetyLabelsBackend::Store, addr).await;
-
-        let result = client.get_safety_labels(vec![1, 2]).await.unwrap();
-
-        assert_eq!(*requests.lock().await, vec![vec![1, 2]]);
-        assert_eq!(result.labels.len(), 2);
-        assert!(result.failures.is_empty());
-        handle.abort();
     }
 
     #[test]
@@ -645,7 +464,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_safety_labels_returns_empty_map_for_empty_input() {
-        let service = TestVisibilityFilteringService::default();
+        let service = TestSafetyLabelStoreService::default();
         let requests = service.requests.clone();
         let (addr, handle) = start_test_server(service).await;
         let client = test_client(addr).await;
@@ -660,7 +479,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_safety_labels_uses_custom_batch_size() {
-        let service = TestVisibilityFilteringService::default();
+        let service = TestSafetyLabelStoreService::default();
         let requests = service.requests.clone();
         let (addr, handle) = start_test_server(service).await;
         let client = test_client(addr).await.with_max_batch_size(3);
@@ -686,7 +505,7 @@ mod tests {
 
     #[tokio::test]
     async fn with_max_batch_size_zero_falls_back_to_default_batch_size() {
-        let service = TestVisibilityFilteringService::default();
+        let service = TestSafetyLabelStoreService::default();
         let requests = service.requests.clone();
         let (addr, handle) = start_test_server(service).await;
         let client = test_client(addr).await.with_max_batch_size(0);
@@ -714,7 +533,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_safety_labels_marks_transport_failed_batch_ids() {
-        let service = TestVisibilityFilteringService {
+        let service = TestSafetyLabelStoreService {
             responses: Arc::new(Mutex::new(vec![Err(Status::unavailable("vf down"))])),
             ..Default::default()
         };
@@ -737,7 +556,7 @@ mod tests {
     #[tokio::test]
     async fn a_batch_waiting_for_an_endpoint_fails_at_the_client_deadline() {
         let (channel, _endpoints) = tonic::transport::Channel::balance_channel::<u8>(1);
-        let client = client_over(SafetyLabelsBackend::Vf, channel).with_timeout_ms(50);
+        let client = ProdTweetSafetyLabelClient::from_channel_for_test(channel).with_timeout_ms(50);
 
         let result =
             tokio::time::timeout(Duration::from_secs(5), client.get_safety_labels(vec![1, 2]))
@@ -757,7 +576,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_safety_labels_marks_batch_failed_when_rpc_exceeds_timeout() {
-        let (addr, handle) = start_test_server(TestVisibilityFilteringService {
+        let (addr, handle) = start_test_server(TestSafetyLabelStoreService {
             hang: true,
             ..Default::default()
         })
@@ -779,7 +598,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_id_labelled_by_one_batch_is_not_failed_by_another() {
-        let service = TestVisibilityFilteringService {
+        let service = TestSafetyLabelStoreService {
             responses: Arc::new(Mutex::new(vec![Err(Status::unavailable("vf down"))])),
             ..Default::default()
         };
@@ -795,7 +614,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_safety_labels_merges_batches() {
-        let service = TestVisibilityFilteringService {
+        let service = TestSafetyLabelStoreService {
             responses: Arc::new(Mutex::new(vec![
                 Ok(vf_pb::GetSafetyLabelsResponse {
                     results: HashMap::from([(1, vf_pb::SafetyLabelMap::default())]),

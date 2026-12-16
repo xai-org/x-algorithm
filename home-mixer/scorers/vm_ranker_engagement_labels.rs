@@ -1,3 +1,4 @@
+use crate::models::candidate::VideoQualityLabels;
 use std::collections::HashMap;
 use std::time::Duration;
 use xai_safety_label_store::types::SafetyLabelMap;
@@ -27,10 +28,20 @@ impl EngagementIneligible {
     }
 }
 
+fn video_quality(labels: &SafetyLabelMap) -> VideoQualityLabels {
+    VideoQualityLabels {
+        third_party_watermark: labels
+            .contains_key(&SafetyLabelType::VIDEO_HAS_THIRD_PARTY_WATERMARK),
+        static_or_near_static: labels.contains_key(&SafetyLabelType::VIDEO_STATIC_OR_NEAR_STATIC),
+        not_high_res: labels.contains_key(&SafetyLabelType::VIDEO_NOT_HIGH_RES),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct PostLabels {
     pub(crate) ineligible: EngagementIneligible,
     pub(crate) negative_sentiment: bool,
+    pub(crate) video_quality: VideoQualityLabels,
 }
 
 impl PostLabels {
@@ -38,11 +49,12 @@ impl PostLabels {
         Self {
             ineligible: EngagementIneligible::from_labels(labels),
             negative_sentiment: labels.contains_key(&SafetyLabelType::NEGATIVE_SENTIMENT),
+            video_quality: video_quality(labels),
         }
     }
 
     pub(crate) fn any(self) -> bool {
-        self.ineligible.any() || self.negative_sentiment
+        self.ineligible.any() || self.negative_sentiment || !self.video_quality.is_empty()
     }
 }
 
@@ -93,5 +105,33 @@ mod tests {
             }
         );
         assert!(!flags(SafetyLabelType::SOFT_NSFW).any());
+    }
+
+    #[test]
+    fn each_video_label_sets_its_own_flag() {
+        let flags = |label| video_quality(&HashMap::from([(label, SafetyLabel::default())]));
+
+        assert_eq!(
+            flags(SafetyLabelType::VIDEO_HAS_THIRD_PARTY_WATERMARK),
+            VideoQualityLabels {
+                third_party_watermark: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            flags(SafetyLabelType::VIDEO_STATIC_OR_NEAR_STATIC),
+            VideoQualityLabels {
+                static_or_near_static: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            flags(SafetyLabelType::VIDEO_NOT_HIGH_RES),
+            VideoQualityLabels {
+                not_high_res: true,
+                ..Default::default()
+            }
+        );
+        assert!(flags(SafetyLabelType::NEGATIVE_SENTIMENT).is_empty());
     }
 }

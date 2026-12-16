@@ -1,10 +1,9 @@
-use super::{source, Backends, CallContext, Expired, Input, SourceFetch};
+use super::{source, status_expired, Backends, CallContext, Expired, Input, SourceFetch};
 use crate::clients::socialgraph_client::EdgeQuery;
 use crate::hydration::batch::{Hydrated, HydrationBatch, RawHydrationBatch};
 use crate::hydration::hydrator::EdgeKey;
 use crate::hydration::metrics::record_flock_missing_keys;
 use rustc_hash::FxHashSet;
-use std::iter;
 #[cfg(test)]
 use {
     super::InMemoryCall,
@@ -43,18 +42,12 @@ impl SourceFetch for source::Flock {
     }
 }
 
-fn expired(status: &tonic::Status) -> bool {
-    let timer_expired = iter::successors(std::error::Error::source(status), |err| err.source())
-        .any(|err| err.is::<tonic::TimeoutExpired>());
-    timer_expired || status.code() == tonic::Code::DeadlineExceeded
-}
-
 fn select_result(
     sets: Result<&[Option<FxHashSet<u64>>], &tonic::Status>,
     edges: Vec<RawHydrationBatch<bool>>,
 ) -> Result<Vec<RawHydrationBatch<bool>>, Expired> {
     match sets {
-        Err(status) if expired(status) => Err(Expired),
+        Err(status) if status_expired(status) => Err(Expired),
         Ok(_) | Err(_) => Ok(edges),
     }
 }

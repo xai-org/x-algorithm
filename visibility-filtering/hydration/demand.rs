@@ -2,13 +2,16 @@ use crate::hydration::inventory::{classify, Answer, Effect, Stake};
 use crate::hydration::sources::source;
 use crate::hydration::store::{RequestRow, Store};
 use crate::hydration::{Hydrator, Hydrators};
-use crate::models::{AuthorLabel, ClientSwitch, SafetyLabelType};
+use crate::models::{AuthorLabel, ClientSwitch, SafetyLabelType, SearchQueryScope};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DemandLeaf {
     ViewerLoggedOut,
     ClientHas(ClientSwitch),
+    ViewerOptInSafeSearch,
+    ViewerOptInHideBlockedAndMuted,
+    SearchQueryScopedToAuthor,
     ViewerIsAuthor,
     AuthorIsProtected,
     AuthorHasLabel(AuthorLabel),
@@ -22,7 +25,12 @@ pub(crate) enum DemandLeaf {
 impl DemandLeaf {
     pub(crate) const fn requirements(self) -> Hydrators {
         match self {
-            Self::ViewerLoggedOut | Self::ClientHas(_) | Self::ViewerIsAuthor => Hydrators::empty(),
+            Self::ViewerLoggedOut
+            | Self::ClientHas(_)
+            | Self::ViewerOptInSafeSearch
+            | Self::ViewerOptInHideBlockedAndMuted
+            | Self::SearchQueryScopedToAuthor
+            | Self::ViewerIsAuthor => Hydrators::empty(),
             Self::AuthorIsProtected => Hydrators::of(Hydrator::AuthorSafety),
             Self::AuthorHasLabel(_) => Hydrators::of(Hydrator::AuthorLabels),
             Self::ViewerHasUqfEnabled => Hydrators::of(Hydrator::ViewerSafety),
@@ -256,6 +264,13 @@ fn eval_leaf(
     match leaf {
         DemandLeaf::ViewerLoggedOut => Val::from(facts.viewer_id().is_none()),
         DemandLeaf::ClientHas(switch) => Val::from(facts.client_capability().has(switch)),
+        DemandLeaf::ViewerOptInSafeSearch => Val::from(facts.search().preferences.safe_search),
+        DemandLeaf::ViewerOptInHideBlockedAndMuted => {
+            Val::from(facts.search().preferences.hide_blocked_and_muted)
+        }
+        DemandLeaf::SearchQueryScopedToAuthor => {
+            Val::from(facts.search().query_scope == SearchQueryScope::FromAuthor)
+        }
         DemandLeaf::ViewerIsAuthor => Val::from(facts.viewer_id() == Some(author_id)),
         DemandLeaf::AuthorIsProtected => {
             debug_assert!(allowed.contains(Hydrator::AuthorSafety));

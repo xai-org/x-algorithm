@@ -1,4 +1,4 @@
-use crate::models::PostText;
+use crate::models::{PostText, SearchContext};
 use crate::rules::RequestExperiments;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, LazyLock};
@@ -73,6 +73,7 @@ pub(crate) struct RequestFacts {
     client_capability: ClientCapability,
     rule_switches: RuleSwitchSet,
     experiments: RequestExperiments,
+    search: Option<SearchContext>,
 }
 
 impl Default for RequestFacts {
@@ -89,6 +90,7 @@ impl RequestFacts {
             client_capability,
             rule_switches: RuleSwitchSet::DEFAULT_ON,
             experiments: RequestExperiments::default(),
+            search: None,
         }
     }
 
@@ -112,6 +114,14 @@ impl RequestFacts {
     pub(crate) fn with_experiments(self, experiments: RequestExperiments) -> Self {
         Self {
             experiments,
+            ..self
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn with_search(self, search: SearchContext) -> Self {
+        Self {
+            search: Some(search),
             ..self
         }
     }
@@ -159,6 +169,10 @@ impl RequestFacts {
 
     pub(crate) fn experiments(&self) -> &RequestExperiments {
         &self.experiments
+    }
+
+    pub(crate) fn search(&self) -> SearchContext {
+        self.search.unwrap_or_default()
     }
 }
 

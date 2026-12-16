@@ -8,6 +8,7 @@ pub mod mutual_follow_stats_side_effect;
 pub mod phoenix_experiments_side_effect;
 pub mod phoenix_request_cache_side_effect;
 pub mod publish_seen_ids_to_kafka_side_effect;
+pub mod record_device_account_side_effect;
 pub mod redis_post_candidate_cache_side_effect;
 pub mod reranking_kafka_side_effect;
 pub mod response_diversity_stats_side_effect;

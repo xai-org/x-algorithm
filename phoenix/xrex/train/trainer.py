@@ -1538,7 +1538,11 @@ class Trainer(Config):
                 try:
                     verified = independently_verified.get(checkpoint_path, {})
                     if (verified and not names) or checksum.compare_checksum_dicts(
-                        checksums_file, checksum_dict, rename, names=names
+                        checksums_file,
+                        checksum_dict,
+                        rename,
+                        names=names,
+                        allow_saved_replica_inconsistency=True,
                     ):
                         rank_logger.info("Checkpoint checksums match%s", extra0)
                 except FileNotFoundError:

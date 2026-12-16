@@ -1,11 +1,12 @@
 use super::*;
 use crate::clients::socialgraph_client::Graph;
 use crate::evaluate_tweets::EvaluateTweetsEndpoint;
+use crate::filter_search::FilterSearchEndpoint;
 use crate::filter_tweets::FilterTweetsEndpoint;
 use crate::hydration::sources::{suspended, InMemorySources, Source};
 use crate::post_evaluator::NoTrace;
 use crate::proptest::world::{
-    post_levels, proto_level_for, thrift_level_for, SwappableSources, WorldSpec,
+    post_levels, proto_level_for, search_level_for, thrift_level_for, SwappableSources, WorldSpec,
 };
 use crate::proptest::{check_async_prop, Rng, Shrink};
 use crate::scenario::tweet_data;
@@ -292,6 +293,10 @@ async fn vf_why_agrees_with_serving_evaluator_and_wire_endpoints() {
         Arc::clone(&evaluator),
         switches.clone(),
     ));
+    let filter_search = Arc::new(FilterSearchEndpoint::new(
+        Arc::clone(&evaluator),
+        switches.clone(),
+    ));
     let evaluate_tweets = Arc::new(EvaluateTweetsEndpoint::new(
         Arc::clone(&evaluator),
         switches.clone(),
@@ -308,6 +313,7 @@ async fn vf_why_agrees_with_serving_evaluator_and_wire_endpoints() {
             let why = Arc::clone(&why);
             let evaluator = Arc::clone(&evaluator);
             let filter_tweets = Arc::clone(&filter_tweets);
+            let filter_search = Arc::clone(&filter_search);
             let evaluate_tweets = Arc::clone(&evaluate_tweets);
             async move {
                 let country = case
@@ -484,6 +490,71 @@ async fn vf_why_agrees_with_serving_evaluator_and_wire_endpoints() {
                                 return Err(format!(
                                     "vf-why served label vs EvaluateTweets wire mismatch on {level:?} (quoted_by={:?}):\n  why:  {:?}\n  wire: {:?}",
                                     case.quoted_by, answer.served, wire_label
+                                ));
+                            }
+                        }
+                        Rpc::FilterSearch => {
+                            use vf_pb::search_visibility_result::Outcome as SearchOutcome;
+
+                            sources.set(case.world.build_sources());
+                            let ctx = case
+                                .world
+                                .viewer
+                                .client
+                                .context(case.world.viewer.id, Some(country.as_str()));
+                            let post = PlacedCandidate::standalone(RawCandidate {
+                                tweet_id: TweetId(case.post),
+                                request_author_id: None,
+                            });
+                            let mut batch = ingress::filter_search_batch(
+                                evaluator.rule_engine(),
+                                &switches,
+                                ingress::SearchRequest {
+                                    viewer: RequestViewer::with_context(
+                                        case.world.viewer.id,
+                                        Some(ctx.clone()),
+                                    ),
+                                    search: crate::models::SearchContext::default(),
+                                    rows: vec![post],
+                                },
+                                level,
+                            );
+                            batch.facts =
+                                batch.facts.with_experiments(RequestExperiments::default());
+                            let metrics = Metrics::none()
+                                .request(Endpoint::FilterSearch, RequestLevel::Named(level));
+                            let (_, outcomes) =
+                                evaluator.run(batch, &metrics, &mut NoTrace).await;
+                            let serving_eval = &outcomes[0].evaluation;
+                            if &answer.evaluation != serving_eval {
+                                return Err(format!(
+                                    "vf-why vs PostEvaluator mismatch on {level:?} (FilterSearch):\n  why:     {:?}\n  serving: {:?}",
+                                    answer.evaluation, serving_eval
+                                ));
+                            }
+
+                            sources.set(case.world.build_sources());
+                            let mut req = Request::new(vf_pb::FilterSearchRequest {
+                                safety_level: search_level_for(level).unwrap(),
+                                viewer_id: case.world.viewer.id,
+                                post_ids: vec![case.post],
+                                search_context: None,
+                            });
+                            req.metadata_mut().insert(
+                                "twittercontext",
+                                xai_twittercontext::hydrate_twitter_context(&ctx).unwrap(),
+                            );
+                            let resp = filter_search.handle(req).await.unwrap().into_inner();
+                            let wire_label = match resp.results[0].outcome {
+                                Some(SearchOutcome::Allowed(_)) => label(Class::Allow, NONE),
+                                Some(SearchOutcome::Dropped(_)) => label(Class::Drop, NONE),
+                                Some(SearchOutcome::NotFound(_)) => label(Class::NotFound, NONE),
+                                Some(SearchOutcome::Failed(_)) | None => label(Class::Failed, NONE),
+                            };
+                            if answer.served != wire_label {
+                                return Err(format!(
+                                    "vf-why served label vs FilterSearch wire mismatch on {level:?}:\n  why:  {:?}\n  wire: {:?}",
+                                    answer.served, wire_label
                                 ));
                             }
                         }

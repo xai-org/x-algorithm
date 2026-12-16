@@ -35,6 +35,9 @@ pub const PHOENIX_RANKER_KILL_SWITCH_DECIDER: &str = "disable_home_mixer_phoenix
 
 const VIDEO_COMPLETED_COLUMN: usize = 58;
 
+const HOME_FUTURE_TIME_5M_INDEX: usize = 4;
+const HOME_FUTURE_TIME_5M_SCALE_SECS: f64 = 300.0;
+
 pub struct PhoenixScorer {
     pub dispatch: PredictionDispatch,
 }
@@ -191,6 +194,10 @@ impl Scorer<ScoredPostsQuery, PostCandidate> for PhoenixScorer {
                             c.get_original_tweet_id(),
                             &continuous_indices,
                         ),
+                        home_future_time_5m_secs: home_future_time_5m_secs(
+                            &predictions,
+                            c.get_original_tweet_id(),
+                        ),
                         ..scores
                     },
                     backbone_scores: predictions
@@ -309,4 +316,10 @@ fn continuous_values(
             Some((key, value as f32))
         })
         .collect()
+}
+
+fn home_future_time_5m_secs(predictions: &PredictNextActions, tweet_id: u64) -> Option<f64> {
+    predictions
+        .candidate_continuous_value(&tweet_id, HOME_FUTURE_TIME_5M_INDEX)
+        .map(|value| value * HOME_FUTURE_TIME_5M_SCALE_SECS)
 }

@@ -82,7 +82,7 @@ enum ViewerResolution {
 
 impl Route {
     fn of(level: SafetyLevel) -> Option<Self> {
-        [Rpc::FilterTweets, Rpc::EvaluateTweets]
+        [Rpc::FilterTweets, Rpc::EvaluateTweets, Rpc::FilterSearch]
             .into_iter()
             .find(|&rpc| level.is_carried_by(rpc))
             .map(|rpc| Self { level, rpc })
@@ -159,6 +159,25 @@ impl Why {
                 batch.facts = batch.facts.with_experiments(RequestExperiments::default());
                 (post, batch, Endpoint::FilterTweets)
             }
+            Rpc::FilterSearch => {
+                let post = PlacedCandidate::standalone(raw(ask.post));
+                let search = ingress::SearchRequest {
+                    viewer: RequestViewer::with_context(
+                        ask.viewer,
+                        Some(ask.client.context(ask.viewer, Some(ask.country.as_str()))),
+                    ),
+                    search: crate::models::SearchContext::default(),
+                    rows: vec![post],
+                };
+                let mut batch = ingress::filter_search_batch(
+                    self.post_evaluator.rule_engine(),
+                    &self.client_switches,
+                    search,
+                    level,
+                );
+                batch.facts = batch.facts.with_experiments(RequestExperiments::default());
+                (post, batch, Endpoint::FilterSearch)
+            }
             Rpc::EvaluateTweets => {
                 let (requested, candidates) = match ask.quoted_by {
                     Some(outer) => {
@@ -214,6 +233,15 @@ impl Why {
                 || label(Class::Missing, NONE),
                 |outcome| filter_label(&treatment::filter_tweets_result(outcome)),
             ),
+            Rpc::FilterSearch => {
+                use xai_visibility_filtering_proto::search_visibility_result::Outcome;
+                match treatment::search_result(&evaluation).outcome {
+                    Some(Outcome::Allowed(_)) => label(Class::Allow, NONE),
+                    Some(Outcome::Dropped(_)) => label(Class::Drop, NONE),
+                    Some(Outcome::NotFound(_)) => label(Class::NotFound, NONE),
+                    Some(Outcome::Failed(_)) | None => label(Class::Failed, NONE),
+                }
+            }
             Rpc::EvaluateTweets => match outcome.as_ref().and_then(PostEvaluation::rerendered) {
                 Some(rerendered) => state_label(&treatment::rerendered_state(rerendered.reason)),
                 None => {

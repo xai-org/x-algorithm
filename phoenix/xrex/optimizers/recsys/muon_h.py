@@ -67,20 +67,22 @@ class MuonHConfig(Config):
             params, is_leaf=lambda value: isinstance(value, Parameter)
         )
         optimizer_names = []
+        num_eligible = 0
         num_matched = 0
         for path, param in entries:
             leaf_path = jax.tree_util.keystr(path, simple=True, separator="/").lower()
-            is_muon_h = (
+            is_eligible = (
                 param.x.ndim >= 2
                 and param.lr_multiplier > 0.0
                 and leaf_path.rsplit("/", 1)[-1] not in _BIAS_LEAF_NAMES
-                and any(pattern in leaf_path for pattern in include_patterns)
                 and not any(pattern in leaf_path for pattern in exclude_patterns)
             )
+            is_muon_h = is_eligible and any(pattern in leaf_path for pattern in include_patterns)
+            num_eligible += is_eligible
             num_matched += is_muon_h
             optimizer_names.append(Parameter(x="muon_h" if is_muon_h else "dense", **param.fields))
 
-        if num_matched == 0:
+        if num_eligible > 0 and num_matched == 0:
             raise ValueError(
                 f"optim='muon_h' matched 0 leaves "
                 f"(patterns={include_patterns!r}, exclude={exclude_patterns!r})"
@@ -275,3 +277,50 @@ class MuonHOptimizer:
                 sphere_radii=tree_structure.unflatten(next_radius_leaves),
             ),
         )
+
+    def project_to_sphere(self, params: Any, opt_state: Any) -> Any:
+        is_muon_h_state = lambda node: isinstance(node, MuonHState)
+        muon_h_states = [
+            node
+            for node in jax.tree_util.tree_leaves(opt_state, is_leaf=is_muon_h_state)
+            if is_muon_h_state(node)
+        ]
+        if not muon_h_states:
+            return params
+
+        is_parameter = lambda value: isinstance(value, Parameter)
+        entries, tree_structure = jax.tree_util.tree_flatten_with_path(params, is_leaf=is_parameter)
+        radius_leaves = jax.tree_util.tree_leaves(
+            muon_h_states[0].sphere_radii, is_leaf=is_parameter
+        )
+        projected_leaves = []
+        for (path, param), radius_param in zip(entries, radius_leaves, strict=True):
+            if not hasattr(radius_param.x, "ndim"):
+                projected_leaves.append(param)
+                continue
+
+            leaf_path = jax.tree_util.keystr(path, simple=True, separator="/").lower()
+            weight_f32 = param.x.astype(jnp.float32)
+            split_dim = self._split_fused_param_dim(leaf_path, weight_f32.shape)
+            if split_dim is not None:
+                *leading_dims, num_rows, num_cols = weight_f32.shape
+                split_shape = (*leading_dims, num_rows, num_cols // split_dim, split_dim)
+                weight_blocks = jnp.moveaxis(weight_f32.reshape(split_shape), -2, -3)
+            else:
+                weight_blocks = weight_f32
+
+            weight_norm = frobenius_norm(weight_blocks)
+            sphere_radius = radius_param.x
+            safe_norm = jnp.where(weight_norm > 0.0, weight_norm, 1.0)
+            projected = weight_blocks * jnp.where(
+                sphere_radius > 0.0, sphere_radius / safe_norm, 1.0
+            )
+
+            projected_leaf = (
+                jnp.moveaxis(projected, -3, -2).reshape(param.x.shape)
+                if split_dim is not None
+                else projected
+            )
+            projected_leaves.append(Parameter(projected_leaf.astype(param.x.dtype), **param.fields))
+
+        return tree_structure.unflatten(projected_leaves)

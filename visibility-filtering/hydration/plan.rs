@@ -306,7 +306,8 @@ impl HydrationPlan {
     fn relations(&self) -> impl Iterator<Item = Relation> + '_ {
         Relation::VARIANTS.iter().copied().filter(|&relation| {
             if relation.is_judged() {
-                self.level.is_carried_by(Rpc::EvaluateTweets)
+                (self.level.is_carried_by(Rpc::EvaluateTweets)
+                    || self.level.is_carried_by(Rpc::FilterSearch))
                     && !self.nodes.intersection(relation.reads()).is_empty()
             } else {
                 relation.is_read_by(self.nodes)

@@ -226,6 +226,8 @@ pub struct PostCandidate {
     pub safety_labels: Vec<SafetyLabelInfo>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub negative_sentiment: bool,
+    #[serde(default, skip_serializing_if = "VideoQualityLabels::is_empty")]
+    pub video_quality: VideoQualityLabels,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub semantic_ids: Option<Vec<i32>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -246,6 +248,30 @@ pub struct PostCandidate {
     pub immersive_post_counts: Option<Arc<ImmersivePostCounts>>,
     #[serde(skip)]
     pub immersive_author_engagement_counts: Option<Arc<xai_recsys_proto::EngagementCounts>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoQualityLabels {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub third_party_watermark: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub static_or_near_static: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_high_res: bool,
+}
+
+impl VideoQualityLabels {
+    pub fn is_empty(&self) -> bool {
+        !(self.third_party_watermark || self.static_or_near_static || self.not_high_res)
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            third_party_watermark: self.third_party_watermark || other.third_party_watermark,
+            static_or_near_static: self.static_or_near_static || other.static_or_near_static,
+            not_high_res: self.not_high_res || other.not_high_res,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

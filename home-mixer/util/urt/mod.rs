@@ -15,6 +15,7 @@ pub(crate) mod reverse_chron_following;
 mod video_carousel_marshaller;
 mod wtf_marshaller;
 use crate::models::query::RequestType;
+use crate::util::heads_card::HEADS_CARD_ROUTE;
 use std::collections::BTreeMap;
 use xai_home_mixer_proto::FeedItem;
 use xai_home_mixer_proto::feed_item::Item as FeedItemKind;
@@ -57,6 +58,7 @@ pub(crate) fn make_urt_timeline(
         true,
     ));
 
+    let mut post_entry_id: Option<String> = None;
     let mut entries: Vec<TimelineEntry> = items
         .iter()
         .filter_map(|feed_item| match &feed_item.item {
@@ -86,6 +88,7 @@ pub(crate) fn make_urt_timeline(
                 if let Some(nonce) = entry_id_nonce {
                     entry.entry_id = format!("{}-{}", entry.entry_id, nonce);
                 }
+                post_entry_id = Some(entry.entry_id.clone());
                 Some(entry)
             }
             Some(FeedItemKind::PushToHome(post)) => Some(
@@ -116,6 +119,9 @@ pub(crate) fn make_urt_timeline(
                 f,
                 feed_item.position as i64,
                 initial_sort_index,
+                post_entry_id
+                    .as_deref()
+                    .filter(|_| f.route == HEADS_CARD_ROUTE),
             )),
             Some(FeedItemKind::FeedSurvey(_)) => Some(feed_survey_marshaller::marshal_feed_survey(
                 feed_item.position as i64,

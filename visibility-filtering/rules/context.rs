@@ -1,7 +1,7 @@
 use crate::hydration::{Hydrator, Hydrators};
 use crate::models::{
     ClientCapability, EdgeSet, Placement, PostCandidate, PostEntity, Quote, RequestFacts,
-    RuleSwitchSet, UserCandidate, UserEntity, Viewer, ViewerFeatures, ViewerProfile,
+    RuleSwitchSet, SearchContext, UserCandidate, UserEntity, Viewer, ViewerFeatures, ViewerProfile,
 };
 use crate::params::{CountryList, CountryLists, ViewerCountryMatch};
 use crate::rules::RequestExperiments;
@@ -175,6 +175,11 @@ impl<'a> RuleContext<'a> {
     #[inline]
     pub(super) fn rule_switches(&self) -> RuleSwitchSet {
         self.request_facts().rule_switches()
+    }
+
+    #[inline]
+    pub(super) fn search(&self) -> SearchContext {
+        self.request_facts().search()
     }
 
     #[inline]
