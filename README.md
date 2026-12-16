@@ -2,7 +2,9 @@
 
 This repository contains the core code that determines which posts a viewer sees in the **For You** feed on X. It combines in-network content (from accounts the viewer follows) with out-of-network content (discovered through ML-based retrieval and other mechanisms), filters content based on a variety of inputs, and ranks posts using a transformer model.
 
-## Table of Contents- [Notable Updates](#notable-updates)
+## Table of Contents
+
+- [Notable Updates](#notable-updates)
   - [December 15th, 2026](#december-15th-2026)
   - [December 10th, 2026](#december-10th-2026)
   - [December 5th, 2026](#december-5th-2026)
@@ -27,7 +29,11 @@ This repository contains the core code that determines which posts a viewer sees
 - [Key Design Decisions](#key-design-decisions)
 - [License](#license)
 
----## Notable Updates
+---
+
+
+
+## Notable Updates
 
 ### December 15th, 2026
 
