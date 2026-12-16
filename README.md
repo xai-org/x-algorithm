@@ -2,9 +2,11 @@
 
 This repository contains the core code that determines which posts a viewer sees in the **For You** feed on X. It combines in-network content (from accounts the viewer follows) with out-of-network content (discovered through ML-based retrieval and other mechanisms), filters content based on a variety of inputs, and ranks posts using a transformer model.
 
-## Table of Contents
-
-- [Notable Updates](#notable-updates)
+## Table of Contents- [Notable Updates](#notable-updates)
+  - [December 15th, 2026](#december-15th-2026)
+  - [December 10th, 2026](#december-10th-2026)
+  - [December 5th, 2026](#december-5th-2026)
+  - [November 5th, 2026](#november-5th-2026)
   - [October 26th, 2026](#october-26th-2026)
   - [October 13th, 2026](#october-13th-2026)
   - [October 8th, 2026](#october-8th-2026)
@@ -25,11 +27,23 @@ This repository contains the core code that determines which posts a viewer sees
 - [Key Design Decisions](#key-design-decisions)
 - [License](#license)
 
----
+---## Notable Updates
 
+### December 15th, 2026
 
+- **Ranking weights updated.** The [published defaults](https://github.com/xai-org/x-algorithm/commit/613091db2800fe843e3a3957eb3edf44e71215aa) give more weight to predicted quotes and the `post_video` prediction, and apply a stronger penalty to predicted “Not interested” actions. These weights apply to model predictions, not raw engagement counts.
 
-## Notable Updates
+### December 10th, 2026
+
+- **Content deduplication enabled by default in the ranker.** The [ranker can skip candidates](vm-ranker/scoring/content_dedup.rs) in the same ranking batch when they contain the same original or quoted post, or matching media. The [published defaults](https://github.com/xai-org/x-algorithm/commit/26cc435747ccf318aa57aba1aa4d0e2960405f91) enable this in `vm-ranker` and have Home Mixer send the inputs it needs.
+
+### December 5th, 2026
+
+- **Ranker adjusts predictions for individual viewers.** The [ranker defaults](https://github.com/xai-org/x-algorithm/commit/e19d150d054046b0df526ebd21ac50d818167626) now enable user debiasing, which adjusts selected engagement predictions for a viewer’s tendency to take those actions before combining the predictions into a score.
+
+### November 5th, 2026
+
+- **Ranking can use time spent after leaving the timeline.** The [published defaults](https://github.com/xai-org/x-algorithm/commit/021afa44cb5c5b10afa773cb52c0f5087603d478) enable Phoenix scores for predicted seconds spent continuing a video or visiting a profile after opening it from Home.
 
 ### October 26th, 2026
 
