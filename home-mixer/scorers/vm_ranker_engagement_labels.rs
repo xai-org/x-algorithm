@@ -1,4 +1,4 @@
-use crate::models::candidate::VideoQualityLabels;
+use crate::models::candidate::{PhoenixScores, VideoQualityLabels};
 use std::collections::HashMap;
 use std::time::Duration;
 use xai_safety_label_store::types::SafetyLabelMap;
@@ -25,6 +25,22 @@ impl EngagementIneligible {
 
     pub(crate) fn any(self) -> bool {
         self.reply || self.share || self.click
+    }
+
+    // Mirrors `exclude_ineligible_heads` in vm-ranker/scoring/value_model.rs.
+    pub(crate) fn exclude_heads(self, scores: &mut PhoenixScores) {
+        if self.reply {
+            scores.reply_score = None;
+        }
+        if self.share {
+            scores.share_score = None;
+            scores.share_via_dm_score = None;
+            scores.share_via_copy_link_score = None;
+        }
+        if self.click {
+            scores.click_score = None;
+            scores.click_dwell_time = None;
+        }
     }
 }
 
