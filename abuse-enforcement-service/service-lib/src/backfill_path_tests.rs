@@ -19,6 +19,7 @@ const SUSPEND: PageAction = PageAction::SUSPEND;
 const LIVENESS: PageAction = PageAction::LivenessCheck {};
 const SHR7: PageAction = PageAction::SpamHighRecall {
     lifetime: Lifetime::Days7,
+    policy: None,
 };
 const BB1: (&str, &str) = HEADS[0];
 const RUN: &str = "run-00000001";
@@ -605,6 +606,7 @@ async fn a_post_run_with_a_permanent_cse_author_suspend_upgrades_a_suspended_aut
     };
     let shr = PageAction::PostSpamHighRecall {
         lifetime: Lifetime::Permanent,
+        policy: None,
     };
     let author_cse = PageAction::SuspendAuthor {
         permanent: true,
@@ -617,8 +619,8 @@ async fn a_post_run_with_a_permanent_cse_author_suspend_upgrades_a_suspended_aut
         vec![shr, author_cse],
         vec![LevelRow::Missing],
     );
-    assert_eq!(rec.v, backfill::BACKFILL_RUN_RECORD_VERSION);
     assert_eq!(rec.v, 3);
+    assert!(rec.v < backfill::BACKFILL_RUN_RECORD_VERSION);
     let s = post(Account::Suspended, RUN);
     let post_id = Facts::resolve_target(&s).1;
     b.put_crashed_claim(RUN, EntityType::Post, post_id);

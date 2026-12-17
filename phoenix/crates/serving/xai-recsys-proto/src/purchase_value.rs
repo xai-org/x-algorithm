@@ -127,6 +127,8 @@ impl AppValueEvent {
     }
 }
 
+pub const APP_CONV_EVENT_VALUE_SLOTS: usize = AppConversionLabelEvent::Custom as usize + 1;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ValueTarget {
     Web(ValueEvent, ValueLevel),
@@ -414,6 +416,12 @@ mod tests {
                 format!("APP_CONVERSION_LABEL_EVENT_{}", event.clickhouse_name())
             );
         }
+        assert_eq!(
+            APP_CONV_EVENT_VALUE_SLOTS,
+            (0..)
+                .take_while(|code| AppConversionLabelEvent::try_from(*code).is_ok())
+                .count()
+        );
         assert_eq!(usd_of_micro(4_990_000), 4.99);
     }
 

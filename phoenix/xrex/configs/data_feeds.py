@@ -262,6 +262,7 @@ def _ranking_offline_kafka_dump(mparams, hash_table, use_post_sid, sid_num_level
         ads_pixel_head_masking=mparams.get("ads_pixel_head_masking", False),
         ads_late_window_heads=mparams.get("ads_late_window_heads", False),
         page_records=_page_records(mparams),
+        read_feed_position=bool(mparams.get("ft_position_debias_slots")),
     )
 
 

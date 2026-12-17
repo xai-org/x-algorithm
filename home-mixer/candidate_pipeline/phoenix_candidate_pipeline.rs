@@ -237,9 +237,7 @@ use xai_candidate_pipeline::source::Source;
 use xai_feature_switches::FeatureSwitches;
 use xai_geo_ip::GeoIpLocationClient;
 use xai_redis_client::{NoopRedisClient, XdsRedisClient, XdsRedisConfig};
-use xai_visibility_filtering::tweet_safety_label::{
-    MockTweetSafetyLabelClient, TweetSafetyLabelClient,
-};
+use xai_safety_label_store_client::{MockTweetSafetyLabelClient, TweetSafetyLabelClient};
 use xai_visibility_filtering::vf_client::{MockVfClient, StratoVfClient, VfClient};
 use xai_x_rpc::wily_lookup_service::ShardCoordinate;
 

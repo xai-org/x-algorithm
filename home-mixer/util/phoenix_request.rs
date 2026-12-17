@@ -122,6 +122,9 @@ pub fn build_client_context(query: &ScoredPostsQuery) -> Option<ClientContext> {
         video_muted: query.device_state.video_muted,
         volume_level: query.device_state.volume_level,
         audio_route: query.device_state.audio_route.clone(),
+        curr_session_time: query.device_state.curr_session_time,
+        curr_session_depth: query.device_state.curr_session_depth,
+        prev_session_gap: query.device_state.prev_session_gap,
         ..Default::default()
     })
 }

@@ -31,17 +31,14 @@ pub enum Verdict {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
     SoftIntervention(FosnrReason),
-    Appealable {
-        reason: FosnrReason,
-        limited_actions: &'static [LimitedActionType],
-    },
+    Appealable(FosnrReason),
 }
 
 impl Notice {
     pub(crate) const fn kind(&self) -> ActionKind {
         match self {
             Self::SoftIntervention(_) => ActionKind::SoftIntervention,
-            Self::Appealable { .. } => ActionKind::Appealable,
+            Self::Appealable(_) => ActionKind::Appealable,
         }
     }
 }

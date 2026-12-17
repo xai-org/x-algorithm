@@ -11,8 +11,8 @@ use crate::hydration::sources::{Input, Registered, Reply, Source, SourceFetchers
 use crate::hydration::{
     Cause, HydratedTweet, HydratedUser, Hydration, HydrationPlan, Hydrator, Hydrators, QuoteEntry,
 };
-use crate::metrics::RequestMetrics;
 use crate::metrics::families::HYDRATOR_UNASKED_KEYS;
+use crate::metrics::{Metrics, RequestMetrics};
 use crate::models::{
     AuthorId, EdgeSet, NotificationFilters, RawCandidate, RequestFacts, RetweetMerge, TweetId,
     Viewer, ViewerFeatures,
@@ -71,13 +71,15 @@ impl CallRequest<'_> {
         &self.queries
     }
 
-    pub(super) fn input(&self) -> Input<'_> {
+    pub(super) fn input<'a>(&'a self, metrics: &'a Metrics) -> Input<'a> {
         Input {
             keys: &self.keys,
             viewer_id: self.viewer_id,
             fields: self.fields,
             queries: &self.queries,
             community_posts: &self.community_posts,
+            label: self.group.label(),
+            metrics,
             #[cfg(test)]
             fetcher: self.group.fetcher,
         }

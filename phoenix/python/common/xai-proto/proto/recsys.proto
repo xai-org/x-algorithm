@@ -83,6 +83,9 @@ message ClientContext {
   optional double volume_level = 29;
   optional string audio_route = 30;
   optional uint32 session_served_count = 31;
+  optional fixed64 curr_session_time = 32;
+  optional fixed64 curr_session_depth = 33;
+  optional fixed64 prev_session_gap = 34;
 }
 
 enum DeviceOrientation {
@@ -1694,6 +1697,8 @@ message ScoreInfo {
   repeated uint32 predictionHeads = 8;
   repeated float predictionValues = 9;
   optional bool pageDecoded = 10;
+  repeated uint32 continuousHeads = 11;
+  repeated float continuousValues = 12;
 }
 
 message SlateContext {
@@ -1944,6 +1949,8 @@ message AdInfo {
   reserved "gender_age_country_features";
 
   GenderAgeCountryPost gender_age_country = 40;
+
+  repeated bytes dpa_product_sids = 41;
 }
 
 message AdTargeting {
@@ -2182,6 +2189,7 @@ enum UserActionAggregationType {
   IMMERSIVE_LONG_DWELL_GALLERY_3S_VIEWER_AUTHOR = 40;
   DENSE_WITH_LONG_DWELL_HOME_EXCURSION_ALL_COVERED = 41;
   IMMERSIVE_HOME_POSITIVES_PROFILE_VISIT = 44;
+  IMMERSIVE_HOME_POSITIVES_WATCH_TIME = 45;
   reserved 33, 35;
 }
 

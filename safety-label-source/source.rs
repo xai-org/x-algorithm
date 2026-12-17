@@ -1,7 +1,7 @@
 use enum_map::EnumMap;
 use quanta::Clock;
-use quick_cache::UnitWeighter;
 use quick_cache::sync::{Cache, DefaultLifecycle};
+use quick_cache::{OptionsBuilder, UnitWeighter};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,6 +23,12 @@ const EXPIRED_FLAG: u64 = 1 << 63;
 const HAS_EXPIRY_FLAG: u64 = 1 << 62;
 const TIME_MASK: u64 = !(EXPIRED_FLAG | HAS_EXPIRY_FLAG);
 const HEALTHY_TTL_JITTER_DIVISOR: u64 = 6;
+const TARGET_ENTRIES_PER_SHARD: usize = 8_192;
+const MAX_CACHE_SHARDS: usize = 8_192;
+
+const _: () = {
+    assert!(MAX_CACHE_SHARDS.is_power_of_two());
+};
 
 fn tweet_timestamp_ms(tweet_id: u64) -> u64 {
     const SNOWFLAKE_EPOCH_MS: u64 = 1288834974657;
@@ -194,10 +200,26 @@ struct LocalCache {
     epoch: quanta::Instant,
 }
 
+fn cache_shards(capacity: usize) -> usize {
+    capacity
+        .div_ceil(TARGET_ENTRIES_PER_SHARD)
+        .clamp(1, MAX_CACHE_SHARDS)
+        .next_power_of_two()
+}
+
 fn build_cache<V: Clone>(capacity: usize) -> Cache<u64, V, UnitWeighter, FxBuildHasher> {
-    let cache = Cache::with(
-        capacity,
-        u64::try_from(capacity).unwrap_or(u64::MAX),
+    #[expect(
+        clippy::expect_used,
+        reason = "both capacity options `build` requires are set, so it cannot fail"
+    )]
+    let options = OptionsBuilder::new()
+        .shards(cache_shards(capacity))
+        .estimated_items_capacity(capacity)
+        .weight_capacity(u64::try_from(capacity).unwrap_or(u64::MAX))
+        .build()
+        .expect("capacity options are set");
+    let cache = Cache::with_options(
+        options,
         UnitWeighter,
         FxBuildHasher,
         DefaultLifecycle::default(),
@@ -1770,5 +1792,19 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn cache_shards_scales_with_capacity_and_wires_into_quick_cache() {
+        assert_eq!(cache_shards(0), 1);
+        assert_eq!(cache_shards(8_192), 1);
+        assert_eq!(cache_shards(8_193), 2);
+        assert_eq!(cache_shards(3_000_000), 512);
+        assert_eq!(cache_shards(20_000_000), 4_096);
+        assert_eq!(cache_shards(50_000_000), 8_192);
+        assert_eq!(cache_shards(usize::MAX), MAX_CACHE_SHARDS);
+
+        let cache: EncodedCache = build_cache(32_768);
+        assert_eq!(cache.num_shards(), 4);
     }
 }

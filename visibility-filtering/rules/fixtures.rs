@@ -2,11 +2,11 @@ use crate::hydration::{Hydrator, Hydrators};
 use crate::models::viewer::ClientSwitchSet;
 use crate::models::{
     AuthorFeatures, AuthorLabel, ClientCapability, ClientSwitch, ConversationControlFeatures,
-    Decided, DropReason, EdgeSet, FosnrReason, LabelInterstitial, LimitedActionType,
-    LimitedEngagement, LimitedEngagementReason, MediaInterstitial, MediaRestriction, Notice,
-    NsfwViewerDropReason, PostCandidate, PostEntity, PublicInterest, RequestFacts, SafetyLabelMap,
-    SafetyLabelType, TombstoneReason, TweetFeatures, UserEntity, Verdict, VerifyBlurSupport,
-    Viewer, ViewerAge, ViewerFeatures, ViewerProfile, Withholding,
+    Decided, DropReason, EdgeSet, FosnrReason, LabelInterstitial, LimitedEngagement,
+    LimitedEngagementReason, MediaInterstitial, MediaRestriction, Notice, NsfwViewerDropReason,
+    PostCandidate, PostEntity, PublicInterest, RequestFacts, SafetyLabelMap, SafetyLabelType,
+    TombstoneReason, TweetFeatures, UserEntity, Verdict, VerifyBlurSupport, Viewer, ViewerAge,
+    ViewerFeatures, ViewerProfile, Withholding,
 };
 use crate::rules::RuleId;
 use std::collections::HashSet;
@@ -207,36 +207,13 @@ pub(crate) fn appealed(
     appeal_submitted: bool,
     by: &'static str,
 ) -> Verdict {
-    use LimitedActionType as A;
-    let limited_actions: &'static [LimitedActionType] = if level == 1 {
-        &[A::EditTweet]
-    } else {
-        &[
-            A::Like,
-            A::Reply,
-            A::Retweet,
-            A::QuoteTweet,
-            A::ShareTweetVia,
-            A::AddToBookmarks,
-            A::PinToProfile,
-            A::CopyLink,
-            A::SendViaDm,
-            A::EditTweet,
-            A::Highlight,
-            A::Embed,
-            A::ListsAddRemove,
-        ]
-    };
     Verdict::Fosnr(Decided {
-        value: Notice::Appealable {
-            reason: FosnrReason {
-                policy,
-                level,
-                proactive,
-                appeal_submitted,
-            },
-            limited_actions,
-        },
+        value: Notice::Appealable(FosnrReason {
+            policy,
+            level,
+            proactive,
+            appeal_submitted,
+        }),
         id: id_of(by),
         by,
     })
@@ -371,7 +348,7 @@ pub(crate) fn builder_call(verdict: &Verdict) -> String {
                     ),
                     fosnr(reason.proactive, reason.appeal_submitted, by),
                 ),
-                Notice::Appealable { reason, .. } => (
+                Notice::Appealable(reason) => (
                     format!(
                         "appealed({:?}, {}, {}, {}, {by:?})",
                         reason.policy, reason.level, reason.proactive, reason.appeal_submitted

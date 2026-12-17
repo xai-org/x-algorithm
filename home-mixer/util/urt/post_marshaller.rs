@@ -1,6 +1,7 @@
 use super::client_event::{post_client_event_info, served_type_component};
 use xai_home_mixer_proto::ScoredPost;
 use xai_urt_thrift::entry::{TimelineEntry, TimelineEntryContent};
+use xai_urt_thrift::frame;
 use xai_urt_thrift::item::{TimelineItem, TimelineItemContent};
 use xai_urt_thrift::metadata::{
     ClientEventInfo, ContextType, FeedbackInfo, TopicFeedbackContext, TweetContext,
@@ -51,6 +52,7 @@ pub(super) fn make_tweet_helper(
         destination: None,
         ssp_metadata: None,
         tweet_facepile,
+        supplementary_frame: None,
     }
 }
 
@@ -125,7 +127,15 @@ pub(super) fn marshal_post(
 ) -> TimelineEntry {
     let component = served_type_component(post.served_type);
     let cei = post_client_event_info(&component, post, sort_index as i32);
-    let tweet = make_tweet_helper(post.tweet_id, None, tweet_context_from_post(post));
+    let mut tweet = make_tweet_helper(post.tweet_id, None, tweet_context_from_post(post));
+    tweet.supplementary_frame = post.supplementary_frame.as_ref().map(|f| {
+        frame::Frame::new(
+            f.payload.clone(),
+            f.height as i16,
+            f.is_dismissible,
+            f.placement_id,
+        )
+    });
     TimelineEntry {
         entry_id: format!("{}-{}", ENTRY_NAMESPACE_TWEET, post.tweet_id),
         sort_index,

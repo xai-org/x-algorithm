@@ -1,6 +1,6 @@
 use super::{
     all_map_expired, error_expired, held_by, one_viewer_batch, source, status_expired, Backends,
-    CallContext, Expired, Input, SourceFetch,
+    BatchAttempt, CallContext, Expired, Input, SourceFetch,
 };
 use crate::clients::{
     about_this_account_client, article_client, trusted_friends_client, user_devices_client,
@@ -12,14 +12,18 @@ use crate::hydration::hydrator::EdgeKey;
 use crate::hydration::metrics::record_viewer_country;
 use crate::models::{ArticleLifecycle, CommunityModeration};
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::warn;
 use wingman_client::Exists;
+use xai_x_rpc::retry::is_retryable_error;
 #[cfg(test)]
 use {
     super::InMemoryCall,
     crate::hydration::hydrator::UserPair,
     std::collections::{HashMap, HashSet},
 };
+
+const STRATO_HEDGE_DELAY: Duration = Duration::from_millis(10);
 
 fn expire_or_warn<T>(result: anyhow::Result<T>, context: &str) -> Result<Option<T>, Expired> {
     match result {
@@ -41,10 +45,18 @@ impl SourceFetch for source::ViewerCountry {
         let Some(viewer_id) = input.viewer_id else {
             return Ok(HydrationBatch::default());
         };
-        let country = expire_or_warn(
-            about_this_account_client::tfe_top_country(&backends.strato, viewer_id).await,
-            "tfe_top_country",
-        )?;
+        let country = backends
+            .stratoserver_hedge
+            .run_unary(
+                STRATO_HEDGE_DELAY,
+                input.metrics,
+                input.label,
+                |error: &anyhow::Error| is_retryable_error(error.as_ref()),
+                error_expired,
+                || about_this_account_client::tfe_top_country(&backends.strato, viewer_id),
+            )
+            .await;
+        let country = expire_or_warn(country, "tfe_top_country")?;
         Ok(one_viewer_batch(
             viewer_id,
             country.ok_or(()).map(|c| c.map(Arc::from)),
@@ -79,10 +91,24 @@ impl SourceFetch for source::ArticleLifecycle {
     type Reply = RawHydrationBatch<ArticleLifecycle>;
 
     async fn fetch(backends: &Backends, input: &Input<'_>) -> Result<Self::Reply, Expired> {
-        let rows = article_client::lifecycles(&backends.strato, input.keys).await;
-        if all_map_expired(input.keys.iter().copied(), &rows) {
-            return Err(Expired);
-        }
+        let rows = backends
+            .stratoserver_hedge
+            .run_batch(
+                STRATO_HEDGE_DELAY,
+                input.metrics,
+                input.label,
+                input.keys,
+                || async {
+                    let rows = article_client::lifecycles(&backends.strato, input.keys).await;
+                    let all_expired = all_map_expired(input.keys.iter().copied(), &rows);
+                    BatchAttempt {
+                        batch: rows,
+                        all_expired,
+                    }
+                },
+            )
+            .await
+            .into_result()?;
         Ok(HydrationBatch::from_results_with(
             input.keys.iter().copied(),
             rows,
@@ -152,14 +178,26 @@ impl SourceFetch for source::CommunityModeration {
 
     async fn fetch(backends: &Backends, input: &Input<'_>) -> Result<Self::Reply, Expired> {
         let posts = input.community_posts;
-        let moderations = backends.communities.moderations(posts).await;
-        if all_map_expired(posts.iter().map(|post| post.tweet_id), &moderations) {
-            return Err(Expired);
-        }
-        Ok(HydrationBatch::from_results(
-            posts.iter().map(|post| post.tweet_id),
-            moderations,
-        ))
+        let tweet_ids: Vec<u64> = posts.iter().map(|post| post.tweet_id).collect();
+        let moderations = backends
+            .stratoserver_hedge
+            .run_batch(
+                STRATO_HEDGE_DELAY,
+                input.metrics,
+                input.label,
+                &tweet_ids,
+                || async {
+                    let moderations = backends.communities.moderations(posts).await;
+                    let all_expired = all_map_expired(tweet_ids.iter().copied(), &moderations);
+                    BatchAttempt {
+                        batch: moderations,
+                        all_expired,
+                    }
+                },
+            )
+            .await
+            .into_result()?;
+        Ok(HydrationBatch::from_results(tweet_ids, moderations))
     }
 
     #[cfg(test)]
@@ -216,12 +254,26 @@ impl SourceFetch for source::CommunityViewerRemoved {
             return Ok(HydrationBatch::default());
         };
         let removals = backends
-            .communities
-            .viewer_removals(viewer_id, input.keys)
-            .await;
-        if all_map_expired(input.keys.iter().copied(), &removals) {
-            return Err(Expired);
-        }
+            .stratoserver_hedge
+            .run_batch(
+                STRATO_HEDGE_DELAY,
+                input.metrics,
+                input.label,
+                input.keys,
+                || async {
+                    let removals = backends
+                        .communities
+                        .viewer_removals(viewer_id, input.keys)
+                        .await;
+                    let all_expired = all_map_expired(input.keys.iter().copied(), &removals);
+                    BatchAttempt {
+                        batch: removals,
+                        all_expired,
+                    }
+                },
+            )
+            .await
+            .into_result()?;
         Ok(HydrationBatch::from_results(
             input.keys.iter().copied(),
             removals,

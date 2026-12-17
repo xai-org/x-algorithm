@@ -4,7 +4,9 @@ use crate::clients::simclusters_ann_client::SimClustersAnnClient;
 use crate::models::candidate::{PostCandidate, RetrievalSource};
 use crate::models::engagement_signals::EngagementSignal;
 use crate::models::query::ScoredPostsQuery;
-use crate::params::{EnableSimclustersSource, SimclustersMaxCandidateAgeHours};
+use crate::params::{
+    EnableSimclustersSource, SimclustersMaxCandidateAgeHours, SimclustersMaxResults,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,7 +25,6 @@ use xai_x_thrift::simclusters_ann::{
 };
 
 const MAX_SANN_CANDIDATES: usize = 10_000;
-const MAX_RESULTS: usize = 800;
 const SOURCE_EMBEDDING_TYPE: EmbeddingType = EmbeddingType::LOG_FAV_LONGEST_L2_EMBEDDING_TWEET;
 const CANDIDATE_EMBEDDING_TYPE: EmbeddingType = EmbeddingType::LOG_FAV_BASED_TWEET;
 const MODEL_VERSION: ModelVersion = ModelVersion::MODEL_20M_145K_2020;
@@ -249,7 +250,7 @@ impl Source<ScoredPostsQuery, PostCandidate> for SimclustersSource {
             .collect();
 
         let mut interleaved = interleave_by_post_id(per_query_results);
-        interleaved.truncate(MAX_RESULTS);
+        interleaved.truncate(query.params.get(SimclustersMaxResults) as usize);
         let mut candidates: Vec<PostCandidate> = interleaved
             .into_iter()
             .enumerate()

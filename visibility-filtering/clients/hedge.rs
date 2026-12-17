@@ -1,11 +1,29 @@
+use crate::metrics::families::HEDGE_ATTEMPTS;
+use crate::metrics::Metrics;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash};
+use std::iter;
 use std::pin::pin;
 use std::time::Duration;
 use tokio::time::{sleep, timeout_at, Instant};
 use tower::retry::budget::{Budget, TpsBudget};
 use xai_strato::Bytes;
+
+pub(crate) fn status_expired(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::DeadlineExceeded
+        || iter::successors(std::error::Error::source(status), |err| err.source())
+            .any(|err| err.is::<tonic::TimeoutExpired>())
+}
+
+pub(crate) fn error_expired(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<tonic::TimeoutExpired>()
+            || cause
+                .downcast_ref::<tonic::Status>()
+                .is_some_and(|status| status.code() == tonic::Code::DeadlineExceeded)
+    })
+}
 
 const HEDGE_BUDGET_TTL: Duration = Duration::from_secs(10);
 const HEDGE_BUDGET_MIN_PER_SEC: u32 = 0;
@@ -13,6 +31,14 @@ const HEDGE_BUDGET_RATIO: f32 = 0.05;
 const PARTIAL_WAIT_ALLOWANCE: Duration = Duration::from_millis(5);
 #[cfg(test)]
 const DEPOSITS_PER_HEDGE: usize = (1.0 / HEDGE_BUDGET_RATIO) as usize;
+
+#[derive(Clone, Copy, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+enum HedgeOutcome {
+    Fired,
+    Exhausted,
+    Won,
+}
 
 pub(crate) struct HedgeBudget(TpsBudget);
 
@@ -37,23 +63,44 @@ impl HedgeBudget {
     pub(crate) async fn run_unary<T, E, F, Fut>(
         &self,
         delay: Duration,
+        metrics: &Metrics,
+        label: (&'static str, &'static str),
         is_retryable: impl Fn(&E) -> bool,
+        is_expired: impl Fn(&E) -> bool,
         call: F,
     ) -> Result<T, E>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, E>>,
     {
-        race(&self.0, delay, call, UnaryStrategy { is_retryable }).await
+        race(
+            &self.0,
+            delay,
+            metrics,
+            label,
+            call,
+            UnaryStrategy {
+                is_retryable,
+                is_expired,
+            },
+        )
+        .await
     }
 
-    pub(crate) async fn run_batch<K, B, F, Fut>(&self, delay: Duration, keys: &[K], call: F) -> B
+    pub(crate) async fn run_batch<K, B, F, Fut>(
+        &self,
+        delay: Duration,
+        metrics: &Metrics,
+        label: (&'static str, &'static str),
+        keys: &[K],
+        call: F,
+    ) -> B
     where
         B: HedgeBatch<K>,
         F: FnMut() -> Fut,
         Fut: Future<Output = B>,
     {
-        race(&self.0, delay, call, BatchStrategy { keys }).await
+        race(&self.0, delay, metrics, label, call, BatchStrategy { keys }).await
     }
 }
 
@@ -71,10 +118,10 @@ impl<V> HedgeValue for Option<V> {
 
 impl HedgeValue for Bytes {}
 
-pub(crate) trait HedgeBatch<K> {
+pub(crate) trait HedgeBatch<K>: Sized {
     fn is_complete(&self, keys: &[K]) -> bool;
     fn has_any_ok(&self) -> bool;
-    fn merge(self, second: Self) -> Self;
+    fn merge(self, second: Self) -> (Self, bool);
 }
 
 fn should_replace<V: HedgeValue, E>(existing: &Result<V, E>, candidate: &Result<V, E>) -> bool {
@@ -101,20 +148,23 @@ where
         self.values().any(Result::is_ok)
     }
 
-    fn merge(mut self, second: Self) -> Self {
+    fn merge(mut self, second: Self) -> (Self, bool) {
+        let mut rescued = false;
         for (key, candidate) in second {
             match self.entry(key) {
                 Entry::Vacant(slot) => {
+                    rescued |= candidate.is_ok();
                     slot.insert(candidate);
                 }
                 Entry::Occupied(mut slot) => {
                     if should_replace(slot.get(), &candidate) {
                         *slot.get_mut() = candidate;
+                        rescued = true;
                     }
                 }
             }
         }
-        self
+        (self, rescued)
     }
 }
 
@@ -130,18 +180,23 @@ where
         self.iter().any(Result::is_ok)
     }
 
-    fn merge(mut self, second: Self) -> Self {
+    fn merge(mut self, second: Self) -> (Self, bool) {
+        let mut rescued = false;
         for (idx, candidate) in second.into_iter().enumerate() {
             match self.get_mut(idx) {
                 Some(slot) => {
                     if should_replace(slot, &candidate) {
                         *slot = candidate;
+                        rescued = true;
                     }
                 }
-                None => self.push(candidate),
+                None => {
+                    rescued |= candidate.is_ok();
+                    self.push(candidate);
+                }
             }
         }
-        self
+        (self, rescued)
     }
 }
 
@@ -160,16 +215,18 @@ trait Strategy<R> {
         None
     }
 
-    fn merge(first: R, second: R) -> R;
+    fn merge(&self, primary: R, hedge: R) -> (R, bool);
 }
 
-struct UnaryStrategy<P> {
-    is_retryable: P,
+struct UnaryStrategy<R, X> {
+    is_retryable: R,
+    is_expired: X,
 }
 
-impl<T, E, P> Strategy<Result<T, E>> for UnaryStrategy<P>
+impl<T, E, R, X> Strategy<Result<T, E>> for UnaryStrategy<R, X>
 where
-    P: Fn(&E) -> bool,
+    R: Fn(&E) -> bool,
+    X: Fn(&E) -> bool,
 {
     fn retry_early(&self, first: &Result<T, E>) -> bool {
         first.as_ref().is_err_and(|err| (self.is_retryable)(err))
@@ -179,8 +236,19 @@ where
         response.is_ok()
     }
 
-    fn merge(_first: Result<T, E>, second: Result<T, E>) -> Result<T, E> {
-        second
+    fn merge(&self, primary: Result<T, E>, hedge: Result<T, E>) -> (Result<T, E>, bool) {
+        match (primary, hedge) {
+            (Ok(value), _) => (Ok(value), false),
+            (Err(_), Ok(value)) => (Ok(value), true),
+            (Err(first), Err(second)) => {
+                let err = if (self.is_expired)(&second) && !(self.is_expired)(&first) {
+                    first
+                } else {
+                    second
+                };
+                (Err(err), false)
+            }
+        }
     }
 }
 
@@ -215,12 +283,19 @@ where
         })
     }
 
-    fn merge(first: B, second: B) -> B {
-        first.merge(second)
+    fn merge(&self, primary: B, hedge: B) -> (B, bool) {
+        primary.merge(hedge)
     }
 }
 
-async fn race<R, F, Fut, S>(budget: &TpsBudget, delay: Duration, mut call: F, strategy: S) -> R
+async fn race<R, F, Fut, S>(
+    budget: &TpsBudget,
+    delay: Duration,
+    metrics: &Metrics,
+    label: (&'static str, &'static str),
+    mut call: F,
+    strategy: S,
+) -> R
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = R>,
@@ -230,6 +305,11 @@ where
         Primary(R),
         Hedge(R),
     }
+
+    let (backend, call_name) = label;
+    let record = |outcome: HedgeOutcome| {
+        metrics.count(&HEDGE_ATTEMPTS, [backend, call_name, outcome.into()], 1);
+    };
 
     let result = {
         let mut primary = pin!(call());
@@ -242,33 +322,67 @@ where
         };
 
         if let Some(result) = early {
-            if strategy.retry_early(&result) && budget.withdraw() {
-                call().await
+            if strategy.retry_early(&result) {
+                if budget.withdraw() {
+                    record(HedgeOutcome::Fired);
+                    let (merged, won) = strategy.merge(result, call().await);
+                    if won {
+                        record(HedgeOutcome::Won);
+                    }
+                    merged
+                } else {
+                    record(HedgeOutcome::Exhausted);
+                    result
+                }
             } else {
                 result
             }
         } else if !budget.withdraw() {
+            record(HedgeOutcome::Exhausted);
             primary.await
         } else {
+            record(HedgeOutcome::Fired);
             let mut hedge = pin!(call());
             let first = tokio::select! {
                 biased;
                 result = &mut primary => FirstFinished::Primary(result),
                 result = &mut hedge => FirstFinished::Hedge(result),
             };
-            let (first, second) = match first {
-                FirstFinished::Primary(resp) => (resp, hedge),
-                FirstFinished::Hedge(resp) => (resp, primary),
+            let (first, second, hedge_first) = match first {
+                FirstFinished::Primary(resp) => (resp, hedge, false),
+                FirstFinished::Hedge(resp) => (resp, primary, true),
             };
             if strategy.is_complete(&first) {
-                first
-            } else if let Some(wait_until) = S::partial_wait_cap(&first, delay) {
-                match timeout_at(wait_until, second).await {
-                    Ok(other) => S::merge(first, other),
-                    Err(_) => first,
+                if hedge_first {
+                    record(HedgeOutcome::Won);
                 }
+                first
             } else {
-                S::merge(first, second.await)
+                let other = if let Some(wait_until) = S::partial_wait_cap(&first, delay) {
+                    timeout_at(wait_until, second).await.ok()
+                } else {
+                    Some(second.await)
+                };
+                match other {
+                    None => {
+                        if hedge_first {
+                            record(HedgeOutcome::Won);
+                        }
+                        first
+                    }
+                    Some(other) => {
+                        let (primary, hedge) = if hedge_first {
+                            (other, first)
+                        } else {
+                            (first, other)
+                        };
+                        let (merged, won) = strategy.merge(primary, hedge);
+                        if won {
+                            record(HedgeOutcome::Won);
+                        }
+                        merged
+                    }
+                }
             }
         }
     };
@@ -289,6 +403,7 @@ mod tests {
 
     const DELAY: Duration = Duration::from_millis(20);
     const SLOW_DELAY: Duration = Duration::from_millis(35);
+    const LABEL: (&str, &str) = ("tes", "test_call");
 
     struct DropCounter(Arc<AtomicUsize>);
 
@@ -305,6 +420,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn fast_primary_and_budget_accounting() {
         let budget = HedgeBudget::new();
+        let none = Metrics::none();
         assert!(!budget.0.withdraw());
 
         let mut unary_calls = 0usize;
@@ -312,6 +428,9 @@ mod tests {
             let value = budget
                 .run_unary(
                     DELAY,
+                    &none,
+                    LABEL,
+                    |_| false,
                     |_| false,
                     || {
                         unary_calls += 1;
@@ -331,7 +450,7 @@ mod tests {
 
         for _ in 0..DEPOSITS_PER_HEDGE {
             let empty = budget
-                .run_batch(DELAY, &[] as &[u64], || async {
+                .run_batch(DELAY, &none, LABEL, &[] as &[u64], || async {
                     HashMap::<u64, Result<Option<usize>, &str>>::new()
                 })
                 .await;
@@ -341,7 +460,7 @@ mod tests {
 
         let mut err_calls = 0usize;
         let err_result = budget
-            .run_batch(DELAY, &[1], || {
+            .run_batch(DELAY, &none, LABEL, &[1], || {
                 err_calls += 1;
                 async {
                     sleep(Duration::from_millis(5)).await;
@@ -355,7 +474,7 @@ mod tests {
 
         let mut batch_calls = 0usize;
         let result = budget
-            .run_batch(DELAY, &[1], || {
+            .run_batch(DELAY, &none, LABEL, &[1], || {
                 batch_calls += 1;
                 async {
                     sleep(Duration::from_millis(5)).await;
@@ -372,6 +491,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn slow_primary_hedge_race_and_exhausted_budget() {
         let budget = HedgeBudget::funded(3);
+        let none = Metrics::none();
 
         for primary_wins in [false, true] {
             let mut calls = 0usize;
@@ -381,6 +501,9 @@ mod tests {
             let result = budget
                 .run_unary(
                     DELAY,
+                    &none,
+                    LABEL,
+                    |_| false,
                     |_| false,
                     || {
                         let attempt = calls;
@@ -422,7 +545,7 @@ mod tests {
         let primary_dropped = Arc::new(AtomicUsize::new(0));
         let start = Instant::now();
         let batch = budget
-            .run_batch(DELAY, &[1], || {
+            .run_batch(DELAY, &none, LABEL, &[1], || {
                 let attempt = calls;
                 calls += 1;
                 let dropped = Arc::clone(&primary_dropped);
@@ -452,6 +575,9 @@ mod tests {
         let result = empty_budget
             .run_unary(
                 DELAY,
+                &none,
+                LABEL,
+                |_| false,
                 |_| false,
                 || {
                     calls += 1;
@@ -470,6 +596,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn cancelling_outer_future_drops_both_in_flight_attempts() {
         let budget = HedgeBudget::funded(1);
+        let none = Metrics::none();
         let mut calls = 0usize;
         let dropped = Arc::new(AtomicUsize::new(0));
 
@@ -477,6 +604,9 @@ mod tests {
             DELAY + Duration::from_millis(5),
             budget.run_unary(
                 DELAY,
+                &none,
+                LABEL,
+                |_| false,
                 |_| false,
                 || {
                     calls += 1;
@@ -501,7 +631,10 @@ mod tests {
             let result = budget
                 .run_unary(
                     DELAY,
+                    &none,
+                    LABEL,
                     |_| true,
+                    |_| false,
                     || {
                         let attempt = calls;
                         calls += 1;
@@ -531,12 +664,16 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn unary_early_and_late_errors() {
         let budget = HedgeBudget::funded(1);
+        let none = Metrics::none();
         let mut calls = 0usize;
         let start = Instant::now();
         let result = budget
             .run_unary(
                 DELAY,
+                &none,
+                LABEL,
                 |err: &&str| *err == "retryable",
+                |_| false,
                 || {
                     let attempt = calls;
                     calls += 1;
@@ -561,7 +698,10 @@ mod tests {
         let err = budget
             .run_unary(
                 DELAY,
+                &none,
+                LABEL,
                 |err: &&str| *err == "retryable",
+                |_| false,
                 || {
                     calls += 1;
                     async {
@@ -576,7 +716,7 @@ mod tests {
         assert_eq!(calls, 1);
         assert!(budget.0.withdraw());
 
-        let budget = HedgeBudget::funded(3);
+        let budget = HedgeBudget::funded(9);
         let cases = [
             (25, Err("primary failed"), 15, Ok("hedge"), Ok("hedge")),
             (35, Ok("primary"), 5, Err("hedge failed"), Ok("primary")),
@@ -587,13 +727,22 @@ mod tests {
                 Err("hedge also failed"),
                 Err("hedge also failed"),
             ),
+            (25, Err("retryable"), 15, Err("expired"), Err("retryable")),
+            (35, Err("retryable"), 5, Err("expired"), Err("retryable")),
+            (25, Err("cancelled"), 15, Err("expired"), Err("cancelled")),
+            (35, Err("cancelled"), 5, Err("expired"), Err("cancelled")),
+            (25, Err("expired"), 15, Err("cancelled"), Err("cancelled")),
+            (25, Err("expired"), 15, Err("expired"), Err("expired")),
         ];
         for (p_ms, p_res, h_ms, h_res, expected) in cases {
             let mut calls = 0usize;
             let result = budget
                 .run_unary(
                     DELAY,
-                    |_| true,
+                    &none,
+                    LABEL,
+                    |err: &&str| *err == "retryable",
+                    |err: &&str| *err == "expired",
                     || {
                         let attempt = calls;
                         calls += 1;
@@ -617,6 +766,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn batch_hashmap_merges_partial_and_error_responses() {
         let budget = HedgeBudget::funded(4);
+        let none = Metrics::none();
 
         for (hedge_val, expected) in [
             (Ok(Some("hedge")), Ok(Some("hedge"))),
@@ -625,7 +775,7 @@ mod tests {
             let mut calls = 0usize;
             let start = Instant::now();
             let result = budget
-                .run_batch(DELAY, &[1], || {
+                .run_batch(DELAY, &none, LABEL, &[1], || {
                     let attempt = calls;
                     calls += 1;
                     async move {
@@ -647,7 +797,7 @@ mod tests {
         let mut calls = 0usize;
         let partial_start = Instant::now();
         let result = budget
-            .run_batch(DELAY, &[1, 2, 3, 4], || {
+            .run_batch(DELAY, &none, LABEL, &[1, 2, 3, 4], || {
                 let attempt = calls;
                 calls += 1;
                 async move {
@@ -680,7 +830,7 @@ mod tests {
         let mut bytes_calls = 0usize;
         let bytes_start = Instant::now();
         let bytes_merged = budget
-            .run_batch(SLOW_DELAY, &[1, 2, 3, 4], || {
+            .run_batch(SLOW_DELAY, &none, LABEL, &[1, 2, 3, 4], || {
                 let attempt = bytes_calls;
                 bytes_calls += 1;
                 async move {
@@ -717,9 +867,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn batch_vec_merges_errors_short_responses_and_option_values() {
         let budget = HedgeBudget::funded(2);
+        let none = Metrics::none();
         let mut calls = 0usize;
         let merged = budget
-            .run_batch(SLOW_DELAY, &[1, 2, 3, 4], || {
+            .run_batch(SLOW_DELAY, &none, LABEL, &[1, 2, 3, 4], || {
                 let attempt = calls;
                 calls += 1;
                 async move {
@@ -755,7 +906,7 @@ mod tests {
 
         let mut opt_calls = 0usize;
         let opt_merged = budget
-            .run_batch(DELAY, &[1, 2], || {
+            .run_batch(DELAY, &none, LABEL, &[1, 2], || {
                 let attempt = opt_calls;
                 opt_calls += 1;
                 async move {
@@ -777,13 +928,14 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn batch_partial_wait_caps_to_delay_and_caller_deadline() {
+        let none = Metrics::none();
         for primary_partial in [true, false] {
             for budget_ms in [26u64, 28, 30, 35, 50, 100] {
                 let hedge_budget = HedgeBudget::funded(1);
                 let mut calls = 0usize;
                 let start = Instant::now();
                 let result = hedge_budget
-                    .run_batch(DELAY, &[1, 2], || {
+                    .run_batch(DELAY, &none, LABEL, &[1, 2], || {
                         let attempt = calls;
                         calls += 1;
                         async move {
@@ -824,5 +976,110 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hedge_attempts_records_fired_exhausted_and_won_for_unary_and_batch() {
+        let (metrics, recording) = Metrics::recording();
+        let metrics = &metrics;
+        let outcomes = &|backend: &str, call: &str, expected: &[&str]| {
+            let want: Vec<String> = expected
+                .iter()
+                .map(|o| {
+                    format!("vf_hedge_attempts{{backend={backend},call={call},outcome={o}}} 1")
+                })
+                .collect();
+            assert_eq!(recording.take_rendered(&HEDGE_ATTEMPTS.family), want);
+        };
+
+        let unary = |tokens, p, h, want, expected: &'static [&'static str]| async move {
+            let budget = HedgeBudget::funded(tokens);
+            let mut attempt = 0usize;
+            let res = budget
+                .run_unary(
+                    DELAY,
+                    metrics,
+                    ("about_this_account", "viewer_country"),
+                    |e: &&str| *e == "retryable",
+                    |_| false,
+                    || {
+                        let n = attempt;
+                        attempt += 1;
+                        async move {
+                            let (ms, out) = if n == 0 { p } else { h };
+                            sleep(Duration::from_millis(ms)).await;
+                            out
+                        }
+                    },
+                )
+                .await;
+            assert_eq!(res, want);
+            outcomes("about_this_account", "viewer_country", expected);
+        };
+        unary(1, (100, Ok("p")), (5, Ok("h")), Ok("h"), &["fired", "won"]).await;
+        unary(1, (25, Ok("p")), (50, Ok("h")), Ok("p"), &["fired"]).await;
+        unary(
+            1,
+            (3, Err("retryable")),
+            (3, Ok("h")),
+            Ok("h"),
+            &["fired", "won"],
+        )
+        .await;
+        unary(0, (50, Ok("p")), (0, Ok("h")), Ok("p"), &["exhausted"]).await;
+        unary(
+            0,
+            (2, Err("retryable")),
+            (0, Ok("h")),
+            Err("retryable"),
+            &["exhausted"],
+        )
+        .await;
+
+        type Batch = HashMap<u64, Result<Option<i32>, &'static str>>;
+        let batch = |tokens,
+                     p_ms: Option<u64>,
+                     p_rows: [(u64, Result<Option<i32>, &'static str>); 2],
+                     h_ms,
+                     h_rows,
+                     expected: &'static [&'static str]| async move {
+            let budget = HedgeBudget::funded(tokens);
+            let mut attempt = 0usize;
+            let _ = budget
+                .run_batch(
+                    DELAY,
+                    metrics,
+                    ("articles", "article_lifecycle"),
+                    &[1, 2],
+                    || {
+                        let n = attempt;
+                        attempt += 1;
+                        async move {
+                            if n == 0 {
+                                match p_ms {
+                                    Some(ms) => {
+                                        sleep(Duration::from_millis(ms)).await;
+                                        Batch::from(p_rows)
+                                    }
+                                    None => pending::<Batch>().await,
+                                }
+                            } else {
+                                sleep(Duration::from_millis(h_ms)).await;
+                                Batch::from(h_rows)
+                            }
+                        }
+                    },
+                )
+                .await;
+            outcomes("articles", "article_lifecycle", expected);
+        };
+        let ok = [(1, Ok(Some(1))), (2, Ok(Some(2)))];
+        let partial = [(1, Ok(Some(1))), (2, Err("e"))];
+        let rescued = [(1, Err("m")), (2, Ok(None))];
+        batch(1, Some(25), partial, 10, rescued, &["fired", "won"]).await;
+        batch(1, Some(25), partial, 10, partial, &["fired"]).await;
+        batch(1, Some(30), ok, 5, partial, &["fired"]).await;
+        batch(1, None, partial, 5, partial, &["fired", "won"]).await;
+        batch(0, Some(50), ok, 5, ok, &["exhausted"]).await;
     }
 }

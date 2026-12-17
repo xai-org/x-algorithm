@@ -2,7 +2,7 @@ use crate::models::candidate::{CandidateHelpers, PhoenixScores, PostCandidate};
 use crate::models::query::ScoredPostsQuery;
 use crate::params::{
     EnablePhoenixRequestCacheSideEffect, EnableTeacherScoreSideEffect, TeacherActionIndices,
-    TeacherTtlSeconds,
+    TeacherContinuousIndices, TeacherTtlSeconds,
 };
 use crate::scorers::phoenix_scorer::{is_prod_cluster, PhoenixScorer};
 use crate::side_effects::phoenix_request_cache_side_effect::{
@@ -15,7 +15,9 @@ use xai_candidate_pipeline::component_library::clients::redis_client::RedisClien
 use xai_candidate_pipeline::component_library::utils::is_prod;
 use xai_candidate_pipeline::side_effect::{SideEffect, SideEffectInput};
 use xai_feature_switches::Params;
-use xai_recsys_proto::{ActionName, CandidateSet, ProductSurface, ScoreInfo, TweetInfo};
+use xai_recsys_proto::{
+    ActionName, CandidateSet, ContinuousActionName, ProductSurface, ScoreInfo, TweetInfo,
+};
 use xai_stats_receiver::global_stats_receiver;
 
 const CALLS_METRIC: &str = "TeacherScoreSideEffect.calls";
@@ -38,6 +40,25 @@ fn teacher_action_indices(params: &Params) -> Vec<u32> {
         .into_iter()
         .filter_map(|index| u32::try_from(index).ok())
         .collect()
+}
+
+fn teacher_continuous_indices(params: &Params) -> Vec<u32> {
+    params
+        .get(TeacherContinuousIndices)
+        .into_iter()
+        .filter_map(|index| u32::try_from(index).ok())
+        .collect()
+}
+
+fn served_continuous(scores: &PhoenixScores, action: ContinuousActionName) -> Option<f64> {
+    match action {
+        ContinuousActionName::HomeProfileVisitSecs => scores.home_profile_visit_secs,
+        ContinuousActionName::DwellTime => scores.dwell_time,
+        ContinuousActionName::ClickDwellTime => scores.click_dwell_time,
+        ContinuousActionName::HomeVideoContinuationSecs => scores.home_video_continuation_secs,
+        ContinuousActionName::BridgeProbability => scores.home_future_time_5m_secs,
+        _ => None,
+    }
 }
 
 fn served_prob(scores: &PhoenixScores, action: ActionName) -> Option<f64> {
@@ -78,10 +99,15 @@ pub(crate) fn teacher_entry(
     product_surface: ProductSurface,
     served: &[PostCandidate],
     action_indices: &[u32],
+    continuous_indices: &[u32],
 ) -> CandidateSet {
     let actions: Vec<Option<ActionName>> = action_indices
         .iter()
         .map(|&index| ActionName::try_from(index as i32).ok())
+        .collect();
+    let continuous_actions: Vec<Option<ContinuousActionName>> = continuous_indices
+        .iter()
+        .map(|&index| ContinuousActionName::try_from(index as i32).ok())
         .collect();
     let mut seen = HashSet::new();
     let scored = served
@@ -92,6 +118,14 @@ pub(crate) fn teacher_entry(
                 .iter()
                 .map(|action| served_prob(&c.phoenix_scores, (*action)?).map(|prob| prob as f32))
                 .collect::<Option<Vec<f32>>>()?;
+            let continuous_values: Vec<f32> = continuous_actions
+                .iter()
+                .map(|action| {
+                    action
+                        .and_then(|action| served_continuous(&c.phoenix_scores, action))
+                        .map_or(f32::NAN, |value| value as f32)
+                })
+                .collect();
             Some(TweetInfo {
                 tweet_id: c.get_original_tweet_id(),
                 retweeting_tweet_id: if c.retweeted_tweet_id.is_some() {
@@ -102,6 +136,8 @@ pub(crate) fn teacher_entry(
                 score_info: Some(ScoreInfo {
                     prediction_heads: action_indices.to_vec(),
                     prediction_values,
+                    continuous_heads: continuous_indices.to_vec(),
+                    continuous_values,
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -153,10 +189,18 @@ impl SideEffect<ScoredPostsQuery, PostCandidate> for TeacherScoreSideEffect {
             product_surface(query),
             &input.selected_candidates,
             &teacher_action_indices(params),
+            &teacher_continuous_indices(params),
         );
         if entry.candidates.is_empty() {
             record_call("empty");
             return Ok(());
+        }
+        if entry.candidates.iter().any(|c| {
+            c.score_info
+                .as_ref()
+                .is_some_and(|s| s.continuous_values.iter().any(|v| v.is_nan()))
+        }) {
+            record_call("continuous_missing");
         }
         let key = teacher_cache_key(prediction_request_id);
         let value = encode_cache_value(&entry)?;
@@ -225,6 +269,7 @@ mod tests {
             ProductSurface::HomeTimelineRanking,
             &candidates,
             &[fav, reply],
+            &[],
         );
 
         assert_eq!(entry.user_id, 7);

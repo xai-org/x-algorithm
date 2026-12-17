@@ -482,6 +482,8 @@ impl CandidateHelpers for PostCandidate {
             prediction_heads: Vec::new(),
             prediction_values: Vec::new(),
             page_decoded: None,
+            continuous_heads: Vec::new(),
+            continuous_values: Vec::new(),
         }
     }
 

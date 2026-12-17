@@ -35,9 +35,7 @@ use xai_candidate_pipeline::scorer::Scorer;
 use xai_candidate_pipeline::selector::Selector;
 use xai_candidate_pipeline::side_effect::SideEffect;
 use xai_candidate_pipeline::source::Source;
-use xai_visibility_filtering::tweet_safety_label::{
-    MockTweetSafetyLabelClient, TweetSafetyLabelClient,
-};
+use xai_safety_label_store_client::{MockTweetSafetyLabelClient, TweetSafetyLabelClient};
 use xai_visibility_filtering::vf_client::{MockVfClient, StratoVfClient, VfClient};
 
 pub struct ReverseChronPostsPipeline {

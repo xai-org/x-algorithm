@@ -1,5 +1,7 @@
 use crate::models::candidate::PostCandidate;
 use crate::models::query::ScoredPostsQuery;
+use xai_home_mixer_proto::SafetyLabelType as HM;
+use xai_x_thrift::tweet_safety_label::SafetyLabelType;
 
 const MAX_FOLLOWERS_THRESHOLD: i64 = 10_000;
 
@@ -68,6 +70,39 @@ pub fn quoted_vqv_weight(
     } else {
         0.0
     }
+}
+
+pub fn safety_label_to_proto(label: SafetyLabelType) -> Option<i32> {
+    let v = match label {
+        SafetyLabelType::NSFW_HIGH_PRECISION => HM::NsfwHighPrecision,
+        SafetyLabelType::NSFW_HIGH_RECALL => HM::NsfwHighRecall,
+        SafetyLabelType::NSFA_HIGH_PRECISION => HM::NsfaHighPrecision,
+        SafetyLabelType::NSFA_KEYWORDS_HIGH_PRECISION => HM::NsfaKeywordsHighPrecision,
+        SafetyLabelType::GORE_AND_VIOLENCE_HIGH_PRECISION => HM::GoreAndViolenceHighPrecision,
+        SafetyLabelType::NSFW_REPORTED_HEURISTICS => HM::NsfwReportedHeuristics,
+        SafetyLabelType::GORE_AND_VIOLENCE_REPORTED_HEURISTICS => {
+            HM::GoreAndViolenceReportedHeuristics
+        }
+        SafetyLabelType::NSFW_CARD_IMAGE => HM::NsfwCardImage,
+        SafetyLabelType::DO_NOT_AMPLIFY => HM::DoNotAmplify,
+        SafetyLabelType::NSFA_COMMUNITY_NOTE => HM::NsfaCommunityNote,
+        SafetyLabelType::PDNA => HM::Pdna,
+        SafetyLabelType::EGREGIOUS_NSFW => HM::EgregiousNsfw,
+        SafetyLabelType::GROK_NSFA => HM::GrokNsfa,
+        SafetyLabelType::NSFW_TEXT => HM::NsfwText,
+        SafetyLabelType::NSFA_LIMITED_INVENTORY => HM::NsfaLimitedInventory,
+        SafetyLabelType::GROK_NSFA_LIMITED => HM::GrokNsfaLimited,
+        SafetyLabelType::NSFA_HIGH_RECALL => HM::NsfaHighRecall,
+        SafetyLabelType::GROK_SFA => HM::GrokSfa,
+        SafetyLabelType::MALICIOUS_URL => HM::MaliciousUrl,
+        SafetyLabelType::GROK_SFA_V2 => HM::GrokSfaV2,
+        SafetyLabelType::GROK_NSFA_LIMITED_V2 => HM::GrokNsfaLimitedV2,
+        SafetyLabelType::GROK_NSFA_V2 => HM::GrokNsfaV2,
+        SafetyLabelType::GROK_NSFA_EXPANDED_V2 => HM::GrokNsfaExpandedV2,
+        SafetyLabelType::PTOS_REVIEWED => HM::PtosReviewed,
+        _ => return None,
+    };
+    Some(v.into())
 }
 
 #[cfg(test)]

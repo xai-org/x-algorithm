@@ -4,9 +4,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use xai_abuse_thrift_codec::{Transcoder, SCHEMA_AIS};
-use xai_visibility_filtering::tweet_safety_label::{
-    ProdTweetSafetyLabelClient, TweetSafetyLabelClient,
-};
+use xai_safety_label_store_client::{ProdTweetSafetyLabelClient, TweetSafetyLabelClient};
 
 use crate::decision::ActionSpec;
 
@@ -112,7 +110,12 @@ pub fn drop_carried(
 ) -> Vec<String> {
     let mut dropped = Vec::new();
     for spec in specs.iter_mut() {
-        if let ActionSpec::AddPostLabelsV2 { labels, ttl_msec } = spec {
+        if let ActionSpec::AddPostLabelsV2 {
+            labels,
+            ttl_msec,
+            policy: None,
+        } = spec
+        {
             let until = ttl_msec.map(|t| now_ms.saturating_add(t));
             labels.retain(|l| {
                 let lasts = carried.get(l).is_some_and(|exp| match (exp, until) {
@@ -194,6 +197,7 @@ mod tests {
         ActionSpec::AddPostLabelsV2 {
             labels: labels.iter().map(|l| (*l).to_owned()).collect(),
             ttl_msec,
+            policy: None,
         }
     }
 
@@ -302,5 +306,21 @@ mod tests {
         let mut none = vec![label(&["NsfwHighPrecision"], None)];
         assert!(drop_carried(&mut none, &CarriedLabels::new(), NOW).is_empty());
         assert_eq!(none.len(), 1);
+    }
+
+    #[test]
+    fn policy_coded_post_labels_are_never_dropped_as_already_carried() {
+        let carried = carrying(&[("SpamHighRecall", None), ("RiskyHighVizReply", None)]);
+        for policy in xai_abuse_enforcement_types::action_control::LabelPolicy::ALL {
+            let policy_spec = ActionSpec::AddPostLabelsV2 {
+                labels: vec!["SpamHighRecall".into()],
+                ttl_msec: Some(30 * DAY),
+                policy: Some(policy),
+            };
+            let mut specs = vec![policy_spec.clone(), label(&["RiskyHighVizReply"], None)];
+            let dropped = drop_carried(&mut specs, &carried, NOW);
+            assert_eq!(dropped, ["RiskyHighVizReply"], "{policy:?}");
+            assert_eq!(specs, vec![policy_spec], "{policy:?}");
+        }
     }
 }

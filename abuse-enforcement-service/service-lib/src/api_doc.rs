@@ -96,6 +96,7 @@ pub struct AllowlistDeleteResponse {
         xai_abuse_enforcement_types::action_control::ActionControlHistoryResponse,
         xai_abuse_enforcement_types::action_control::PodView,
         xai_abuse_enforcement_types::action_control::PageAction,
+        xai_abuse_enforcement_types::action_control::LabelPolicy,
         xai_abuse_enforcement_types::action_control::ControlMode,
         xai_abuse_enforcement_types::action_control::ControlEntity,
         xai_abuse_enforcement_types::action_control::ConfidenceLevel,

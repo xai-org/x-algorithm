@@ -11,8 +11,8 @@ use xai_candidate_pipeline::component_library::utils::{
     build_moka_cache_tweet_age, MokaCache, TweetAgeExpiry,
 };
 use xai_candidate_pipeline::hydrator::{CacheStore, TwoPhaseHydrator};
+use xai_safety_label_store_client::TweetSafetyLabelClient;
 use xai_stats_receiver::global_stats_receiver;
-use xai_visibility_filtering::tweet_safety_label::TweetSafetyLabelClient;
 use xai_x_thrift::tweet_safety_label::SafetyLabelType;
 
 const CACHE_SIZE: u64 = 2_000_000;
@@ -179,7 +179,7 @@ mod tests {
     use tonic::Status;
     use xai_candidate_pipeline::filter::Filter;
     use xai_safety_label_store::types::SafetyLabelMap;
-    use xai_visibility_filtering::tweet_safety_label::{SafetyLabelFailure, SafetyLabelsBatch};
+    use xai_safety_label_store_client::{SafetyLabelFailure, SafetyLabelsBatch};
     use xai_x_thrift::tweet_safety_label::SafetyLabel;
 
     struct FakeVfClient {

@@ -445,6 +445,7 @@ async fn a_post_author_suspension_orders_against_the_author() {
 
 const POST_LABEL: PageAction = PageAction::PostSpamHighRecall {
     lifetime: crate::action_control::Lifetime::Permanent,
+    policy: None,
 };
 
 fn author(permanent: bool, policy: SuspensionPolicy) -> PageAction {

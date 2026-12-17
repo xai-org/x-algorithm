@@ -24,6 +24,7 @@ use crate::facts::EntityType;
 use crate::growthbook::DynamicConfig;
 use crate::growthbook_writer::GrowthBookWriter;
 use crate::metrics;
+use xai_abuse_enforcement_types::action_control::LabelPolicy;
 use xai_abuse_proto::enforcement::{AdminAction, AdminActionEvent, ScoreResult};
 
 const PLUGIN_ID: &str = env!("CARGO_PKG_NAME");
@@ -166,6 +167,7 @@ pub enum EnforcementAction {
         user_id: i64,
         labels: Vec<String>,
                                 expires_at_msec: Option<i64>,
+                        policy: Option<LabelPolicy>,
                                 audit_note: String,
     },
                                                 AddPostLabelsV2 {
@@ -173,6 +175,7 @@ pub enum EnforcementAction {
         labels: Vec<String>,
                                 expires_at_msec: Option<i64>,
                         source: String,
+                        policy: Option<LabelPolicy>,
                         audit_note: String,
     },
                                     BounceArkose { user_id: i64, audit_note: String },
@@ -201,10 +204,22 @@ impl EnforcementAction {
         ttl_msec: Option<i64>,
         additional_info: Vec<String>,
     ) -> Self {
+        Self::add_user_label_with_policy(user_id, labels, ttl_msec, None, additional_info)
+    }
+
+                pub fn add_user_label_with_policy(
+        user_id: i64,
+        labels: Vec<String>,
+        ttl_msec: Option<i64>,
+        policy: Option<LabelPolicy>,
+        mut additional_info: Vec<String>,
+    ) -> Self {
+        append_label_policy_info(&mut additional_info, policy);
         Self::AddLabelsV2 {
             user_id,
             labels,
             expires_at_msec: ttl_msec.map(compute_expires_at_msec),
+            policy,
             audit_note: join_audit_info(additional_info),
         }
     }
@@ -216,11 +231,24 @@ impl EnforcementAction {
         head: &str,
         additional_info: Vec<String>,
     ) -> Self {
+        Self::add_post_label_with_policy(tweet_id, labels, ttl_msec, head, None, additional_info)
+    }
+
+                pub fn add_post_label_with_policy(
+        tweet_id: i64,
+        labels: Vec<String>,
+        ttl_msec: Option<i64>,
+        head: &str,
+        policy: Option<LabelPolicy>,
+        mut additional_info: Vec<String>,
+    ) -> Self {
+        append_label_policy_info(&mut additional_info, policy);
         Self::AddPostLabelsV2 {
             tweet_id,
             labels,
             expires_at_msec: ttl_msec.map(compute_expires_at_msec),
             source: post_label_source(head),
+            policy,
             audit_note: join_audit_info(additional_info),
         }
     }
@@ -257,12 +285,29 @@ impl EnforcementAction {
             ActionSpec::SuspendUser { perm, policy } => {
                 Self::suspend_user(user_id, *perm, policy.clone(), additional_info)
             }
-            ActionSpec::AddLabelsV2 { labels, ttl_msec } => {
-                Self::add_user_label(user_id, labels.clone(), *ttl_msec, additional_info)
-            }
-            ActionSpec::AddPostLabelsV2 { labels, ttl_msec } => {
-                Self::add_post_label(entity_id, labels.clone(), *ttl_msec, head, additional_info)
-            }
+            ActionSpec::AddLabelsV2 {
+                labels,
+                ttl_msec,
+                policy,
+            } => Self::add_user_label_with_policy(
+                user_id,
+                labels.clone(),
+                *ttl_msec,
+                *policy,
+                additional_info,
+            ),
+            ActionSpec::AddPostLabelsV2 {
+                labels,
+                ttl_msec,
+                policy,
+            } => Self::add_post_label_with_policy(
+                entity_id,
+                labels.clone(),
+                *ttl_msec,
+                head,
+                *policy,
+                additional_info,
+            ),
             ActionSpec::Arkose => Self::bounce_arkose(user_id, additional_info),
             ActionSpec::Captcha => Self::bounce_captcha(user_id, additional_info),
             ActionSpec::SpamLivenessCheck => Self::spam_liveness_check(user_id, additional_info),
@@ -346,6 +391,7 @@ impl EnforcementAction {
                 user_id,
                 labels,
                 expires_at_msec,
+                policy,
                 ..
             } => {
                 let user_entity = json!({
@@ -354,10 +400,7 @@ impl EnforcementAction {
                         "entityId": {"longId": user_id}
                     }
                 });
-                let safety_label = match expires_at_msec {
-                    Some(expires_at_msec) => json!({"expiresAtMsec": expires_at_msec}),
-                    None => json!({}),
-                };
+                let safety_label = build_safety_label(None, *expires_at_msec, *policy);
                 let labels_json: Vec<Value> = labels
                     .iter()
                     .map(|label| {
@@ -391,6 +434,7 @@ impl EnforcementAction {
                 labels,
                 expires_at_msec,
                 source,
+                policy,
                 ..
             } => {
                 let tweet_entity = json!({
@@ -399,12 +443,8 @@ impl EnforcementAction {
                         "entityId": {"longId": tweet_id}
                     }
                 });
-                let safety_label = match expires_at_msec {
-                    Some(expires_at_msec) => {
-                        json!({"source": source, "expiresAtMsec": expires_at_msec})
-                    }
-                    None => json!({"source": source}),
-                };
+                let safety_label =
+                    build_safety_label(Some(source.as_str()), *expires_at_msec, *policy);
                 let labels_json: Vec<Value> = labels
                     .iter()
                     .map(|label| {
@@ -445,6 +485,36 @@ impl EnforcementAction {
                 SPAM_LIVENESS_CHECK_POLICY_TAG,
             ),
         }
+    }
+}
+
+fn build_safety_label(
+    source: Option<&str>,
+    expires_at_msec: Option<i64>,
+    policy: Option<LabelPolicy>,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    if let Some(source) = source {
+        obj.insert("source".into(), json!(source));
+    }
+    if let Some(expires_at_msec) = expires_at_msec {
+        obj.insert("expiresAtMsec".into(), json!(expires_at_msec));
+    }
+    if let Some(policy) = policy {
+        obj.insert(
+            "labelMetadata".into(),
+            json!({
+                "policyInViolation": policy.ais_policy_in_violation(),
+            }),
+        );
+    }
+    Value::Object(obj)
+}
+
+fn append_label_policy_info(additional_info: &mut Vec<String>, policy: Option<LabelPolicy>) {
+    if let Some(policy) = policy {
+        additional_info.push(format!("policy: {}", policy.ais_policy_in_violation()));
+        additional_info.push(format!("reason_code: {}", policy.as_str()));
     }
 }
 
@@ -4525,6 +4595,7 @@ mod tests {
         let label = ActionSpec::AddLabelsV2 {
             labels: vec!["LowQualityReply".into()],
             ttl_msec: Some(7 * 24 * 60 * 60 * 1000),
+            policy: None,
         };
         let action = EnforcementAction::from_spec(&label, 2, 2, "", vec![]);
         let v = action.to_json();
@@ -4535,6 +4606,7 @@ mod tests {
         let post_label = ActionSpec::AddPostLabelsV2 {
             labels: vec!["RiskyHighVizReply".into()],
             ttl_msec: Some(7 * 24 * 60 * 60 * 1000),
+            policy: None,
         };
         let action = EnforcementAction::from_spec(&post_label, 555, 999, "", vec![]);
         assert!(matches!(
@@ -4638,6 +4710,7 @@ mod tests {
                 &ActionSpec::AddPostLabelsV2 {
                     labels: vec![label.into()],
                     ttl_msec: None,
+                    policy: None,
                 },
                 555,
                 999,
@@ -4788,6 +4861,7 @@ mod tests {
             &ActionSpec::AddLabelsV2 {
                 labels: vec![crate::gizmoduck_labels::CLIENT_EVENT_PHOENIX_SKIP.into()],
                 ttl_msec: Some(30 * 86_400_000),
+                policy: None,
             },
             9,
             9,
@@ -4822,6 +4896,110 @@ mod tests {
         let mut by_ordinal = payload.clone();
         *by_ordinal.pointer_mut(label_id).unwrap() = json!(118);
         assert_eq!(encode(&payload).unwrap(), encode(&by_ordinal).unwrap());
+    }
+
+    #[test]
+    fn policy_coded_spam_high_recall_encodes_label_metadata_through_ais_schema() {
+        use xai_abuse_thrift_codec::{SCHEMA_AIS, Transcoder};
+
+        let t = Transcoder::from_schema_bytes(SCHEMA_AIS).unwrap();
+        let method = t
+            .lookup_method(
+                "com.twitter.agenttools.ais.thriftscala.ActionIntakeService",
+                "intakeAction",
+            )
+            .expect("intakeAction");
+        let encode = |p: &Value| {
+            t.encode_call(
+                method.thrift_method_name,
+                method.arg_field_name,
+                method.arg_field_id,
+                method.request_type,
+                p,
+                1,
+            )
+        };
+
+        for policy in LabelPolicy::ALL {
+            let expected_ais_policy = policy.ais_policy_in_violation();
+            let expected_reason = policy.as_str();
+
+            let user_action = EnforcementAction::from_spec(
+                &ActionSpec::AddLabelsV2 {
+                    labels: vec![SPAM_HIGH_RECALL_LABEL.into()],
+                    ttl_msec: Some(30 * 86_400_000),
+                    policy: Some(policy),
+                },
+                101,
+                101,
+                "QuoteSpamAmplifier",
+                vec!["head: QuoteSpamAmplifier".into()],
+            );
+            let user_payload = build_intake_request(
+                user_action.actor_header(),
+                user_action.to_json(),
+                AIS_TOOL,
+                Some(user_action.audit_note()),
+            );
+            let user_safety_label = user_payload
+                .pointer("/action/addLabelsV2/labels/0/nonPolicyBasedLabel/label/labelReferenceWithSafetyLabel/safetyLabel")
+                .expect("user safetyLabel");
+            assert_eq!(
+                user_safety_label["labelMetadata"],
+                json!({"policyInViolation": expected_ais_policy}),
+                "user safetyLabel.labelMetadata for {policy:?}",
+            );
+            assert!(user_safety_label["expiresAtMsec"].as_i64().is_some());
+            assert!(
+                user_action.audit_note().contains(&format!(
+                    "policy: {expected_ais_policy}; reason_code: {expected_reason}"
+                )),
+                "user audit note missing policy metadata: {}",
+                user_action.audit_note(),
+            );
+            encode(&user_payload).unwrap_or_else(|e| {
+                panic!("user AddLabelsV2 failed AIS schema encoding for {policy:?}: {e}")
+            });
+
+            let post_action = EnforcementAction::from_spec(
+                &ActionSpec::AddPostLabelsV2 {
+                    labels: vec![SPAM_HIGH_RECALL_LABEL.into()],
+                    ttl_msec: None,
+                    policy: Some(policy),
+                },
+                202,
+                101,
+                "QuoteSpamPost",
+                vec!["head: QuoteSpamPost".into()],
+            );
+            let post_payload = build_intake_request(
+                post_action.actor_header(),
+                post_action.to_json(),
+                AIS_TOOL,
+                Some(post_action.audit_note()),
+            );
+            let post_safety_label = post_payload
+                .pointer("/action/addLabelsV2/labels/0/nonPolicyBasedLabel/label/labelReferenceWithSafetyLabel/safetyLabel")
+                .expect("post safetyLabel");
+            assert_eq!(
+                *post_safety_label,
+                json!({
+                    "source": "xai-abuse-enforcement-service/QuoteSpamPost",
+                    "labelMetadata": {"policyInViolation": expected_ais_policy},
+                }),
+                "post safetyLabel for {policy:?}",
+            );
+            assert!(
+                post_action.audit_note().contains(&format!(
+                    "policy: {expected_ais_policy}; reason_code: {expected_reason}"
+                )),
+                "post audit note missing policy metadata: {}",
+                post_action.audit_note(),
+            );
+            encode(&post_payload).unwrap_or_else(|e| {
+                panic!("post AddPostLabelsV2 failed AIS schema encoding for {policy:?}: {e}")
+            });
+        }
     }
 
 

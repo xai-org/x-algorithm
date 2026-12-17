@@ -21,8 +21,8 @@ use tonic::async_trait;
 use xai_candidate_pipeline::component_library::clients::StratoClient;
 use xai_candidate_pipeline::scorer::Scorer;
 use xai_recsys_proto::{ClientContext, PredictNextActionsRequest, VmRankSpec};
+use xai_safety_label_store_client::TweetSafetyLabelClient;
 use xai_stats_receiver::global_stats_receiver;
-use xai_visibility_filtering::tweet_safety_label::TweetSafetyLabelClient;
 use xai_vm_ranker_proto::experiment::PostTopics;
 use xai_vm_ranker_proto::{RankRequest, RankResponse, RankedCandidate};
 
@@ -420,7 +420,7 @@ mod tests {
     use tonic::Status;
     use xai_candidate_pipeline::component_library::clients::MockStratoClient;
     use xai_feature_switches::{AuthorRulesEvaluator, FeatureSwitches, RecipientBuilder};
-    use xai_visibility_filtering::tweet_safety_label::SafetyLabelsBatch;
+    use xai_safety_label_store_client::SafetyLabelsBatch;
     use xai_vm_ranker_proto::experiment::CandidatePayload;
     use xai_x_thrift::tweet_safety_label::{SafetyLabel, SafetyLabelType};
 

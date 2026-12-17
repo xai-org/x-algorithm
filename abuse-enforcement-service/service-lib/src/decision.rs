@@ -1,3 +1,5 @@
+use xai_abuse_enforcement_types::action_control::LabelPolicy;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     Skip(String),
@@ -13,10 +15,12 @@ pub enum ActionSpec {
     AddLabelsV2 {
         labels: Vec<String>,
         ttl_msec: Option<i64>,
+        policy: Option<LabelPolicy>,
     },
     AddPostLabelsV2 {
         labels: Vec<String>,
         ttl_msec: Option<i64>,
+        policy: Option<LabelPolicy>,
     },
     Arkose,
     Captcha,

@@ -176,17 +176,22 @@ impl<K: Eq + Hash, V> crate::clients::hedge::HedgeBatch<K> for HydrationBatch<K,
         })
     }
 
-    fn merge(mut self, second: Self) -> Self {
+    fn merge(mut self, second: Self) -> (Self, bool) {
+        let mut rescued = false;
         for (key, candidate) in second.results {
             let replace = match self.results.get(&key) {
                 None => true,
                 Some(existing) => candidate.hedge_rank() > existing.hedge_rank(),
             };
             if replace {
+                rescued |= matches!(
+                    candidate,
+                    Hydrated::Found(_) | Hydrated::Partial(_) | Hydrated::NotFound
+                );
                 self.results.insert(key, candidate);
             }
         }
-        self
+        (self, rescued)
     }
 }
 

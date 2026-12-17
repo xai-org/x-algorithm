@@ -26,6 +26,7 @@ async fn bed() -> TestBed {
             ControlMode::Live,
             vec![PageAction::PostSpamHighRecall {
                 lifetime: Lifetime::Days30,
+                policy: None,
             }],
         )],
     })

@@ -143,7 +143,7 @@ fn every_evaluation_arm_obeys_each_rpcs_failure_and_projection_contract() {
             "EvaluateTweets failure mismatch for {evaluation:?}"
         );
 
-        let filter_row = filter_tweets_result(PostEvaluation {
+        let filter_row = filter_tweets_result(&PostEvaluation {
             tweet_id: TweetId(1),
             placement: Placement::Standalone,
             source_tweet_id: None,

@@ -10,6 +10,5 @@ mod proptests;
 pub mod search;
 #[cfg(test)]
 mod test_support;
-pub mod tweet_safety_label;
 pub mod vf_client;
 mod vf_rpc;

@@ -68,7 +68,8 @@ impl ForYouFeedServer {
         };
         let heads_cards = async {
             if heads_card::shows(&result.query) {
-                heads_card::add_rows(self.jetfuel_client.as_ref(), &result.query, &mut items).await;
+                heads_card::add_cards(self.jetfuel_client.as_ref(), &result.query, &mut items)
+                    .await;
             }
         };
         let (trace_frame, ()) = tokio::join!(trace_frame, heads_cards);

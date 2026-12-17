@@ -16,6 +16,7 @@ const SUSPEND: PageAction = PageAction::SUSPEND;
 const LIVENESS: PageAction = PageAction::LivenessCheck {};
 const SHR7: PageAction = PageAction::SpamHighRecall {
     lifetime: Lifetime::Days7,
+    policy: None,
 };
 const TOPIC: &str = "abuse.embeddings.user_decisions";
 const COMPOSITE: &str = "addLabelsV2+spamLivenessCheck";

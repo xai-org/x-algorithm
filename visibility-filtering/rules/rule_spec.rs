@@ -1,8 +1,8 @@
 use crate::hydration::{Hydrator, Hydrators};
 use crate::models::{
-    DropReason, EmergencyCopy, FosnrReason, LabelInterstitial, LimitedActionType,
-    LimitedEngagementReason, MediaInterstitial, MediaRestriction, Notice, NsfwViewerDropReason,
-    PublicInterest, SafetyLabelMap, SafetyLabelType, TombstoneReason, Withholding,
+    DropReason, EmergencyCopy, FosnrReason, LabelInterstitial, LimitedEngagementReason,
+    MediaInterstitial, MediaRestriction, Notice, NsfwViewerDropReason, PublicInterest,
+    SafetyLabelMap, SafetyLabelType, TombstoneReason, Withholding,
 };
 use crate::result_label::snake as snake_case;
 use crate::rules::RuleContext;
@@ -259,14 +259,6 @@ fn snake(value: &impl std::fmt::Debug) -> String {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct FosnrViolation {
-    pub(super) label: SafetyLabelType,
-    pub(super) policy: AppealablePolicy,
-    pub(super) level: i8,
-    pub(super) limited_actions: &'static [LimitedActionType],
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct FosnrNotice {
     pub(super) label: SafetyLabelType,
     pub(super) policy: AppealablePolicy,
@@ -295,7 +287,7 @@ pub(super) enum ActionSpec {
     MediaRestriction(MediaRestriction),
     SoftIntervention(FosnrNotice),
     LimitedEngagement(LimitedEngagementReason),
-        Appealable(&'static [FosnrViolation]),
+        Appealable(&'static [FosnrNotice]),
     LabelInterstitial(LabelInterstitialSpec),
 }
 
@@ -402,7 +394,7 @@ pub(super) const fn soft_intervention(
     })
 }
 
-pub(super) const fn appealable(violations: &'static [FosnrViolation]) -> ActionSpec {
+pub(super) const fn appealable(violations: &'static [FosnrNotice]) -> ActionSpec {
     ActionSpec::Appealable(violations)
 }
 
@@ -433,33 +425,29 @@ pub(super) const fn legacy_nsfw_interstitial() -> ActionSpec {
 }
 
 #[cfg(test)]
+impl FosnrNotice {
+    fn spelled(self) -> String {
+        format!(
+            "{} {:?} level {}",
+            spelled_label(self.label),
+            self.policy,
+            self.level
+        )
+    }
+}
+
+#[cfg(test)]
 impl ActionSpec {
     pub(super) fn spelled(&self) -> String {
         match self {
             ActionSpec::Drop(reason) => format!("{:?}", reason.reason()),
             ActionSpec::Tombstone(reason) => format!("{reason:?}"),
             ActionSpec::MediaRestriction(restriction) => format!("{restriction:?}"),
-            ActionSpec::SoftIntervention(FosnrNotice {
-                label,
-                policy,
-                level,
-            }) => format!("{} {policy:?} level {level}", spelled_label(*label)),
+            ActionSpec::SoftIntervention(notice) => notice.spelled(),
             ActionSpec::LimitedEngagement(reason) => format!("{reason:?}"),
-            ActionSpec::Appealable(violations) => violations
+            ActionSpec::Appealable(notices) => notices
                 .iter()
-                .map(
-                    |&FosnrViolation {
-                         label,
-                         policy,
-                         level,
-                         limited_actions,
-                     }| {
-                        format!(
-                            "{} {policy:?} level {level} limits {limited_actions:?}",
-                            spelled_label(label)
-                        )
-                    },
-                )
+                .map(|notice| notice.spelled())
                 .collect::<Vec<_>>()
                 .join(", "),
             ActionSpec::LabelInterstitial(kind) => format!("{kind:?}"),
@@ -512,15 +500,9 @@ impl ActionSpec {
             }
             Self::MediaRestriction(restriction) => Some(Contribution::Media(restriction.clone())),
             Self::LimitedEngagement(reason) => Some(Contribution::Engagement(*reason)),
-            Self::SoftIntervention(FosnrNotice {
-                label,
-                policy,
-                level,
-            }) => ctx.post(Hydrator::TweetSafetyLabels).map(|post| {
+            Self::SoftIntervention(notice) => ctx.post(Hydrator::TweetSafetyLabels).map(|post| {
                 Contribution::Notice(Notice::SoftIntervention(fosnr_reason(
-                    *label,
-                    *policy,
-                    *level,
+                    *notice,
                     &post.safety_labels,
                 )))
             }),
@@ -625,26 +607,18 @@ impl Not for Truth {
     }
 }
 
-fn appeal(violations: &[FosnrViolation], labels: &SafetyLabelMap) -> Option<Notice> {
-    let violation = violations
+fn appeal(notices: &[FosnrNotice], labels: &SafetyLabelMap) -> Option<Notice> {
+    let notice = notices
         .iter()
-        .find(|violation| labels.has_label(violation.label))?;
-    Some(Notice::Appealable {
-        reason: fosnr_reason(violation.label, violation.policy, violation.level, labels),
-        limited_actions: violation.limited_actions,
-    })
+        .find(|notice| labels.has_label(notice.label))?;
+    Some(Notice::Appealable(fosnr_reason(*notice, labels)))
 }
 
-fn fosnr_reason(
-    label: SafetyLabelType,
-    policy: AppealablePolicy,
-    level: i8,
-    labels: &SafetyLabelMap,
-) -> FosnrReason {
+fn fosnr_reason(notice: FosnrNotice, labels: &SafetyLabelMap) -> FosnrReason {
     FosnrReason {
-        policy,
-        level,
-        proactive: !labels.is_by_agent(label),
+        policy: notice.policy,
+        level: notice.level,
+        proactive: !labels.is_by_agent(notice.label),
         appeal_submitted: labels.has_label(SafetyLabelType::FOSNR_APPEAL_SUBMITTED),
     }
 }

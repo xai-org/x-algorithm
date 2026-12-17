@@ -1,4 +1,5 @@
-use crate::clients::hedge::HedgeBudget;
+use crate::clients::hedge::{status_expired, HedgeBudget};
+use crate::metrics::Metrics;
 use anyhow::Context;
 use rustc_hash::FxHashSet;
 use std::time::Duration;
@@ -16,7 +17,7 @@ use xai_x_rpc::retry::is_retryable_error;
 const REVERSE_EDGE_CHUNK_SIZE: usize = 500;
 
 const FLOCK_APERTURE_SIZE: usize = 12;
-const HEDGE_DELAY: Duration = Duration::from_millis(20);
+const HEDGE_DELAY: Duration = Duration::from_millis(8);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, strum::IntoStaticStr, strum::VariantArray)]
 #[strum(serialize_all = "snake_case")]
@@ -84,6 +85,8 @@ pub trait SocialgraphClient: Send + Sync {
         &self,
         viewer_id: Option<u64>,
         queries: &[EdgeQuery],
+        label: (&'static str, &'static str),
+        metrics: &Metrics,
     ) -> Result<Vec<Option<FxHashSet<u64>>>, tonic::Status>;
 }
 
@@ -218,6 +221,8 @@ impl SocialgraphClient for ProdSocialgraphClient {
         &self,
         viewer_id: Option<u64>,
         queries: &[EdgeQuery],
+        label: (&'static str, &'static str),
+        metrics: &Metrics,
     ) -> Result<Vec<Option<FxHashSet<u64>>>, tonic::Status> {
         let (request, counts) = select_request(viewer_id, queries)?;
         let mut first_request = Some(request);
@@ -226,7 +231,10 @@ impl SocialgraphClient for ProdSocialgraphClient {
             .hedge_budget
             .run_unary(
                 HEDGE_DELAY,
+                metrics,
+                label,
                 |err| is_retryable_error(err),
+                status_expired,
                 || {
                     let body = first_request.take();
                     let mut client = self.flock_client.inner().clone();

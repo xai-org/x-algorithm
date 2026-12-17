@@ -13,10 +13,10 @@ pub use xai_abuse_enforcement_types::action_control::{
     ACTION_CONTROL_RECORD_VERSION, ActionControlHistoryEntry, ActionControlHistoryResponse,
     ActionControlListResponse, ActionControlPutRequest, ActionControlRecord, ActionControlSeen,
     ActionControlSeenRow, ActionControlView, AllowedActions, ConfidenceEvidence, ConfidenceLevel,
-    ConfidenceView, ControlEntity, ControlMode, CseLists, EvidenceOverride, LevelRow, Lifetime,
-    PageAction, PodActionControlView, PostLabelName, ROLLOUT_ALL_BP, ROWS_RECORD_VERSION,
-    RowSetting, RowView, RowsRequest, SafetyChecksByEntity, SuspensionPolicy, UnreadableRecord,
-    in_rollout, rollout_bucket,
+    ConfidenceView, ControlEntity, ControlMode, CseLists, EvidenceOverride,
+    LABEL_POLICY_RECORD_VERSION, LabelPolicy, LevelRow, Lifetime, PageAction, PodActionControlView,
+    PostLabelName, ROLLOUT_ALL_BP, ROWS_RECORD_VERSION, RowSetting, RowView, RowsRequest,
+    SafetyChecksByEntity, SuspensionPolicy, UnreadableRecord, in_rollout, rollout_bucket,
 };
 
 mod levels;
@@ -157,25 +157,30 @@ pub fn page_specs(actions: &[PageAction]) -> Vec<ActionSpec> {
     sorted
         .into_iter()
         .map(|a| match a {
-            PageAction::SpamHighRecall { lifetime } => ActionSpec::AddLabelsV2 {
+            PageAction::SpamHighRecall { lifetime, policy } => ActionSpec::AddLabelsV2 {
                 labels: vec![SPAM_HIGH_RECALL.into()],
                 ttl_msec: lifetime.ttl_msec(),
+                policy,
             },
             PageAction::PhoenixSkip { lifetime } => ActionSpec::AddLabelsV2 {
                 labels: vec![CLIENT_EVENT_PHOENIX_SKIP.into()],
                 ttl_msec: lifetime.ttl_msec(),
+                policy: None,
             },
-            PageAction::PostSpamHighRecall { lifetime } => ActionSpec::AddPostLabelsV2 {
+            PageAction::PostSpamHighRecall { lifetime, policy } => ActionSpec::AddPostLabelsV2 {
                 labels: vec![SPAM_HIGH_RECALL.into()],
                 ttl_msec: lifetime.ttl_msec(),
+                policy,
             },
             PageAction::HideReply { lifetime } => ActionSpec::AddPostLabelsV2 {
                 labels: vec![RISKY_HIGH_VIZ_REPLY.into()],
                 ttl_msec: lifetime.ttl_msec(),
+                policy: None,
             },
             PageAction::PostLabel { label, lifetime } => ActionSpec::AddPostLabelsV2 {
                 labels: vec![label.as_str().into()],
                 ttl_msec: lifetime.ttl_msec(),
+                policy: None,
             },
             PageAction::LivenessCheck {} => ActionSpec::SpamLivenessCheck,
             PageAction::Suspend { permanent, policy }
@@ -189,7 +194,7 @@ pub fn page_specs(actions: &[PageAction]) -> Vec<ActionSpec> {
 
 pub fn label_only(actions: &[PageAction]) -> Option<&'static str> {
     match actions {
-        [PageAction::SpamHighRecall { .. }] => Some(SPAM_HIGH_RECALL),
+        [PageAction::SpamHighRecall { policy: None, .. }] => Some(SPAM_HIGH_RECALL),
         [PageAction::PhoenixSkip { .. }] => Some(CLIENT_EVENT_PHOENIX_SKIP),
         _ => None,
     }
@@ -226,8 +231,16 @@ pub fn action_specs_value(specs: &[ActionSpec]) -> Value {
             ActionSpec::SuspendUser { perm, policy } => out.push(serde_json::json!({
                 "kind": "suspend", "permanent": perm, "policy": policy,
             })),
-            ActionSpec::AddLabelsV2 { labels, ttl_msec }
-            | ActionSpec::AddPostLabelsV2 { labels, ttl_msec } => {
+            ActionSpec::AddLabelsV2 {
+                labels,
+                ttl_msec,
+                policy,
+            }
+            | ActionSpec::AddPostLabelsV2 {
+                labels,
+                ttl_msec,
+                policy,
+            } => {
                 let kind = if matches!(spec, ActionSpec::AddLabelsV2 { .. }) {
                     "label"
                 } else {
@@ -241,6 +254,10 @@ pub fn action_specs_value(specs: &[ActionSpec]) -> Value {
                             o["permanent"] = Value::Bool(false);
                         }
                         None => o["permanent"] = Value::Bool(true),
+                    }
+                    if let Some(p) = policy {
+                        o["policy"] = Value::String(p.ais_policy_in_violation().to_owned());
+                        o["reason_code"] = Value::String(p.as_str().to_owned());
                     }
                     out.push(o);
                 }
@@ -867,9 +884,9 @@ pub(crate) fn new_nonce() -> u64 {
 
 fn label_days(a: &PageAction) -> Option<i64> {
     match a {
-        PageAction::SpamHighRecall { lifetime }
+        PageAction::SpamHighRecall { lifetime, .. }
         | PageAction::PhoenixSkip { lifetime }
-        | PageAction::PostSpamHighRecall { lifetime }
+        | PageAction::PostSpamHighRecall { lifetime, .. }
         | PageAction::HideReply { lifetime }
         | PageAction::PostLabel { lifetime, .. } => {
             Some(lifetime.ttl_msec().map_or(i64::MAX, |t| t / 86_400_000))
@@ -949,6 +966,13 @@ pub fn harsher_because(
                         && new > old
                     {
                         why.push("makes the label last longer".into());
+                    }
+                    if a.label_policy() != b.label_policy() {
+                        why.push(format!(
+                            "changes the label policy ({} to {})",
+                            b.label_policy().map_or("none", LabelPolicy::as_str),
+                            a.label_policy().map_or("none", LabelPolicy::as_str),
+                        ));
                     }
                 }
             }
@@ -1046,7 +1070,9 @@ fn covered_by(rule: &Value, page: &[Value]) -> bool {
                 field(rule, "policy") == field(p, "policy") && (!permanent(rule) || permanent(p))
             }
             Some("label" | "post_label") => {
-                field(rule, "label") == field(p, "label") && days(rule) <= days(p)
+                field(rule, "label") == field(p, "label")
+                    && days(rule) <= days(p)
+                    && (rule.get("policy").is_none() || field(rule, "policy") == field(p, "policy"))
             }
             Some("liveness_check") => true,
             _ => false,
@@ -2878,9 +2904,11 @@ mod tests {
     const LIVENESS: PageAction = PageAction::LivenessCheck {};
     const SHR7: PageAction = PageAction::SpamHighRecall {
         lifetime: Lifetime::Days7,
+        policy: None,
     };
     const SHR30: PageAction = PageAction::SpamHighRecall {
         lifetime: Lifetime::Days30,
+        policy: None,
     };
 
         fn on() -> ControlConfig {
@@ -3664,7 +3692,8 @@ mod tests {
             vec![
                 ActionSpec::AddLabelsV2 {
                     labels: vec!["SpamHighRecall".into()],
-                    ttl_msec: Some(604_800_000)
+                    ttl_msec: Some(604_800_000),
+                    policy: None,
                 },
                 ActionSpec::SpamLivenessCheck,
                 ActionSpec::SuspendUser {
@@ -3675,11 +3704,13 @@ mod tests {
         );
         assert_eq!(
             page_specs(&[PageAction::PostSpamHighRecall {
-                lifetime: Lifetime::Permanent
+                lifetime: Lifetime::Permanent,
+                policy: None,
             }]),
             vec![ActionSpec::AddPostLabelsV2 {
                 labels: vec!["SpamHighRecall".into()],
-                ttl_msec: None
+                ttl_msec: None,
+                policy: None,
             }]
         );
         let phoenix30 = PageAction::PhoenixSkip {
@@ -3690,16 +3721,28 @@ mod tests {
             vec![
                 ActionSpec::AddLabelsV2 {
                     labels: vec!["ClientEventPhoenixSkip".into()],
-                    ttl_msec: Some(2_592_000_000)
+                    ttl_msec: Some(2_592_000_000),
+                    policy: None,
                 },
                 ActionSpec::AddLabelsV2 {
                     labels: vec!["SpamHighRecall".into()],
-                    ttl_msec: Some(604_800_000)
+                    ttl_msec: Some(604_800_000),
+                    policy: None,
                 },
                 ActionSpec::SpamLivenessCheck,
             ]
         );
         assert_eq!(label_only(&[SHR30]), Some("SpamHighRecall"));
+        for policy in LabelPolicy::ALL {
+            assert_eq!(
+                label_only(&[PageAction::SpamHighRecall {
+                    lifetime: Lifetime::Days30,
+                    policy: Some(policy),
+                }]),
+                None,
+                "policy-coded SpamHighRecall ({policy:?}) must not skip on bare label name"
+            );
+        }
         assert_eq!(label_only(&[phoenix30]), Some("ClientEventPhoenixSkip"));
         assert_eq!(label_only(&[SHR30, LIVENESS]), None);
         assert_eq!(label_only(&[SHR30, phoenix30]), None);
@@ -3713,7 +3756,8 @@ mod tests {
             vec![
                 ActionSpec::AddPostLabelsV2 {
                     labels: vec!["RiskyHighVizReply".into()],
-                    ttl_msec: None
+                    ttl_msec: None,
+                    policy: None,
                 },
                 ActionSpec::SuspendUser {
                     perm: false,
@@ -3725,7 +3769,8 @@ mod tests {
             page_specs(&[hide(Lifetime::Days7)]),
             vec![ActionSpec::AddPostLabelsV2 {
                 labels: vec!["RiskyHighVizReply".into()],
-                ttl_msec: Some(604_800_000)
+                ttl_msec: Some(604_800_000),
+                policy: None,
             }]
         );
         assert_eq!(
@@ -3747,14 +3792,17 @@ mod tests {
             ActionSpec::AddLabelsV2 {
                 labels: vec!["SpamHighRecall".into(), "Other".into()],
                 ttl_msec: Some(7 * 86_400_000),
+                policy: None,
             },
             ActionSpec::AddPostLabelsV2 {
                 labels: vec!["SpamHighRecall".into()],
                 ttl_msec: None,
+                policy: None,
             },
             ActionSpec::AddLabelsV2 {
                 labels: vec!["X".into()],
                 ttl_msec: Some(43_200_000),
+                policy: None,
             },
             ActionSpec::SpamLivenessCheck,
             ActionSpec::Arkose,
@@ -4097,6 +4145,7 @@ mod tests {
                         ControlMode::Live,
                         vec![PageAction::PostSpamHighRecall {
                             lifetime: Lifetime::Days7,
+                            policy: None,
                         }],
                     )
                 },
@@ -4238,6 +4287,7 @@ mod tests {
                     ControlMode::Live,
                     vec![PageAction::PostSpamHighRecall {
                         lifetime: Lifetime::Days30,
+                        policy: None,
                     }],
                 )
             },
@@ -5577,7 +5627,8 @@ mod tests {
     async fn the_list_says_the_service_takes_the_skips_and_their_default() {
         let (ac, _) = loaded(&[]).await;
         let list = ac.list(&on(), baked_safety()).await;
-        assert_eq!(list.feature_version, 11);
+        assert_eq!(list.feature_version, ACTION_CONTROL_RECORD_VERSION);
+        assert_eq!(list.feature_version, 12);
         let view = list.follower_skip.unwrap();
         assert_eq!(view, crate::safety_checks::follower_skip_view());
         assert!(view.today_threshold < view.ceiling);
@@ -8041,12 +8092,14 @@ mod tests {
                 },
                 PageAction::PostSpamHighRecall {
                     lifetime: Lifetime::Permanent,
+                    policy: None,
                 },
             ]),
             vec![
                 ActionSpec::AddPostLabelsV2 {
                     labels: vec!["SpamHighRecall".into()],
                     ttl_msec: None,
+                    policy: None,
                 },
                 ActionSpec::SuspendUser {
                     perm: true,
@@ -8105,6 +8158,7 @@ mod tests {
         };
         let label = PageAction::PostSpamHighRecall {
             lifetime: Lifetime::Permanent,
+            policy: None,
         };
         assert_eq!(
             harsher_because(
@@ -8219,6 +8273,7 @@ mod tests {
         };
         let label = PageAction::PostSpamHighRecall {
             lifetime: Lifetime::Permanent,
+            policy: None,
         };
         let post_put = |mode, actions, expected_version| ActionControlPutRequest {
             entity_type: ControlEntity::Post,
@@ -8285,5 +8340,151 @@ mod tests {
             (ControlMode::Recording, 1),
             "an older image keeps the log-only copy it held"
         );
+    }
+
+    #[tokio::test]
+    async fn policy_coded_spam_high_recall_pairs_with_phoenix_skip_and_writes_v12() {
+        let user_shr = PageAction::SpamHighRecall {
+            lifetime: Lifetime::Days30,
+            policy: Some(LabelPolicy::QuoteSpam),
+        };
+        let phoenix = PageAction::PhoenixSkip {
+            lifetime: Lifetime::Days30,
+        };
+        let post_shr = PageAction::PostSpamHighRecall {
+            lifetime: Lifetime::Days30,
+            policy: Some(LabelPolicy::QuoteSpam),
+        };
+
+        let user_specs = page_specs(&[user_shr, phoenix]);
+        assert_eq!(
+            user_specs,
+            vec![
+                ActionSpec::AddLabelsV2 {
+                    labels: vec!["SpamHighRecall".into()],
+                    ttl_msec: Some(30 * 86_400_000),
+                    policy: Some(LabelPolicy::QuoteSpam),
+                },
+                ActionSpec::AddLabelsV2 {
+                    labels: vec!["ClientEventPhoenixSkip".into()],
+                    ttl_msec: Some(30 * 86_400_000),
+                    policy: None,
+                },
+            ]
+        );
+        assert_eq!(
+            action_specs_value(&user_specs),
+            serde_json::json!([
+                {
+                    "kind": "label",
+                    "label": "SpamHighRecall",
+                    "ttl_days": 30,
+                    "permanent": false,
+                    "policy": "PlatformManipulation",
+                    "reason_code": "QuoteSpam",
+                },
+                {
+                    "kind": "label",
+                    "label": "ClientEventPhoenixSkip",
+                    "ttl_days": 30,
+                    "permanent": false,
+                }
+            ])
+        );
+        assert_eq!(
+            action_specs_value(&page_specs(&[post_shr])),
+            serde_json::json!([
+                {
+                    "kind": "post_label",
+                    "label": "SpamHighRecall",
+                    "ttl_days": 30,
+                    "permanent": false,
+                    "policy": "PlatformManipulation",
+                    "reason_code": "QuoteSpam",
+                }
+            ])
+        );
+
+        let rec = |actions| ActionControlRecord {
+            v: LABEL_POLICY_RECORD_VERSION,
+            entity_type: ControlEntity::User,
+            head: "QuoteSpamBot".into(),
+            classifier: None,
+            band: None,
+            mode: ControlMode::Live,
+            actions,
+            reason: "r".into(),
+            updated_by: "u".into(),
+            key_id: "k".into(),
+            updated_at_ms: 0,
+            version: 1,
+            write_nonce: 0,
+            confidence: None,
+            evidence: None,
+            evidence_override: None,
+            admit_unlisted_labels: false,
+            rollout_bp: None,
+            follower_threshold: None,
+            skip_high_credibility: None,
+            verified_organization_skips: None,
+        };
+        assert_eq!(
+            harsher_because(Some(&rec(vec![SHR30])), &rec(vec![user_shr]), None),
+            vec!["changes the label policy (none to QuoteSpam)".to_owned()]
+        );
+        assert!(
+            harsher_because(
+                Some(&rec(vec![user_shr, phoenix])),
+                &rec(vec![user_shr, phoenix]),
+                None,
+            )
+            .is_empty()
+        );
+
+        let (ac, store) = loaded(&[]).await;
+        let first = set(&ac, put("QuoteSpamBot", ControlMode::Recording, vec![])).await;
+        assert!(first.is_ok(), "{first:?}");
+
+        let dup = ActionControl::validate(
+            &put("QuoteSpamBot", ControlMode::Live, vec![SHR30, user_shr]),
+            &[],
+        );
+        assert!(matches!(dup, Err(SetError::Invalid("duplicate_action", _))));
+
+        let saved = set(
+            &ac,
+            ActionControlPutRequest {
+                expected_version: Some(1),
+                ..put("QuoteSpamBot", ControlMode::Live, vec![user_shr, phoenix])
+            },
+        )
+        .await;
+        assert!(saved.is_ok(), "{saved:?}");
+        let row = stored(&store, "user/h/QuoteSpamBot");
+        assert_eq!(row.v, LABEL_POLICY_RECORD_VERSION);
+        assert_eq!(row.actions, vec![user_shr, phoenix]);
+
+        let post_first = set(
+            &ac,
+            ActionControlPutRequest {
+                entity_type: ControlEntity::Post,
+                ..put("QuoteSpamPost", ControlMode::Recording, vec![])
+            },
+        )
+        .await;
+        assert!(post_first.is_ok(), "{post_first:?}");
+        let post_saved = set(
+            &ac,
+            ActionControlPutRequest {
+                entity_type: ControlEntity::Post,
+                expected_version: Some(1),
+                ..put("QuoteSpamPost", ControlMode::Live, vec![post_shr])
+            },
+        )
+        .await;
+        assert!(post_saved.is_ok(), "{post_saved:?}");
+        let post_row = stored(&store, "post/h/QuoteSpamPost");
+        assert_eq!(post_row.v, LABEL_POLICY_RECORD_VERSION);
+        assert_eq!(post_row.actions, vec![post_shr]);
     }
 }

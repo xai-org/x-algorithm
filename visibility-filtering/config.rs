@@ -9,8 +9,11 @@ pub const ENV_APP_ENV: &str = "APP_ENV";
 pub const ENV_FS_PATH: &str = "VF_FS_PATH";
 pub const ENV_GIZMODUCK_CLIENT_ID: &str = "VF_GIZMODUCK_CLIENT_ID";
 pub const ENV_TWEMCACHE_CLIENT_NAME: &str = "VF_TWEMCACHE_CLIENT_NAME";
+pub const ENV_SLS_XDS_LISTENER: &str = "SAFETY_LABEL_STORE_CLIENT_XDS_LISTENER";
+pub const ENV_SLS_TLS_NAME: &str = "SAFETY_LABEL_STORE_CLIENT_TLS_NAME";
 
 const DEFAULT_FS_PATH: &str = "/usr/local/config/features/visibility/main/rust_vf.yml";
+const DEFAULT_SLS_XDS_LISTENER: &str = "xai-safety-label-store.prod.visibility:grpc";
 
 pub fn fs_path() -> String {
     std::env::var(ENV_FS_PATH).unwrap_or_else(|_| DEFAULT_FS_PATH.to_string())
@@ -21,10 +24,6 @@ pub(crate) fn gizmoduck_client_id() -> String {
         std::env::var(ENV_GIZMODUCK_CLIENT_ID).ok().as_deref(),
         std::env::var(ENV_APP_ENV).ok().as_deref(),
     )
-}
-
-pub(crate) fn twemcache_client_name() -> String {
-    resolve_twemcache_client_name(std::env::var(ENV_TWEMCACHE_CLIENT_NAME).ok().as_deref())
 }
 
 pub fn resolve_gizmoduck_client_id(configured: Option<&str>, app_env: Option<&str>) -> String {
@@ -78,10 +77,6 @@ pub(crate) fn tweet_cache_capacity() -> Option<usize> {
     cache_capacity(ENV_TWEET_CACHE_CAPACITY)
 }
 
-pub(crate) fn safety_label_cache_capacity() -> Option<usize> {
-    cache_capacity(ENV_SAFETY_LABEL_CACHE_CAPACITY)
-}
-
 fn cache_capacity(name: &str) -> Option<usize> {
     let value = std::env::var(name).ok();
     let capacity = parse_capacity(value.as_deref());
@@ -105,10 +100,6 @@ fn parse_capacity(value: Option<&str>) -> Option<usize> {
     (capacity > 0).then_some(capacity)
 }
 
-pub(crate) fn cache_warm_enabled() -> bool {
-    parse_env_flag(std::env::var(ENV_CACHE_WARM_ENABLED).ok().as_deref())
-}
-
 pub(crate) fn pure_core_read_through() -> bool {
     parse_env_flag_default(
         std::env::var(ENV_PURE_CORE_READ_THROUGH).ok().as_deref(),
@@ -116,8 +107,21 @@ pub(crate) fn pure_core_read_through() -> bool {
     )
 }
 
-pub(crate) fn parse_env_flag(value: Option<&str>) -> bool {
-    parse_env_flag_default(value, false)
+pub(crate) fn sls_xds_listener() -> String {
+    xai_visibility_common::client_rpc::env_override(
+        std::env::var(ENV_SLS_XDS_LISTENER).ok().as_deref(),
+        DEFAULT_SLS_XDS_LISTENER.to_owned(),
+    )
+}
+
+pub(crate) fn sls_tls_name(datacenter: &str) -> String {
+    xai_visibility_common::client_rpc::env_override(
+        std::env::var(ENV_SLS_TLS_NAME).ok().as_deref(),
+        xai_visibility_common::client_rpc::visibility_tls_domain(
+            "xai-safety-label-store",
+            datacenter,
+        ),
+    )
 }
 
 pub(crate) fn parse_env_flag_default(value: Option<&str>, default: bool) -> bool {
@@ -134,7 +138,7 @@ pub(crate) fn parse_env_flag_default(value: Option<&str>, default: bool) -> bool
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_CACHE_CAPACITY, app_env_logs_ddg_impressions, parse_capacity, parse_env_flag,
+        DEFAULT_CACHE_CAPACITY, app_env_logs_ddg_impressions, parse_capacity,
         parse_env_flag_default, refuse_test_users, resolve_gizmoduck_client_id,
         resolve_twemcache_client_name,
     };
@@ -224,7 +228,7 @@ mod tests {
             (Some("yes"), true),
             (Some("on"), true),
         ] {
-            assert_eq!(parse_env_flag(value), expected, "{value:?}");
+            assert_eq!(parse_env_flag_default(value, false), expected, "{value:?}");
         }
     }
 

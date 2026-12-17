@@ -30,6 +30,7 @@ async fn post_page_actions_never_waive_the_follower_ceiling() {
         PageAction::SUSPEND_AUTHOR,
         PageAction::PostSpamHighRecall {
             lifetime: action_control::Lifetime::Days30,
+            policy: None,
         },
     ] {
         let bed = post_bed(action).await;
@@ -118,6 +119,7 @@ async fn grey_badge_skips_through_full_decision_path_even_with_credibility_skip_
             ControlMode::Live,
             vec![PageAction::PostSpamHighRecall {
                 lifetime: action_control::Lifetime::Days30,
+                policy: None,
             }],
         )
     };

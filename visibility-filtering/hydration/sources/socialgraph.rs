@@ -20,7 +20,7 @@ impl SourceFetch for source::Flock {
         let queries = input.queries;
         let sets = backends
             .socialgraph
-            .select_edges(input.viewer_id, queries)
+            .select_edges(input.viewer_id, queries, input.label, input.metrics)
             .await;
         let edges = edge_batches(queries, sets.as_deref());
         select_result(sets.as_deref(), edges)

@@ -185,13 +185,11 @@ pub(crate) fn visibility_fields(
 mod tests {
     use super::*;
     use xai_visibility_filtering::models::{DropReason, SafetyResult};
-    use xai_visibility_filtering::tweet_safety_label::SafetyLabelFailure;
 
     fn visibility(action: Action) -> Result<TweetVisibility> {
         Ok(TweetVisibility {
             action,
             reason: None,
-            safety_labels: Err(SafetyLabelFailure::LookupFailed),
         })
     }
 

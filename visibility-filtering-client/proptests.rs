@@ -17,9 +17,6 @@ use tonic::transport::{Channel, Endpoint, Server};
 use tonic::{Request, Response, Status};
 use xai_strato::MValCodec;
 use xai_visibility_filtering_proto as vf_pb;
-use xai_visibility_filtering_proto::safety_label_store_service_server::{
-    SafetyLabelStoreService, SafetyLabelStoreServiceServer,
-};
 use xai_visibility_filtering_proto::visibility_filtering_service_server::{
     VisibilityFilteringService, VisibilityFilteringServiceServer,
 };
@@ -48,15 +45,11 @@ use crate::notifications::{
     Notification, NotificationOutcome, NotificationsClient, PostKind, PostNotification,
 };
 use crate::test_support::RecordingReceiver;
-use crate::tweet_safety_label::{
-    ProdTweetSafetyLabelClient, TweetSafetyLabelClient, channel_params, proto_to_safety_label,
-    proto_to_safety_label_map,
-};
 use crate::vf_client::{
     SafetyLevel, VfClient, XAI_VF_MAX_BATCH_SIZE, XaiVfClient, action_from_strato_reason,
     chunk_results, plan_evaluate_chunks, result_to_visibility,
 };
-use crate::vf_rpc::{ClientRpc, RpcCall, env_override, visibility_tls_domain};
+use crate::vf_rpc::{FILTER_TWEETS, RpcCall};
 
 
 const DEFAULT_SEED: u64 = 0x5646_434C_4945_4E54;
@@ -127,18 +120,6 @@ impl Rng {
             3 => 33,
             4 => i32::MAX,
             _ => self.next_u64() as i32,
-        }
-    }
-
-    fn f64_edge(&mut self) -> f64 {
-        match self.usize(7) {
-            0 => 0.0,
-            1 => -0.0,
-            2 => f64::NAN,
-            3 => f64::INFINITY,
-            4 => f64::NEG_INFINITY,
-            5 => 1.0,
-            _ => (self.next_u64() as f64) / (u64::MAX as f64),
         }
     }
 }
@@ -290,7 +271,6 @@ async fn check_async_prop<T, G, P, Fut>(
 struct MockSchedule {
     filter_tweets: HashMap<Vec<u64>, Result<vf_pb::VisibilityFilterResponse, Status>>,
     evaluate_tweets: Vec<Result<vf_pb::EvaluateTweetsResponse, Status>>,
-    get_safety_labels: HashMap<Vec<u64>, Result<vf_pb::GetSafetyLabelsResponse, Status>>,
     filter_notifications: Vec<Result<vf_pb::FilterNotificationsResponse, Status>>,
 }
 
@@ -304,28 +284,6 @@ struct HarnessState {
 #[derive(Clone)]
 struct MockServer {
     state: Arc<Mutex<HarnessState>>,
-}
-
-impl MockServer {
-    fn handle_safety_labels(
-        &self,
-        req: vf_pb::GetSafetyLabelsRequest,
-    ) -> Result<vf_pb::GetSafetyLabelsResponse, Status> {
-        let s = self.state.lock().unwrap();
-        if let Some(resp) = s.schedule.get_safety_labels.get(&req.tweet_ids).cloned() {
-            resp
-        } else {
-            let results = req
-                .tweet_ids
-                .into_iter()
-                .map(|id| (id, sample_proto_label_map(id)))
-                .collect();
-            Ok(vf_pb::GetSafetyLabelsResponse {
-                results,
-                failed_ids: Vec::new(),
-            })
-        }
-    }
 }
 
 #[tonic::async_trait]
@@ -348,7 +306,6 @@ impl VisibilityFilteringService for MockServer {
                         tweet_id: t.tweet_id,
                         action: Some(action_from_tag((t.tweet_id % 7) as u8).into()),
                         filtered_reason: None,
-                        safety_labels: Some(sample_proto_label_map(t.tweet_id)),
                     })
                     .collect(),
             })
@@ -425,17 +382,6 @@ impl VisibilityFilteringService for MockServer {
     }
 }
 
-#[tonic::async_trait]
-impl SafetyLabelStoreService for MockServer {
-    async fn get_safety_labels(
-        &self,
-        request: Request<vf_pb::GetSafetyLabelsRequest>,
-    ) -> Result<Response<vf_pb::GetSafetyLabelsResponse>, Status> {
-        self.handle_safety_labels(request.into_inner())
-            .map(Response::new)
-    }
-}
-
 struct TestGrpcHarness {
     channel: Channel,
     state: Arc<Mutex<HarnessState>>,
@@ -450,16 +396,12 @@ impl TestGrpcHarness {
         let svc = MockServer {
             state: state.clone(),
         };
-        let vf_srv = VisibilityFilteringServiceServer::new(svc.clone())
-            .accept_compressed(CompressionEncoding::Zstd)
-            .send_compressed(CompressionEncoding::Zstd);
-        let store_srv = SafetyLabelStoreServiceServer::new(svc)
+        let vf_srv = VisibilityFilteringServiceServer::new(svc)
             .accept_compressed(CompressionEncoding::Zstd)
             .send_compressed(CompressionEncoding::Zstd);
         let server = tokio::spawn(async move {
             let _ = Server::builder()
                 .add_service(vf_srv)
-                .add_service(store_srv)
                 .serve_with_incoming(TcpListenerStream::new(listener))
                 .await;
         });
@@ -487,24 +429,6 @@ impl Drop for TestGrpcHarness {
     fn drop(&mut self) {
         self.server.abort();
     }
-}
-
-fn sample_proto_label_map(id: u64) -> vf_pb::SafetyLabelMap {
-    let mut labels = HashMap::new();
-    labels.insert(
-        (id % 10 + 1) as i32,
-        vf_pb::SafetyLabel {
-            score: Some((id % 100) as f64 / 100.0),
-            applicable_users: vec![],
-            holdback_experiment: Some(id.is_multiple_of(2)),
-            source: Some("proptest".into()),
-            safety_label_source: None,
-            created_at_msec: Some(1_700_000_000_000 + id as i64),
-            expires_at_msec: None,
-            applicable_countries: vec![],
-        },
-    );
-    vf_pb::SafetyLabelMap { labels }
 }
 
 fn encode_found_state() -> Vec<u8> {
@@ -610,7 +534,6 @@ struct VerdictCase {
     reason_tag: Option<u8>,
     sr_action_tag: u8,
     keyword: String,
-    has_labels: bool,
 }
 
 impl Shrink for VerdictCase {
@@ -642,7 +565,6 @@ fn prop_models_proto_serde_and_visibility_projection() {
             reason_tag: rng.bool().then(|| rng.usize(17) as u8),
             sr_action_tag: rng.usize(7) as u8,
             keyword: rng.string(12),
-            has_labels: rng.bool(),
         },
         |c| {
             let action = action_from_tag(c.action_tag);
@@ -663,13 +585,9 @@ fn prop_models_proto_serde_and_visibility_projection() {
                 tweet_id: 1,
                 action: Some(pb_action),
                 filtered_reason: reason.clone().map(Into::into),
-                safety_labels: c.has_labels.then(|| sample_proto_label_map(1)),
             });
             if vis.action != action || vis.reason != reason {
                 return Err("result_to_visibility mismatch".into());
-            }
-            if vis.safety_labels.is_ok() != c.has_labels {
-                return Err("safety_labels presence mismatch".into());
             }
             let projected = vis.to_visibility_reason();
             match (&vis.reason, &vis.action) {
@@ -885,96 +803,6 @@ fn prop_models_thrift_mval_codec_decoding() {
             };
             if decoded != expected {
                 return Err(format!("got {decoded:?}, expected {expected:?}"));
-            }
-            Ok(())
-        },
-    );
-}
-
-#[derive(Clone, Debug)]
-struct SafetyLabelCase {
-    score: Option<f64>,
-    users: Vec<i64>,
-    countries: Vec<String>,
-    source_kind: u8,
-}
-
-impl Shrink for SafetyLabelCase {
-    fn shrink(&self) -> Vec<Self> {
-        let mut out = Vec::new();
-        if !self.users.is_empty() {
-            out.push(Self {
-                users: Vec::new(),
-                ..self.clone()
-            });
-        }
-        if !self.countries.is_empty() {
-            out.push(Self {
-                countries: Vec::new(),
-                ..self.clone()
-            });
-        }
-        out
-    }
-}
-
-#[test]
-fn prop_proto_to_safety_label_map_preserves_every_field() {
-    check_prop(
-        "proto_to_safety_label_map_preserves_every_field",
-        128,
-        |rng| SafetyLabelCase {
-            score: rng.bool().then(|| rng.f64_edge()),
-            users: (0..rng.usize(4)).map(|_| rng.next_u64() as i64).collect(),
-            countries: (0..rng.usize(4)).map(|_| rng.string(3)).collect(),
-            source_kind: rng.usize(4) as u8,
-        },
-        |c| {
-            let src = match c.source_kind {
-                0 => None,
-                1 => Some(vf_pb::safety_label::SafetyLabelSource::BotmakerAction(
-                    vf_pb::BotmakerAction { rule_id: 7 },
-                )),
-                2 => Some(vf_pb::safety_label::SafetyLabelSource::ToolAction(
-                    vf_pb::ToolAction {
-                        agent_tool: 3,
-                        actor_ldap: "tester".into(),
-                    },
-                )),
-                _ => Some(
-                    vf_pb::safety_label::SafetyLabelSource::GrokAnnotationAction(
-                        vf_pb::GrokAnnotationAction { source: 2 },
-                    ),
-                ),
-            };
-            let pb = vf_pb::SafetyLabel {
-                score: c.score,
-                applicable_users: c.users.clone(),
-                holdback_experiment: Some(true),
-                source: Some("src".into()),
-                safety_label_source: src,
-                created_at_msec: Some(123),
-                expires_at_msec: Some(456),
-                applicable_countries: c.countries.clone(),
-            };
-            let label = proto_to_safety_label(pb.clone());
-            if label.applicable_users.is_some() == c.users.is_empty() {
-                return Err("applicable_users empty normalization mismatch".into());
-            }
-            if label.applicable_countries.is_some() == c.countries.is_empty() {
-                return Err("applicable_countries empty normalization mismatch".into());
-            }
-            if let Some(s) = c.score {
-                let got = label.score.unwrap().0;
-                if s.to_bits() != got.to_bits() {
-                    return Err("score bits altered".into());
-                }
-            }
-            let map = proto_to_safety_label_map(vf_pb::SafetyLabelMap {
-                labels: HashMap::from([(9, pb)]),
-            });
-            if map.len() != 1 {
-                return Err("label map len mismatch".into());
             }
             Ok(())
         },
@@ -1322,7 +1150,6 @@ fn prop_chunk_results_duplicates_missing_and_unsolicited() {
                     tweet_id: id,
                     action: Some(action_from_tag(tag).into()),
                     filtered_reason: None,
-                    safety_labels: None,
                 })
                 .collect();
             let out = chunk_results(&c.requested, pb.clone());
@@ -1410,7 +1237,6 @@ async fn prop_filter_tweets_permutation_duplicates_and_mixed_chunks_e2e() {
                                     tweet_id: id,
                                     action: Some(action_from_tag((id % 7) as u8).into()),
                                     filtered_reason: None,
-                                    safety_labels: None,
                                 })
                                 .collect(),
                         })
@@ -1460,108 +1286,6 @@ async fn prop_filter_tweets_permutation_duplicates_and_mixed_chunks_e2e() {
                 )) != 1
                 {
                     return Err("request outcome metric mismatch".into());
-                }
-                Ok(())
-            }
-        },
-    )
-    .await;
-}
-
-#[derive(Clone, Debug)]
-struct SafetyLabelsCase {
-    ids: Vec<u64>,
-    batch_size: usize,
-    fail_mask: u8,
-}
-
-impl Shrink for SafetyLabelsCase {
-    fn shrink(&self) -> Vec<Self> {
-        shrink_vec(&self.ids, |_| Vec::new())
-            .into_iter()
-            .map(|ids| Self {
-                ids,
-                ..self.clone()
-            })
-            .collect()
-    }
-}
-
-#[tokio::test]
-async fn prop_get_safety_labels_splitting_and_duplicates_e2e() {
-    let harness = Arc::new(TestGrpcHarness::start().await);
-    check_async_prop(
-        "get_safety_labels_splitting_and_duplicates_e2e",
-        32,
-        Some(400),
-        |rng| {
-            let n = rng.range(1, 45);
-            let pool = rng.range(1, 20) as u64;
-            SafetyLabelsCase {
-                ids: (0..n).map(|_| 1 + (rng.next_u64() % pool)).collect(),
-                batch_size: rng.range(1, 16),
-                fail_mask: rng.usize(8) as u8,
-            }
-        },
-        move |c| {
-            let harness = harness.clone();
-            async move {
-                let sr = Arc::new(RecordingReceiver::default());
-                let client =
-                    ProdTweetSafetyLabelClient::from_channel_for_test(harness.channel.clone())
-                        .with_max_batch_size(c.batch_size)
-                        .with_stats(sr.clone());
-                let batches: Vec<&[u64]> = c.ids.chunks(c.batch_size).collect();
-                let mut responses = HashMap::new();
-                for b in &batches {
-                    let sum: u64 = b.iter().copied().fold(0_u64, u64::wrapping_add);
-                    let resp = if ((c.fail_mask >> (sum % 8)) & 1) == 1 {
-                        Err(Status::unavailable("batch down"))
-                    } else {
-                        let mut results = HashMap::new();
-                        let mut failed_ids = Vec::new();
-                        for &id in *b {
-                            if id % 5 == 0 {
-                                failed_ids.push(id);
-                            } else if id % 7 != 0 {
-                                results.insert(id, sample_proto_label_map(id));
-                            }
-                        }
-                        results.insert(999_999, sample_proto_label_map(999_999));
-                        failed_ids.push(999_998);
-                        Ok(vf_pb::GetSafetyLabelsResponse {
-                            results,
-                            failed_ids,
-                        })
-                    };
-                    responses.insert(b.to_vec(), resp);
-                }
-                harness.reset(MockSchedule {
-                    get_safety_labels: responses,
-                    ..Default::default()
-                });
-                let res = client
-                    .get_safety_labels(c.ids.clone())
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let distinct: HashSet<u64> = c.ids.iter().copied().collect();
-                for id in res.labels.keys().chain(res.failures.keys()) {
-                    if !distinct.contains(id) {
-                        return Err(format!("unsolicited id {id} leaked"));
-                    }
-                }
-                for id in res.labels.keys() {
-                    if res.failures.contains_key(id) {
-                        return Err(format!("id {id} in both labels and failures"));
-                    }
-                }
-                if res.labels.len() + res.failures.len() != distinct.len() {
-                    return Err("omitted requested IDs dropped instead of failed".into());
-                }
-                if sr.counter("vf_client_get_safety_labels_failed_tweets")
-                    != res.failures.len() as u64
-                {
-                    return Err("failed_tweets metric != failures.len()".into());
                 }
                 Ok(())
             }
@@ -1795,11 +1519,7 @@ async fn prop_extreme_timeout_ms_never_panics() {
         |rng| Num(*rng.choose(edges)),
         |t| async move {
             let sr = Arc::new(RecordingReceiver::default());
-            let call = RpcCall::with_receiver(
-                &ClientRpc::FILTER_TWEETS,
-                Some(sr),
-                Duration::from_millis(t.0),
-            );
+            let call = RpcCall::with_receiver(&FILTER_TWEETS, Some(sr), Duration::from_millis(t.0));
             let res = call
                 .send(Request::new(()), |_| async {
                     Ok::<_, Status>(Response::new(1_u8))
@@ -1892,69 +1612,6 @@ fn prop_compact_thrift_decode_hostile_bytes_and_size_bombs() {
                 ) {
                     return Err("NotEvaluated action must be rejected".into());
                 }
-            }
-            Ok(())
-        },
-    );
-}
-
-#[derive(Clone, Debug)]
-struct StoreChannelEnvCase {
-    dc: String,
-    store_listener: Option<String>,
-    store_tls: Option<String>,
-}
-
-impl Shrink for StoreChannelEnvCase {
-    fn shrink(&self) -> Vec<Self> {
-        let mut out = Vec::new();
-        if self.store_listener.is_some() {
-            out.push(Self {
-                store_listener: None,
-                ..self.clone()
-            });
-        }
-        if self.store_tls.is_some() {
-            out.push(Self {
-                store_tls: None,
-                ..self.clone()
-            });
-        }
-        out
-    }
-}
-
-#[test]
-fn prop_channel_params_env_matrix() {
-    let dcs = ["atla", "pdxa", "smf1"];
-    check_prop(
-        "channel_params_env_matrix",
-        128,
-        |rng| StoreChannelEnvCase {
-            dc: (*rng.choose(&dcs)).into(),
-            store_listener: rng.bool().then(|| rng.string(16)),
-            store_tls: rng.bool().then(|| rng.string(16)),
-        },
-        |c| {
-            let env = |k: &str| match k {
-                "SAFETY_LABEL_STORE_CLIENT_XDS_LISTENER" => c.store_listener.clone(),
-                "SAFETY_LABEL_STORE_CLIENT_TLS_NAME" => c.store_tls.clone(),
-                _ => None,
-            };
-            let params = channel_params(&c.dc, env);
-            let exp_listener = env_override(
-                c.store_listener.as_deref(),
-                "xai-safety-label-store.prod.visibility:grpc".into(),
-            );
-            if params.listener != exp_listener {
-                return Err("store listener mismatch".into());
-            }
-            let exp_tls = env_override(
-                c.store_tls.as_deref(),
-                visibility_tls_domain("xai-safety-label-store", &c.dc),
-            );
-            if params.tls_domain != exp_tls {
-                return Err("store tls mismatch".into());
             }
             Ok(())
         },

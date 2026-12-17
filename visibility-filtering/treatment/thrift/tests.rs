@@ -102,7 +102,6 @@ struct Projected {
 }
 
 fn verdict_cases() -> [(Verdict, Projected); 21] {
-    use action::LimitedActionType as T;
     let proto_drop = Kind::Drop(vf_pb::DropReason {});
     let tombstone = |reason, code| {
         (
@@ -310,50 +309,17 @@ fn verdict_cases() -> [(Verdict, Projected); 21] {
                 rows: &[("fosnr_rule", "soft_intervention")],
             },
         ),
-        appeal(
-            AppealablePolicy::VIOLENT_SPEECH,
-            3,
-            &[
-                T::LIKE,
-                T::REPLY,
-                T::RETWEET,
-                T::QUOTE_TWEET,
-                T::SHARE_TWEET_VIA,
-                T::ADD_TO_BOOKMARKS,
-                T::PIN_TO_PROFILE,
-                T::COPY_LINK,
-                T::SEND_VIA_DM,
-                T::EDIT_TWEET,
-                T::HIGHLIGHT,
-                T::EMBED,
-                T::LISTS_ADD_REMOVE,
-            ],
-            Some("freedom_of_speech_not_reach"),
-        ),
-        appeal(AppealablePolicy::ABUSE, 1, &[T::EDIT_TWEET], None),
+        appeal(AppealablePolicy::VIOLENT_SPEECH, 3),
+        appeal(AppealablePolicy::ABUSE, 1),
     ]
 }
 
-fn appeal(
-    policy: AppealablePolicy,
-    level: i8,
-    limited: &[action::LimitedActionType],
-    legacy_limited_actions: Option<&str>,
-) -> (Verdict, Projected) {
+fn appeal(policy: AppealablePolicy, level: i8) -> (Verdict, Projected) {
     let reason = AppealableReason::new(level, Box::new(policy), false, true);
-    let limited = limited
-        .iter()
-        .map(|&action_type| LimitedAction::new(action_type, None))
-        .collect();
     (
         appealed(policy, level, false, true, "fosnr_author"),
         Projected {
             thrift: Some(Action::TweetInterstitial(TweetInterstitial {
-                limited_engagements: Some(LimitedEngagements::new(
-                    action::LimitedEngagementReason::FosnrReason(reason.clone()),
-                    LimitedActionsPolicy::new(limited),
-                    legacy_limited_actions.map(str::to_string),
-                )),
                 avoid: Some(Avoid::new(None, Some(BrandSafetyRiskLevel::NORMAL), None)),
                 appealable: Some(Appealable::new(reason, None)),
                 ..TweetInterstitial::default()
@@ -1067,12 +1033,12 @@ fn every_verdict_combination_obeys_non_composition_projection_and_reason_complet
                 assert_eq!(verdict_action(&verdict), VerdictAction::SoftIntervention);
             }
             Verdict::Fosnr(Decided {
-                value: Notice::Appealable { .. },
+                value: Notice::Appealable(_),
                 ..
             }) => {
                 assert!(ti.soft_intervention.is_none());
                 assert!(ti.appealable.is_some());
-                assert!(ti.limited_engagements.is_some());
+                assert!(ti.limited_engagements.is_none());
                 assert!(result.reason.is_some());
                 assert_eq!(verdict_action(&verdict), VerdictAction::Appealable);
             }

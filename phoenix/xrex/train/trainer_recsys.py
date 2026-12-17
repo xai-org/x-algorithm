@@ -4682,6 +4682,7 @@ class RecsysTrainer(Trainer):
             )
             keep_old = max(self.checkpoint_config.shm_max_entries - 1, 0)
             expired = old_entries if keep_old == 0 else old_entries[:-keep_old]
+            forget = getattr(self._engine, "forget_copy_prefix", None)
             for x in expired + [
                 x
                 for x in all_names
@@ -4689,6 +4690,8 @@ class RecsysTrainer(Trainer):
                 or (x.startswith(".elapsed_samples") and x != f".{name}")
             ]:
                 shutil.rmtree(f"{OUT_PATH}/{x}", ignore_errors=True)
+                if forget is not None and x != name:
+                    forget(f"{x.removeprefix('.')}/")
             suffix = prefix[prefix.index("/") + 1 :]
             for x in os.listdir(f"{OUT_PATH}/.{name}"):
                 if x != suffix:

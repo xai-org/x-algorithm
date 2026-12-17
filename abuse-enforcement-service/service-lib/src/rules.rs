@@ -9,6 +9,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock, RwLock};
 use thiserror::Error;
 use tracing::warn;
+use xai_abuse_enforcement_types::action_control::LabelPolicy;
 
 const USER_RULE_FILE_YAML: &str = include_str!("../rules/enforcement_user.yaml");
 const POST_RULE_FILE_YAML: &str = include_str!("../rules/enforcement_post.yaml");
@@ -36,11 +37,15 @@ enum ActionStep {
         labels: Vec<String>,
         #[serde(default)]
         ttl_msec: Option<i64>,
+        #[serde(default)]
+        policy: Option<LabelPolicy>,
     },
                                                 ActAddPostLabelsV2 {
         labels: Vec<String>,
         #[serde(default)]
         ttl_msec: Option<i64>,
+        #[serde(default)]
+        policy: Option<LabelPolicy>,
     },
             ActSuspendUser { perm: bool, policy: String },
                 ActArkose,
@@ -179,13 +184,23 @@ impl CompiledRules {
 
 fn step_to_spec(step: &ActionStep) -> ActionSpec {
     match step {
-        ActionStep::ActAddLabelsV2 { labels, ttl_msec } => ActionSpec::AddLabelsV2 {
+        ActionStep::ActAddLabelsV2 {
+            labels,
+            ttl_msec,
+            policy,
+        } => ActionSpec::AddLabelsV2 {
             labels: labels.clone(),
             ttl_msec: *ttl_msec,
+            policy: *policy,
         },
-        ActionStep::ActAddPostLabelsV2 { labels, ttl_msec } => ActionSpec::AddPostLabelsV2 {
+        ActionStep::ActAddPostLabelsV2 {
+            labels,
+            ttl_msec,
+            policy,
+        } => ActionSpec::AddPostLabelsV2 {
             labels: labels.clone(),
             ttl_msec: *ttl_msec,
+            policy: *policy,
         },
         ActionStep::ActSuspendUser { perm, policy } => ActionSpec::SuspendUser {
             perm: *perm,
@@ -1196,6 +1211,7 @@ rules:
             Decision::Act(vec![ActionSpec::AddLabelsV2 {
                 labels: vec!["MockLabel".into()],
                 ttl_msec: None,
+                policy: None,
             }]),
         );
     }
@@ -1224,6 +1240,7 @@ rules:
                 ActionSpec::AddLabelsV2 {
                     labels: vec!["MockLabel".into()],
                     ttl_msec: Some(100),
+                    policy: None,
                 },
                 ActionSpec::Captcha,
             ]),
@@ -1306,6 +1323,7 @@ rules:
         let label = discriminant(&ActionSpec::AddLabelsV2 {
             labels: vec![],
             ttl_msec: None,
+            policy: None,
         });
         let liveness = discriminant(&ActionSpec::SpamLivenessCheck);
         for (score_label, rule, kinds) in [
@@ -1557,6 +1575,7 @@ rules:
                 ActionSpec::AddLabelsV2 {
                     labels: vec!["MockLabel".into()],
                     ttl_msec: Some(1000),
+                    policy: None,
                 },
                 ActionSpec::Captcha,
             ]),
@@ -1572,6 +1591,7 @@ rules:
             Decision::Act(vec![ActionSpec::AddLabelsV2 {
                 labels: vec!["MockLabel".into()],
                 ttl_msec: Some(1000),
+                policy: None,
             }]),
         );
     }
@@ -1615,6 +1635,7 @@ rules:
             Decision::Act(vec![ActionSpec::AddPostLabelsV2 {
                 labels: vec!["SomeLabel".into()],
                 ttl_msec: None,
+                policy: None,
             }]),
         );
     }
@@ -1635,6 +1656,7 @@ rules:
         Decision::Act(vec![ActionSpec::AddLabelsV2 {
             labels: vec!["MockLabel".into()],
             ttl_msec: Some(1000),
+            policy: None,
         }])
     }
 
@@ -1667,6 +1689,7 @@ rules:
             vec![Decision::Act(vec![ActionSpec::AddPostLabelsV2 {
                 labels: vec!["SomeLabel".into()],
                 ttl_msec: None,
+                policy: None,
             }])]
         );
         let rules = one_rule_pipeline(
@@ -1708,6 +1731,68 @@ rules:
                 }]),
                 Decision::Act(vec![ActionSpec::Captcha]),
             ]
+        );
+    }
+
+    #[test]
+    fn yaml_label_rules_parse_optional_policy_reason_code() {
+        let user_rules = one_rule_pipeline(
+            r#"rules:
+  - id: quote_spam_user
+    when: '"quote_spam_user" in score.labels'
+    then:
+      kind: act_add_labels_v2
+      labels: ["SpamHighRecall"]
+      ttl_msec: 2592000000
+      policy: QuoteSpam
+  - id: legacy_user
+    when: "true"
+    then:
+      kind: act_add_labels_v2
+      labels: ["SpamHighRecall"]
+"#,
+        );
+        let mut f = base_facts();
+        f.score.labels = vec!["quote_spam_user".into()];
+        assert_eq!(
+            decide_with(&user_rules, &f).unwrap(),
+            Decision::Act(vec![ActionSpec::AddLabelsV2 {
+                labels: vec!["SpamHighRecall".into()],
+                ttl_msec: Some(2_592_000_000),
+                policy: Some(LabelPolicy::QuoteSpam),
+            }])
+        );
+        f.score.labels = vec![];
+        assert_eq!(
+            decide_with(&user_rules, &f).unwrap(),
+            Decision::Act(vec![ActionSpec::AddLabelsV2 {
+                labels: vec!["SpamHighRecall".into()],
+                ttl_msec: None,
+                policy: None,
+            }])
+        );
+
+        let post_rules = CompiledRules::from_yaml(
+            r#"for_entity: post
+rules:
+  - id: quote_spam_post
+    when: '"quote_spam_post" in score.labels'
+    then:
+      kind: act_add_post_labels_v2
+      labels: ["SpamHighRecall"]
+      ttl_msec: 2592000000
+      policy: PlatformManipulation
+"#,
+        )
+        .unwrap();
+        let pf = post_facts(safe_author(), vec!["quote_spam_post".to_string()]);
+        assert_eq!(
+            decide_with(&post_rules, &pf).unwrap(),
+            Decision::Act(vec![ActionSpec::AddPostLabelsV2 {
+                labels: vec!["SpamHighRecall".into()],
+                ttl_msec: Some(2_592_000_000),
+                policy: Some(LabelPolicy::PlatformManipulation),
+            }])
         );
     }
 }

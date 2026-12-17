@@ -18,6 +18,7 @@ const SUSPEND: PageAction = PageAction::SUSPEND;
 const LIVENESS: PageAction = PageAction::LivenessCheck {};
 const SHR7: PageAction = PageAction::SpamHighRecall {
     lifetime: Lifetime::Days7,
+    policy: None,
 };
 const DAY_MS: i64 = 86_400_000;
 

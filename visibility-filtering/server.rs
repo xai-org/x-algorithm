@@ -2,17 +2,12 @@ use crate::dark_traffic_setup;
 use crate::evaluate_tweets::EvaluateTweetsEndpoint;
 use crate::filter_notifications::FilterNotificationsEndpoint;
 use crate::filter_search::FilterSearchEndpoint;
-use crate::filter_tweets::{FilterTweetsCodec, FilterTweetsEndpoint};
+use crate::filter_tweets::FilterTweetsEndpoint;
 use crate::hydration::sources::test_users_metadata;
 use crate::server_deps;
-use std::convert::Infallible;
 use std::sync::Arc;
-use std::task::{Context, Poll};
-use tonic::body::Body;
 use tonic::codec::CompressionEncoding;
-use tonic::codegen::{http, BoxFuture, Service};
 use tonic::metadata::MetadataMap;
-use tonic::server::{Grpc, NamedService};
 use tonic::{Request, Response, Status};
 use xai_dark_traffic::RejectDarkTrafficLayer;
 use xai_grpc_compression::GrpcZstdLayer;
@@ -71,62 +66,15 @@ impl XService for VFServer {
     }
 
     fn register(self: Arc<Self>, routes: &mut tonic::service::RoutesBuilder) {
-        routes.add_service(VFRouter {
-            generated_server: ACCEPTED_ENCODINGS.into_iter().fold(
-                vf_pb::VisibilityFilteringServiceServer::from_arc(Arc::clone(&self)),
-                |server, encoding| server.accept_compressed(encoding),
-            ),
-            vf_server: self,
-        });
+        routes.add_service(ACCEPTED_ENCODINGS.into_iter().fold(
+            vf_pb::VisibilityFilteringServiceServer::from_arc(self),
+            |server, encoding| server.accept_compressed(encoding),
+        ));
     }
 }
 
 const ACCEPTED_ENCODINGS: [CompressionEncoding; 2] =
     [CompressionEncoding::Zstd, CompressionEncoding::Gzip];
-
-const FILTER_TWEETS_PATH: &str =
-    "/xai.visibility_filtering.v1.VisibilityFilteringService/FilterTweets";
-
-#[derive(Clone)]
-struct VFRouter {
-    generated_server: vf_pb::VisibilityFilteringServiceServer<VFServer>,
-    vf_server: Arc<VFServer>,
-}
-
-impl NamedService for VFRouter {
-    const NAME: &'static str = vf_pb::visibility_filtering_service_server::SERVICE_NAME;
-}
-
-impl Service<http::Request<Body>> for VFRouter {
-    type Response = http::Response<Body>;
-    type Error = Infallible;
-    type Future = BoxFuture<Self::Response, Self::Error>;
-
-    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
-        match request.uri().path() {
-            FILTER_TWEETS_PATH => {
-                let vf_server = Arc::clone(&self.vf_server);
-                Box::pin(async move {
-                    let method = tower::service_fn(move |request| {
-                        let vf_server = Arc::clone(&vf_server);
-                        async move { vf_server.filter_tweets.handle_direct(request).await }
-                    });
-                    let mut grpc = ACCEPTED_ENCODINGS
-                        .into_iter()
-                        .fold(Grpc::new(FilterTweetsCodec), |grpc, encoding| {
-                            grpc.accept_compressed(encoding)
-                        });
-                    Ok(grpc.unary(method, request).await)
-                })
-            }
-            _ => self.generated_server.call(request),
-        }
-    }
-}
 
 impl VFServer {
     pub(crate) async fn new(datacenter: &str, metadata: Option<&MetadataMap>) -> Self {
@@ -174,7 +122,6 @@ mod tests {
     use crate::hydration::sources::InMemorySources;
     use crate::params::ClientSwitches;
     use crate::scenario::{tweet_data, Wire};
-    use std::collections::HashMap;
     use xai_visibility_filtering::evaluated::EvaluationResult;
     use xai_visibility_filtering::vf_client::XaiVfClient;
     use xai_visibility_filtering_proto::visibility_filtering_service_client::VisibilityFilteringServiceClient;
@@ -260,22 +207,8 @@ mod tests {
 
     #[tokio::test]
     async fn filter_tweets_loopback() {
-        let post_two_labels = vf_pb::SafetyLabelMap {
-            labels: HashMap::from([(
-                999_999,
-                vf_pb::SafetyLabel {
-                    score: Some(0.5),
-                    source: Some("botmaker".to_owned()),
-                    applicable_countries: vec!["us".to_owned()],
-                    ..Default::default()
-                },
-            )]),
-        };
         let (channel, handle) = serve(server(
-            InMemorySources::default()
-                .tweet(2, 20)
-                .authors(&[20])
-                .labels(2, post_two_labels.clone()),
+            InMemorySources::default().tweet(2, 20).authors(&[20]),
         ))
         .await;
         let mut client = VisibilityFilteringServiceClient::new(channel)
@@ -302,7 +235,6 @@ mod tests {
                 result.tweet_id,
                 result.action.and_then(|a| a.kind),
                 result.filtered_reason.clone().and_then(|r| r.reason),
-                result.safety_labels.clone(),
             )
         };
         let allow = vf_pb::action::Kind::Allow(true);
@@ -311,9 +243,9 @@ mod tests {
         assert_eq!(
             results.iter().map(wire).collect::<Vec<_>>(),
             vec![
-                (2, Some(allow), None, Some(post_two_labels.clone())),
-                (1, Some(drop), Some(unspecified), None),
-                (2, Some(allow), None, Some(post_two_labels)),
+                (2, Some(allow), None),
+                (1, Some(drop), Some(unspecified)),
+                (2, Some(allow), None),
             ]
         );
     }

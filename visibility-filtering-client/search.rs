@@ -7,8 +7,8 @@ use xai_x_thrift::safety_level::SafetyLevel;
 
 use crate::vf_client::XAI_VF_MAX_BATCH_SIZE;
 use crate::vf_rpc::{
-    connect_vf_client, decode_exact, CallConfig, ClientRpc, VfChannel, VfChannelParams,
-    DEFAULT_VF_TIMEOUT_MS,
+    connect_vf_client, decode_exact, vf_channel_params, CallConfig, VfChannel,
+    DEFAULT_VF_TIMEOUT_MS, FILTER_SEARCH,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,7 +140,7 @@ pub struct SearchClient {
 
 impl SearchClient {
     pub async fn connect(datacenter: &str) -> Result<Self> {
-        let params = VfChannelParams::vf_from_env("vf-search", datacenter);
+        let params = vf_channel_params("vf-search", datacenter);
         Ok(Self {
             client: connect_vf_client(&params).await?,
             config: CallConfig::new(Duration::from_millis(DEFAULT_VF_TIMEOUT_MS)),
@@ -172,7 +172,7 @@ impl SearchClient {
         if request.safety_level == SafetyLevel::FILTER_NONE {
             return Ok(vec![SearchOutcome::Allowed; request.post_ids.len()]);
         }
-        let call = self.config.start(&ClientRpc::FILTER_SEARCH);
+        let call = self.config.start(&FILTER_SEARCH);
         let search_context = Some(request.search_context.into_proto());
         let chunks = request.post_ids.chunks(XAI_VF_MAX_BATCH_SIZE).map(|chunk| {
             let mut client = self.client.clone();

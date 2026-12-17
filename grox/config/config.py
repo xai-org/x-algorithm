@@ -92,6 +92,7 @@ class ModelName:
     EAPI_GROK_4_5_INTERNAL = "eapi-grok-4-5-internal"
     EAPI_GROK_4_6_X_ALGO = "eapi-grok-4-6-x-algo"
     EAPI_GROK_4_6_INTERNAL = "eapi-grok-4-6-internal"
+    EAPI_GROK_4_6_ADS = "eapi-grok-4-6-ads"
 
 
 class NightOwlConfig(BaseModel):

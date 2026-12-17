@@ -7,8 +7,8 @@ use xai_visibility_filtering_proto::visibility_filtering_service_client::Visibil
 use xai_x_thrift::safety_level::SafetyLevel;
 
 use crate::vf_rpc::{
-    connect_vf_client, decode_exact, CallConfig, ClientRpc, VfChannel, VfChannelParams,
-    DEFAULT_VF_TIMEOUT_MS,
+    connect_vf_client, decode_exact, vf_channel_params, CallConfig, VfChannel,
+    DEFAULT_VF_TIMEOUT_MS, FILTER_NOTIFICATIONS,
 };
 
 #[derive(
@@ -208,7 +208,7 @@ pub struct NotificationsClient {
 
 impl NotificationsClient {
     pub async fn connect(datacenter: &str) -> Result<Self> {
-        let params = VfChannelParams::vf_from_env("vf-notifications", datacenter);
+        let params = vf_channel_params("vf-notifications", datacenter);
         Ok(Self {
             client: connect_vf_client(&params).await?,
             config: CallConfig::new(Duration::from_millis(DEFAULT_VF_TIMEOUT_MS)),
@@ -274,7 +274,7 @@ impl NotificationsClient {
         recipient_id: u64,
         notifications: Vec<vf_pb::Notification>,
     ) -> Result<Vec<NotificationOutcome>> {
-        let call = self.config.start(&ClientRpc::FILTER_NOTIFICATIONS);
+        let call = self.config.start(&FILTER_NOTIFICATIONS);
 
         let sent = notifications.len();
         let rpc = tonic::Request::new(vf_pb::FilterNotificationsRequest {

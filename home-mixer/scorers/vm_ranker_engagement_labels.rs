@@ -2,7 +2,7 @@ use crate::models::candidate::VideoQualityLabels;
 use std::collections::HashMap;
 use std::time::Duration;
 use xai_safety_label_store::types::SafetyLabelMap;
-use xai_visibility_filtering::tweet_safety_label::TweetSafetyLabelClient;
+use xai_safety_label_store_client::TweetSafetyLabelClient;
 use xai_x_thrift::tweet_safety_label::SafetyLabelType;
 
 const TIMEOUT: Duration = Duration::from_millis(80);

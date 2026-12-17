@@ -241,7 +241,12 @@ pub fn already_applied(actions: &[PageAction], account: &GizmoduckFacts) -> bool
         PageAction::Suspend { .. } | PageAction::SuspendAuthor { .. } => {
             account.suspended && matches!(*a, PageAction::SUSPEND | PageAction::SUSPEND_AUTHOR)
         }
-        PageAction::SpamHighRecall { .. } => account.labels.iter().any(|l| l == "SpamHighRecall"),
+        PageAction::SpamHighRecall { policy: None, .. } => {
+            account.labels.iter().any(|l| l == "SpamHighRecall")
+        }
+        PageAction::SpamHighRecall {
+            policy: Some(_), ..
+        } => false,
         PageAction::PhoenixSkip { .. } => account
             .labels
             .iter()
@@ -3140,6 +3145,7 @@ mod tests {
         };
         let shr = PageAction::SpamHighRecall {
             lifetime: xai_abuse_enforcement_types::action_control::Lifetime::Days7,
+            policy: None,
         };
         assert!(already_applied(&[PageAction::SUSPEND], &suspended));
         assert!(!already_applied(&[PageAction::SUSPEND], &labelled));
@@ -3158,6 +3164,16 @@ mod tests {
         assert!(already_applied(&[phoenix], &phoenix_labelled));
         assert!(!already_applied(&[phoenix], &labelled));
         assert!(!already_applied(&[shr], &phoenix_labelled));
+        for policy in xai_abuse_enforcement_types::action_control::LabelPolicy::ALL {
+            let coded = PageAction::SpamHighRecall {
+                lifetime: xai_abuse_enforcement_types::action_control::Lifetime::Days7,
+                policy: Some(policy),
+            };
+            assert!(
+                !already_applied(&[coded], &labelled),
+                "{policy:?}: gizmoduck doesn't report label policyInViolation"
+            );
+        }
     }
 
     #[test]

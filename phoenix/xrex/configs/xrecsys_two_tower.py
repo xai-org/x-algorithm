@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 X.AI Corp.
+import copy
 import importlib
 import importlib.util
 import itertools
@@ -35,6 +36,7 @@ from xrex.models.scaling import ScaleConfig
 from xrex.models.transformer import FeedForwardConfig, RematType, TransformerConfig
 from xrex.optimizers.recsys.config import RecsysEmbeddingOptimConfig
 from xrex.optimizers.recsys.dense_optim import RecsysDenseOptimConfig
+from xrex.optimizers.recsys.muon_h import MuonHConfig
 from xrex.optimizers.recsys.rowwise_adagrad import RecsysRowwiseAdagradConfig
 from xrex.optimizers.schedule import ConstantSampleSchedule
 from xrex.train.parallel_config import ParallelConfig
@@ -109,6 +111,8 @@ def _make_feature_prep_config(mparams: dict, scale_config: ScaleConfig) -> Featu
         sid_cross_attn=mparams.get("sid_cross_attn", False),
         enable_product_surface=mparams.get("use_product_surface", False),
         enable_post_age=False,
+        enable_time_gap=mparams.get("enable_time_gap", False),
+        time_gap_lr_scale=mparams.get("time_gap_lr_scale", 1.0),
         enable_timezone=enable_ctx,
         enable_dwell_time=mparams.get("enable_dwell_time", True),
         enable_time_of_day=False,
@@ -450,6 +454,29 @@ def _home_retrieval_base() -> dict:
         "mol_serving_kernel": True,
         "eval_bs_per_device": 64,
         "train_topic_name": settings.HOME_RETRIEVAL_RUST_KAFKA_TOPIC,
+        "enable_time_gap": True,
+        "time_gap_lr_scale": 4.0,
+        "emb_optim_config": RecsysEmbeddingOptimConfig(
+            rowwise_adagrad=RecsysRowwiseAdagradConfig(
+                learning_rate=0.6,
+                lazy_decay=True,
+                weight_decay=1e-4,
+                weight_decay_exempt_window=37,
+                stochastic_rounding=True,
+            ),
+        ),
+        "optim_config": RecsysDenseOptimConfig(
+            optim="muon_h",
+            weight_decay=1e-3,
+            b1=0.95,
+            b2=0.98,
+            muon_h=MuonHConfig(
+                include_patterns="decoder_layer,_proj,sid_xattn_qkv",
+                exclude_patterns="embed,_emb,logits,vocab,norm,table,_sid_prefix",
+                fused_projection_splits="qkv:128",
+                lr_scale=0.12,
+            ),
+        ),
     }
 
 
@@ -1033,24 +1060,22 @@ for config in configs:
             ep=mparams["ep"],
             dp=mparams["dp"],
         ),
-        optim_config=mparams.get(
-            "optim_config",
-            RecsysDenseOptimConfig(
-                optim="adam",
-                weight_decay=1e-3,
-                b1=0.95,
-                b2=0.98,
-            ),
+        optim_config=copy.deepcopy(mparams["optim_config"])
+        if "optim_config" in mparams
+        else RecsysDenseOptimConfig(
+            optim="adam",
+            weight_decay=1e-3,
+            b1=0.95,
+            b2=0.98,
         ),
         lr_schedule_in_samples_config=ConstantSampleSchedule(
             learning_rate=mparams["learning_rate"],
         ),
-        emb_optim_config=mparams.get(
-            "emb_optim_config",
-            RecsysEmbeddingOptimConfig(
-                rowwise_adagrad=RecsysRowwiseAdagradConfig(
-                    learning_rate=mparams.get("emb_learning_rate", 0.1),
-                ),
+        emb_optim_config=copy.deepcopy(mparams["emb_optim_config"])
+        if "emb_optim_config" in mparams
+        else RecsysEmbeddingOptimConfig(
+            rowwise_adagrad=RecsysRowwiseAdagradConfig(
+                learning_rate=mparams.get("emb_learning_rate", 0.1),
             ),
         ),
         max_steps=int(mparams["total_samples"] / mparams["base_batch_size"]) - 100,

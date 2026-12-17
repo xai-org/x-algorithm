@@ -14,12 +14,9 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::codec::CompressionEncoding;
 use tonic::service::Routes;
 use tonic::transport::{Channel, Server};
-use tonic::{Code, Request, Response, Status};
+use tonic::{Request, Response, Status};
 use xai_strato::MValCodec;
 use xai_visibility_filtering_proto as vf_pb;
-use xai_visibility_filtering_proto::safety_label_store_service_server::{
-    SafetyLabelStoreService, SafetyLabelStoreServiceServer,
-};
 use xai_visibility_filtering_proto::visibility_filtering_service_server::{
     VisibilityFilteringService, VisibilityFilteringServiceServer,
 };
@@ -50,15 +47,11 @@ use crate::notifications::{
     PostNotification,
 };
 use crate::test_support::RecordingReceiver;
-use crate::tweet_safety_label::{
-    ProdTweetSafetyLabelClient, SafetyLabelFailure, TweetSafetyLabelClient,
-    channel_error_to_status, channel_params,
-};
 use crate::vf_client::{
     SafetyLevel, TweetVisibility, VfClient, XAI_VF_MAX_BATCH_SIZE, XaiVfClient,
     action_from_strato_reason, plan_evaluate_chunks, to_proto_safety_level,
 };
-use crate::vf_rpc::{ClientRpc, RpcCall, VfChannelError, env_override, visibility_tls_domain};
+use crate::vf_rpc::{FILTER_TWEETS, RpcCall, env_override, visibility_tls_domain};
 
 fn write_empty_struct(proto: &mut dyn TOutputProtocol, name: &str) {
     proto
@@ -207,109 +200,6 @@ async fn serve_vf<S: VisibilityFilteringService>(
     .await
 }
 
-async fn serve_store<S: SafetyLabelStoreService>(
-    stub: S,
-) -> (Channel, tokio::task::JoinHandle<()>) {
-    serve_routes(Routes::new(
-        SafetyLabelStoreServiceServer::new(stub)
-            .accept_compressed(CompressionEncoding::Zstd)
-            .send_compressed(CompressionEncoding::Zstd),
-    ))
-    .await
-}
-
-#[tokio::test]
-async fn get_safety_labels_marks_omitted_ids_failed_and_drops_unsolicited_ids() {
-    struct PartialAndUnsolicitedLabels;
-
-    #[tonic::async_trait]
-    impl SafetyLabelStoreService for PartialAndUnsolicitedLabels {
-        async fn get_safety_labels(
-            &self,
-            _: Request<vf_pb::GetSafetyLabelsRequest>,
-        ) -> Result<Response<vf_pb::GetSafetyLabelsResponse>, Status> {
-            Ok(Response::new(vf_pb::GetSafetyLabelsResponse {
-                results: HashMap::from([
-                    (1, vf_pb::SafetyLabelMap::default()),
-                    (998, vf_pb::SafetyLabelMap::default()),
-                ]),
-                failed_ids: vec![999],
-            }))
-        }
-    }
-
-    let (channel, handle) = serve_store(PartialAndUnsolicitedLabels).await;
-    let sr = Arc::new(RecordingReceiver::default());
-    let client = ProdTweetSafetyLabelClient::from_channel_for_test(channel)
-        .with_timeout_ms(5_000)
-        .with_stats(sr.clone());
-    let batch = client.get_safety_labels(vec![1, 2, 3]).await.unwrap();
-    handle.abort();
-
-    let requested: HashSet<u64> = [1, 2, 3].into_iter().collect();
-    let label_keys: HashSet<u64> = batch.labels.keys().copied().collect();
-    let failure_keys: HashSet<u64> = batch.failures.keys().copied().collect();
-
-    assert!(
-        label_keys.is_disjoint(&failure_keys),
-        "labels and failures must be disjoint"
-    );
-    assert_eq!(
-        &label_keys | &failure_keys,
-        requested,
-        "labels U failures must exactly partition requested IDs"
-    );
-    assert_eq!(
-        batch.failures,
-        HashMap::from([
-            (2, SafetyLabelFailure::LookupFailed),
-            (3, SafetyLabelFailure::LookupFailed),
-        ])
-    );
-    assert_eq!(
-        sr.counter("vf_client_get_safety_labels_failed_tweets"),
-        2,
-        "failed_tweets must count the 2 omitted requested IDs (not unsolicited 999)"
-    );
-    assert_eq!(
-        sr.counter("vf_client_get_safety_labels_requests|outcome=degraded"),
-        1
-    );
-
-    struct CrossBatchLeak;
-    #[tonic::async_trait]
-    impl SafetyLabelStoreService for CrossBatchLeak {
-        async fn get_safety_labels(
-            &self,
-            req: Request<vf_pb::GetSafetyLabelsRequest>,
-        ) -> Result<Response<vf_pb::GetSafetyLabelsResponse>, Status> {
-            if req.into_inner().tweet_ids == [2] {
-                Err(Status::unavailable("batch 2 failed"))
-            } else {
-                Ok(Response::new(vf_pb::GetSafetyLabelsResponse {
-                    results: HashMap::from([
-                        (1, vf_pb::SafetyLabelMap::default()),
-                        (2, vf_pb::SafetyLabelMap::default()),
-                    ]),
-                    failed_ids: vec![],
-                }))
-            }
-        }
-    }
-    let (channel, handle) = serve_store(CrossBatchLeak).await;
-    let sr = Arc::new(RecordingReceiver::default());
-    let client = ProdTweetSafetyLabelClient::from_channel_for_test(channel)
-        .with_max_batch_size(2)
-        .with_stats(sr);
-    let batch = client.get_safety_labels(vec![1, 1, 2]).await.unwrap();
-    handle.abort();
-    assert_eq!(batch.labels.keys().copied().collect::<Vec<_>>(), vec![1]);
-    assert_eq!(
-        batch.failures,
-        HashMap::from([(2, SafetyLabelFailure::BatchFailed)])
-    );
-}
-
 #[tokio::test]
 async fn filter_tweets_preserves_answered_duplicate_and_counts_distinct_failures() {
     struct FailSmallChunkService;
@@ -332,7 +222,6 @@ async fn filter_tweets_preserves_answered_duplicate_and_counts_distinct_failures
                         kind: Some(vf_pb::action::Kind::Allow(true)),
                     }),
                     filtered_reason: None,
-                    safety_labels: None,
                 })
                 .collect();
             Ok(Response::new(vf_pb::VisibilityFilterResponse { results }))
@@ -405,7 +294,6 @@ async fn filter_tweets_ignores_unsolicited_response_ids() {
                             kind: Some(vf_pb::action::Kind::Allow(true)),
                         }),
                         filtered_reason: None,
-                        safety_labels: None,
                     },
                     vf_pb::TweetVisibilityResult {
                         tweet_id: 999,
@@ -413,7 +301,6 @@ async fn filter_tweets_ignores_unsolicited_response_ids() {
                             kind: Some(vf_pb::action::Kind::Drop(vf_pb::DropReason {})),
                         }),
                         filtered_reason: None,
-                        safety_labels: None,
                     },
                 ],
             }))
@@ -530,19 +417,6 @@ async fn evaluate_tweets_empty_batch_sends_no_rpc_and_emits_no_metrics() {
         "empty evaluate_tweets batch must emit no metrics"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0, "no RPC may be sent");
-}
-
-#[test]
-fn channel_params_uses_injected_env_for_store_xds_listener() {
-    let custom = "xai-safety-label-store.staging.visibility:grpc";
-    let params = channel_params("atla", |name| match name {
-        "SAFETY_LABEL_STORE_CLIENT_XDS_LISTENER" => Some(custom.to_string()),
-        _ => None,
-    });
-    assert_eq!(
-        params.listener, custom,
-        "channel_params must honor SAFETY_LABEL_STORE_CLIENT_XDS_LISTENER from its injected env closure"
-    );
 }
 
 
@@ -761,7 +635,6 @@ fn law_models_proto_roundtrip_and_fail_closed_defaults() {
         let with_sr = TweetVisibility {
             action: action.clone(),
             reason: Some(sr.clone()),
-            safety_labels: Err(SafetyLabelFailure::LookupFailed),
         };
         assert_eq!(
             with_sr.to_visibility_reason(),
@@ -772,7 +645,6 @@ fn law_models_proto_roundtrip_and_fail_closed_defaults() {
         let without_reason = TweetVisibility {
             action: action.clone(),
             reason: None,
-            safety_labels: Err(SafetyLabelFailure::LookupFailed),
         };
         match action {
             Action::Allow => assert_eq!(without_reason.to_visibility_reason(), None),
@@ -1402,17 +1274,6 @@ async fn law_midflight_cancellation_records_cancelled_and_no_latency_across_all_
         }
     }
 
-    #[tonic::async_trait]
-    impl SafetyLabelStoreService for BarrierHangService {
-        async fn get_safety_labels(
-            &self,
-            _: Request<vf_pb::GetSafetyLabelsRequest>,
-        ) -> Result<Response<vf_pb::GetSafetyLabelsResponse>, Status> {
-            self.arrived.notify_one();
-            std::future::pending().await
-        }
-    }
-
     async fn cancel_in_flight(
         arrived: &Notify,
         fut: impl std::future::Future<Output = ()> + Send + 'static,
@@ -1488,24 +1349,6 @@ async fn law_midflight_cancellation_records_cancelled_and_no_latency_across_all_
         ["incr vf_client_filter_tweets_requests|outcome=cancelled"]
     );
 
-    let (store_channel, store_server) = serve_store(BarrierHangService {
-        arrived: arrived.clone(),
-    })
-    .await;
-    let sr = Arc::new(RecordingReceiver::default());
-    let labels = ProdTweetSafetyLabelClient::from_channel_for_test(store_channel)
-        .with_timeout_ms(10_000)
-        .with_stats(sr.clone());
-    cancel_in_flight(&arrived, async move {
-        let _ = labels.get_safety_labels(vec![1]).await;
-    })
-    .await;
-    assert_eq!(
-        sr.series(),
-        ["incr vf_client_get_safety_labels_requests|outcome=cancelled"]
-    );
-
-    store_server.abort();
     server.abort();
 }
 
@@ -1517,18 +1360,9 @@ fn law_channel_config_and_error_classification_invariants() {
     assert_eq!(env_override(Some("  custom  "), "def".into()), "custom");
 
     assert_eq!(
-        visibility_tls_domain("xai-safety-label-store", "pdxa"),
-        "visibility.xai-safety-label-store.prod.pdxa.s2s.twttr.net"
+        visibility_tls_domain("visibility-filtering-service", "pdxa"),
+        "visibility.visibility-filtering-service.prod.pdxa.s2s.twttr.net"
     );
-
-    let cfg_status = channel_error_to_status(VfChannelError::Config(anyhow::anyhow!("bad env")));
-    assert_eq!(cfg_status.code(), Code::Internal);
-    assert!(cfg_status.message().contains("bad env"));
-
-    let conn_status =
-        channel_error_to_status(VfChannelError::Connect(anyhow::anyhow!("dial failed")));
-    assert_eq!(conn_status.code(), Code::Unavailable);
-    assert!(conn_status.message().contains("dial failed"));
 
     for fail_closed_level in [
         SafetyLevel::FilterNone,
@@ -1550,11 +1384,8 @@ fn law_channel_config_and_error_classification_invariants() {
 async fn rpc_call_caps_extreme_timeouts_without_panicking() {
     for timeout_ms in [360_000_000_000_000_u64, u64::MAX] {
         let sr = Arc::new(RecordingReceiver::default());
-        let call = RpcCall::with_receiver(
-            &ClientRpc::FILTER_TWEETS,
-            Some(sr),
-            Duration::from_millis(timeout_ms),
-        );
+        let call =
+            RpcCall::with_receiver(&FILTER_TWEETS, Some(sr), Duration::from_millis(timeout_ms));
         let resp = call
             .send(tonic::Request::new(()), |req| async move {
                 assert!(req.metadata().get("grpc-timeout").is_some());

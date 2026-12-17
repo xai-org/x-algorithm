@@ -146,19 +146,12 @@ impl Timed<'_> {
             .with_budget(self.call_deadline)
             .await
             .unwrap_or(Err(Expired));
-        let recorded = answer.as_ref().and_then(|reply| {
-            if reply.ran_out() {
-                Err(&Expired)
-            } else {
-                Ok(reply)
-            }
-        });
         record_keyed_hydrator_request(
             self.metrics,
             self.backend,
             self.call,
             &self.candidate_count_by_claimed_key,
-            recorded,
+            answer.as_ref(),
             start.elapsed().as_secs_f64() * 1000.0,
         );
         answer.unwrap_or_else(|Expired| {
@@ -176,7 +169,7 @@ pub(super) fn send<'p, F: SourceFetch, S: Fetches<F> + ?Sized>(
     reply: fn(F::Reply) -> Reply,
 ) -> InFlight<'p> {
     Box::pin(async move {
-        let input = call.input();
+        let input = call.input(context.metrics.plain());
         let fetched = async { Ok(F::count_missing(&context, sources.fetch(&input).await?)) };
         let fetched = timed.run(fetched, call.queries().len()).await;
         let fetched = F::count(&context, &input, F::fall_back(&context, &input, fetched));

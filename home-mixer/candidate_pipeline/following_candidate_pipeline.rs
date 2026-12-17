@@ -51,7 +51,7 @@ use xai_candidate_pipeline::selector::Selector;
 use xai_candidate_pipeline::side_effect::SideEffect;
 use xai_candidate_pipeline::source::Source;
 use xai_home_mixer_proto::FeedItem;
-use xai_visibility_filtering::tweet_safety_label::TweetSafetyLabelClient;
+use xai_safety_label_store_client::TweetSafetyLabelClient;
 use xai_visibility_filtering::vf_client::VfClient;
 
 pub struct FollowingCandidatePipeline {

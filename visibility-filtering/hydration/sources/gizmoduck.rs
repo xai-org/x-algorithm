@@ -11,6 +11,7 @@ use crate::hydration::decode::author::{
 };
 use crate::hydration::decode::viewer::{decode_viewer, DecodedViewer};
 use crate::hydration::execute::fall_back;
+use crate::metrics::Metrics;
 use rustc_hash::FxHashMap;
 use std::time::Duration;
 use tracing::warn;
@@ -19,7 +20,8 @@ use xai_core_entities::gizmoduck_client::{GizmoduckClient, QueryFields};
 #[cfg(test)]
 use {super::InMemoryCall, std::collections::HashMap, xai_core_entities::entities::GizmoduckUser};
 
-const GIZMODUCK_HEDGE_DELAY: Duration = Duration::from_millis(20);
+const GIZMODUCK_VIEWER_HEDGE_DELAY: Duration = Duration::from_millis(12);
+const GIZMODUCK_USERS_HEDGE_DELAY: Duration = Duration::from_millis(20);
 
 struct ViewerAttempt {
     hydrated: Hydrated<DecodedViewer>,
@@ -44,15 +46,19 @@ impl HedgeBatch<u64> for ViewerAttempt {
         )
     }
 
-    fn merge(self, second: Self) -> Self {
+    fn merge(self, second: Self) -> (Self, bool) {
         let rank_self = self.hydrated.hedge_rank();
         let rank_second = second.hydrated.hedge_rank();
-        if rank_second > rank_self
-            || (rank_second == rank_self && self.is_expired() && !second.is_expired())
-        {
-            second
+        if rank_second > rank_self {
+            let rescued = matches!(
+                second.hydrated,
+                Hydrated::Found(_) | Hydrated::Partial(_) | Hydrated::NotFound
+            );
+            (second, rescued)
+        } else if rank_second == rank_self && self.is_expired() && !second.is_expired() {
+            (second, false)
         } else {
-            self
+            (self, false)
         }
     }
 }
@@ -80,22 +86,30 @@ fn decoded_viewer(
 async fn fetch_viewer(
     gizmoduck: &(dyn GizmoduckClient + Send + Sync),
     budget: &HedgeBudget,
+    metrics: &Metrics,
+    label: (&'static str, &'static str),
     viewer_id: u64,
     fields: &[QueryFields],
 ) -> Result<RawHydrationBatch<DecodedViewer>, Expired> {
     let attempt = budget
-        .run_batch(GIZMODUCK_HEDGE_DELAY, &[viewer_id], || async {
-            match get_viewer(gizmoduck, viewer_id, fields).await {
-                Ok(result) => ViewerAttempt {
-                    hydrated: decoded_viewer(result, fields),
-                    error: None,
-                },
-                Err(error) => ViewerAttempt {
-                    hydrated: Hydrated::Failed,
-                    error: Some(error),
-                },
-            }
-        })
+        .run_batch(
+            GIZMODUCK_VIEWER_HEDGE_DELAY,
+            metrics,
+            label,
+            &[viewer_id],
+            || async {
+                match get_viewer(gizmoduck, viewer_id, fields).await {
+                    Ok(result) => ViewerAttempt {
+                        hydrated: decoded_viewer(result, fields),
+                        error: None,
+                    },
+                    Err(error) => ViewerAttempt {
+                        hydrated: Hydrated::Failed,
+                        error: Some(error),
+                    },
+                }
+            },
+        )
         .await;
     if attempt.is_expired() {
         return Err(Expired);
@@ -116,27 +130,37 @@ async fn fetch_viewer(
 async fn fetch_users<T: Send>(
     gizmoduck: &(dyn GizmoduckClient + Send + Sync),
     budget: &HedgeBudget,
+    metrics: &Metrics,
+    label: (&'static str, &'static str),
     keys: &[u64],
     fields: &[QueryFields],
     decode: fn(Hydrated<GizmoduckUserResult>) -> Hydrated<T>,
 ) -> Result<RawHydrationBatch<T>, Expired> {
     budget
-        .run_batch(GIZMODUCK_HEDGE_DELAY, keys, || async {
-            let mut users = get_users(gizmoduck, keys, fields).await;
-            let all_expired = all_map_expired(keys.iter().map(|&key| key.cast_signed()), &users);
-            let mut results = FxHashMap::with_capacity_and_hasher(keys.len(), Default::default());
-            for &key in keys {
-                results.entry(key).or_insert_with(|| {
-                    users
-                        .remove(&key.cast_signed())
-                        .map_or(Hydrated::Unanswered, |user| decode(user.into()))
-                });
-            }
-            BatchAttempt {
-                batch: HydrationBatch::from_hydrated(results),
-                all_expired,
-            }
-        })
+        .run_batch(
+            GIZMODUCK_USERS_HEDGE_DELAY,
+            metrics,
+            label,
+            keys,
+            || async {
+                let mut users = get_users(gizmoduck, keys, fields).await;
+                let all_expired =
+                    all_map_expired(keys.iter().map(|&key| key.cast_signed()), &users);
+                let mut results =
+                    FxHashMap::with_capacity_and_hasher(keys.len(), Default::default());
+                for &key in keys {
+                    results.entry(key).or_insert_with(|| {
+                        users
+                            .remove(&key.cast_signed())
+                            .map_or(Hydrated::Unanswered, |user| decode(user.into()))
+                    });
+                }
+                BatchAttempt {
+                    batch: HydrationBatch::from_hydrated(results),
+                    all_expired,
+                }
+            },
+        )
         .await
         .into_result()
 }
@@ -153,6 +177,8 @@ impl SourceFetch for source::GizmoduckViewer {
         fetch_viewer(
             &*backends.gizmoduck,
             &backends.gizmoduck_viewer_hedge,
+            input.metrics,
+            input.label,
             viewer_id,
             input.fields,
         )
@@ -179,6 +205,8 @@ impl SourceFetch for source::GizmoduckAuthor {
         fetch_users(
             &*backends.gizmoduck,
             &backends.gizmoduck_users_hedge,
+            input.metrics,
+            input.label,
             input.keys,
             input.fields,
             decoded_author,
@@ -221,6 +249,8 @@ impl SourceFetch for source::GizmoduckActor {
         fetch_users(
             &*backends.gizmoduck,
             &backends.gizmoduck_users_hedge,
+            input.metrics,
+            input.label,
             input.keys,
             input.fields,
             decoded_actor,
@@ -640,11 +670,12 @@ country_specific_nsfw_content_gating:
     }
 
     mod hedging {
-        use super::super::{fetch_users, fetch_viewer, GIZMODUCK_HEDGE_DELAY};
+        use super::super::{fetch_users, fetch_viewer};
         use crate::clients::hedge::HedgeBudget;
         use crate::hydration::batch::Hydrated;
         use crate::hydration::decode::author::{decoded_actor, decoded_author};
         use crate::hydration::execute::tests::VIEWER;
+        use crate::metrics::Metrics;
         use std::collections::HashMap;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::Arc;
@@ -787,6 +818,22 @@ country_specific_nsfw_content_gating:
             }
         }
 
+        async fn test_viewer(
+            client: &ScriptedGizmoduck,
+            budget: &HedgeBudget,
+        ) -> crate::hydration::batch::RawHydrationBatch<super::super::DecodedViewer> {
+            fetch_viewer(
+                client,
+                budget,
+                &Metrics::none(),
+                ("gizmoduck", "viewer_profile"),
+                VIEWER,
+                &[QueryFields::ACCOUNT],
+            )
+            .await
+            .unwrap()
+        }
+
         #[tokio::test(start_paused = true)]
         async fn viewer_hedges_after_delay_cancels_slow_primary_and_returns_hedge() {
             let budget = HedgeBudget::funded(1);
@@ -808,15 +855,10 @@ country_specific_nsfw_content_gating:
             ]);
             let start = Instant::now();
 
-            let batch = fetch_viewer(&client, &budget, VIEWER, &[QueryFields::ACCOUNT])
-                .await
-                .unwrap();
+            let batch = test_viewer(&client, &budget).await;
 
             assert_eq!(client.calls.load(Ordering::SeqCst), 2);
-            assert_eq!(
-                start.elapsed(),
-                GIZMODUCK_HEDGE_DELAY + Duration::from_millis(5)
-            );
+            assert_eq!(start.elapsed(), Duration::from_millis(17));
             assert_eq!(client.primary_dropped.load(Ordering::SeqCst), 1);
             assert!(!client.primary_completed.load(Ordering::SeqCst));
             let decoded = batch
@@ -838,10 +880,7 @@ country_specific_nsfw_content_gating:
                     users: vec![(VIEWER, degraded.clone())],
                 }]);
                 for _ in 0..25 {
-                    let batch =
-                        fetch_viewer(&degraded_only, &unfunded, VIEWER, &[QueryFields::ACCOUNT])
-                            .await
-                            .unwrap();
+                    let batch = test_viewer(&degraded_only, &unfunded).await;
                     assert!(
                         batch.hydrated(&VIEWER).and_then(Hydrated::value).is_some(),
                         "unrescued {state:?} viewer still decodes"
@@ -854,9 +893,7 @@ country_specific_nsfw_content_gating:
                         user_result(VIEWER, UserResponseState::Found, false, true),
                     )],
                 }]);
-                fetch_viewer(&slow, &unfunded, VIEWER, &[QueryFields::ACCOUNT])
-                    .await
-                    .unwrap();
+                test_viewer(&slow, &unfunded).await;
                 assert_eq!(
                     slow.calls.load(Ordering::SeqCst),
                     1,
@@ -878,13 +915,11 @@ country_specific_nsfw_content_gating:
                     },
                 ]);
                 let start = Instant::now();
-                let batch = fetch_viewer(&client, &budget, VIEWER, &[QueryFields::ACCOUNT])
-                    .await
-                    .unwrap();
+                let batch = test_viewer(&client, &budget).await;
                 assert_eq!(client.calls.load(Ordering::SeqCst), 2);
                 assert_eq!(
                     start.elapsed(),
-                    GIZMODUCK_HEDGE_DELAY + Duration::from_millis(15),
+                    Duration::from_millis(27),
                     "{state:?} primary must not cancel the in-flight hedge"
                 );
                 let decoded = batch
@@ -900,6 +935,7 @@ country_specific_nsfw_content_gating:
 
         #[tokio::test(start_paused = true)]
         async fn author_and_actor_treat_incomplete_states_as_incomplete_and_merge_found() {
+            let none = Metrics::none();
             for state in [
                 UserResponseState::Failed,
                 UserResponseState::Filtered,
@@ -914,6 +950,8 @@ country_specific_nsfw_content_gating:
                     let batch = fetch_users(
                         &incomplete_only,
                         &unfunded,
+                        &none,
+                        ("gizmoduck", "author_profile"),
                         &[10],
                         &[QueryFields::SAFETY],
                         decoded_author,
@@ -932,6 +970,8 @@ country_specific_nsfw_content_gating:
                 fetch_users(
                     &slow,
                     &unfunded,
+                    &none,
+                    ("gizmoduck", "author_profile"),
                     &[10],
                     &[QueryFields::SAFETY],
                     decoded_author,
@@ -969,6 +1009,8 @@ country_specific_nsfw_content_gating:
                 let authors = fetch_users(
                     &author_client,
                     &budget,
+                    &none,
+                    ("gizmoduck", "author_profile"),
                     &[10, 20],
                     &[QueryFields::SAFETY],
                     decoded_author,
@@ -978,7 +1020,7 @@ country_specific_nsfw_content_gating:
                 assert_eq!(author_client.calls.load(Ordering::SeqCst), 2);
                 assert_eq!(
                     start.elapsed(),
-                    GIZMODUCK_HEDGE_DELAY + Duration::from_millis(15),
+                    Duration::from_millis(35),
                     "author hedge must not be cancelled by {state:?}"
                 );
                 for id in [10, 20] {
@@ -997,6 +1039,8 @@ country_specific_nsfw_content_gating:
                 let actors = fetch_users(
                     &actor_client,
                     &budget,
+                    &none,
+                    ("gizmoduck", "actor_profile"),
                     &[10, 20],
                     &[QueryFields::SAFETY],
                     decoded_actor,
@@ -1006,7 +1050,7 @@ country_specific_nsfw_content_gating:
                 assert_eq!(actor_client.calls.load(Ordering::SeqCst), 2);
                 assert_eq!(
                     start.elapsed(),
-                    GIZMODUCK_HEDGE_DELAY + Duration::from_millis(15),
+                    Duration::from_millis(35),
                     "actor hedge must not be cancelled by {state:?}"
                 );
                 for id in [10, 20] {
@@ -1024,6 +1068,7 @@ country_specific_nsfw_content_gating:
 
         #[tokio::test(start_paused = true)]
         async fn not_found_waits_for_in_flight_attempt_and_yields_to_partial_or_found() {
+            let none = Metrics::none();
             for (primary_delay, primary_state, hedge_delay, hedge_state, expect_found) in [
                 (
                     25,
@@ -1085,6 +1130,8 @@ country_specific_nsfw_content_gating:
                 let authors = fetch_users(
                     &client,
                     &budget,
+                    &none,
+                    ("gizmoduck", "author_profile"),
                     &[10],
                     &[QueryFields::SAFETY],
                     decoded_author,
@@ -1136,6 +1183,8 @@ country_specific_nsfw_content_gating:
             let agreed = fetch_users(
                 &both_not_found,
                 &budget,
+                &none,
+                ("gizmoduck", "author_profile"),
                 &[10],
                 &[QueryFields::SAFETY],
                 decoded_author,
@@ -1143,58 +1192,8 @@ country_specific_nsfw_content_gating:
             .await
             .unwrap();
             assert_eq!(both_not_found.calls.load(Ordering::SeqCst), 2);
-            assert_eq!(
-                start.elapsed(),
-                GIZMODUCK_HEDGE_DELAY + Duration::from_millis(15)
-            );
+            assert_eq!(start.elapsed(), Duration::from_millis(35));
             assert_eq!(agreed.hydrated(&10), Some(&Hydrated::NotFound));
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn exhausted_budget_falls_back_to_single_primary_attempt() {
-            let budget = HedgeBudget::new();
-
-            let viewer_client = ScriptedGizmoduck::new(vec![ScriptedAttempt {
-                delay: Duration::from_millis(50),
-                users: vec![(
-                    VIEWER,
-                    user_result(VIEWER, UserResponseState::Found, false, true),
-                )],
-            }]);
-            let start = Instant::now();
-            let viewer = fetch_viewer(&viewer_client, &budget, VIEWER, &[QueryFields::ACCOUNT])
-                .await
-                .unwrap();
-            assert_eq!(viewer_client.calls.load(Ordering::SeqCst), 1);
-            assert_eq!(start.elapsed(), Duration::from_millis(50));
-            assert!(viewer
-                .hydrated(&VIEWER)
-                .and_then(Hydrated::value)
-                .is_some_and(|v| v.profile.allows_sensitive_media));
-
-            let author_client = ScriptedGizmoduck::new(vec![ScriptedAttempt {
-                delay: Duration::from_millis(50),
-                users: vec![(10, user_result(10, UserResponseState::Found, true, false))],
-            }]);
-            let start = Instant::now();
-            let authors = fetch_users(
-                &author_client,
-                &budget,
-                &[10],
-                &[QueryFields::SAFETY],
-                decoded_author,
-            )
-            .await
-            .unwrap();
-            assert_eq!(author_client.calls.load(Ordering::SeqCst), 1);
-            assert_eq!(start.elapsed(), Duration::from_millis(50));
-            assert!(
-                matches!(
-                    authors.hydrated(&10),
-                    Some(Hydrated::Found(author)) if author.features.is_suspended
-                ),
-                "author should return primary Found when budget is exhausted"
-            );
         }
 
         #[test]
@@ -1210,14 +1209,17 @@ country_specific_nsfw_content_gating:
             let expired = || failed(Status::deadline_exceeded("deadline"));
             let unavailable = || failed(Status::unavailable("down"));
 
-            assert!(expired().merge(expired()).is_expired());
-            assert!(!expired().merge(unavailable()).is_expired());
-            assert!(!unavailable().merge(expired()).is_expired());
+            let (both_expired, rescued) = expired().merge(expired());
+            assert!(!rescued);
+            assert!(both_expired.is_expired());
+            assert!(!expired().merge(unavailable()).0.is_expired());
+            assert!(!unavailable().merge(expired()).0.is_expired());
             let found = ViewerAttempt {
                 hydrated: Hydrated::Found(DecodedViewer::default()),
                 error: None,
             };
-            let merged = expired().merge(found);
+            let (merged, rescued) = expired().merge(found);
+            assert!(rescued);
             assert!(!merged.is_expired());
             assert!(matches!(merged.hydrated, Hydrated::Found(_)));
         }

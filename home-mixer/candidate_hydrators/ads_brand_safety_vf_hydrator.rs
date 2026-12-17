@@ -14,8 +14,8 @@ use std::sync::Arc;
 use tonic::async_trait;
 use xai_candidate_pipeline::hydrator::Hydrator;
 use xai_safety_label_store::types::SafetyLabelMap;
+use xai_safety_label_store_client::TweetSafetyLabelClient;
 use xai_stats_receiver::global_stats_receiver;
-use xai_visibility_filtering::tweet_safety_label::TweetSafetyLabelClient;
 use xai_x_thrift::tweet_safety_label::SafetyLabelType;
 
 const NSFW_AUTHOR_METRIC: &str = "AdsBrandSafetyVf.nsfw_author";
@@ -260,7 +260,7 @@ mod tests {
     use crate::models::query::ScoredPostsQuery;
     use std::sync::Mutex;
     use xai_safety_label_store::types::SafetyLabelMap;
-    use xai_visibility_filtering::tweet_safety_label::{SafetyLabelFailure, SafetyLabelsBatch};
+    use xai_safety_label_store_client::{SafetyLabelFailure, SafetyLabelsBatch};
     use xai_x_thrift::tweet_safety_label::{SafetyLabel, SafetyLabelType};
 
     struct FakeVfClient {

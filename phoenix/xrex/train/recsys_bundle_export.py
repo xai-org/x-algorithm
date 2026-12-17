@@ -99,6 +99,7 @@ REQUEST_BATCH_KEYS: frozenset[str] = frozenset(
         "history_seq.post_sids",
         "history_seq.embedding",
         "history_seq.ad_row_mask",
+        "history_seq.app_conv_event_values_usd",
         "candidate_seq.post_hashes",
         "candidate_seq.auth_hashes",
         "candidate_seq.product_surface",
@@ -115,6 +116,7 @@ REQUEST_BATCH_KEYS: frozenset[str] = frozenset(
         "candidate_seq.funding_instrument_ids",
         "candidate_seq.conversion_dense_features",
         "candidate_seq.account_hashes",
+        "candidate_seq.app_purchase_value_baseline_mean_usd",
         "candidate_seq.post_sids",
         "dwell_cread_power",
         "dwell_cread_scale",
@@ -692,7 +694,7 @@ def _batch_avals(
         cand_post = batch["candidate_seq"]["post_hashes"]
         batch["candidate_seq"]["embedding"] = jax.ShapeDtypeStruct(
             (cand_post.shape[0], cand_post.shape[1], features.multimodal_embedding_dim),
-            np.float32,
+            np.float16,
         )
 
     if features.use_post_sid and features.sid_num_levels > 0:
@@ -1766,6 +1768,8 @@ def _prep_spec(
         ),
         "history_display_location": "ad_row_mask" in hist,
         "ranker_group_features": side_inputs.ranker_group_features,
+        "history_app_conv_values": "app_conv_event_values_usd" in hist,
+        "candidate_app_purchase_value_mean": "app_purchase_value_baseline_mean_usd" in cand,
         "history_seq_len": history_seq_len,
         "candidate_seq_len": candidate_seq_len,
         "sid_num_levels": _leaf_width(hist, "post_sids", 2),

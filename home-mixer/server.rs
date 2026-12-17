@@ -40,11 +40,9 @@ use xai_home_mixer_proto::{
 };
 use xai_pipeline_tracing::{extract_b3_info, B3RequestInfo};
 use xai_recsys_proto::{network_type_string_to_enum, timezone_string_to_enum};
+use xai_safety_label_store_client::{ProdTweetSafetyLabelClient, TweetSafetyLabelClient};
 use xai_urt_thrift::cursor_utils;
 use xai_urt_thrift::operation::CursorType;
-use xai_visibility_filtering::tweet_safety_label::{
-    ProdTweetSafetyLabelClient, TweetSafetyLabelClient,
-};
 use xai_visibility_filtering::vf_client::{VfClient, XaiVfClient};
 use xai_x_rpc::wily_lookup_service::ShardCoordinate;
 
@@ -136,6 +134,9 @@ impl QueryBuilder {
             video_muted: device_status.video_muted,
             volume_level: device_status.volume_level,
             audio_route: device_status.audio_route.clone(),
+            curr_session_time: device_status.curr_session_time,
+            curr_session_depth: device_status.curr_session_depth,
+            prev_session_gap: device_status.prev_session_gap,
         };
         let prediction_id = generate_request_id();
         let request_id = resolve_request_id(proto_query.request_id);

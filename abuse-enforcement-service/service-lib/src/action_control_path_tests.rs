@@ -17,6 +17,7 @@ const SUSPEND: PageAction = PageAction::SUSPEND;
 const LIVENESS: PageAction = PageAction::LivenessCheck {};
 const SHR7: PageAction = PageAction::SpamHighRecall {
     lifetime: Lifetime::Days7,
+    policy: None,
 };
 
 const BB1: (&str, &str) = HEADS[0];
@@ -802,6 +803,7 @@ async fn a_post_page_decision_skips_a_suspended_or_deactivated_author() {
             vec![
                 PageAction::PostSpamHighRecall {
                     lifetime: Lifetime::Days30,
+                    policy: None,
                 },
                 PageAction::SUSPEND_AUTHOR,
             ],
@@ -843,6 +845,7 @@ async fn the_rollback_plan_keeps_an_old_image_from_acting_on_page_managed_heads(
             ControlMode::Recording,
             vec![PageAction::PostSpamHighRecall {
                 lifetime: Lifetime::Days30,
+                policy: None,
             }],
         )
     }));
@@ -1031,10 +1034,12 @@ fn as_page_actions(specs: &serde_json::Value, entity: EntityType) -> Option<Vec<
             ("liveness_check", EntityType::User) => PageAction::LivenessCheck {},
             ("label", EntityType::User) if label_ok => PageAction::SpamHighRecall {
                 lifetime: lifetime()?,
+                policy: None,
             },
             ("post_label", EntityType::Post) if label_ok && lifetime()? != Lifetime::Days7 => {
                 PageAction::PostSpamHighRecall {
                     lifetime: lifetime()?,
+                    policy: None,
                 }
             }
             _ => return None,
@@ -2250,6 +2255,7 @@ async fn a_post_head_skips_authors_by_its_own_threshold_and_keeps_the_waiver() {
         .expect("a post routing label");
     let hide = vec![PageAction::PostSpamHighRecall {
         lifetime: Lifetime::Days30,
+        policy: None,
     }];
     let records = |t: Option<u32>, c: Option<bool>| {
         vec![with_skips(
@@ -2561,6 +2567,7 @@ async fn the_follower_ceiling_stops_every_decision() {
     let user = |account| waived(bb1(&[&user_label], account));
     let hide = vec![PageAction::PostSpamHighRecall {
         lifetime: Lifetime::Days30,
+        policy: None,
     }];
     let page = vec![
         with_skips(
@@ -2623,6 +2630,7 @@ async fn a_raised_follower_limit_moves_the_ceiling_for_that_heads_page_decisions
     let above = Account::AboveTopLimit.followers() as u32;
     let hide = vec![PageAction::PostSpamHighRecall {
         lifetime: Lifetime::Days30,
+        policy: None,
     }];
     for (limit, page_acts) in [(above + 1, true), (above, false)] {
         let page = vec![
@@ -2775,6 +2783,7 @@ async fn a_permanent_policy_suspend_reaches_ais_as_set_and_upgrades_a_suspended_
 
 const POST_SHR_PERMANENT: PageAction = PageAction::PostSpamHighRecall {
     lifetime: Lifetime::Permanent,
+    policy: None,
 };
 
 fn author_suspend(permanent: bool, policy: crate::action_control::SuspensionPolicy) -> PageAction {

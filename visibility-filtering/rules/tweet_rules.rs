@@ -1,6 +1,6 @@
 use crate::models::{
-    ClientSwitch, LimitedActionType, LimitedEngagementReason, RuleSwitch, SafetyLabelType,
-    TombstoneReason, VerifyBlurSupport,
+    ClientSwitch, LimitedEngagementReason, RuleSwitch, SafetyLabelType, TombstoneReason,
+    VerifyBlurSupport,
 };
 use crate::params::CountryList;
 use crate::rules::rule_spec::conditions::*;
@@ -99,55 +99,31 @@ pub(super) const PUBLIC_INTEREST_LABEL_INTERSTITIAL: Rule = Rule {
     action: label_interstitial(LabelInterstitialSpec::PublicInterest),
 };
 
-const AUTHOR_LEVEL_3_LIMITED_ACTIONS: [LimitedActionType; 13] = {
-    use LimitedActionType as A;
-    [
-        A::Like,
-        A::Reply,
-        A::Retweet,
-        A::QuoteTweet,
-        A::ShareTweetVia,
-        A::AddToBookmarks,
-        A::PinToProfile,
-        A::CopyLink,
-        A::SendViaDm,
-        A::EditTweet,
-        A::Highlight,
-        A::Embed,
-        A::ListsAddRemove,
-    ]
-};
-
-pub(super) const FOSNR_AUTHOR_VIOLATIONS: [FosnrViolation; 5] = [
-    FosnrViolation {
+pub(super) const FOSNR_AUTHOR_VIOLATIONS: [FosnrNotice; 5] = [
+    FosnrNotice {
         label: SafetyLabelType::FOSNR_ABUSE,
         policy: AppealablePolicy::ABUSE,
         level: 3,
-        limited_actions: &AUTHOR_LEVEL_3_LIMITED_ACTIONS,
     },
-    FosnrViolation {
+    FosnrNotice {
         label: SafetyLabelType::FOSNR_CIVIC_INTEGRITY,
         policy: AppealablePolicy::CIVIC_INTEGRITY,
         level: 3,
-        limited_actions: &AUTHOR_LEVEL_3_LIMITED_ACTIONS,
     },
-    FosnrViolation {
+    FosnrNotice {
         label: SafetyLabelType::FOSNR_HATEFUL_CONDUCT,
         policy: AppealablePolicy::HATEFUL_CONDUCT,
         level: 3,
-        limited_actions: &AUTHOR_LEVEL_3_LIMITED_ACTIONS,
     },
-    FosnrViolation {
+    FosnrNotice {
         label: SafetyLabelType::FOSNR_VIOLENT_SPEECH,
         policy: AppealablePolicy::VIOLENT_SPEECH,
         level: 3,
-        limited_actions: &AUTHOR_LEVEL_3_LIMITED_ACTIONS,
     },
-    FosnrViolation {
+    FosnrNotice {
         label: SafetyLabelType::FOSNR_ABUSE_INSULTS,
         policy: AppealablePolicy::ABUSE,
         level: 1,
-        limited_actions: &[LimitedActionType::EditTweet],
     },
 ];
 

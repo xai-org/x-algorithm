@@ -36,6 +36,13 @@ lazy_static! {
     )
     .unwrap();
 
+    static ref COLUMNAR_COLUMN_ABSENT_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "recsys_columnar_column_absent_total",
+        "Columnar requests where an enabled optional column was absent from the Arrow schema.",
+        &["column"]
+    )
+    .unwrap();
+
     static ref VIEWER_AUTHOR_COUNT_CANDIDATES_TOTAL: IntCounterVec = register_int_counter_vec!(
         "recsys_viewer_author_count_candidates_total",
         "Candidates of models that read viewer x author counts: whether the request's table has a row for their author (present/absent), or the request has no table (no_table).",
@@ -979,6 +986,56 @@ pub mod history_display_location {
     }
 }
 
+pub mod history_app_conv_values {
+    use crate::model_config::ModelConfig;
+    use arrow::array::{Array, FixedSizeListArray, Float32Array};
+    use arrow::record_batch::RecordBatch;
+
+    pub const COLUMN: &str = "appConvEventValuesUsd";
+    pub use xai_recsys_proto::purchase_value::APP_CONV_EVENT_VALUE_SLOTS as EVENT_SLOTS;
+
+    pub fn zeros(model_config: &ModelConfig) -> Vec<f32> {
+        if model_config.hash_table.history_app_conv_values {
+            vec![0.0; model_config.history_seq_len * EVENT_SLOTS]
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(super) fn column(batch: &RecordBatch) -> Option<&FixedSizeListArray> {
+        if batch.column_by_name(COLUMN).is_none() {
+            super::COLUMNAR_COLUMN_ABSENT_TOTAL
+                .with_label_values(&[COLUMN])
+                .inc();
+            return None;
+        }
+        let event_values = super::typed_column::<FixedSizeListArray>(batch, COLUMN)?;
+        let valid_inner = event_values.value_length() as usize == EVENT_SLOTS
+            && event_values.values().as_any().is::<Float32Array>();
+        if !valid_inner {
+            super::COLUMNAR_COLUMN_MISTYPED_TOTAL
+                .with_label_values(&[COLUMN])
+                .inc();
+            return None;
+        }
+        Some(event_values)
+    }
+
+    pub(super) fn copy_row(event_values: &FixedSizeListArray, row_idx: usize, dest: &mut [f32]) {
+        if event_values.is_null(row_idx) {
+            return;
+        }
+        let inner = event_values.value(row_idx);
+        if let Some(usd) = inner.as_any().downcast_ref::<Float32Array>() {
+            for (slot, value) in dest.iter_mut().enumerate() {
+                if usd.is_valid(slot) {
+                    *value = usd.value(slot);
+                }
+            }
+        }
+    }
+}
+
 fn exact_phrase_categorical(lexical_match: Option<&pb::SearchLexicalMatch>) -> i32 {
     match lexical_match {
         Some(m) => 1 + m.exact_phrase as i32,
@@ -1504,8 +1561,10 @@ pub struct InputBuffer {
     pub candidate_ads_ctr_buckets: Vec<u8>,
     pub candidate_viewer_author_count_buckets: Vec<u8>,
     pub candidate_ad_side_ids: Vec<i32>,
+    pub candidate_app_purchase_value_mean_usd: Vec<f32>,
     pub history_ad_row_mask: Vec<bool>,
     pub candidate_ranker_group_features: Vec<f32>,
+    pub history_app_conv_event_values_usd: Vec<f32>,
     pub history_post_ids: Vec<i64>,
     pub history_web_conv_url_ids: Vec<(u32, i64)>,
     pub history_web_conv_ranked_url_ids: Vec<(u32, i64)>,
@@ -1765,6 +1824,7 @@ impl InputBuffer {
         compact_rows(&mut self.history_auth_hashes, &keep);
         compact_rows(&mut self.history_product_surfaces, &keep);
         compact_rows(&mut self.history_ad_row_mask, &keep);
+        compact_rows(&mut self.history_app_conv_event_values_usd, &keep);
         compact_rows(&mut self.history_actions, &keep);
         compact_rows(&mut self.history_continuous_actions, &keep);
         compact_rows(&mut self.history_categorical_features, &keep);
@@ -1842,6 +1902,7 @@ struct CandidateData {
     line_item_ids: Vec<i64>,
     campaign_ids: Vec<i64>,
     funding_instrument_ids: Vec<i64>,
+    app_purchase_value_mean_usd: Vec<f32>,
     semantic_ids: Vec<u16>,
 }
 
@@ -1902,6 +1963,12 @@ impl InputBuffer {
         let mut candidate_line_item_ids = vec![0i64; candidate_seq_len];
         let mut candidate_campaign_ids = vec![0i64; candidate_seq_len];
         let mut candidate_funding_instrument_ids = vec![0i64; candidate_seq_len];
+        let mut candidate_app_purchase_value_mean_usd =
+            if model_config.hash_table.candidate_app_purchase_value_mean {
+                vec![0.0f32; candidate_seq_len]
+            } else {
+                Vec::new()
+            };
 
         let sid_num_levels = model_config.sid_num_levels;
         let mut candidate_semantic_ids = vec![0u16; candidate_seq_len * sid_num_levels];
@@ -1941,6 +2008,13 @@ impl InputBuffer {
                 candidate_line_item_ids[j] = ad.line_item_id;
                 candidate_campaign_ids[j] = ad.campaign_id;
                 candidate_funding_instrument_ids[j] = ad.funding_instrument_id;
+                if !candidate_app_purchase_value_mean_usd.is_empty()
+                    && let Some(mean_usd) = ad.app_purchase_value_mean_usd
+                    && mean_usd.is_finite()
+                    && mean_usd > 0.0
+                {
+                    candidate_app_purchase_value_mean_usd[j] = mean_usd;
+                }
             }
 
             stamp_semantic_ids(
@@ -2165,6 +2239,7 @@ impl InputBuffer {
             line_item_ids: candidate_line_item_ids,
             campaign_ids: candidate_campaign_ids,
             funding_instrument_ids: candidate_funding_instrument_ids,
+            app_purchase_value_mean_usd: candidate_app_purchase_value_mean_usd,
             semantic_ids: candidate_semantic_ids,
         }
     }
@@ -2291,6 +2366,7 @@ impl InputBuffer {
             line_item_ids: candidate_line_item_ids,
             campaign_ids: candidate_campaign_ids,
             funding_instrument_ids: candidate_funding_instrument_ids,
+            app_purchase_value_mean_usd: candidate_app_purchase_value_mean_usd,
             semantic_ids: candidate_semantic_ids,
         } = Self::new_with_candidates(model_config, candidate_set, mm_embeddings_opt);
 
@@ -2634,8 +2710,10 @@ impl InputBuffer {
                 None,
             ),
             candidate_ad_side_ids: Vec::new(),
+            candidate_app_purchase_value_mean_usd,
             history_ad_row_mask,
             candidate_ranker_group_features: Vec::new(),
+            history_app_conv_event_values_usd: history_app_conv_values::zeros(model_config),
             history_post_ids,
             history_web_conv_url_ids: Vec::new(),
             history_web_conv_ranked_url_ids: Vec::new(),
@@ -2672,6 +2750,7 @@ impl InputBuffer {
             line_item_ids: candidate_line_item_ids,
             campaign_ids: candidate_campaign_ids,
             funding_instrument_ids: candidate_funding_instrument_ids,
+            app_purchase_value_mean_usd: candidate_app_purchase_value_mean_usd,
             semantic_ids: candidate_semantic_ids,
         } = Self::new_with_candidates(model_config, candidate_set, mm_embeddings_opt);
 
@@ -2814,12 +2893,14 @@ impl InputBuffer {
                         None,
                     ),
                     candidate_ad_side_ids: Vec::new(),
+                    candidate_app_purchase_value_mean_usd,
                     history_ad_row_mask: if model_config.hash_table.history_display_location {
                         vec![false; history_seq_len]
                     } else {
                         Vec::new()
                     },
                     candidate_ranker_group_features: Vec::new(),
+                    history_app_conv_event_values_usd: history_app_conv_values::zeros(model_config),
                     history_post_ids: vec![0i64; history_seq_len],
                     history_web_conv_url_ids: Vec::new(),
                     history_web_conv_ranked_url_ids: Vec::new(),
@@ -2884,6 +2965,12 @@ impl InputBuffer {
             .flatten();
         let mut history_display_locations =
             vec![0i16; col_display_location.map_or(0, |_| history_seq_len)];
+        let col_app_conv_event_values = model_config
+            .hash_table
+            .history_app_conv_values
+            .then(|| history_app_conv_values::column(&batch))
+            .flatten();
+        let mut history_app_conv_event_values_usd = history_app_conv_values::zeros(model_config);
 
         let start_row = num_rows.saturating_sub(history_seq_len);
         let mut valid_entry_count = 0;
@@ -2937,6 +3024,15 @@ impl InputBuffer {
                 && locations.is_valid(row_idx)
             {
                 history_display_locations[valid_entry_count] = locations.value(row_idx);
+            }
+            if let Some(event_values) = col_app_conv_event_values {
+                let base_idx = valid_entry_count * history_app_conv_values::EVENT_SLOTS;
+                history_app_conv_values::copy_row(
+                    event_values,
+                    row_idx,
+                    &mut history_app_conv_event_values_usd
+                        [base_idx..base_idx + history_app_conv_values::EVENT_SLOTS],
+                );
             }
 
             if let Some(fsl) = action_multi_hot {
@@ -3194,8 +3290,10 @@ impl InputBuffer {
                 Some(&batch),
             ),
             candidate_ad_side_ids: Vec::new(),
+            candidate_app_purchase_value_mean_usd,
             history_ad_row_mask,
             candidate_ranker_group_features: Vec::new(),
+            history_app_conv_event_values_usd,
             history_post_ids,
             history_web_conv_url_ids,
             history_web_conv_ranked_url_ids,
@@ -3401,6 +3499,8 @@ mod tests {
                 ad_side_fields: Vec::new(),
                 history_display_location: false,
                 ranker_group_features: false,
+                history_app_conv_values: false,
+                candidate_app_purchase_value_mean: false,
             },
             history_seq_len: 4,
             candidate_seq_len: 3,
@@ -3415,6 +3515,11 @@ mod tests {
     #[test]
     fn drop_recent_history_removes_window_rows_and_moves_kept_rows_up() {
         let mc = test_model_config(0);
+        let event_slots = history_app_conv_values::EVENT_SLOTS;
+        let purchase = pb::AppConversionLabelEvent::Purchase as usize;
+        let mut history_app_conv_event_values_usd = vec![0.0; 4 * event_slots];
+        history_app_conv_event_values_usd[purchase] = 4.99;
+        history_app_conv_event_values_usd[2 * event_slots + purchase] = 9.5;
         let mut buf = InputBuffer {
             candidate_post_hashes: vec![7, 7, 7, 7, 0, 0],
             candidate_impr_ts: vec![10_050, 10_000, 9_000],
@@ -3423,6 +3528,7 @@ mod tests {
             history_actions: vec![true, false, false, true, true, true, false, false],
             history_post_ids: vec![11, 12, 13, 0],
             history_ad_row_mask: vec![true, false, true, false],
+            history_app_conv_event_values_usd,
             history_web_conv_url_ids: vec![(1, 42), (2, 43)],
             num_history: 3,
             ..Default::default()
@@ -3434,6 +3540,9 @@ mod tests {
         );
         assert_eq!(buf.history_post_hashes, vec![2, 2, 3, 3, 0, 0, 0, 0]);
         assert_eq!(buf.history_ad_row_mask, vec![false, true, false, false]);
+        let mut kept_event_values_usd = vec![0.0; 4 * event_slots];
+        kept_event_values_usd[event_slots + purchase] = 9.5;
+        assert_eq!(buf.history_app_conv_event_values_usd, kept_event_values_usd);
         assert_eq!(buf.history_impr_ts, vec![8_000, 9_900, 0, 0]);
         assert_eq!(
             buf.history_actions,
@@ -5728,6 +5837,7 @@ mod tests {
                     candidate_ads_count_buckets,
                     candidate_ads_ctr_buckets,
                     candidate_ad_side_ids,
+                    candidate_app_purchase_value_mean_usd,
                     history_post_ids,
                     history_web_conv_url_ids,
                     history_web_conv_ranked_url_ids,
@@ -6168,5 +6278,115 @@ mod tests {
             let (p50, p99, max) = time(with_lists);
             println!("  {label}: p50 {p50:.1} us, p99 {p99:.1} us, max {max:.1} us per request");
         }
+    }
+
+    #[test]
+    fn app_purchase_value_history_and_candidate_mean_decode() {
+        use arrow::array::ArrayRef;
+        use arrow::datatypes::{Field, Schema};
+        use arrow::ipc::writer::StreamWriter;
+        use arrow::record_batch::RecordBatch;
+        use pb::AppConversionLabelEvent as Event;
+
+        let w = history_app_conv_values::EVENT_SLOTS;
+        let write_ipc = |col: Option<ArrayRef>| {
+            let mut fields = vec![
+                Field::new("tweetId", DataType::Int64, false),
+                Field::new("authorId", DataType::Int64, false),
+            ];
+            let mut cols: Vec<ArrayRef> = vec![
+                Arc::new(Int64Array::from(vec![11, 12])),
+                Arc::new(Int64Array::from(vec![21, 22])),
+            ];
+            if let Some(c) = col {
+                fields.push(Field::new(
+                    history_app_conv_values::COLUMN,
+                    c.data_type().clone(),
+                    true,
+                ));
+                cols.push(c);
+            }
+            let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).unwrap();
+            let mut out = Vec::new();
+            let mut sw = StreamWriter::try_new(&mut out, batch.schema().as_ref()).unwrap();
+            sw.write(&batch).unwrap();
+            sw.finish().unwrap();
+            drop(sw);
+            out
+        };
+        let mut usd = vec![0.0f32; 2 * w];
+        usd[Event::Purchase as usize] = 4.99;
+        usd[w + Event::Custom as usize] = 12.0;
+        let col: ArrayRef = Arc::new(FixedSizeListArray::new(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            w as i32,
+            Arc::new(Float32Array::from(usd)),
+            None,
+        ));
+        let mut cfg = test_history_model_config();
+        cfg.hash_table.history_app_conv_values = true;
+        let buf = columnar_input(&cfg, &write_ipc(Some(col)));
+        assert_eq!(
+            buf.history_app_conv_event_values_usd[Event::Purchase as usize],
+            4.99
+        );
+        assert_eq!(
+            buf.history_app_conv_event_values_usd[w + Event::Custom as usize],
+            12.0
+        );
+        let absent_before = COLUMNAR_COLUMN_ABSENT_TOTAL
+            .with_label_values(&[history_app_conv_values::COLUMN])
+            .get();
+        let mistyped_before = COLUMNAR_COLUMN_MISTYPED_TOTAL
+            .with_label_values(&[history_app_conv_values::COLUMN])
+            .get();
+        let bad: ArrayRef = Arc::new(Float32Array::from(vec![1.0, 2.0]));
+        assert_eq!(
+            columnar_input(&cfg, &write_ipc(None)).history_app_conv_event_values_usd,
+            vec![0.0; 4 * w]
+        );
+        assert_eq!(
+            COLUMNAR_COLUMN_ABSENT_TOTAL
+                .with_label_values(&[history_app_conv_values::COLUMN])
+                .get(),
+            absent_before + 1
+        );
+        assert_eq!(
+            columnar_input(&cfg, &write_ipc(Some(bad))).history_app_conv_event_values_usd,
+            vec![0.0; 4 * w]
+        );
+        assert_eq!(
+            COLUMNAR_COLUMN_MISTYPED_TOTAL
+                .with_label_values(&[history_app_conv_values::COLUMN])
+                .get(),
+            mistyped_before + 1
+        );
+
+        cfg.candidate_seq_len = 4;
+        cfg.hash_table.candidate_app_purchase_value_mean = true;
+        let cand = |id, mean| pb::TweetInfo {
+            tweet_id: id,
+            author_id: 100,
+            ad_info: Some(pb::AdInfo {
+                app_purchase_value_mean_usd: mean,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let cset = pb::CandidateSet {
+            user_id: 7,
+            candidates: vec![
+                cand(1, Some(24.5)),
+                cand(2, None),
+                cand(3, Some(-3.0)),
+                cand(4, Some(f32::NAN)),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            InputBuffer::compute_for_item(&cfg, &None, &cset, None, None, None, None)
+                .candidate_app_purchase_value_mean_usd,
+            vec![24.5, 0.0, 0.0, 0.0]
+        );
     }
 }

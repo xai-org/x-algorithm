@@ -114,6 +114,8 @@ pub struct HashTableConfig {
     pub ad_side_fields: Vec<crate::util::ad_side::Field>,
     pub history_display_location: bool,
     pub ranker_group_features: bool,
+    pub history_app_conv_values: bool,
+    pub candidate_app_purchase_value_mean: bool,
 }
 
 impl HashTableConfig {
@@ -368,6 +370,8 @@ impl ModelConfig {
                 ad_side_fields: Vec::new(),
                 history_display_location: false,
                 ranker_group_features: false,
+                history_app_conv_values: false,
+                candidate_app_purchase_value_mean: false,
             },
             history_seq_len,
             candidate_seq_len,

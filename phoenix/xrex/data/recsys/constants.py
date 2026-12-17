@@ -485,6 +485,8 @@ def engagement_to_ids(metric_group):
 
 CLICK_ACTION_INDEX = recsys_pb2.ActionName.CLIENT_TWEET_OPEN_LINK
 MMP_CLICK_ACTION_INDEX = recsys_pb2.ActionName.ADS_MMP_CLICK
+APP_PURCHASE_EVENT_SLOT = recsys_pb2.APP_CONVERSION_LABEL_EVENT_PURCHASE
+APP_EVENT_SLOTS = len(recsys_pb2.AppConversionLabelEvent.keys())
 
 
 VIDEO_CREATIVE_BIT = 1 << 30

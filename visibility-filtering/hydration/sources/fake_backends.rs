@@ -6,7 +6,6 @@ use crate::hydration::batch::Hydrated;
 use crate::hydration::community_source::CommunityPost;
 use crate::hydration::decode::viewer::DecodedViewer;
 use crate::hydration::fetcher::Owner;
-use crate::hydration::sources::safety_labels::LabelReply;
 use crate::hydration::sources::Source;
 use crate::hydration::tweet_source::TweetState;
 use crate::metrics::{Endpoint, Metrics, RequestLevel};
@@ -32,14 +31,14 @@ use xai_core_entities::gizmoduck_client::{
     GizmoduckClient, LookupContext, MockGizmoduckClient, UserFields, ViewerData,
 };
 use xai_core_entities::tweet_entity_service_client::{MockTESClient, TESClient};
-use xai_safety_label_source::testing::FakeLabels;
 use xai_strato::strato_proto::rpc_server::{Rpc, RpcServer};
 use xai_strato::strato_proto::{result, Call3, Issue3, ResultList};
 use xai_strato::StratoGrpc;
 use xai_visibility_filtering_proto as vf_pb;
+use xai_visibility_filtering_proto::safety_label_store_service_server::SafetyLabelStoreService;
 use xai_x_rpc::WithBudget;
 use xai_x_thrift::entities::ApiMediaEntity;
-use xai_x_thrift::tweet_safety_label::{PerspectivalUser, SafetyLabel, SafetyLabelType};
+use xai_x_thrift::tweet_safety_label::SafetyLabelType;
 use xai_x_thrift::tweets::ApiPerspective;
 
 const VIEWER: u64 = 50;
@@ -336,6 +335,8 @@ impl SocialgraphClient for Fake {
         &self,
         _: Option<u64>,
         queries: &[EdgeQuery],
+        _: (&'static str, &'static str),
+        _: &Metrics,
     ) -> Result<Vec<Option<rustc_hash::FxHashSet<u64>>>, Status> {
         if queries
             .iter()
@@ -349,6 +350,33 @@ impl SocialgraphClient for Fake {
             (query.graph != Graph::Mutes).then(|| set.collect())
         });
         Ok(sets.collect())
+    }
+}
+
+#[tonic::async_trait]
+impl SafetyLabelStoreService for Fake {
+    async fn get_safety_labels(
+        &self,
+        request: Request<vf_pb::GetSafetyLabelsRequest>,
+    ) -> Result<Response<vf_pb::GetSafetyLabelsResponse>, Status> {
+        let mut results = HashMap::new();
+        let mut failed_ids = Vec::new();
+        for id in request.into_inner().tweet_ids {
+            match id {
+                TWEET => {
+                    results.insert(id, labels());
+                }
+                MISSING => {
+                    results.insert(id, vf_pb::SafetyLabelMap::default());
+                }
+                FAILED => failed_ids.push(id),
+                _ => {}
+            }
+        }
+        Ok(Response::new(vf_pb::GetSafetyLabelsResponse {
+            results,
+            failed_ids,
+        }))
     }
 }
 
@@ -517,13 +545,17 @@ impl Rpc for Strato {
     }
 }
 
-fn strato() -> StratoGrpc {
+fn strato_from(rpc: impl Rpc) -> StratoGrpc {
     StratoGrpc::from_boxed_service(BoxCloneSyncService::new(ServiceExt::<
         tonic::codegen::http::Request<tonic::body::Body>,
     >::map_err(
-        RpcServer::new(Strato),
+        RpcServer::new(rpc),
         |never| match never {},
     )))
+}
+
+fn strato() -> StratoGrpc {
+    strato_from(Strato)
 }
 
 fn core() -> PureCoreData {
@@ -598,12 +630,6 @@ fn prod_sources() -> ProdSources {
         ..Default::default()
     };
     let fake = Arc::new(Fake);
-    let label = SafetyLabel {
-        applicable_users: Some(vec![PerspectivalUser {
-            user_id: LABELED.cast_signed(),
-        }]),
-        ..Default::default()
-    };
     ProdSources::new(Backends {
         tes: Arc::new(Tes(tes)),
         conversation_control_hedge: HedgeBudget::new(),
@@ -616,14 +642,9 @@ fn prod_sources() -> ProdSources {
         gizmoduck_users_hedge: HedgeBudget::new(),
         socialgraph: Arc::clone(&fake) as _,
         strato: strato(),
+        stratoserver_hedge: HedgeBudget::new(),
         wingman: fake,
-        safety_labels: Arc::new(
-            FakeLabels::default()
-                .label(TWEET, SafetyLabelType::SPAM, label)
-                .not_found(MISSING)
-                .failing(FAILED)
-                .into_source(),
-        ),
+        safety_labels: SlsSafetyLabelsClient::loopback(Fake),
         communities: CommunitySource {
             grpc_client: strato(),
         },
@@ -723,6 +744,8 @@ fn shown<V: fmt::Debug>(
     shown.join(", ")
 }
 
+static NO_METRICS: std::sync::LazyLock<Metrics> = std::sync::LazyLock::new(Metrics::none);
+
 fn input(fetcher: FetcherId, keys: &[u64]) -> Input<'_> {
     Input {
         keys,
@@ -730,6 +753,8 @@ fn input(fetcher: FetcherId, keys: &[u64]) -> Input<'_> {
         fields: &[],
         queries: &[],
         community_posts: &[],
+        label: (fetcher.source.backend_label(), "test"),
+        metrics: &NO_METRICS,
         fetcher,
     }
 }
@@ -979,45 +1004,6 @@ async fn prod_sources_answer_what_their_backends_hold() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_safety_label_answered_from_its_expired_entry_counts_as_its_lookups_failure() {
-    let stale = Arc::new(vf_pb::SafetyLabelMap {
-        labels: HashMap::from([(1, vf_pb::SafetyLabel::default())]),
-    });
-    let metrics = Metrics::none().request(Endpoint::FilterTweets, RequestLevel::Unknown);
-    let context = CallContext {
-        metrics: &metrics,
-        label: ("safety_labels", "safety_labels"),
-        tweet_cache: None,
-        author_cache: None,
-        author_not_found: AuthorNotFound::Unresolves,
-    };
-    for (labels, ran_out) in [
-        (FakeLabels::default().failing(TWEET), false),
-        (FakeLabels::default().hanging(TWEET), true),
-    ] {
-        let labels = labels.expired(TWEET, (*stale).clone());
-        let prod = ProdSources::new(Backends {
-            safety_labels: Arc::new(labels.into_source()),
-            ..prod_sources().backends
-        });
-        let call_input = input(FetcherId::from(Source::SafetyLabels), &[TWEET]);
-        let reply = Fetches::<source::SafetyLabels>::fetch(&prod, &call_input)
-            .with_budget(Duration::from_millis(100))
-            .await
-            .expect("answered by the deadline")
-            .expect("answered");
-        assert_eq!(reply.ran_out(), ran_out);
-        let recorded = |reply: &LabelReply| {
-            let batch = reply.as_ref().first();
-            batch.and_then(|batch| batch.hydrated(&TWEET)).cloned()
-        };
-        assert_eq!(recorded(&reply), Some(Hydrated::Failed));
-        let landed = source::SafetyLabels::fall_back(&context, &call_input, reply);
-        assert_eq!(recorded(&landed), Some(Hydrated::Found(Arc::clone(&stale))));
-    }
 }
 
 #[tokio::test]
@@ -1281,14 +1267,15 @@ async fn hedged_and_wingman_expiry_classification() {
 
     struct SlowErrFastDeadlineStrato {
         calls: Arc<AtomicUsize>,
+        primary_delay_ms: u64,
         primary_code: tonic::Code,
     }
 
     #[tonic::async_trait]
     impl Rpc for SlowErrFastDeadlineStrato {
         async fn issue3(&self, _: Request<Issue3>) -> Result<Response<ResultList>, Status> {
-            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                tokio::time::sleep(Duration::from_millis(40)).await;
+            if self.calls.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
+                tokio::time::sleep(Duration::from_millis(self.primary_delay_ms)).await;
                 Err(Status::new(self.primary_code, "primary"))
             } else {
                 Err(Status::deadline_exceeded("hedge"))
@@ -1296,35 +1283,73 @@ async fn hedged_and_wingman_expiry_classification() {
         }
     }
 
+    let make_hedged = |primary_delay_ms, primary_code| {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let grpc = strato_from(SlowErrFastDeadlineStrato {
+            calls: Arc::clone(&calls),
+            primary_delay_ms,
+            primary_code,
+        });
+        let prod = ProdSources::new(Backends {
+            tweet_for_visibility_hedge: HedgeBudget::funded(1),
+            tweets: TweetSource {
+                grpc_client: Arc::new(grpc.clone()),
+            },
+            strato: grpc.clone(),
+            stratoserver_hedge: HedgeBudget::funded(3),
+            communities: CommunitySource { grpc_client: grpc },
+            ..prod_sources().backends
+        });
+        (prod, calls)
+    };
+
     for (primary_code, expect_expired) in [
         (tonic::Code::Internal, false),
         (tonic::Code::DeadlineExceeded, true),
     ] {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let grpc = StratoGrpc::from_boxed_service(BoxCloneSyncService::new(ServiceExt::<
-            tonic::codegen::http::Request<tonic::body::Body>,
-        >::map_err(
-            RpcServer::new(SlowErrFastDeadlineStrato {
-                calls: Arc::clone(&calls),
-                primary_code,
-            }),
-            |never| match never {},
-        )));
-        let hedged_prod = ProdSources::new(Backends {
-            tweet_for_visibility_hedge: HedgeBudget::funded(1),
-            tweets: TweetSource {
-                grpc_client: Arc::new(grpc),
-            },
-            ..prod_sources().backends
-        });
-        let reply = Fetches::<source::TesTweetForVisibility>::fetch(
-            &hedged_prod,
+        let (prod, calls) = make_hedged(40, primary_code);
+        let tweet = Fetches::<source::TesTweetForVisibility>::fetch(
+            &prod,
             &input(FetcherId::from(Source::TesTweetForVisibility), &[TWEET]),
         )
         .await;
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert_eq!(reply.is_err(), expect_expired, "{primary_code:?}");
+        let article = Fetches::<source::ArticleLifecycle>::fetch(
+            &prod,
+            &input(FetcherId::from(Source::ArticleLifecycle), &[ARTICLE]),
+        )
+        .await;
+        let community = Fetches::<source::CommunityModeration>::fetch(
+            &prod,
+            &Input {
+                community_posts: &[POST],
+                ..input(FetcherId::from(Source::CommunityModeration), &[])
+            },
+        )
+        .await;
+        let country = Fetches::<source::ViewerCountry>::fetch(
+            &prod,
+            &input(FetcherId::from(Source::ViewerCountry), &[VIEWER]),
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 8);
+        for (name, is_err) in [
+            ("tweet", tweet.is_err()),
+            ("article", article.is_err()),
+            ("community", community.is_err()),
+            ("country", country.is_err()),
+        ] {
+            assert_eq!(is_err, expect_expired, "{name} {primary_code:?}");
+        }
     }
+
+    let (early_prod, early_calls) = make_hedged(3, tonic::Code::DeadlineExceeded);
+    assert!(Fetches::<source::ViewerCountry>::fetch(
+        &early_prod,
+        &input(FetcherId::from(Source::ViewerCountry), &[VIEWER]),
+    )
+    .await
+    .is_err());
+    assert_eq!(early_calls.load(Ordering::SeqCst), 1);
 
     struct FailingWingman(fn() -> Status);
 
@@ -1366,4 +1391,177 @@ async fn hedged_and_wingman_expiry_classification() {
             assert_eq!(batch.hydrated(&ROOT), Some(&Hydrated::Failed));
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn wave_two_strato_columns_share_budget_at_10ms_and_treat_no_row_as_complete() {
+    use crate::metrics::families::HEDGE_ATTEMPTS;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct NoRowStrato {
+        calls: Arc<AtomicUsize>,
+        slow: Arc<AtomicBool>,
+    }
+
+    #[tonic::async_trait]
+    impl Rpc for NoRowStrato {
+        async fn issue3(&self, request: Request<Issue3>) -> Result<Response<ResultList>, Status> {
+            let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.slow.load(Ordering::SeqCst) {
+                let delay = if attempt.is_multiple_of(2) { 100 } else { 5 };
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            let results = request
+                .get_ref()
+                .calls
+                .iter()
+                .map(|_| xai_strato::strato_proto::Result {
+                    result_type: Some(result::ResultType::Ok(no_row().into())),
+                })
+                .collect();
+            Ok(Response::new(ResultList { results }))
+        }
+    }
+
+    let make_prod = |budget, slow_start| {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let slow = Arc::new(AtomicBool::new(slow_start));
+        let grpc = strato_from(NoRowStrato {
+            calls: Arc::clone(&calls),
+            slow: Arc::clone(&slow),
+        });
+        let prod = ProdSources::new(Backends {
+            strato: grpc.clone(),
+            stratoserver_hedge: budget,
+            communities: CommunitySource { grpc_client: grpc },
+            ..prod_sources().backends
+        });
+        (prod, calls, slow)
+    };
+
+    let (prod, calls, _) = make_prod(HedgeBudget::funded(4), true);
+    let (metrics, recording) = Metrics::recording();
+    let labeled = |source: Source, keys: &'static [u64], call| Input {
+        label: (source.backend_label(), call),
+        metrics: &metrics,
+        ..input(FetcherId::from(source), keys)
+    };
+    async fn timed<F: SourceFetch>(prod: &ProdSources, inp: Input<'_>, ms: u64) -> F::Reply {
+        let start = tokio::time::Instant::now();
+        let out = fetched_by::<F>(prod, inp).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(ms));
+        out
+    }
+
+    let lifecycle = timed::<source::ArticleLifecycle>(
+        &prod,
+        labeled(Source::ArticleLifecycle, &[ARTICLE], "article_lifecycle"),
+        15,
+    )
+    .await;
+    assert_eq!(lifecycle.hydrated(&ARTICLE), Some(&Hydrated::NotFound));
+
+    let moderation = timed::<source::CommunityModeration>(
+        &prod,
+        Input {
+            community_posts: &[POST],
+            ..labeled(Source::CommunityModeration, &[], "community_moderation")
+        },
+        15,
+    )
+    .await;
+    assert_eq!(
+        moderation.hydrated(&TWEET),
+        Some(&Hydrated::Found(CommunityModeration::default()))
+    );
+
+    let removed = timed::<source::CommunityViewerRemoved>(
+        &prod,
+        labeled(
+            Source::CommunityViewerRemoved,
+            &[COMMUNITY],
+            "community_viewer_removed",
+        ),
+        15,
+    )
+    .await;
+    assert_eq!(removed.hydrated(&COMMUNITY), Some(&Hydrated::Found(false)));
+
+    let country_in = || labeled(Source::ViewerCountry, &[VIEWER], "viewer_country");
+    assert_eq!(
+        timed::<source::ViewerCountry>(&prod, country_in(), 15)
+            .await
+            .hydrated(&VIEWER),
+        Some(&Hydrated::NotFound)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 8);
+
+    assert_eq!(
+        timed::<source::ViewerCountry>(&prod, country_in(), 100)
+            .await
+            .hydrated(&VIEWER),
+        Some(&Hydrated::NotFound)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 9);
+
+    assert_eq!(
+        recording.take_rendered(&HEDGE_ATTEMPTS.family),
+        [
+            "vf_hedge_attempts{backend=articles,call=article_lifecycle,outcome=fired} 1",
+            "vf_hedge_attempts{backend=articles,call=article_lifecycle,outcome=won} 1",
+            "vf_hedge_attempts{backend=communities,call=community_moderation,outcome=fired} 1",
+            "vf_hedge_attempts{backend=communities,call=community_moderation,outcome=won} 1",
+            "vf_hedge_attempts{backend=communities,call=community_viewer_removed,outcome=fired} 1",
+            "vf_hedge_attempts{backend=communities,call=community_viewer_removed,outcome=won} 1",
+            "vf_hedge_attempts{backend=about_this_account,call=viewer_country,outcome=fired} 1",
+            "vf_hedge_attempts{backend=about_this_account,call=viewer_country,outcome=won} 1",
+            "vf_hedge_attempts{backend=about_this_account,call=viewer_country,outcome=exhausted} 1",
+        ]
+    );
+
+    let (unfunded, dep_calls, slow) = make_prod(HedgeBudget::new(), false);
+    let art_in = || input(FetcherId::from(Source::ArticleLifecycle), &[ARTICLE]);
+    let ctry_in = || input(FetcherId::from(Source::ViewerCountry), &[VIEWER]);
+    for _ in 0..10 {
+        fetched_by::<source::ArticleLifecycle>(&unfunded, art_in()).await;
+        fetched_by::<source::ViewerCountry>(&unfunded, ctry_in()).await;
+    }
+    slow.store(true, Ordering::SeqCst);
+    timed::<source::ArticleLifecycle>(&unfunded, art_in(), 15).await;
+    assert_eq!(dep_calls.load(Ordering::SeqCst), 22);
+}
+
+#[tokio::test]
+async fn safety_labels_deadline_expiry_propagates_as_expired() {
+    struct TimedOutSls;
+
+    #[tonic::async_trait]
+    impl SafetyLabelStoreService for TimedOutSls {
+        async fn get_safety_labels(
+            &self,
+            _: Request<vf_pb::GetSafetyLabelsRequest>,
+        ) -> Result<Response<vf_pb::GetSafetyLabelsResponse>, Status> {
+            Err(Status::deadline_exceeded("sls timeout"))
+        }
+    }
+
+    let prod = ProdSources::new(Backends {
+        safety_labels: SlsSafetyLabelsClient::loopback(TimedOutSls),
+        ..prod_sources().backends
+    });
+    let call_input = input(FetcherId::from(Source::SafetyLabels), &[TWEET]);
+
+    let pre_expired = xai_x_rpc::CallContext {
+        deadline: Some(
+            tokio::time::Instant::now()
+                .checked_sub(Duration::from_millis(1))
+                .unwrap_or_else(tokio::time::Instant::now),
+        ),
+    }
+    .scope(Fetches::<source::SafetyLabels>::fetch(&prod, &call_input))
+    .await;
+    assert_eq!(pre_expired.err(), Some(Expired));
+
+    let timed_out = Fetches::<source::SafetyLabels>::fetch(&prod, &call_input).await;
+    assert_eq!(timed_out.err(), Some(Expired));
 }

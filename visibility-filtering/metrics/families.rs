@@ -187,6 +187,9 @@ pub(crate) const HYDRATOR_UNASKED_KEYS: Counter<2, Plain> =
 pub(crate) const FLOCK_MISSING_KEYS: Counter<2, ByRequest> =
     Counter::by_request("vf_flock_missing_keys", &["backend", "call"]);
 
+pub(crate) const HEDGE_ATTEMPTS: Counter<3, Plain> =
+    Counter::plain("vf_hedge_attempts", &["backend", "call", "outcome"]);
+
 pub(crate) const FALLBACK_CACHE_KEYS: Counter<3, Plain> =
     Counter::plain("vf_fallback_cache_keys", &["cache", "column", "result"]);
 
@@ -255,6 +258,10 @@ pub(crate) const LIMITED_ACTIONS_COPY_DRIFT_CHECKS: Counter<1, Plain> =
 
 #[cfg(test)]
 pub(crate) const REQUEST_LABEL_EXEMPTIONS: &[(&Family, &str)] = &[
+    (
+        &HEDGE_ATTEMPTS.family,
+        "measures pod-wide hedge budgets grouped by backend and call",
+    ),
     (
         &HYDRATOR_LATENCY_MS.family,
         "its one panel groups by backend and call; rpc waits for a panel that splits by it",
@@ -325,6 +332,7 @@ pub(crate) const FAMILIES: &[Family] = &[
     FALLBACK_CACHE_RESIDENT_KEYS.family,
     FEATURE_SWITCH_LOAD_FAILURES.family,
     FLOCK_MISSING_KEYS.family,
+    HEDGE_ATTEMPTS.family,
     HYDRATOR_CANDIDATES.family,
     HYDRATOR_EXPANDED_BATCHES.family,
     HYDRATOR_EXPANDED_KEYS.family,

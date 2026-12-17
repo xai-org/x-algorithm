@@ -911,7 +911,6 @@ mod tests {
                     filtered_reason: reason.map(|reason| vf_pb::FilteredReason {
                         reason: Some(reason),
                     }),
-                    safety_labels: None,
                 }],
             }))
         };

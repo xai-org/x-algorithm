@@ -2,10 +2,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::action_control::{ControlEntity, LevelRow, PageAction};
 
-pub const BACKFILL_RUN_RECORD_VERSION: u32 = 3;
+pub const BACKFILL_RUN_RECORD_VERSION: u32 = 4;
 
 pub fn run_record_version(actions: &[PageAction]) -> u32 {
-    if actions.iter().any(|a| a.uses_post_suspension_options()) {
+    if actions.iter().any(|a| a.uses_label_policy()) {
+        4
+    } else if actions.iter().any(|a| a.uses_post_suspension_options()) {
         3
     } else if actions.iter().any(|a| a.uses_suspension_options()) {
         2
@@ -276,6 +278,11 @@ mod tests {
     fn a_run_is_written_at_the_version_its_suspension_options_need() {
         let label = PageAction::PostSpamHighRecall {
             lifetime: Lifetime::Permanent,
+            policy: None,
+        };
+        let coded_label = PageAction::PostSpamHighRecall {
+            lifetime: Lifetime::Days30,
+            policy: Some(crate::action_control::LabelPolicy::QuoteSpam),
         };
         let account = PageAction::Suspend {
             permanent: true,
@@ -292,6 +299,8 @@ mod tests {
             (vec![account], 2),
             (vec![author], 3),
             (vec![label, author], 3),
+            (vec![coded_label], 4),
+            (vec![coded_label, author], 4),
         ] {
             assert_eq!(run_record_version(&actions), v, "{actions:?}");
             assert!(run_record_version(&actions) <= BACKFILL_RUN_RECORD_VERSION);

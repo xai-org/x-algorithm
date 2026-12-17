@@ -58,6 +58,7 @@ from xrex.data.recsys.ranker_group_features import NUM_FEATURES as NUM_RANKER_GR
 from xrex.data.recsys.ranker_group_features import RankerGroupFeatureReader
 from xrex.data.recsys.recsys_batch import (
     EMBEDDING_CONFIG,
+    HISTORY_APP_VALUES_KEY,
     NUM_ADS_COUNT_FEATURES,
     NUM_ADS_CTR_FEATURES,
     NUM_USER_INSTALLED_APPS,
@@ -76,6 +77,7 @@ from xrex.data.recsys.recsys_batch import (
     RecsysFeaturesBatch,
     empty_conversion_delays,
     empty_feature_arrays,
+    empty_history_app_values,
     empty_history_url_embedding,
     empty_page_record_arrays,
     empty_user_feature_arrays,
@@ -1850,6 +1852,8 @@ def pad_batch(batch_unpadded: RecsysFeaturesBatch, batch_size: int) -> RecsysFea
         for key in VALUE_LABEL_DTYPES:
             if (value_labels := post_seq.get(key)) is not None:
                 padded[key] = pad_array(value_labels)
+        if (history_app_values := post_seq.get(HISTORY_APP_VALUES_KEY)) is not None:
+            padded[HISTORY_APP_VALUES_KEY] = pad_array(history_app_values)
         if (ads_counts := post_seq.get("ads_count_buckets")) is not None:
             padded["ads_count_buckets"] = pad_array(ads_counts)
         if (ads_ctr := post_seq.get("ads_ctr_buckets")) is not None:
@@ -3021,6 +3025,7 @@ class PhoenixDataset(Dataset):
                 if self.use_post_sid
                 else None,
                 **empty_feature_arrays(batch_size, history_seq_len, post_int64_size),
+                **empty_history_app_values(batch_size, history_seq_len, self.aux_value_events),
             ),
             candidate_seq=PostSeq(
                 impr_ts=np.zeros((batch_size, candidate_seq_len), dtype=np.int32),
@@ -3238,6 +3243,7 @@ class PhoenixToyDataset(PhoenixDataset):
                 search_query_embeddings=None,
                 post_creation_ts_sec=np.zeros((batch_size, self.history_seq_len), dtype=np.int32),
                 **empty_feature_arrays(batch_size, self.history_seq_len),
+                **empty_history_app_values(batch_size, self.history_seq_len, self.aux_value_events),
             ),
             candidate_seq=PostSeq(
                 impr_ts=candidate_impression_timestamps,

@@ -8,8 +8,8 @@ use xai_stats_receiver::global_stats_receiver;
 
 use crate::models::query::{RequestType, ScoredPostsQuery};
 use crate::params::{
-    EnableExactPostHeads, EnablePostHeadsCard, EnableRanking, EnableUnderTheHood,
-    EnableUnderTheHoodFrame, EnableUnderTheHoodSetting,
+    EnableExactPostHeads, EnablePostHeadsCard, EnablePostHeadsSupplementaryFrame, EnableRanking,
+    EnableUnderTheHood, EnableUnderTheHoodFrame, EnableUnderTheHoodSetting,
 };
 use crate::sources::jetfuel_direct_frame_source;
 
@@ -37,16 +37,18 @@ pub fn shows_exact(query: &ScoredPostsQuery) -> bool {
     shows(query) && query.params.get(EnableExactPostHeads)
 }
 
-pub async fn add_rows(
+pub async fn add_cards(
     jetfuel_client: &dyn JetfuelClient,
     query: &ScoredPostsQuery,
     items: &mut Vec<pb::FeedItem>,
 ) {
     let exact = query.params.get(EnableExactPostHeads);
+    let supplementary = query.params.get(EnablePostHeadsSupplementaryFrame);
+    let placement = if supplementary { "post" } else { "row" };
     let (mut bodies, mut no_heads) = (Vec::new(), 0);
     for (i, item) in items.iter().enumerate() {
         if let Some(pb::feed_item::Item::Post(post)) = &item.item {
-            match body(post, exact) {
+            match body(post, exact, placement) {
                 Some(body) => bodies.push((i, body)),
                 None => no_heads += 1,
             }
@@ -95,6 +97,15 @@ pub async fn add_rows(
         );
     }
 
+    if supplementary {
+        for (i, payload) in cards {
+            if let Some(pb::feed_item::Item::Post(post)) = &mut items[i].item {
+                post.supplementary_frame = Some(card_frame(payload, 0));
+            }
+        }
+        return;
+    }
+
     let mut rows = Vec::with_capacity(items.len() + cards.len());
     let mut cards = cards.into_iter().peekable();
     let mut occurrence = 0;
@@ -104,15 +115,7 @@ pub async fn add_rows(
         if let Some((_, payload)) = cards.next_if(|&(j, _)| j == i) {
             rows.push(pb::FeedItem {
                 position,
-                item: Some(pb::feed_item::Item::Frame(pb::Frame {
-                    payload,
-                    height: 0,
-                    is_dismissible: false,
-                    placement_id: 0,
-                    route: HEADS_CARD_ROUTE.to_string(),
-                    occurrence,
-                    fetch_route: HEADS_CARD_ROUTE.to_string(),
-                })),
+                item: Some(pb::feed_item::Item::Frame(card_frame(payload, occurrence))),
             });
             occurrence += 1;
         }
@@ -120,7 +123,19 @@ pub async fn add_rows(
     *items = rows;
 }
 
-fn body(post: &pb::ScoredPost, exact: bool) -> Option<String> {
+fn card_frame(payload: String, occurrence: u32) -> pb::Frame {
+    pb::Frame {
+        payload,
+        height: 0,
+        is_dismissible: false,
+        placement_id: 0,
+        route: HEADS_CARD_ROUTE.to_string(),
+        occurrence,
+        fetch_route: HEADS_CARD_ROUTE.to_string(),
+    }
+}
+
+fn body(post: &pb::ScoredPost, exact: bool, placement: &str) -> Option<String> {
     let scores = post
         .under_the_hood
         .as_ref()
@@ -146,7 +161,7 @@ fn body(post: &pb::ScoredPost, exact: bool) -> Option<String> {
     let mut body = serde_json::json!({
         "tweet_id": tweet_id.to_string(),
         "heads": heads,
-        "placement": "row",
+        "placement": placement,
     });
     if post.served_type() != pb::ServedType::Undefined {
         body["source"] = post.served_type().as_str_name().into();

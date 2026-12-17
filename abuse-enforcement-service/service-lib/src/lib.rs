@@ -5154,6 +5154,7 @@ mod off_switch_hook_tests {
             ActionSpec::AddLabelsV2 {
                 labels: vec!["SpamHighRecall".into()],
                 ttl_msec: Some(86_400_000),
+                policy: None,
             },
             ActionSpec::SpamLivenessCheck,
         ]
@@ -5816,6 +5817,7 @@ mod hold_gate_trigger_tests {
         ActionSpec::AddLabelsV2 {
             labels: vec!["SpamHighRecall".into()],
             ttl_msec: None,
+            policy: None,
         }
     }
 
@@ -5846,6 +5848,7 @@ mod hold_gate_trigger_tests {
         ActionSpec::AddLabelsV2 {
             labels: labels.iter().map(|s| (*s).to_owned()).collect(),
             ttl_msec: Some(86_400_000),
+            policy: None,
         }
     }
 
@@ -5874,6 +5877,7 @@ mod hold_gate_trigger_tests {
                     ActionSpec::AddPostLabelsV2 {
                         labels: vec!["Cse".into()],
                         ttl_msec: None,
+                        policy: None,
                     },
                     perm_suspend(),
                 ],
@@ -5950,6 +5954,7 @@ mod hold_gate_trigger_tests {
                 &[ActionSpec::AddPostLabelsV2 {
                     labels: vec!["SpamHighRecall".into()],
                     ttl_msec: None,
+                    policy: None,
                 }],
                 &c
             )
@@ -5994,6 +5999,7 @@ mod hold_gate_trigger_tests {
         let post = ActionSpec::AddPostLabelsV2 {
             labels: vec!["SpamHighRecall".into()],
             ttl_msec: None,
+            policy: None,
         };
         let mut specs = vec![
             ActionSpec::Captcha,
@@ -6409,6 +6415,7 @@ mod already_suspended_gate_tests {
         ActionSpec::AddLabelsV2 {
             labels: vec!["SpamHighRecall".into()],
             ttl_msec: Some(86_400_000),
+            policy: None,
         }
     }
 

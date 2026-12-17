@@ -50,11 +50,12 @@ pub(crate) fn candidate_payload(
             Some(content_features_proto(&content_features::build(candidate)));
         payload.quoted_content_features =
             content_features::build_quoted(candidate).map(|f| content_features_proto(&f));
+        payload.has_media = Some(candidate.has_media.unwrap_or(false));
     }
     if debias || content_dedup_inputs {
         payload.quoted_tweet_id = candidate.quoted_tweet_id.unwrap_or(0);
     }
-    if pacing {
+    if debias || pacing {
         payload.view_count = candidate.view_count;
         payload.author_followers_count = candidate
             .author_followers_count

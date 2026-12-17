@@ -3,6 +3,7 @@ use super::post_marshaller::{make_tweet_helper, make_tweet_item, ENTRY_NAMESPACE
 use std::collections::HashSet;
 use xai_home_mixer_proto::ScoredPost;
 use xai_urt_thrift::entry::{TimelineEntry, TimelineEntryContent};
+use xai_urt_thrift::frame;
 use xai_urt_thrift::metadata::{ClientEventInfo, FeedbackInfo};
 use xai_urt_thrift::timeline_module::{
     ModuleConversationMetadata, ModuleDisplayType, ModuleItem, ModuleMetadata, TimelineModule,
@@ -57,18 +58,22 @@ pub(super) fn marshal_conversation_module(
         .into_iter()
         .filter(|id| *id == focal_id || !tombstone_ids.contains(id))
         .map(|id| {
-            let fi = if id == focal_id {
-                feedback_info.clone()
-            } else {
-                None
-            };
+            let mut tweet = make_tweet_helper(id, facepile.clone(), None);
+            let mut fi = None;
+            if id == focal_id {
+                tweet.supplementary_frame = post.supplementary_frame.as_ref().map(|f| {
+                    frame::Frame::new(
+                        f.payload.clone(),
+                        f.height as i16,
+                        f.is_dismissible,
+                        f.placement_id,
+                    )
+                });
+                fi = feedback_info.clone();
+            }
             ModuleItem {
                 entry_id: format!("{}-{}", ENTRY_NAMESPACE_TWEET, id),
-                item: make_tweet_item(
-                    make_tweet_helper(id, facepile.clone(), None),
-                    Some(cei()),
-                    fi,
-                ),
+                item: make_tweet_item(tweet, Some(cei()), fi),
                 dispensable: None,
                 tree_display: None,
                 pill_group: None,

@@ -1,4 +1,5 @@
-use crate::clients::hedge::{HedgeBatch, HedgeBudget};
+use crate::clients::hedge::{error_expired, status_expired, HedgeBatch, HedgeBudget};
+use crate::clients::sls_client::SlsSafetyLabelsClient;
 use crate::clients::socialgraph_client::{EdgeQuery, SocialgraphClient};
 use crate::clients::wingman_client::WingmanClient;
 use crate::hydration::batch::{Hydrated, HydrationBatch, RawHydrationBatch};
@@ -11,19 +12,17 @@ use crate::hydration::hydrator::{Edge, EdgeKey};
 use crate::hydration::inventory::Answer;
 use crate::hydration::store::{CallRequest, FetcherKey, Store};
 use crate::hydration::tweet_source::TweetSource;
-use crate::metrics::RequestMetrics;
+use crate::metrics::{Metrics, RequestMetrics};
 use futures::future::BoxFuture;
 use rustc_hash::FxHashMap;
 use std::collections::HashSet;
 use std::future::Future;
 use std::hash::Hash;
-use std::iter;
 use std::sync::Arc;
 use strum::VariantArray;
 use tonic::metadata::{MetadataMap, MetadataValue};
 use xai_core_entities::gizmoduck_client::{GizmoduckClient, QueryFields};
 use xai_core_entities::tweet_entity_service_client::TESClient;
-use xai_safety_label_source::SafetyLabelSource;
 use xai_strato::StratoGrpc;
 
 mod gizmoduck;
@@ -69,10 +68,6 @@ pub(crate) trait Batches: AsRef<[RawHydrationBatch<Self::Value>]> + Send {
     type Value;
 
     fn timed_out(failed: RawHydrationBatch<Self::Value>, queries: usize) -> Self;
-
-    fn ran_out(&self) -> bool {
-        false
-    }
 }
 
 impl<V: Send> Batches for RawHydrationBatch<V> {
@@ -97,6 +92,8 @@ pub(crate) struct Input<'c> {
     pub(crate) fields: &'c [QueryFields],
     pub(crate) queries: &'c [EdgeQuery],
     pub(crate) community_posts: &'c [CommunityPost],
+    pub(crate) label: (&'static str, &'static str),
+    pub(crate) metrics: &'c Metrics,
     #[cfg(test)]
     pub(crate) fetcher: FetcherId,
 }
@@ -286,8 +283,9 @@ pub(crate) struct Backends {
     pub(crate) gizmoduck_users_hedge: HedgeBudget,
     pub(crate) socialgraph: Arc<dyn SocialgraphClient + Send + Sync>,
     pub(crate) strato: StratoGrpc,
+    pub(crate) stratoserver_hedge: HedgeBudget,
     pub(crate) wingman: Arc<dyn WingmanClient>,
-    pub(crate) safety_labels: Arc<SafetyLabelSource>,
+    pub(crate) safety_labels: SlsSafetyLabelsClient,
     pub(crate) communities: CommunitySource,
 }
 
@@ -330,21 +328,6 @@ fn held_by(keys: &[u64], holders: Option<&HashSet<u64>>) -> RawHydrationBatch<bo
 
 fn one_viewer_batch<V, E>(viewer_id: u64, answer: Result<Option<V>, E>) -> RawHydrationBatch<V> {
     HydrationBatch::from_hydrated(FxHashMap::from_iter([(viewer_id, Hydrated::from(answer))]))
-}
-
-fn status_expired(status: &tonic::Status) -> bool {
-    status.code() == tonic::Code::DeadlineExceeded
-        || iter::successors(std::error::Error::source(status), |err| err.source())
-            .any(|err| err.is::<tonic::TimeoutExpired>())
-}
-
-fn error_expired(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause.is::<tonic::TimeoutExpired>()
-            || cause
-                .downcast_ref::<tonic::Status>()
-                .is_some_and(|status| status.code() == tonic::Code::DeadlineExceeded)
-    })
 }
 
 fn all_expired<T>(expected: usize, results: &[anyhow::Result<T>]) -> bool {
@@ -395,11 +378,15 @@ impl<K, B: HedgeBatch<K>> HedgeBatch<K> for BatchAttempt<B> {
         self.batch.has_any_ok()
     }
 
-    fn merge(self, second: Self) -> Self {
-        Self {
-            batch: self.batch.merge(second.batch),
-            all_expired: self.all_expired && second.all_expired,
-        }
+    fn merge(self, second: Self) -> (Self, bool) {
+        let (batch, rescued) = self.batch.merge(second.batch);
+        (
+            Self {
+                batch,
+                all_expired: self.all_expired && second.all_expired,
+            },
+            rescued,
+        )
     }
 }
 

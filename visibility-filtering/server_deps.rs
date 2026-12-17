@@ -1,4 +1,5 @@
 use crate::clients::hedge::HedgeBudget;
+use crate::clients::sls_client::SlsSafetyLabelsClient;
 use crate::clients::socialgraph_client::ProdSocialgraphClient;
 use crate::clients::wingman_client::ProdWingmanClient;
 use crate::evaluate_tweets::{EntryComparator, EvaluateTweetsEndpoint};
@@ -29,10 +30,6 @@ use xai_core_entities::gizmoduck_client::ProdGizmoduckClient;
 use xai_core_entities::rpc_constants::{GizmoduckRpcConstants, RpcConstants, TESRpcConstants};
 use xai_core_entities::s2s::{S2S_CHAIN_PATH, S2S_CLIENT_ID, S2S_CRT_PATH, S2S_KEY_PATH};
 use xai_core_entities::tweet_entity_service_client::ProdTESClient;
-use xai_safety_label_source::{
-    LabelClients, LabelSourceConfig, S2sPaths, StratoWarmFetcher, WarmFetcher,
-};
-use xai_stats_receiver::StatsReceiverExt;
 use xai_strato::StratoGrpc;
 use xai_x_rpc::balanced_channel::LbPolicy;
 use xai_x_rpc::grpc_client::{ChannelBuilder, TlsMode};
@@ -108,24 +105,6 @@ pub(crate) struct ServerDeps {
     pub(crate) metrics: Metrics,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum CacheWarming {
-    AsConfigured,
-    Off,
-}
-
-impl CacheWarming {
-    fn warmer(
-        self,
-        build: impl FnOnce() -> Option<Arc<dyn WarmFetcher>>,
-    ) -> Option<Arc<dyn WarmFetcher>> {
-        match self {
-            Self::AsConfigured => build(),
-            Self::Off => None,
-        }
-    }
-}
-
 pub(crate) struct Serving {
     pub(crate) init_deadline: tokio::time::Instant,
     pub(crate) sources: ProdSources,
@@ -138,11 +117,9 @@ pub(crate) struct Serving {
 pub(crate) async fn serving(
     datacenter: &str,
     metadata: Option<&MetadataMap>,
-    cache_warming: CacheWarming,
     experiments: crate::params::Experiments,
 ) -> Serving {
-    let stats = xai_stats_receiver::global_stats_receiver();
-    let metrics = Metrics::new(stats.clone());
+    let metrics = Metrics::new(xai_stats_receiver::global_stats_receiver());
     let (limited_actions_copy, copy_drift) = LimitedActionsCopy::load_baked(datacenter, &metrics);
     let init_deadline = tokio::time::Instant::now() + CLIENT_INIT_RETRY_BUDGET;
     let author_cache_capacity = crate::config::author_cache_capacity();
@@ -152,8 +129,6 @@ pub(crate) async fn serving(
         init_deadline,
         deterministic_aperture(),
         metadata,
-        cache_warming,
-        stats,
     )
     .await;
     let fallback_caches = FallbackCaches {
@@ -189,7 +164,6 @@ pub(crate) async fn build(datacenter: &str, metadata: Option<&MetadataMap>) -> S
     } = serving(
         datacenter,
         metadata,
-        CacheWarming::AsConfigured,
         crate::params::Experiments::serving(datacenter).await,
     )
     .await;
@@ -242,8 +216,6 @@ pub(crate) async fn prod_sources(
     init_deadline: tokio::time::Instant,
     deterministic_aperture: bool,
     metadata: Option<&MetadataMap>,
-    cache_warming: CacheWarming,
-    stats: Option<Arc<dyn StatsReceiverExt>>,
 ) -> ProdSources {
     let tes = init_client_with_retry("tes", init_deadline, || async move {
         let strato = build_xds_strato(
@@ -331,29 +303,24 @@ pub(crate) async fn prod_sources(
         ProdWingmanClient::new(datacenter)
     });
 
-    let labels = async {
-        LabelClients::connect(LabelSourceConfig {
-            datacenter: datacenter.to_owned(),
-            s2s: S2sPaths {
-                cert: S2S_CRT_PATH.clone(),
-                key: S2S_KEY_PATH.clone(),
-                ca_chain: S2S_CHAIN_PATH.clone(),
-            },
-            deterministic_aperture,
-            twemcache_client_name: crate::config::twemcache_client_name(),
-            cache_capacity: crate::config::safety_label_cache_capacity(),
-            outage_manhattan_keys_per_sec: None,
-            stats,
-            init_deadline,
-        })
-        .await
-        .map_err(|e| e.to_string())
-    };
+    let sls_listener = crate::config::sls_xds_listener();
+    let sls_tls_name = crate::config::sls_tls_name(datacenter);
+    let safety_labels = init_client_with_retry("sls", init_deadline, || {
+        SlsSafetyLabelsClient::new(&sls_listener, &sls_tls_name, deterministic_aperture)
+    });
 
     let connecting = Box::pin(async {
-        tokio::join!(tes, gizmoduck, socialgraph, stratoserver, wingman, labels)
+        tokio::join!(
+            tes,
+            gizmoduck,
+            socialgraph,
+            stratoserver,
+            wingman,
+            safety_labels
+        )
     });
-    let (tes, gizmoduck, socialgraph, stratoserver, wingman, labels) = match connecting.await {
+    let (tes, gizmoduck, socialgraph, stratoserver, wingman, safety_labels) = match connecting.await
+    {
         (Ok(tes), Ok(gizmoduck), Ok(socialgraph), Ok(stratoserver), Ok(wingman), Ok(labels)) => {
             (tes, gizmoduck, socialgraph, stratoserver, wingman, labels)
         }
@@ -385,9 +352,6 @@ pub(crate) async fn prod_sources(
     let communities = CommunitySource {
         grpc_client: stratoserver.clone(),
     };
-    let safety_label_source =
-        Arc::new(labels.into_source(cache_warming.warmer(|| warm_fetcher(stratoserver.clone()))));
-
     let tweet_source = TweetSource {
         grpc_client: Arc::clone(&tes_client.grpc_client),
     };
@@ -401,15 +365,11 @@ pub(crate) async fn prod_sources(
         gizmoduck_users_hedge: HedgeBudget::new(),
         socialgraph: sg_client,
         strato: stratoserver,
+        stratoserver_hedge: HedgeBudget::new(),
         wingman: wingman_client,
-        safety_labels: safety_label_source,
+        safety_labels,
         communities,
     })
-}
-
-fn warm_fetcher(stratoserver: StratoGrpc) -> Option<Arc<dyn WarmFetcher>> {
-    crate::config::cache_warm_enabled()
-        .then(|| Arc::new(StratoWarmFetcher(stratoserver)) as Arc<dyn WarmFetcher>)
 }
 
 const STRATO_REQUEST_TIMEOUT: Duration = crate::hydration::HYDRATION_TIMEOUT;

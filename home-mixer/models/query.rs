@@ -29,6 +29,9 @@ pub struct DeviceState {
     pub video_muted: Option<bool>,
     pub volume_level: Option<f64>,
     pub audio_route: Option<String>,
+    pub curr_session_time: Option<u64>,
+    pub curr_session_depth: Option<u64>,
+    pub prev_session_gap: Option<u64>,
 }
 
 #[derive(Clone, Debug)]

@@ -1,4 +1,4 @@
-// mirrored from config feature-switch defaults; last sync 2026-12-15T16:00:45Z
+// mirrored from config feature-switch defaults; last sync 2026-12-16T16:00:39Z
 use xai_feature_switches::param;
 
 param!(
@@ -900,6 +900,12 @@ param!(
     false
 );
 param!(
+    EnablePostHeadsSupplementaryFrame,
+    bool,
+    "rust_home_mixer_enable_post_heads_supplementary_frame",
+    false
+);
+param!(
     MaxPostsToCache,
     usize,
     "rust_home_mixer_max_posts_to_cache",
@@ -962,6 +968,12 @@ param!(
     i32,
     "rust_home_mixer_simclusters_max_candidate_age_hours",
     48
+);
+param!(
+    SimclustersMaxResults,
+    u32,
+    "rust_home_mixer_simclusters_max_results",
+    800
 );
 param!(
     EnableSidSource,
@@ -1472,7 +1484,13 @@ param!(
     TeacherActionIndices,
     Vec<u64>,
     "rust_home_mixer_teacher_action_indices",
-    vec![1, 4, 5, 6, 11, 12, 13, 14, 16, 17, 21, 23, 25, 29, 30, 32, 33, 37, 38, 39, 59]
+    vec![1, 4, 5, 6, 11, 12, 13, 14, 16, 17, 21, 23, 25, 29, 30, 32, 33, 37, 38, 39, 47, 59]
+);
+param!(
+    TeacherContinuousIndices,
+    Vec<u64>,
+    "rust_home_mixer_teacher_continuous_indices",
+    vec![0, 1, 2, 3, 4]
 );
 param!(
     TeacherTtlSeconds,

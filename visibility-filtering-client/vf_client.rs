@@ -1,9 +1,8 @@
 use crate::evaluated::EvaluationResult;
 use crate::models::{Action, DropReason, FilteredReason, SafetyResult};
-use crate::tweet_safety_label::{proto_to_safety_label_map, SafetyLabelFailure};
 use crate::vf_rpc::{
-    connect_vf_client, decode_exact, make_vf_client, CallConfig, ClientRpc, VfChannel,
-    VfChannelParams, DEFAULT_VF_TIMEOUT_MS,
+    connect_vf_client, decode_exact, make_vf_client, vf_channel_params, CallConfig, VfChannel,
+    DEFAULT_VF_TIMEOUT_MS, EVALUATE_TWEETS, FILTER_TWEETS,
 };
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -16,7 +15,6 @@ use thrift::protocol::{
 };
 use tonic::async_trait;
 use tonic::transport::Channel;
-use xai_safety_label_store::types::SafetyLabelMap;
 use xai_strato::{
     decode, encode, MValCodec, StratoGrpc, StratoGrpcConfig, StratoResult, StratoValue,
 };
@@ -99,7 +97,6 @@ impl MValCodec for SafetyLevel {
 pub struct TweetVisibility {
     pub action: Action,
     pub reason: Option<FilteredReason>,
-    pub safety_labels: Result<SafetyLabelMap, SafetyLabelFailure>,
 }
 
 impl TweetVisibility {
@@ -207,7 +204,6 @@ impl VfClient for StratoVfClient {
                             Ok(TweetVisibility {
                                 action: action_from_strato_reason(&reason),
                                 reason,
-                                safety_labels: Err(SafetyLabelFailure::LookupFailed),
                             })
                         }
                         StratoResult::Err(err) => {
@@ -246,7 +242,7 @@ impl XaiVfClient {
         if request.tweets.is_empty() {
             return Ok(Vec::new());
         }
-        let call = self.config.start(&ClientRpc::EVALUATE_TWEETS);
+        let call = self.config.start(&EVALUATE_TWEETS);
         let tweets = std::mem::take(&mut request.tweets);
         let plan = plan_evaluate_chunks(&tweets);
         let chunks = plan.iter().map(|chunk| {
@@ -287,7 +283,7 @@ impl XaiVfClient {
     }
 
     pub async fn connect(datacenter: &str) -> Result<Self> {
-        let params = VfChannelParams::vf_from_env("vf-filter-tweets", datacenter);
+        let params = vf_channel_params("vf-filter-tweets", datacenter);
         Ok(Self {
             client: connect_vf_client(&params).await?,
             config: CallConfig::new(Duration::from_millis(DEFAULT_VF_TIMEOUT_MS)),
@@ -381,14 +377,9 @@ pub(crate) fn to_proto_safety_level(level: SafetyLevel) -> vf_pb::SafetyLevel {
 }
 
 pub(crate) fn result_to_visibility(result: vf_pb::TweetVisibilityResult) -> TweetVisibility {
-    let safety_labels = result
-        .safety_labels
-        .map(proto_to_safety_label_map)
-        .ok_or(SafetyLabelFailure::LookupFailed);
     TweetVisibility {
         action: result.action.map(Action::from).unwrap_or_default(),
         reason: result.filtered_reason.map(FilteredReason::from),
-        safety_labels,
     }
 }
 
@@ -423,7 +414,6 @@ pub(crate) fn chunk_results(
                 TweetVisibility {
                     action: Action::NotEvaluated,
                     reason: Some(FilteredReason::UnspecifiedReason),
-                    safety_labels: Err(SafetyLabelFailure::LookupFailed),
                 },
             ));
         }
@@ -443,7 +433,7 @@ impl VfClient for XaiVfClient {
         if tweet_ids.is_empty() {
             return HashMap::new();
         }
-        let call = self.config.start(&ClientRpc::FILTER_TWEETS);
+        let call = self.config.start(&FILTER_TWEETS);
         let country_code = context
             .map(|v| v.request_country_code)
             .filter(|c| !c.is_empty());
@@ -797,12 +787,8 @@ mod rust_vf_tests {
             .unwrap_err();
         handle.abort();
         let sr = Arc::new(RecordingReceiver::default());
-        RpcCall::with_receiver(
-            &ClientRpc::EVALUATE_TWEETS,
-            Some(sr.clone()),
-            Duration::from_secs(5),
-        )
-        .batch(Duration::ZERO, Some(&status));
+        RpcCall::with_receiver(&EVALUATE_TWEETS, Some(sr.clone()), Duration::from_secs(5))
+            .batch(Duration::ZERO, Some(&status));
         assert_eq!(
             sr.counter("vf_client_evaluate_tweets_batch_errors|code=deadline_exceeded"),
             1
@@ -963,7 +949,6 @@ mod rust_vf_tests {
                     kind: Some(vf_pb::action::Kind::Allow(true)),
                 }),
                 filtered_reason: None,
-                safety_labels: None,
             },
             vf_pb::TweetVisibilityResult {
                 tweet_id: 2,
@@ -973,7 +958,6 @@ mod rust_vf_tests {
                 filtered_reason: Some(vf_pb::FilteredReason {
                     reason: Some(vf_pb::filtered_reason::Reason::AuthorIsUnsafe(true)),
                 }),
-                safety_labels: None,
             },
             vf_pb::TweetVisibilityResult {
                 tweet_id: 3,
@@ -987,7 +971,6 @@ mod rust_vf_tests {
                         },
                     )),
                 }),
-                safety_labels: None,
             },
             vf_pb::TweetVisibilityResult {
                 tweet_id: 7,
@@ -997,7 +980,6 @@ mod rust_vf_tests {
                 filtered_reason: Some(vf_pb::FilteredReason {
                     reason: Some(vf_pb::filtered_reason::Reason::ContainNsfwMedia(true)),
                 }),
-                safety_labels: None,
             },
         ];
 
@@ -1085,75 +1067,8 @@ mod rust_vf_tests {
                 Some(FilteredReason::UnspecifiedReason),
             ),
         ] {
-            let visibility = TweetVisibility {
-                action,
-                reason,
-                safety_labels: Err(SafetyLabelFailure::LookupFailed),
-            };
+            let visibility = TweetVisibility { action, reason };
             assert_eq!(visibility.to_visibility_reason(), expected);
-        }
-    }
-
-    #[test]
-    fn chunk_results_converts_labels_and_fails_closed() {
-        use xai_x_thrift::tweet_safety_label::SafetyLabelType;
-
-        let results = vec![
-            vf_pb::TweetVisibilityResult {
-                tweet_id: 1,
-                action: Some(vf_pb::Action {
-                    kind: Some(vf_pb::action::Kind::Allow(true)),
-                }),
-                filtered_reason: None,
-                safety_labels: Some(vf_pb::SafetyLabelMap {
-                    labels: HashMap::from([(
-                        i32::from(SafetyLabelType::NSFW_HIGH_PRECISION),
-                        vf_pb::SafetyLabel {
-                            source: Some("some rule".to_string()),
-                            ..Default::default()
-                        },
-                    )]),
-                }),
-            },
-            vf_pb::TweetVisibilityResult {
-                tweet_id: 2,
-                action: Some(vf_pb::Action {
-                    kind: Some(vf_pb::action::Kind::Allow(true)),
-                }),
-                filtered_reason: None,
-                safety_labels: None,
-            },
-        ];
-
-        let map: HashMap<u64, Result<TweetVisibility>> = chunk_results(&[1, 2, 3], results)
-            .into_iter()
-            .map(|(id, v)| (id, Ok(v)))
-            .collect();
-
-        match map.get(&1) {
-            Some(Ok(r)) => {
-                assert_eq!(r.reason, None);
-                let labels = r.safety_labels.as_ref().expect("labels present");
-                let label = labels
-                    .get(&SafetyLabelType::NSFW_HIGH_PRECISION)
-                    .expect("label converted");
-                assert_eq!(label.source.as_deref(), Some("some rule"));
-            }
-            other => panic!("unexpected mapping for id 1: {other:?}"),
-        }
-        match map.get(&2) {
-            Some(Ok(r)) => {
-                assert_eq!(r.reason, None);
-                assert!(r.safety_labels.is_err(), "absent map stays unavailable");
-            }
-            other => panic!("unexpected mapping for id 2: {other:?}"),
-        }
-        match map.get(&3) {
-            Some(Ok(r)) => {
-                assert_eq!(r.reason, Some(FilteredReason::UnspecifiedReason));
-                assert!(r.safety_labels.is_err(), "missing ids fail closed");
-            }
-            other => panic!("unexpected mapping for id 3: {other:?}"),
         }
     }
 
@@ -1165,7 +1080,6 @@ mod rust_vf_tests {
                 kind: Some(vf_pb::action::Kind::Allow(true)),
             }),
             filtered_reason: None,
-            safety_labels: None,
         };
         let actions = |results| -> Vec<(u64, Action)> {
             chunk_results(&[1, 2, 2], results)
@@ -1222,7 +1136,6 @@ mod rust_vf_tests {
                         }
                         .into(),
                     ),
-                    safety_labels: None,
                 })
                 .collect();
             Ok(Response::new(vf_pb::VisibilityFilterResponse { results }))
@@ -1383,7 +1296,6 @@ mod rust_vf_tests {
                         filtered_reason: Some(vf_pb::FilteredReason {
                             reason: Some(vf_pb::filtered_reason::Reason::AuthorIsUnsafe(true)),
                         }),
-                        safety_labels: None,
                     }],
                 }))
             }
@@ -1442,7 +1354,6 @@ mod rust_vf_tests {
                             kind: Some(vf_pb::action::Kind::Allow(true)),
                         }),
                         filtered_reason: None,
-                        safety_labels: None,
                     })
                     .collect();
                 Ok(Response::new(vf_pb::VisibilityFilterResponse { results }))

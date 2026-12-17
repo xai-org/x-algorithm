@@ -68,16 +68,11 @@ pub(crate) fn thrift_result_state(
             }),
         ),
         Verdict::Fosnr(Decided {
-            value:
-                Notice::Appealable {
-                    reason,
-                    limited_actions,
-                },
+            value: Notice::Appealable(reason),
             ..
         }) => shown(
             Some(fosnr_safety_result_reason(reason)),
             Action::TweetInterstitial(TweetInterstitial {
-                limited_engagements: Some(fosnr_limited_engagements(reason, limited_actions)),
                 avoid: Some(normal_avoid()),
                 appealable: Some(Appealable::new(appealable_reason(reason), None)),
                 ..TweetInterstitial::default()
@@ -233,22 +228,6 @@ fn fosnr_safety_result_reason(reason: &FosnrReason) -> SafetyResultReason {
         }
         _ => SafetyResultReason::FOSNR_UNSPECIFIED,
     }
-}
-
-fn fosnr_limited_engagements(
-    reason: &FosnrReason,
-    limited_actions: &[LimitedActionType],
-) -> LimitedEngagements {
-    LimitedEngagements::new(
-        action::LimitedEngagementReason::FosnrReason(appealable_reason(reason)),
-        LimitedActionsPolicy::new(
-            limited_actions
-                .iter()
-                .map(|&action_type| LimitedAction::new(limited_action_type(action_type), None))
-                .collect(),
-        ),
-        (reason.level != 1).then(|| "freedom_of_speech_not_reach".to_string()),
-    )
 }
 
 fn soft_intervention(reason: &FosnrReason) -> ThriftSoftIntervention {

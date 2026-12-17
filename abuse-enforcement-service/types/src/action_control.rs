@@ -2,7 +2,8 @@ use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 
-pub const ACTION_CONTROL_RECORD_VERSION: u32 = 11;
+pub const ACTION_CONTROL_RECORD_VERSION: u32 = 12;
+pub const LABEL_POLICY_RECORD_VERSION: u32 = 12;
 pub const ORGANIZATION_SKIPS_RECORD_VERSION: u32 = 11;
 pub const ROW_AUTHOR_SKIPS_RECORD_VERSION: u32 = 11;
 pub const POST_SUSPENSION_OPTIONS_RECORD_VERSION: u32 = 10;
@@ -343,6 +344,45 @@ impl SuspensionPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub enum LabelPolicy {
+    PlatformManipulation,
+    QuoteSpam,
+    ReplyMentionSpam,
+    RetweetSpam,
+    LinkSpam,
+}
+
+impl LabelPolicy {
+    pub const ALL: [LabelPolicy; 5] = [
+        LabelPolicy::PlatformManipulation,
+        LabelPolicy::QuoteSpam,
+        LabelPolicy::ReplyMentionSpam,
+        LabelPolicy::RetweetSpam,
+        LabelPolicy::LinkSpam,
+    ];
+
+            pub fn as_str(self) -> &'static str {
+        match self {
+            LabelPolicy::PlatformManipulation => "PlatformManipulation",
+            LabelPolicy::QuoteSpam => "QuoteSpam",
+            LabelPolicy::ReplyMentionSpam => "ReplyMentionSpam",
+            LabelPolicy::RetweetSpam => "RetweetSpam",
+            LabelPolicy::LinkSpam => "LinkSpam",
+        }
+    }
+
+            pub fn ais_policy_in_violation(self) -> &'static str {
+        match self {
+            LabelPolicy::PlatformManipulation | LabelPolicy::QuoteSpam => "PlatformManipulation",
+            LabelPolicy::ReplyMentionSpam => "ReplyMentionSpam",
+            LabelPolicy::RetweetSpam => "RetweetSpam",
+            LabelPolicy::LinkSpam => "LinkSpam",
+        }
+    }
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -402,9 +442,17 @@ pub enum PageAction {
         policy: SuspensionPolicy,
     },
         LivenessCheck {},
-        SpamHighRecall { lifetime: Lifetime },
+            SpamHighRecall {
+        lifetime: Lifetime,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        policy: Option<LabelPolicy>,
+    },
             PhoenixSkip { lifetime: Lifetime },
-        PostSpamHighRecall { lifetime: Lifetime },
+            PostSpamHighRecall {
+        lifetime: Lifetime,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        policy: Option<LabelPolicy>,
+    },
             HideReply { lifetime: Lifetime },
         SuspendAuthor {
         #[serde(default, skip_serializing_if = "is_false")]
@@ -468,6 +516,18 @@ impl PageAction {
         self.entity() == ControlEntity::Post && self.suspension_with_options()
     }
 
+            pub fn label_policy(self) -> Option<LabelPolicy> {
+        match self {
+            PageAction::SpamHighRecall { policy, .. }
+            | PageAction::PostSpamHighRecall { policy, .. } => policy,
+            _ => None,
+        }
+    }
+
+        pub fn uses_label_policy(self) -> bool {
+        self.label_policy().is_some()
+    }
+
             fn suspensions(entity: ControlEntity) -> impl Iterator<Item = PageAction> {
         [false, true].into_iter().flat_map(move |permanent| {
             SuspensionPolicy::ALL
@@ -496,20 +556,16 @@ impl PageAction {
         matches!(self, PageAction::PostLabel { .. })
     }
 
-                pub fn menu(entity: ControlEntity) -> Vec<PageAction> {
+                    pub fn menu(entity: ControlEntity) -> Vec<PageAction> {
+        let label_policies = std::iter::once(None).chain(LabelPolicy::ALL.into_iter().map(Some));
         match entity {
             ControlEntity::User => Self::suspensions(entity)
+                .chain([PageAction::LivenessCheck {}])
+                .chain(label_policies.flat_map(|policy| {
+                    [Lifetime::Days7, Lifetime::Days30, Lifetime::Permanent]
+                        .map(move |lifetime| PageAction::SpamHighRecall { lifetime, policy })
+                }))
                 .chain([
-                    PageAction::LivenessCheck {},
-                    PageAction::SpamHighRecall {
-                        lifetime: Lifetime::Days7,
-                    },
-                    PageAction::SpamHighRecall {
-                        lifetime: Lifetime::Days30,
-                    },
-                    PageAction::SpamHighRecall {
-                        lifetime: Lifetime::Permanent,
-                    },
                     PageAction::PhoenixSkip {
                         lifetime: Lifetime::Days7,
                     },
@@ -521,30 +577,28 @@ impl PageAction {
                     },
                 ])
                 .collect(),
-            ControlEntity::Post => vec![
-                PageAction::PostSpamHighRecall {
-                    lifetime: Lifetime::Days30,
-                },
-                PageAction::PostSpamHighRecall {
-                    lifetime: Lifetime::Permanent,
-                },
-                PageAction::HideReply {
-                    lifetime: Lifetime::Days7,
-                },
-                PageAction::HideReply {
-                    lifetime: Lifetime::Days30,
-                },
-                PageAction::HideReply {
-                    lifetime: Lifetime::Permanent,
-                },
-            ]
-            .into_iter()
-            .chain(Self::suspensions(entity))
-            .chain(PostLabelName::all().flat_map(|label| {
-                [Lifetime::Days7, Lifetime::Days30, Lifetime::Permanent]
-                    .map(|lifetime| PageAction::PostLabel { label, lifetime })
-            }))
-            .collect(),
+            ControlEntity::Post => label_policies
+                .flat_map(|policy| {
+                    [Lifetime::Days30, Lifetime::Permanent]
+                        .map(move |lifetime| PageAction::PostSpamHighRecall { lifetime, policy })
+                })
+                .chain([
+                    PageAction::HideReply {
+                        lifetime: Lifetime::Days7,
+                    },
+                    PageAction::HideReply {
+                        lifetime: Lifetime::Days30,
+                    },
+                    PageAction::HideReply {
+                        lifetime: Lifetime::Permanent,
+                    },
+                ])
+                .chain(Self::suspensions(entity))
+                .chain(PostLabelName::all().flat_map(|label| {
+                    [Lifetime::Days7, Lifetime::Days30, Lifetime::Permanent]
+                        .map(|lifetime| PageAction::PostLabel { label, lifetime })
+                }))
+                .collect(),
         }
     }
 
@@ -555,14 +609,17 @@ impl PageAction {
                 PageAction::LivenessCheck {},
                 PageAction::SpamHighRecall {
                     lifetime: Lifetime::Days7,
+                    policy: None,
                 },
             ],
             (ControlEntity::User, LevelRow::High) => vec![PageAction::SUSPEND],
             (ControlEntity::Post, LevelRow::Mid) => vec![PageAction::PostSpamHighRecall {
                 lifetime: Lifetime::Days30,
+                policy: None,
             }],
             (ControlEntity::Post, LevelRow::High) => vec![PageAction::PostSpamHighRecall {
                 lifetime: Lifetime::Permanent,
+                policy: None,
             }],
             (ControlEntity::Post, LevelRow::Low) | (_, LevelRow::Missing) => vec![],
         }
@@ -677,13 +734,19 @@ impl ActionControlRecord {
         self.actions.iter().any(|a| a.is_post_label())
     }
 
+        pub fn uses_label_policy(&self) -> bool {
+        self.actions.iter().any(|a| a.uses_label_policy())
+    }
+
         pub fn raises_follower_limit(&self) -> bool {
         self.follower_threshold
             .is_some_and(|n| n >= follower_ceiling())
     }
 
-                                                pub fn schema_version(&self) -> u32 {
-        if self.verified_organization_skips.is_some() {
+                                                    pub fn schema_version(&self) -> u32 {
+        if self.uses_label_policy() {
+            LABEL_POLICY_RECORD_VERSION
+        } else if self.verified_organization_skips.is_some() {
             ORGANIZATION_SKIPS_RECORD_VERSION
         } else if self.confidence.is_some() && self.sets_author_skips() {
             ROW_AUTHOR_SKIPS_RECORD_VERSION
@@ -1068,10 +1131,12 @@ mod tests {
                 PageAction::SUSPEND,
                 PageAction::LivenessCheck {},
                 PageAction::SpamHighRecall {
-                    lifetime: Lifetime::Days7
+                    lifetime: Lifetime::Days7,
+                    policy: None,
                 },
                 PageAction::PostSpamHighRecall {
-                    lifetime: Lifetime::Permanent
+                    lifetime: Lifetime::Permanent,
+                    policy: None,
                 },
                 PageAction::SUSPEND_AUTHOR,
             ]
@@ -1096,7 +1161,8 @@ mod tests {
         assert_ne!(
             a[2].kind(),
             PageAction::PostSpamHighRecall {
-                lifetime: Lifetime::Permanent
+                lifetime: Lifetime::Permanent,
+                policy: None,
             }
             .kind(),
             "a row may hide the reply and label it SpamHighRecall at once"
@@ -1246,6 +1312,7 @@ mod tests {
         r.actions = vec![
             PageAction::PostSpamHighRecall {
                 lifetime: Lifetime::Permanent,
+                policy: None,
             },
             PageAction::SuspendAuthor {
                 permanent: true,
@@ -1563,7 +1630,7 @@ mod tests {
         assert!(orgs.sets_author_skips());
         assert_eq!(orgs.schema_version(), 11);
         assert_eq!(orgs.schema_version(), ORGANIZATION_SKIPS_RECORD_VERSION);
-        assert_eq!(orgs.schema_version(), ACTION_CONTROL_RECORD_VERSION);
+        assert!(orgs.schema_version() <= ACTION_CONTROL_RECORD_VERSION);
         orgs.v = orgs.schema_version();
         let json = serde_json::to_string(&orgs).unwrap();
         assert!(
@@ -1926,7 +1993,8 @@ mod tests {
             vec![
                 PageAction::LivenessCheck {},
                 PageAction::SpamHighRecall {
-                    lifetime: Lifetime::Days7
+                    lifetime: Lifetime::Days7,
+                    policy: None,
                 }
             ]
         );
@@ -2062,5 +2130,85 @@ mod tests {
         let back = ActionControlRecord::parse_strict(serde_json::to_string(&r).unwrap().as_bytes())
             .unwrap();
         assert_eq!(back, r);
+    }
+
+    #[test]
+    fn label_policy_round_trips_and_preserves_legacy_bytes() {
+        let legacy_user = r#"{"v":3,"entity_type":"user","head":"H","classifier":null,"band":null,"mode":"live","actions":[{"kind":"spam_high_recall","lifetime":"7d"}],"reason":"","updated_by":"","key_id":"","updated_at_ms":0,"version":1,"write_nonce":0,"confidence":"mid"}"#;
+        let r_user = ActionControlRecord::parse_strict(legacy_user.as_bytes()).unwrap();
+        assert!(!r_user.uses_label_policy());
+        assert_eq!(r_user.schema_version(), ROWS_RECORD_VERSION);
+        assert_eq!(serde_json::to_string(&r_user).unwrap(), legacy_user);
+
+        let legacy_post = r#"{"v":3,"entity_type":"post","head":"H","classifier":null,"band":null,"mode":"live","actions":[{"kind":"post_spam_high_recall","lifetime":"30d"}],"reason":"","updated_by":"","key_id":"","updated_at_ms":0,"version":1,"write_nonce":0,"confidence":"high"}"#;
+        let r_post = ActionControlRecord::parse_strict(legacy_post.as_bytes()).unwrap();
+        assert!(!r_post.uses_label_policy());
+        assert_eq!(r_post.schema_version(), ROWS_RECORD_VERSION);
+        assert_eq!(serde_json::to_string(&r_post).unwrap(), legacy_post);
+
+        let user_menu = PageAction::menu(ControlEntity::User);
+        let post_menu = PageAction::menu(ControlEntity::Post);
+        for policy in LabelPolicy::ALL {
+            for lifetime in [Lifetime::Days7, Lifetime::Days30, Lifetime::Permanent] {
+                let a = PageAction::SpamHighRecall {
+                    lifetime,
+                    policy: Some(policy),
+                };
+                assert!(user_menu.contains(&a), "{a:?}");
+                assert!(!post_menu.contains(&a), "{a:?}");
+                let s = serde_json::to_string(&a).unwrap();
+                assert!(s.contains(policy.as_str()), "{s}");
+                assert_eq!(serde_json::from_str::<PageAction>(&s).unwrap(), a);
+
+                let mut rec = r_user.clone();
+                rec.actions = vec![a];
+                assert!(rec.uses_label_policy());
+                assert_eq!(rec.schema_version(), 12);
+                assert_eq!(rec.schema_version(), LABEL_POLICY_RECORD_VERSION);
+                assert_eq!(rec.schema_version(), ACTION_CONTROL_RECORD_VERSION);
+                rec.v = rec.schema_version();
+                assert_eq!(
+                    ActionControlRecord::parse_strict(
+                        serde_json::to_string(&rec).unwrap().as_bytes()
+                    )
+                    .unwrap(),
+                    rec
+                );
+            }
+            for lifetime in [Lifetime::Days30, Lifetime::Permanent] {
+                let a = PageAction::PostSpamHighRecall {
+                    lifetime,
+                    policy: Some(policy),
+                };
+                assert!(post_menu.contains(&a), "{a:?}");
+                assert!(!user_menu.contains(&a), "{a:?}");
+                let s = serde_json::to_string(&a).unwrap();
+                assert!(s.contains(policy.as_str()), "{s}");
+                assert_eq!(serde_json::from_str::<PageAction>(&s).unwrap(), a);
+
+                let mut rec = r_post.clone();
+                rec.actions = vec![a];
+                assert!(rec.uses_label_policy());
+                assert_eq!(rec.schema_version(), LABEL_POLICY_RECORD_VERSION);
+            }
+        }
+
+        for bad in [
+            r#"{"kind":"spam_high_recall","lifetime":"7d","policy":"NotARealPolicy"}"#,
+            r#"{"kind":"post_spam_high_recall","lifetime":"30d","policy":"NotARealPolicy"}"#,
+            r#"{"kind":"phoenix_skip","lifetime":"30d","policy":"QuoteSpam"}"#,
+        ] {
+            assert!(serde_json::from_str::<PageAction>(bad).is_err(), "{bad}");
+        }
+
+        let shr = PageAction::SpamHighRecall {
+            lifetime: Lifetime::Days30,
+            policy: Some(LabelPolicy::QuoteSpam),
+        };
+        let phoenix = PageAction::PhoenixSkip {
+            lifetime: Lifetime::Days30,
+        };
+        assert_ne!(shr.kind(), phoenix.kind());
+        assert!(user_menu.contains(&shr) && user_menu.contains(&phoenix));
     }
 }

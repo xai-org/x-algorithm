@@ -85,20 +85,13 @@ pub(crate) fn decided_by(verdict: &Verdict) -> Option<&'static str> {
     decided_rows(verdict).next().map(|(rule, _)| rule)
 }
 
-pub(crate) fn direct_filter_tweets_result(
-    evaluated: PostEvaluation,
-) -> crate::filter_tweets::DirectTweetVisibilityResult {
+pub(crate) fn filter_tweets_result(evaluated: &PostEvaluation) -> vf_pb::TweetVisibilityResult {
     let (action, filtered_reason) = proto_action(evaluated.evaluation.verdict());
-    crate::filter_tweets::DirectTweetVisibilityResult {
+    vf_pb::TweetVisibilityResult {
         tweet_id: evaluated.tweet_id.0,
-        action,
+        action: Some(action),
         filtered_reason,
-        safety_labels: evaluated.safety_labels,
     }
-}
-
-pub(crate) fn filter_tweets_result(evaluated: PostEvaluation) -> vf_pb::TweetVisibilityResult {
-    direct_filter_tweets_result(evaluated).into_proto()
 }
 
 #[expect(

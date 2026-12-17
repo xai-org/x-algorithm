@@ -3,6 +3,7 @@ use crate::models::brand_safety::BrandSafetyVerdict;
 use crate::models::candidate::{CandidateHelpers, PostCandidate};
 use crate::models::query::{FollowingPaginationMeta, ScoredPostsQuery};
 use crate::params::FOLLOWING_POST_FETCH_SIZE;
+use crate::util::candidates_util::safety_label_to_proto;
 use bytes::Bytes;
 use std::sync::Arc;
 use tonic::async_trait;
@@ -78,7 +79,45 @@ fn post_candidate_to_scored_post(candidate: &PostCandidate) -> ScoredPost {
             .brand_safety_verdict
             .unwrap_or(BrandSafetyVerdict::MediumRisk) as i32,
         sfa_score: candidate.sfa_score,
+        safety_label_types: candidate
+            .safety_labels
+            .iter()
+            .filter_map(|l| safety_label_to_proto(l.label_type))
+            .collect(),
         tweet_text: candidate.tweet_text.clone(),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::candidate::SafetyLabelInfo;
+    use xai_home_mixer_proto::SafetyLabelType as ProtoLabel;
+    use xai_x_thrift::tweet_safety_label::SafetyLabelType;
+
+    #[test]
+    fn scored_post_carries_label_names() {
+        let candidate = PostCandidate {
+            tweet_id: 1,
+            brand_safety_verdict: Some(BrandSafetyVerdict::MediumRisk),
+            safety_labels: vec![SafetyLabelInfo {
+                label_type: SafetyLabelType::GROK_NSFA_LIMITED,
+                description: None,
+                source: None,
+            }],
+            ..Default::default()
+        };
+
+        let post = post_candidate_to_scored_post(&candidate);
+
+        assert_eq!(
+            post.brand_safety_verdict,
+            BrandSafetyVerdict::MediumRisk as i32
+        );
+        assert_eq!(
+            post.safety_label_types,
+            vec![ProtoLabel::GrokNsfaLimited as i32]
+        );
     }
 }

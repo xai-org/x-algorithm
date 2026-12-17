@@ -3572,6 +3572,15 @@ macro_rules! server_impl {
                 *self.serving_prefix.lock().unwrap() = prefix.to_string();
             }
 
+                                    #[cfg(target_os = "linux")]
+            fn forget_copy_prefix(&self, prefix: &str) {
+                let _guard = self.runtime.enter();
+                self.copy_sender.forget(prefix);
+            }
+
+            #[cfg(not(target_os = "linux"))]
+            fn forget_copy_prefix(&self, _prefix: &str) {}
+
                                                                                     #[cfg(target_os = "linux")]
             fn publish_peer_manifest(
                 slf: PyRef<'_, Self>,

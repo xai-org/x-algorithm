@@ -14,7 +14,7 @@ use crate::result_label::{
     evaluate_tweets_label, filter_label, label, state_label, Class, Label, NONE,
 };
 use crate::rules::{RequestExperiments, Rpc, RuleEngine, SafetyLevel};
-use crate::server_deps::{self, CacheWarming};
+use crate::server_deps;
 use crate::treatment;
 use futures::future::join_all;
 use std::fmt;
@@ -98,8 +98,7 @@ impl Route {
 
 impl Why {
     pub async fn connect(datacenter: &str) -> Self {
-        let serving =
-            server_deps::serving(datacenter, None, CacheWarming::Off, Experiments::none()).await;
+        let serving = server_deps::serving(datacenter, None, Experiments::none()).await;
         Self::new(
             Arc::new(serving.sources),
             serving.fallback_caches,
@@ -231,7 +230,7 @@ impl Why {
         let served = match rpc {
             Rpc::FilterTweets => outcome.map_or_else(
                 || label(Class::Missing, NONE),
-                |outcome| filter_label(&treatment::filter_tweets_result(outcome)),
+                |outcome| filter_label(&treatment::filter_tweets_result(&outcome)),
             ),
             Rpc::FilterSearch => {
                 use xai_visibility_filtering_proto::search_visibility_result::Outcome;

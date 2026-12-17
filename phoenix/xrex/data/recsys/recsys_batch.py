@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import enum
 import logging
+import math
 import threading
 import time
 import typing
@@ -14,8 +15,10 @@ import jax
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
+from google.protobuf.message import DecodeError
 from numpy import typing as npt
 
+from xai_proto import recsys_pb2
 from xrex.data.recsys import ad_side_ids as ad_side
 from xrex.data.recsys import (
     history_id_lists,
@@ -34,6 +37,8 @@ from xrex.data.recsys.ads_late_window import (
 from xrex.data.recsys.ads_pixel_head_masking import build_head_eligible_mask
 from xrex.data.recsys.array_allocator import ArrayAllocator
 from xrex.data.recsys.constants import (
+    APP_EVENT_SLOTS,
+    APP_PURCHASE_EVENT_SLOT,
     CONVERSION_DELAY_COLUMNS,
     CONVERSION_DELAY_NONE,
     CONVERSION_KEEP_APP,
@@ -429,6 +434,7 @@ class PostSeq(TypedDict):
     teacher_probs: NotRequired[npt.NDArray[np.float32]]
     search_teacher_logits: NotRequired[npt.NDArray[np.float32]]
     candidate_set_key: NotRequired[npt.NDArray[np.bool_]]
+    app_conv_event_values_usd: NotRequired[npt.NDArray[np.float32]]
     aux_value_content_view_ratio: NotRequired[npt.NDArray[np.float32]]
     aux_value_content_view_valid: NotRequired[npt.NDArray[np.bool_]]
     aux_value_content_view_baseline_mean_usd: NotRequired[npt.NDArray[np.float32]]
@@ -705,11 +711,30 @@ def _aux_value_label_columns(event: str) -> tuple[str, str, str]:
 VALUE_LINE_ITEM_OPERAND = "line_item_id"
 VALUE_LINE_ITEM_KEY = "value_line_item_id"
 
+APP_PURCHASE_VALUE_OPERAND = "app_purchase"
+APP_PURCHASE_VALUE_KEYS = (
+    "app_purchase_value_ratio",
+    "app_purchase_value_valid",
+    "app_purchase_value_baseline_mean_usd",
+)
+APP_EVENT_VALUE_COLUMNS = ("appEventValuesUsd", "appEventValueMeansUsd")
+VALUE_BASELINE_CONTEXT_COLUMN = "valueBaselineContextSeq"
+MAX_BASELINE_CONTEXT_BYTES = 128
+
+HISTORY_APP_VALUES_OPERAND = "history_app_values"
+HISTORY_APP_VALUES_KEY = "app_conv_event_values_usd"
+HISTORY_APP_VALUES_COLUMN = "appConvEventValuesUsdSeq"
+
 
 def value_label_columns(
     aux_value_events: tuple[str, ...] = (),
 ) -> tuple[tuple[str, str, type], ...]:
-    events = tuple(e for e in aux_value_events if e != VALUE_LINE_ITEM_OPERAND)
+    events = tuple(
+        e
+        for e in aux_value_events
+        if e
+        not in (VALUE_LINE_ITEM_OPERAND, APP_PURCHASE_VALUE_OPERAND, HISTORY_APP_VALUES_OPERAND)
+    )
     return (
         ("value_label_valid", "valueLabelValidSeq", np.bool_),
         ("value_baseline_mean_usd", "valueBaselineMeanUsdSeq", np.float32),
@@ -732,17 +757,146 @@ def value_label_columns(
 
 
 def value_label_dtypes(aux_value_events: tuple[str, ...] = ()) -> dict[str, type]:
-    return {key: dtype for key, _, dtype in value_label_columns(aux_value_events)}
+    dtypes = {key: dtype for key, _, dtype in value_label_columns(aux_value_events)}
+    if APP_PURCHASE_VALUE_OPERAND in aux_value_events:
+        dtypes.update(zip(APP_PURCHASE_VALUE_KEYS, (np.float32, np.bool_, np.float32), strict=True))
+    return dtypes
 
 
 VALUE_LABEL_COLUMNS = value_label_columns((*AUX_VALUE_EVENTS, VALUE_LINE_ITEM_OPERAND))
-VALUE_LABEL_DTYPES = value_label_dtypes((*AUX_VALUE_EVENTS, VALUE_LINE_ITEM_OPERAND))
+VALUE_LABEL_DTYPES = value_label_dtypes(
+    (*AUX_VALUE_EVENTS, VALUE_LINE_ITEM_OPERAND, APP_PURCHASE_VALUE_OPERAND)
+)
+
+
+def _check_app_event_column(col: pa.Array, column: str, seq_len: int) -> None:
+    if not (
+        pa.types.is_fixed_size_list(col.type)
+        and col.type.list_size == seq_len
+        and pa.types.is_fixed_size_list(col.type.value_type)
+        and col.type.value_type.list_size == APP_EVENT_SLOTS
+        and pa.types.is_floating(col.type.value_type.value_type)
+    ):
+        raise ValueError(
+            f"{column} must be FixedSizeList<FixedSizeList<float>[{APP_EVENT_SLOTS}]>[{seq_len}], "
+            f"got {col.type}"
+        )
+
+
+def _app_purchase_slot(
+    record_batch: pa.RecordBatch, column: str, shape: tuple[int, int]
+) -> np.ndarray:
+    if column not in record_batch.schema.names:
+        return np.zeros(shape, dtype=np.float32)
+    col = record_batch.column(column)
+    _check_app_event_column(col, column, shape[1])
+    slots = _nested_list_values(col).fill_null(0.0).to_numpy(zero_copy_only=False)
+    values = slots.reshape(*shape, APP_EVENT_SLOTS)[..., APP_PURCHASE_EVENT_SLOT].astype(np.float32)
+    values[col.is_null().to_numpy(zero_copy_only=False)] = 0
+    return values
+
+
+def _decode_app_purchase_baseline_mean(
+    encoded: bytes | bytearray | memoryview,
+    expected_impression_id: int,
+    baseline_msg: recsys_pb2.PurchaseValueBaseline,
+) -> float:
+    if expected_impression_id <= 0 or not encoded or len(encoded) > MAX_BASELINE_CONTEXT_BYTES:
+        return 0.0
+    baseline_msg.Clear()
+    try:
+        baseline_msg.ParseFromString(encoded)
+    except DecodeError:
+        return 0.0
+    if (
+        baseline_msg.impression_id != expected_impression_id
+        or baseline_msg.advertiser_account_id <= 0
+    ):
+        return 0.0
+    mean_usd = float(baseline_msg.mean_app_purchase_usd_28d)
+    return mean_usd if (math.isfinite(mean_usd) and mean_usd > 0.0) else 0.0
+
+
+def _fill_app_purchase_mean_from_baseline_context(
+    record_batch: pa.RecordBatch,
+    shape: tuple[int, int],
+    existing_mean: np.ndarray,
+    has_purchase: np.ndarray,
+    promoted_ids: np.ndarray,
+) -> np.ndarray:
+    if VALUE_BASELINE_CONTEXT_COLUMN not in record_batch.schema.names:
+        return existing_mean
+    col = record_batch.column(VALUE_BASELINE_CONTEXT_COLUMN)
+    num_rows, seq_len = shape
+    if not (
+        pa.types.is_fixed_size_list(col.type)
+        and col.type.list_size == seq_len
+        and (
+            pa.types.is_binary(col.type.value_type) or pa.types.is_large_binary(col.type.value_type)
+        )
+    ):
+        raise ValueError(
+            f"{VALUE_BASELINE_CONTEXT_COLUMN} must be FixedSizeList<binary>[{seq_len}], "
+            f"got {col.type}"
+        )
+    if col.null_count == len(col) or num_rows == 0 or seq_len == 0:
+        return existing_mean
+    flat_values = col.values.slice(col.offset * seq_len, num_rows * seq_len)
+    if flat_values.null_count == len(flat_values):
+        return existing_mean
+    expected_ids = promoted_ids.reshape(shape)
+    row_valid = ~col.is_null().to_numpy(zero_copy_only=False)
+    cell_valid = (~flat_values.is_null().to_numpy(zero_copy_only=False)).reshape(shape)
+    need_decode = (
+        row_valid[:, None]
+        & cell_valid
+        & (existing_mean <= 0.0)
+        & (~has_purchase)
+        & (expected_ids > 0)
+    )
+    flat_indices = np.flatnonzero(need_decode)
+    if flat_indices.size == 0:
+        return existing_mean
+    raw_cells = flat_values.take(pa.array(flat_indices, type=pa.int64())).to_pylist()
+    expected_flat = expected_ids.reshape(-1)[flat_indices]
+    filled_flat = existing_mean.reshape(-1).copy()
+    baseline_msg = recsys_pb2.PurchaseValueBaseline()
+    for idx, raw, expected_id in zip(flat_indices, raw_cells, expected_flat, strict=True):
+        if raw is not None:
+            decoded = _decode_app_purchase_baseline_mean(raw, int(expected_id), baseline_msg)
+            if decoded > 0.0:
+                filled_flat[idx] = decoded
+    return filled_flat.reshape(shape)
+
+
+def empty_history_app_values(
+    batch_size: int, history_seq_len: int, aux_value_events: tuple[str, ...]
+) -> dict[str, np.ndarray]:
+    if HISTORY_APP_VALUES_OPERAND not in aux_value_events:
+        return {}
+    shape = (batch_size, history_seq_len, APP_EVENT_SLOTS)
+    return {HISTORY_APP_VALUES_KEY: np.zeros(shape, dtype=np.float32)}
+
+
+def _read_app_event_slots(
+    record_batch: pa.RecordBatch, column: str, shape: tuple[int, int]
+) -> np.ndarray:
+    values = np.zeros((*shape, APP_EVENT_SLOTS), dtype=np.float32)
+    if column not in record_batch.schema.names:
+        return values
+    col = record_batch.column(column)
+    _check_app_event_column(col, column, shape[1])
+    slots = _nested_list_values(col).fill_null(0.0).to_numpy(zero_copy_only=False)
+    values[...] = slots.reshape(*shape, APP_EVENT_SLOTS)
+    values[col.is_null().to_numpy(zero_copy_only=False)] = 0
+    return values
 
 
 def _read_value_labels(
     record_batch: pa.RecordBatch,
     shape: tuple[int, int],
     aux_value_events: tuple[str, ...] = (),
+    promoted_ids: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
     columns = value_label_columns(aux_value_events)
     labels: dict[str, np.ndarray] = {key: np.zeros(shape, dtype=dtype) for key, _, dtype in columns}
@@ -760,6 +914,20 @@ def _read_value_labels(
         values = values.to_numpy(zero_copy_only=False).reshape(shape)
         labels[key] = (values & 0x7FFFFFFF if is_int else values).astype(dtype)
         labels[key][col.is_null().to_numpy(zero_copy_only=False)] = 0
+    if APP_PURCHASE_VALUE_OPERAND in aux_value_events:
+        usd, dlp_mean = (
+            _app_purchase_slot(record_batch, c, shape) for c in APP_EVENT_VALUE_COLUMNS
+        )
+        valid = (usd > 0) & (dlp_mean > 0)
+        ratio = np.divide(usd, dlp_mean, out=np.zeros(shape, dtype=np.float32), where=valid)
+        mean = (
+            _fill_app_purchase_mean_from_baseline_context(
+                record_batch, shape, dlp_mean, usd > 0, promoted_ids
+            )
+            if promoted_ids is not None
+            else dlp_mean
+        )
+        labels.update(zip(APP_PURCHASE_VALUE_KEYS, (ratio, valid, mean), strict=True))
     return labels
 
 
@@ -1367,8 +1535,17 @@ def from_record_batch(
         _drop_click_only_long_dwell(actions, continuous_actions, new_event_mask)
 
     value_labels = _read_value_labels(
-        record_batch, (batch_size, actions.shape[1]), aux_value_events
+        record_batch, (batch_size, actions.shape[1]), aux_value_events, promoted_ids=promoted_ids
     )
+    history_app_values: dict[str, np.ndarray] = {}
+    app_event_values: np.ndarray | None = None
+    if HISTORY_APP_VALUES_OPERAND in aux_value_events:
+        history_app_values[HISTORY_APP_VALUES_KEY] = alloc.zeros(
+            (batch_size, max_history_post_action_pairs, APP_EVENT_SLOTS), dtype=np.float32
+        )
+        app_event_values = _read_app_event_slots(
+            record_batch, HISTORY_APP_VALUES_COLUMN, (batch_size, actions.shape[1])
+        )
     ad_side_seq = (
         read_ad_side_seq(
             record_batch,
@@ -1889,6 +2066,10 @@ def from_record_batch(
             history_continuous_actions[*hslice, :] = continuous_actions[*dslice, :]
             if teacher_ad_hist_pos is not None:
                 teacher_ad_hist_pos[*hslice] = user_history_indices[-num_history:]
+            if app_event_values is not None:
+                history_app_values[HISTORY_APP_VALUES_KEY][*hslice, :] = app_event_values[
+                    *dslice, :
+                ]
 
             src_indices = user_history_indices[-num_history:]
             _stack_features(
@@ -2231,6 +2412,7 @@ def from_record_batch(
         int64_features=hist_int64_features,
         post_creation_ts_sec=history_post_creation_ts_sec,
         post_sids=history_post_sids,
+        **history_app_values,
     )
     candidate_trained_mask = build_trained_candidate_mask(
         candidate_actions,

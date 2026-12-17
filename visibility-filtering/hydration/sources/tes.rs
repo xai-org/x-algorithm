@@ -15,7 +15,7 @@ use xai_strato::Bytes;
 #[cfg(test)]
 use {super::InMemoryCall, std::collections::HashMap, xai_core_entities::entities::PureCoreData};
 
-const CONVERSATION_CONTROL_HEDGE_DELAY: Duration = Duration::from_millis(20);
+const CONVERSATION_CONTROL_HEDGE_DELAY: Duration = Duration::from_millis(10);
 const TWEET_FOR_VISIBILITY_HEDGE_DELAY: Duration = Duration::from_millis(35);
 
 impl SourceFetch for source::TesPureCoreData {
@@ -56,14 +56,20 @@ impl SourceFetch for source::TesTweetForVisibility {
     async fn fetch(backends: &Backends, input: &Input<'_>) -> Result<Self::Reply, Expired> {
         let values = backends
             .tweet_for_visibility_hedge
-            .run_batch(TWEET_FOR_VISIBILITY_HEDGE_DELAY, input.keys, || async {
-                let values = backends.tweets.get_tweet_values(input.keys).await;
-                let all_expired = all_expired(input.keys.len(), &values);
-                BatchAttempt {
-                    batch: values,
-                    all_expired,
-                }
-            })
+            .run_batch(
+                TWEET_FOR_VISIBILITY_HEDGE_DELAY,
+                input.metrics,
+                input.label,
+                input.keys,
+                || async {
+                    let values = backends.tweets.get_tweet_values(input.keys).await;
+                    let all_expired = all_expired(input.keys.len(), &values);
+                    BatchAttempt {
+                        batch: values,
+                        all_expired,
+                    }
+                },
+            )
             .await
             .into_result()?;
         Ok(tweet_batch(input.keys, values, decode_tweet))
@@ -90,17 +96,23 @@ impl SourceFetch for source::TesConversationControl {
     async fn fetch(backends: &Backends, input: &Input<'_>) -> Result<Self::Reply, Expired> {
         let controls = backends
             .conversation_control_hedge
-            .run_batch(CONVERSATION_CONTROL_HEDGE_DELAY, input.keys, || async {
-                let controls = backends
-                    .tes
-                    .get_conversation_controls(input.keys.to_vec())
-                    .await;
-                let all_expired = all_map_expired(input.keys.iter().copied(), &controls);
-                BatchAttempt {
-                    batch: controls,
-                    all_expired,
-                }
-            })
+            .run_batch(
+                CONVERSATION_CONTROL_HEDGE_DELAY,
+                input.metrics,
+                input.label,
+                input.keys,
+                || async {
+                    let controls = backends
+                        .tes
+                        .get_conversation_controls(input.keys.to_vec())
+                        .await;
+                    let all_expired = all_map_expired(input.keys.iter().copied(), &controls);
+                    BatchAttempt {
+                        batch: controls,
+                        all_expired,
+                    }
+                },
+            )
             .await
             .into_result()?;
         Ok(HydrationBatch::from_results(
