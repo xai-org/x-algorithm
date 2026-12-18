@@ -187,10 +187,13 @@ impl VMRanker {
         candidates: &[PostCandidate],
         weighted: &[f64],
     ) -> Vec<PostLabels> {
-        let ids = top_by_weighted(weighted, query.params.get(EngagementLabelsMaxCandidates))
-            .into_iter()
-            .map(|i| source_id(&candidates[i]))
-            .collect();
+        let mut ids: Vec<u64> =
+            top_by_weighted(weighted, query.params.get(EngagementLabelsMaxCandidates))
+                .into_iter()
+                .map(|i| source_id(&candidates[i]))
+                .collect();
+        ids.sort_unstable();
+        ids.dedup();
         let by_id = fetch_post_labels(self.safety_label_client.as_ref(), ids).await;
         candidates
             .iter()
