@@ -1,5 +1,4 @@
 use crate::clients::socialgraph_client::{EdgeFrom, EdgeQuery};
-use crate::hydration::community_source::CommunityPost;
 use crate::hydration::decode::tweet::{PureCoreColumn, TweetFallbackCache};
 use crate::hydration::decode::viewer::DecodedViewer;
 use crate::hydration::fetcher::{Fetcher, Owner};
@@ -7,15 +6,16 @@ use crate::hydration::hydrator::{Edge, EdgeKey, Names, NodeSpec};
 use crate::hydration::inventory::{Answer, Effect, Stake, claimed_answer_fails, classify};
 use crate::hydration::plan::Group;
 use crate::hydration::relation::{Related, Relation, reacted_to, retweet_source};
+use crate::hydration::sources::CommunityPost;
 use crate::hydration::sources::{Input, Registered, Reply, Source, SourceFetchers, Value, source};
 use crate::hydration::{
     Cause, HydratedTweet, HydratedUser, Hydration, HydrationPlan, Hydrator, Hydrators, QuoteEntry,
 };
+use crate::metrics::RequestMetrics;
 use crate::metrics::families::HYDRATOR_UNASKED_KEYS;
-use crate::metrics::{Metrics, RequestMetrics};
 use crate::models::{
-    AuthorId, EdgeSet, NotificationFilters, RawCandidate, RequestFacts, RetweetMerge, TweetId,
-    Viewer, ViewerFeatures,
+    AuthorId, EdgeSet, NotificationFilters, RawCandidate, RequestFacts, RetweetMerge,
+    TweetFeatures, TweetId, Viewer, ViewerFeatures,
 };
 pub(super) use edges::Lands;
 use quotes::Quotes;
@@ -23,7 +23,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use strum::VariantArray;
-use xai_core_entities::entities::{ConversationControl, ConversationControlArm};
+use xai_core_entities::entities::ConversationControl;
 
 mod conversation_root;
 mod edges;
@@ -71,7 +71,7 @@ impl CallRequest<'_> {
         &self.queries
     }
 
-    pub(super) fn input<'a>(&'a self, metrics: &'a Metrics) -> Input<'a> {
+    pub(super) fn input(&self) -> Input<'_> {
         Input {
             keys: &self.keys,
             viewer_id: self.viewer_id,
@@ -79,7 +79,6 @@ impl CallRequest<'_> {
             queries: &self.queries,
             community_posts: &self.community_posts,
             label: self.group.label(),
-            metrics,
             #[cfg(test)]
             fetcher: self.group.fetcher,
         }
@@ -246,6 +245,16 @@ impl<'p> Store<'p> {
             .take(key)
     }
 
+    pub(super) fn tweet_features_by_id(&self, tweet_id: u64) -> Option<&TweetFeatures> {
+        if self.plan.uses_tweet_core() {
+            self.request_fetcher::<source::TesTweetForVisibilityCore>()
+                .get(tweet_id)
+        } else {
+            self.request_fetcher::<source::TesTweetForVisibility>()
+                .get(tweet_id)
+        }
+    }
+
         pub(super) fn land_reply<S: Registered>(&mut self, call: &CallRequest<'_>, reply: S::Reply)
     where
         S::Reply: Lands<S::Key>,
@@ -302,10 +311,7 @@ impl<'p> Store<'p> {
                 self.request_fetcher::<source::TesPureCoreData>()
                     .get(parent.tweet_id()?.0)?,
             ),
-            Relation::ReactedTo => reacted_to(
-                self.request_fetcher::<source::TesTweetForVisibility>()
-                    .get(parent.tweet_id()?.0)?,
-            ),
+            Relation::ReactedTo => reacted_to(self.tweet_features_by_id(parent.tweet_id()?.0)?),
             Relation::ConversationRoot => Some(Related {
                 tweet_id: self.conversation_root_to_fetch(parent)?,
                 author: None,
@@ -372,11 +378,7 @@ impl<'p> Store<'p> {
         Some(CommunityPost {
             tweet_id,
             author_id,
-            community_id: self
-                .request_fetcher::<source::TesTweetForVisibility>()
-                .get(tweet_id)?
-                .community_id?
-                .get(),
+            community_id: self.tweet_features_by_id(tweet_id)?.community_id?.get(),
         })
     }
 
@@ -594,20 +596,6 @@ impl<'p> Store<'p> {
             queried_edges,
             community_posts,
         })
-    }
-
-    pub(super) fn is_country_lookup_skipped(&self) -> bool {
-        self.callable.contains(Hydrator::ViewerCountry)
-            && !self
-                .request_fetcher::<source::ViewerCountry>()
-                .has_claimed()
-            && self.rows.iter().any(|row| {
-                self.control(row).is_some_and(|control| {
-                    control.arm == ConversationControlArm::Co
-                        && control.allowed_country_codes.is_empty()
-                        && !self.viewer_exempt_from_control(row, control)
-                })
-            })
     }
 
     pub(super) fn land(&mut self, call: &CallRequest<'p>, reply: Reply) -> bool {
@@ -853,9 +841,12 @@ impl<'p> Store<'p> {
                     candidate,
                     safety_labels,
                 } => {
-                    candidate.post.tweet_features = self
-                        .take::<source::TesTweetForVisibility>(id.0)
-                        .unwrap_or_default();
+                    candidate.post.tweet_features = if self.plan.uses_tweet_core() {
+                        self.take::<source::TesTweetForVisibilityCore>(id.0)
+                    } else {
+                        self.take::<source::TesTweetForVisibility>(id.0)
+                    }
+                    .unwrap_or_default();
                     *safety_labels = labels;
                 }
                 HydratedTweet::Unresolved { safety_labels, .. } => *safety_labels = labels,
@@ -1023,10 +1014,10 @@ mod tests {
     use super::*;
     use crate::clients::socialgraph_client::{EdgeQuery, Graph};
     use crate::hydration::batch::HydrationBatch;
-    use crate::hydration::execute::tests::{
+    use crate::hydration::sources::{Fault, InMemorySources, Source, control, suspended};
+    use crate::hydration::test_harness::{
         VIEWER, article_tweet, exclusive_tweet, executor, ids, tweet_failed,
     };
-    use crate::hydration::sources::{Fault, InMemorySources, Source, control, suspended};
     use crate::hydration::{Cause, HydrationPlan, Hydrator, Hydrators, Lookup, Unresolved};
     use crate::models::PureCore;
     use crate::models::{RetweetMerge, TweetId, Viewer, ViewerProfile};

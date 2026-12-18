@@ -202,8 +202,11 @@ async fn an_author_removed_community_post_and_its_retweet_drop_or_fail_with_the_
 #[tokio::test]
 async fn a_tweet_shown_standalone_and_quoted_gets_one_outcome_per_entry_in_request_order() {
     use crate::models::SafetyLabelType;
-    let bounced = vf_pb::SafetyLabelMap {
-        labels: HashMap::from([(SafetyLabelType::BOUNCE.0, vf_pb::SafetyLabel::default())]),
+    let bounced = xai_safety_label_store_proto::SafetyLabelMap {
+        labels: HashMap::from([(
+            SafetyLabelType::BOUNCE.0,
+            xai_safety_label_store_proto::SafetyLabel::default(),
+        )]),
     };
     let wire = Wire::new(Arc::new(
         InMemorySources::default()
@@ -295,8 +298,8 @@ fn not_found() -> Outcome {
 
 #[tokio::test(start_paused = true)]
 async fn a_requested_post_tes_reports_missing_sends_its_deletion_state_when_tweet_state_answers() {
+    use crate::hydration::decode::tweet::TweetState;
     use crate::hydration::fallback_cache::FallbackCaches;
-    use crate::hydration::tweet_source::TweetState;
     use crate::hydration::BEST_EFFORT_HYDRATION_TIMEOUT;
     use crate::metrics::families::TWEET_STATE_KEYS;
     use crate::scenario::{raw, Scenario};
@@ -419,8 +422,11 @@ async fn a_hung_flock_call_fails_a_post_only_through_a_must_have_node_it_carries
         }),
         response_state: Some(UserResponseState::Found),
     };
-    let spam = vf_pb::SafetyLabelMap {
-        labels: HashMap::from([(SafetyLabelType::SPAM.0, vf_pb::SafetyLabel::default())]),
+    let spam = xai_safety_label_store_proto::SafetyLabelMap {
+        labels: HashMap::from([(
+            SafetyLabelType::SPAM.0,
+            xai_safety_label_store_proto::SafetyLabel::default(),
+        )]),
     };
     let world = || {
         InMemorySources::default()

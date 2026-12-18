@@ -16,6 +16,8 @@ use tonic::codec::CompressionEncoding;
 use tonic::transport::{Channel, Endpoint, Server};
 use tonic::{Request, Response, Status};
 use xai_strato::MValCodec;
+use xai_visibility_common::client_rpc::RpcCall;
+use xai_visibility_common::testing::Recording;
 use xai_visibility_filtering_proto as vf_pb;
 use xai_visibility_filtering_proto::visibility_filtering_service_server::{
     VisibilityFilteringService, VisibilityFilteringServiceServer,
@@ -42,14 +44,12 @@ use crate::models::{
     Action, DropReason, FilteredReason, KeywordMatch, SafetyResult, SafetyResultReason,
 };
 use crate::notifications::{
-    Notification, NotificationOutcome, NotificationsClient, PostKind, PostNotification,
+    Notification, NotificationBatch, NotificationOutcome, PostKind, PostNotification,
 };
-use crate::test_support::RecordingReceiver;
 use crate::vf_client::{
-    SafetyLevel, VfClient, XAI_VF_MAX_BATCH_SIZE, XaiVfClient, action_from_strato_reason,
-    chunk_results, plan_evaluate_chunks, result_to_visibility,
+    FILTER_TWEETS, SafetyLevel, VfClient, XAI_VF_MAX_BATCH_SIZE, XaiVfClient,
+    action_from_strato_reason, chunk_results, plan_evaluate_chunks, result_to_visibility,
 };
-use crate::vf_rpc::{FILTER_TWEETS, RpcCall};
 
 
 const DEFAULT_SEED: u64 = 0x5646_434C_4945_4E54;
@@ -1247,7 +1247,7 @@ async fn prop_filter_tweets_permutation_duplicates_and_mixed_chunks_e2e() {
                     filter_tweets: responses,
                     ..Default::default()
                 });
-                let sr = Arc::new(RecordingReceiver::default());
+                let sr = Arc::new(Recording::default());
                 let client = XaiVfClient::from_channel(harness.channel.clone())
                     .with_timeout_ms(500)
                     .with_stats(sr.clone());
@@ -1273,7 +1273,7 @@ async fn prop_filter_tweets_permutation_duplicates_and_mixed_chunks_e2e() {
                     }
                 }
                 let err_count = out.values().filter(|v| v.is_err()).count() as u64;
-                if sr.counter("vf_client_filter_tweets_failed_tweets") != err_count {
+                if sr.count("vf_client_filter_tweets_failed_tweets", &[]) != err_count {
                     return Err("failed_tweets metric != distinct Err count".into());
                 }
                 let expected_outcome = if err_count > 0 {
@@ -1281,9 +1281,10 @@ async fn prop_filter_tweets_permutation_duplicates_and_mixed_chunks_e2e() {
                 } else {
                     "completed"
                 };
-                if sr.counter(&format!(
-                    "vf_client_filter_tweets_requests|outcome={expected_outcome}"
-                )) != 1
+                if sr.count(
+                    "vf_client_filter_tweets_requests",
+                    &[("outcome", expected_outcome)],
+                ) != 1
                 {
                     return Err("request outcome metric mismatch".into());
                 }
@@ -1329,10 +1330,8 @@ async fn prop_notifications_batch_permutation_and_duplicates_e2e() {
             let harness = harness.clone();
             async move {
                 harness.reset(MockSchedule::default());
-                let client = NotificationsClient::from_channel_for_test(
-                    harness.channel.clone(),
-                    Duration::from_millis(500),
-                );
+                let client =
+                    XaiVfClient::from_channel(harness.channel.clone()).with_timeout_ms(500);
                 let outcomes = if c.post_batch {
                     let posts: Vec<PostNotification> = c
                         .actors
@@ -1344,7 +1343,7 @@ async fn prop_notifications_batch_permutation_and_duplicates_e2e() {
                         })
                         .collect();
                     client
-                        .filter_post_notifications(42, &posts)
+                        .filter_notifications(42, NotificationBatch::Post(&posts))
                         .await
                         .map_err(|e| e.to_string())?
                 } else {
@@ -1354,7 +1353,13 @@ async fn prop_notifications_batch_permutation_and_duplicates_e2e() {
                         .map(|&actor_id| Notification::Follow { actor_id })
                         .collect();
                     client
-                        .filter_notifications(ThriftSafetyLevel::NOTIFICATIONS_FOLLOW, 42, &notifs)
+                        .filter_notifications(
+                            42,
+                            NotificationBatch::User {
+                                safety_level: ThriftSafetyLevel::NOTIFICATIONS_FOLLOW,
+                                notifications: &notifs,
+                            },
+                        )
                         .await
                         .map_err(|e| e.to_string())?
                 };
@@ -1439,7 +1444,7 @@ async fn prop_evaluate_tweets_and_notifications_fail_closed_fault_injection() {
                     evaluate_tweets: vec![eval_resp],
                     ..Default::default()
                 });
-                let sr = Arc::new(RecordingReceiver::default());
+                let sr = Arc::new(Recording::default());
                 let client =
                     XaiVfClient::from_channel(harness.channel.clone()).with_stats(sr.clone());
                 let req = vf_pb::EvaluateTweetsRequest {
@@ -1458,7 +1463,11 @@ async fn prop_evaluate_tweets_and_notifications_fail_closed_fault_injection() {
                 if res.is_ok() {
                     return Err("evaluate_tweets failed to reject injected fault".into());
                 }
-                if sr.counter("vf_client_evaluate_tweets_requests|outcome=failed") != 1 {
+                if sr.count(
+                    "vf_client_evaluate_tweets_requests",
+                    &[("outcome", "failed")],
+                ) != 1
+                {
                     return Err("expected outcome=failed == 1".into());
                 }
 
@@ -1476,22 +1485,30 @@ async fn prop_evaluate_tweets_and_notifications_fail_closed_fault_injection() {
                     filter_notifications: vec![notif_resp],
                     ..Default::default()
                 });
-                let sr2 = Arc::new(RecordingReceiver::default());
-                let nclient = NotificationsClient::from_channel_for_test(
-                    harness.channel.clone(),
-                    Duration::from_millis(500),
-                )
-                .with_stats(sr2.clone());
+                let sr2 = Arc::new(Recording::default());
+                let nclient = XaiVfClient::from_channel(harness.channel.clone())
+                    .with_timeout_ms(500)
+                    .with_stats(sr2.clone());
                 let notifs: Vec<Notification> = (1..=c.count as u64)
                     .map(|actor_id| Notification::Follow { actor_id })
                     .collect();
                 let nres = nclient
-                    .filter_notifications(ThriftSafetyLevel::NOTIFICATIONS_FOLLOW, 1, &notifs)
+                    .filter_notifications(
+                        1,
+                        NotificationBatch::User {
+                            safety_level: ThriftSafetyLevel::NOTIFICATIONS_FOLLOW,
+                            notifications: &notifs,
+                        },
+                    )
                     .await;
                 if nres.is_ok() {
                     return Err("filter_notifications failed to reject injected fault".into());
                 }
-                if sr2.counter("vf_client_filter_notifications_requests|outcome=failed") != 1 {
+                if sr2.count(
+                    "vf_client_filter_notifications_requests",
+                    &[("outcome", "failed")],
+                ) != 1
+                {
                     return Err("expected notification outcome=failed == 1".into());
                 }
                 Ok(())
@@ -1518,7 +1535,7 @@ async fn prop_extreme_timeout_ms_never_panics() {
         None,
         |rng| Num(*rng.choose(edges)),
         |t| async move {
-            let sr = Arc::new(RecordingReceiver::default());
+            let sr = Arc::new(Recording::default());
             let call = RpcCall::with_receiver(&FILTER_TWEETS, Some(sr), Duration::from_millis(t.0));
             let res = call
                 .send(Request::new(()), |_| async {

@@ -148,7 +148,6 @@ fn every_evaluation_arm_obeys_each_rpcs_failure_and_projection_contract() {
             placement: Placement::Standalone,
             source_tweet_id: None,
             evaluation: evaluation.clone(),
-            safety_labels: None,
             quote_pass: None,
         });
         assert!(
@@ -223,64 +222,109 @@ fn every_evaluation_arm_obeys_each_rpcs_failure_and_projection_contract() {
     ));
 }
 
-#[test]
-fn notification_drop_reasons_cover_every_proto_reason_and_wired_rule() {
+fn assert_drop_reason_table<R>(
+    name: &str,
+    table: &[(RuleId, R)],
+    levels: &[SafetyLevel],
+    unique_reasons: bool,
+    outside_table: &[R],
+) where
+    R: Copy + Eq + std::fmt::Debug + TryFrom<i32> + Into<i32>,
+{
     use std::collections::BTreeSet;
-    use strum::VariantArray;
 
     let mut mapped_rules: Vec<RuleId> = Vec::new();
     let mut mapped_reasons: BTreeSet<i32> = BTreeSet::new();
-    for &(id, reason) in &NOTIFICATION_DROP_REASONS {
+    for &(id, reason) in table {
         assert!(
             !mapped_rules.contains(&id),
-            "duplicate RuleId {id:?} in NOTIFICATION_DROP_REASONS"
+            "duplicate RuleId {id:?} in {name}"
         );
         mapped_rules.push(id);
+        let inserted = mapped_reasons.insert(reason.into());
+        if unique_reasons {
+            assert!(inserted, "duplicate drop reason {reason:?} in {name}");
+        }
+    }
+
+    let wired: Vec<RuleId> = levels
+        .iter()
+        .flat_map(|level| level.wired_rule_ids())
+        .collect();
+    for &id in &mapped_rules {
         assert!(
-            mapped_reasons.insert(reason as i32),
-            "duplicate NotificationDropReason {reason:?} in NOTIFICATION_DROP_REASONS"
+            wired.contains(&id),
+            "{name} maps {id:?}, which none of {levels:?} wire"
         );
     }
 
-    let notification_rules: Vec<RuleId> = SafetyLevel::VARIANTS
+    for raw in 0..=100 {
+        let Ok(reason) = R::try_from(raw) else {
+            continue;
+        };
+        let in_table = mapped_reasons.contains(&raw);
+        if outside_table.contains(&reason) {
+            assert!(!in_table, "{reason:?} is handled outside {name}");
+        } else {
+            assert!(in_table, "{reason:?} must be mapped in {name}");
+        }
+    }
+}
+
+#[test]
+fn drop_reason_tables_cover_every_proto_reason_and_wired_rule() {
+    use strum::VariantArray;
+
+    let notification_levels: Vec<SafetyLevel> = SafetyLevel::VARIANTS
         .iter()
+        .copied()
         .filter(|level| {
             matches!(
                 level,
                 SafetyLevel::NotificationsWriterV2 | SafetyLevel::NotificationsFollow
             )
         })
-        .flat_map(|level| level.wired_rule_ids())
         .collect();
-    for &id in &mapped_rules {
-        assert!(
-            notification_rules.contains(&id),
-            "NOTIFICATION_DROP_REASONS maps {id:?}, which no notification level wires"
-        );
-    }
+    assert_drop_reason_table(
+        "NOTIFICATION_DROP_REASONS",
+        &NOTIFICATION_DROP_REASONS,
+        &notification_levels,
+        true,
+        &[
+            NotificationDropReason::Unspecified,
+            NotificationDropReason::ActorNotFound,
+            NotificationDropReason::PostNotFound,
+        ],
+    );
 
-    for raw in 0..=100 {
-        let Ok(reason) = NotificationDropReason::try_from(raw) else {
-            continue;
-        };
-        let in_table = mapped_reasons.contains(&raw);
-        match reason {
-            NotificationDropReason::Unspecified
-            | NotificationDropReason::ActorNotFound
-            | NotificationDropReason::PostNotFound => {
-                assert!(
-                    !in_table,
-                    "{reason:?} is handled outside NOTIFICATION_DROP_REASONS"
-                );
-            }
-            NotificationDropReason::ActorSuspended
-            | NotificationDropReason::ActorProtected
-            | NotificationDropReason::RecipientBlocksActor
-            | NotificationDropReason::RecipientMutesActor
-            | NotificationDropReason::MutedKeyword => {
-                assert!(
-                    in_table,
-                    "{reason:?} must be mapped in NOTIFICATION_DROP_REASONS"
+    let search_levels: Vec<SafetyLevel> = SafetyLevel::VARIANTS
+        .iter()
+        .copied()
+        .filter(|level| {
+            matches!(
+                level,
+                SafetyLevel::SearchTop
+                    | SafetyLevel::SearchLatest
+                    | SafetyLevel::SearchPhoto
+                    | SafetyLevel::SearchVideo
+            )
+        })
+        .collect();
+    assert_drop_reason_table(
+        "SEARCH_DROP_REASONS",
+        &SEARCH_DROP_REASONS,
+        &search_levels,
+        false,
+        &[SearchDropReason::Unspecified],
+    );
+
+    for level in &search_levels {
+        for id in level.wired_rule_ids() {
+            if <&str>::from(id).starts_with("safe_search_") {
+                assert_eq!(
+                    search_drop_reason(id),
+                    SearchDropReason::SafeSearch,
+                    "{id:?} wired on {level:?} must map to SearchDropReason::SafeSearch"
                 );
             }
         }

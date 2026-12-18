@@ -2,12 +2,13 @@ use super::{check_prop, Rng, Shrink};
 use crate::hydration::{Hydrator, Hydrators};
 use crate::models::viewer::ClientSwitchSet;
 use crate::models::{
-    ArticleLifecycle, AuthorFeatures, AuthorLabel, AuthorLabelSet, ClientCapability, ClientSwitch,
-    CommunityModeration, ConversationControlFeatures, EdgeSet, MediaFeature, NsfwFeature,
-    Placement, PostCandidate, PostEntity, PostText, RequestFacts, RequestViewer, RuleSwitch,
-    RuleSwitchSet, SafetyLabelMap, SafetyLabelType, TweetFeatures, TweetId, UserCandidate,
-    UserEntity, VerifyBlurSupport, Viewer, ViewerAge, ViewerFeatures, ViewerProfile,
+    ArticleLifecycle, AuthorFeatures, AuthorLabel, ClientCapability, ClientSwitch,
+    CommunityModeration, ConversationControlFeatures, MediaFeature, NsfwFeature, Placement,
+    PostCandidate, PostText, RequestFacts, RequestViewer, RuleSwitch, RuleSwitchSet,
+    SafetyLabelType, TweetFeatures, TweetId, UserCandidate, VerifyBlurSupport, Viewer, ViewerAge,
+    ViewerFeatures, ViewerProfile,
 };
+use crate::rules::fixtures::candidate;
 use crate::rules::{Experiment, ExperimentSet, RequestExperiments, RuleEngine, SafetyLevel};
 use std::num::NonZeroU64;
 use strum::VariantArray;
@@ -88,15 +89,10 @@ impl PolicyFoldCase {
         };
         let viewer_features = ViewerFeatures { viewer, facts };
 
-        let mut author_labels = AuthorLabelSet::default();
-        for &al in AuthorLabel::VARIANTS {
-            if rng.weighted(1, 8) {
-                author_labels.insert(al);
-            }
-        }
-        let author = UserEntity {
-            id: *rng.choose(&[10u64, 20]),
-            features: AuthorFeatures {
+        let mut builder = candidate()
+            .tweet_id(1)
+            .author_id(*rng.choose(&[10u64, 20]))
+            .with_author_features(AuthorFeatures {
                 is_suspended: rng.weighted(1, 6),
                 is_deactivated: rng.weighted(1, 6),
                 is_protected: rng.weighted(1, 5),
@@ -104,21 +100,66 @@ impl PolicyFoldCase {
                 is_nsfw_admin: rng.weighted(1, 5),
                 is_erased: rng.weighted(1, 8),
                 is_offboarded: rng.weighted(1, 8),
-            },
-            labels: author_labels,
-            ..Default::default()
-        };
-        let mut edges = EdgeSet::default();
-        let mut failed = Hydrators::empty();
-        for &h in Hydrator::VARIANTS {
-            if rng.weighted(1, 6) {
-                failed = failed.with(h);
-            }
-            if h.is_viewer_edge() && rng.weighted(1, 4) {
-                edges = edges.with(h);
+            })
+            .with_tweet_features(TweetFeatures {
+                text: PostText::from("hello world"),
+                media: MediaFeature {
+                    has_media: rng.bool(),
+                    has_uploaded_media: rng.bool(),
+                    has_dmca_media: rng.weighted(1, 6),
+                    geo_allow_list: Vec::new(),
+                    geo_deny_list: if rng.weighted(1, 6) {
+                        vec!["us".to_owned()]
+                    } else {
+                        Vec::new()
+                    },
+                },
+                takedown_reasons: if rng.weighted(1, 6) {
+                    vec![TakedownReason::Dmca]
+                } else {
+                    Vec::new()
+                },
+                nsfw: NsfwFeature {
+                    user: rng.weighted(1, 5),
+                    admin: rng.weighted(1, 5),
+                },
+                is_nullcast: rng.weighted(1, 6),
+                community_id: rng.weighted(1, 5).then(|| NonZeroU64::new(700).unwrap()),
+                trusted_friends_list_id: rng.weighted(1, 6).then_some(800),
+                latest_edit_tweet_id: rng.weighted(1, 5).then_some(2),
+                exclusive_conversation_author_id: rng.weighted(1, 6).then_some(20),
+                article_id: rng.weighted(1, 6).then(|| NonZeroU64::new(900).unwrap()),
+                narrowcast_place_id: rng.weighted(1, 6).then_some(5001),
+                reaction_context: None,
+                quoted_tweet_id: None,
+            })
+            .with_community_moderation(CommunityModeration {
+                is_hidden: rng.weighted(1, 6),
+                is_author_removed: rng.weighted(1, 6),
+            })
+            .with_viewer_is_community_moderator(*rng.choose(&[None, Some(false), Some(true)]))
+            .with_article_lifecycle(*rng.choose(&[
+                None,
+                Some(ArticleLifecycle::Published),
+                Some(ArticleLifecycle::Draft),
+                Some(ArticleLifecycle::SoftDeleted),
+            ]));
+        for &al in AuthorLabel::VARIANTS {
+            if rng.weighted(1, 8) {
+                builder = builder.with_author_user_label(al);
             }
         }
-        let mut labels = SafetyLabelMap::default();
+        for &h in Hydrator::VARIANTS {
+            if rng.weighted(1, 6) {
+                builder = builder.with_failed_node(h);
+            }
+            if h.is_viewer_edge()
+                && !Hydrators::BLOCKED_BY_CONVERSATION_ROOT_AUTHOR.contains(h)
+                && rng.weighted(1, 4)
+            {
+                builder = builder.with_edge(h);
+            }
+        }
         for &lt in &[
             SafetyLabelType::BOUNCE,
             SafetyLabelType::NSFW_HIGH_PRECISION,
@@ -132,87 +173,47 @@ impl PolicyFoldCase {
             SafetyLabelType::REGULATED_GOODS_GAMBLING,
         ] {
             if rng.weighted(1, 5) {
-                labels = labels.with_source(lt, "Episodic");
+                builder = builder.with_label_source(lt, "Episodic");
                 if rng.bool() {
-                    labels = labels.assigned_by_agent(lt);
+                    builder = builder.with_agent_label(lt);
                 }
             }
         }
-        let candidate = PostCandidate {
-            author,
-            edges,
-            post: PostEntity {
-                tweet_id: 1,
-                source_tweet_id: rng.weighted(1, 4).then_some(5),
-                tweet_features: TweetFeatures {
-                    text: PostText::from("hello world"),
-                    media: MediaFeature {
-                        has_media: rng.bool(),
-                        has_uploaded_media: rng.bool(),
-                        has_dmca_media: rng.weighted(1, 6),
-                        geo_allow_list: Vec::new(),
-                        geo_deny_list: if rng.weighted(1, 6) {
-                            vec!["us".to_owned()]
-                        } else {
-                            Vec::new()
-                        },
-                    },
-                    takedown_reasons: if rng.weighted(1, 6) {
-                        vec![TakedownReason::Dmca]
-                    } else {
-                        Vec::new()
-                    },
-                    nsfw: NsfwFeature {
-                        user: rng.weighted(1, 5),
-                        admin: rng.weighted(1, 5),
-                    },
-                    is_nullcast: rng.weighted(1, 6),
-                    community_id: rng.weighted(1, 5).then(|| NonZeroU64::new(700).unwrap()),
-                    trusted_friends_list_id: rng.weighted(1, 6).then_some(800),
-                    latest_edit_tweet_id: rng.weighted(1, 5).then_some(2),
-                    exclusive_conversation_author_id: rng.weighted(1, 6).then_some(20),
-                    article_id: rng.weighted(1, 6).then(|| NonZeroU64::new(900).unwrap()),
-                    narrowcast_place_id: rng.weighted(1, 6).then_some(5001),
-                    reaction_context: None,
-                    quoted_tweet_id: None,
+        if rng.weighted(1, 4) {
+            builder = builder.retweet_of(5);
+        }
+        if rng.weighted(1, 4) {
+            builder = builder.with_conversation_control(ConversationControlFeatures {
+                viewer_country: Some("us".into()),
+                control: ConversationControl {
+                    arm: *rng.choose(&[
+                        ConversationControlArm::ByInvitation,
+                        ConversationControlArm::Community,
+                        ConversationControlArm::Followers,
+                        ConversationControlArm::MyNetwork,
+                        ConversationControlArm::Subscribers,
+                        ConversationControlArm::Co,
+                    ]),
+                    conversation_tweet_author_id: 20,
+                    invited_user_ids: Vec::new(),
+                    invite_via_mention: None,
+                    allowed_country_codes: vec!["us".to_owned()],
                 },
-                safety_labels: labels,
-                conversation_control: rng.weighted(1, 4).then(|| ConversationControlFeatures {
-                    viewer_country: Some("us".into()),
-                    control: ConversationControl {
-                        arm: *rng.choose(&[
-                            ConversationControlArm::ByInvitation,
-                            ConversationControlArm::Community,
-                            ConversationControlArm::Followers,
-                            ConversationControlArm::MyNetwork,
-                            ConversationControlArm::Subscribers,
-                            ConversationControlArm::Co,
-                        ]),
-                        conversation_tweet_author_id: 20,
-                        invited_user_ids: Vec::new(),
-                        invite_via_mention: None,
-                        allowed_country_codes: vec!["us".to_owned()],
-                    },
-                }),
-                community_moderation: CommunityModeration {
-                    is_hidden: rng.weighted(1, 6),
-                    is_author_removed: rng.weighted(1, 6),
-                },
-                viewer_is_community_moderator: *rng.choose(&[None, Some(false), Some(true)]),
-                viewer_is_removed_from_community: rng.weighted(1, 6),
-                article_lifecycle: *rng.choose(&[
-                    None,
-                    Some(ArticleLifecycle::Published),
-                    Some(ArticleLifecycle::Draft),
-                    Some(ArticleLifecycle::SoftDeleted),
-                ]),
-                article_has_media: rng.bool(),
-                reacted_to_post_safety_labels: SafetyLabelMap::default(),
-                reacted_to_author_is_protected: rng.weighted(1, 6),
-                conversation_root_author_blocks_viewer: rng.weighted(1, 6),
-            },
-            failed,
-        };
+            });
+        }
+        if rng.weighted(1, 6) {
+            builder = builder.viewer_removed_from_community();
+        }
+        if rng.bool() {
+            builder = builder.with_article_media();
+        }
+        if rng.weighted(1, 6) {
+            builder = builder.with_protected_reacted_to_author();
+        }
+        if rng.weighted(1, 6) {
+            builder = builder.root_author_blocks_viewer();
+        }
+        let candidate = builder.build();
         let placement = match rng.next_usize(3) {
             0 => Placement::Standalone,
             1 => Placement::InnerQuoted { outer: TweetId(9) },

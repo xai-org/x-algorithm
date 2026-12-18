@@ -105,9 +105,9 @@ impl fmt::Display for Relation {
 #[cfg(test)]
 mod tests {
     use crate::clients::socialgraph_client::{EdgeQuery, Graph};
-    use crate::hydration::execute::tests::{executor, VIEWER};
     use crate::hydration::fetcher::FetcherId;
     use crate::hydration::sources::{control, Fault, InMemorySources, Source};
+    use crate::hydration::test_harness::{executor, VIEWER};
     use crate::hydration::{
         Hydrator, Hydrators, Lookup, Relation, Unresolved, BEST_EFFORT_HYDRATION_TIMEOUT,
         HYDRATION_TIMEOUT,

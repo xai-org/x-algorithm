@@ -4,11 +4,14 @@ use crate::models::query::ScoredPostsQuery;
 use crate::params::{
     EnableVideoCarouselAuthorDedupe, EnableVideoCarouselEmbeddingDedupe,
     EnableVideoCarouselHighRiskFilter, EnableVideoCarouselMediumRiskFilter,
-    EnableVideoCarouselTakeFromFeed, VideoCarouselEmbeddingDedupeThreshold, VideoCarouselPosition,
-    VideoCarouselSemanticIdDedupeLevels, RESULT_SIZE,
+    EnableVideoCarouselTakeFromFeed, VideoCarouselEmbeddingDedupeThreshold,
+    VideoCarouselExcludedSafetyLabels, VideoCarouselPosition, VideoCarouselSemanticIdDedupeLevels,
+    RESULT_SIZE,
 };
 use crate::util::video_carousel::{self, CarouselScoring};
 use xai_candidate_pipeline::filter::{Filter, FilterResult};
+use xai_safety_label_store::types::safety_label_metas;
+use xai_x_thrift::tweet_safety_label::SafetyLabelType;
 
 pub struct VideoCarouselFilter;
 
@@ -34,6 +37,7 @@ impl Filter<ScoredPostsQuery, PostCandidate> for VideoCarouselFilter {
         let posts_above_pool = &kept[..pool_start.min(kept.len())];
         let drop_high_risk = query.params.get(EnableVideoCarouselHighRiskFilter);
         let drop_medium_risk = query.params.get(EnableVideoCarouselMediumRiskFilter);
+        let excluded_labels = excluded_safety_labels(query);
         let allowed_source = video_carousel::allowed_source(query);
         let carousel = video_carousel::select_videos(
             kept.iter()
@@ -48,6 +52,12 @@ impl Filter<ScoredPostsQuery, PostCandidate> for VideoCarouselFilter {
                     Some(BrandSafetyVerdict::MediumRisk) => !drop_medium_risk,
                     Some(_) => true,
                     None => !drop_high_risk && !drop_medium_risk,
+                })
+                .filter(|candidate| {
+                    !candidate
+                        .safety_labels
+                        .iter()
+                        .any(|label| excluded_labels.contains(&label.label_type))
                 }),
             posts_above_pool,
             &CarouselScoring::from_query(query),
@@ -70,6 +80,15 @@ impl Filter<ScoredPostsQuery, PostCandidate> for VideoCarouselFilter {
         let _ = query.video_carousel.set(carousel);
         FilterResult { kept, removed }
     }
+}
+
+fn excluded_safety_labels(query: &ScoredPostsQuery) -> Vec<SafetyLabelType> {
+    let names = query.params.get(VideoCarouselExcludedSafetyLabels);
+    safety_label_metas()
+        .iter()
+        .filter(|meta| names.iter().any(|name| name == meta.ident))
+        .map(|meta| meta.label_type)
+        .collect()
 }
 
 #[cfg(test)]

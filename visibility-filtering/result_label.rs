@@ -131,6 +131,22 @@ pub(crate) fn filter_label(result: &vf_pb::TweetVisibilityResult) -> Label {
     )
 }
 
+pub(crate) fn search_label(result: &vf_pb::SearchVisibilityResult) -> Label {
+    use vf_pb::search_visibility_result::Outcome;
+    match result.outcome.as_ref() {
+        Some(Outcome::Allowed(_)) => label(Class::Allow, NONE),
+        Some(Outcome::Dropped(dropped)) => label(
+            Class::Drop,
+            dropped
+                .reason
+                .and_then(|raw| vf_pb::SearchDropReason::try_from(raw).ok())
+                .map_or(NONE, treatment::search_reason_label),
+        ),
+        Some(Outcome::NotFound(_)) => label(Class::NotFound, NONE),
+        Some(Outcome::Failed(_)) | None => label(Class::Failed, NONE),
+    }
+}
+
 pub(crate) fn evaluate_tweets_label(
     evaluation: &Evaluation,
     level: SafetyLevel,

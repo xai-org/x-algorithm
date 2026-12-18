@@ -2,7 +2,7 @@ use crate::ingress;
 use crate::metrics::{self, Endpoint, RequestLevel, RequestMetrics};
 use crate::params::ClientSwitches;
 use crate::post_evaluator::{NoTrace, PostEvaluator};
-use crate::rules::{SafetyLevel, WireLevel};
+use crate::rules::{Rpc, SafetyLevel, WireLevel};
 use crate::treatment;
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
@@ -32,18 +32,17 @@ impl FilterSearchEndpoint {
             Endpoint::FilterSearch,
             RequestLevel::of(level.as_ref().ok().copied()),
             request,
-            |request, context, request_metrics| async move {
+            |request, request_metrics| async move {
                 let twitter_context =
                     xai_twittercontext::extract_twitter_context(request.metadata());
-                context
-                    .scope(self.handle_inner(
-                        request.into_inner(),
-                        twitter_context,
-                        &request_metrics,
-                        level,
-                    ))
-                    .await
-                    .map(Response::new)
+                self.handle_inner(
+                    request.into_inner(),
+                    twitter_context,
+                    &request_metrics,
+                    level,
+                )
+                .await
+                .map(Response::new)
             },
         )
         .await
@@ -58,12 +57,12 @@ impl FilterSearchEndpoint {
     ) -> Result<vf_pb::FilterSearchResponse, Status> {
         metrics::record_batch_size(request_metrics, req.post_ids.len());
         let level = level?;
-        let search = ingress::filter_search(&req, twitter_context);
-        let batch = ingress::filter_search_batch(
+        let batch = ingress::post_batch(
+            Rpc::FilterSearch,
             self.post_evaluator.rule_engine(),
             &self.client_switches,
-            search,
             level,
+            ingress::filter_search(&req, twitter_context),
         );
         let (hydrated, outcomes) = self
             .post_evaluator

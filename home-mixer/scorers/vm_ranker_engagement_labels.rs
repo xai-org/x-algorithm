@@ -56,6 +56,11 @@ impl PostLabels {
     pub(crate) fn any(self) -> bool {
         self.ineligible.any() || self.negative_sentiment || !self.video_quality.is_empty()
     }
+
+    pub(crate) fn with_video_quality_of(mut self, other: Self) -> Self {
+        self.video_quality = self.video_quality.union(other.video_quality);
+        self
+    }
 }
 
 pub(crate) async fn fetch_post_labels(

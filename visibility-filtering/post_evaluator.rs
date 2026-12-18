@@ -13,7 +13,6 @@ use std::collections::hash_map::Entry;
 use std::hash::Hash;
 use std::sync::Arc;
 use std::time::Instant;
-use xai_visibility_filtering_proto as vf_pb;
 
 mod author;
 mod notification;
@@ -80,7 +79,6 @@ pub struct PostEvaluation {
     pub placement: Placement,
     pub source_tweet_id: Option<TweetId>,
     pub evaluation: Evaluation,
-    pub safety_labels: Option<Arc<vf_pb::SafetyLabelMap>>,
     pub(crate) quote_pass: Option<QuotePass>,
 }
 
@@ -267,7 +265,6 @@ impl PostEvaluator {
             placement: key.placement,
             source_tweet_id: tweet.and_then(HydratedTweet::source_tweet_id),
             evaluation: Self::evaluation(admitted, key, tweet, observer),
-            safety_labels: tweet.and_then(HydratedTweet::safety_labels).cloned(),
             quote_pass: None,
         }
     }
@@ -342,6 +339,15 @@ pub(crate) struct HydratedRequest {
 impl HydratedRequest {
     pub(crate) fn hydration(&self) -> &Hydration {
         &self.hydration
+    }
+
+    pub(crate) fn viewer(&self) -> &crate::models::RequestViewer {
+        self.hydration.viewer().facts.viewer()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_hydration(self) -> Hydration {
+        self.hydration
     }
 
     pub(crate) fn requested_ids(&self) -> impl ExactSizeIterator<Item = TweetId> + '_ {

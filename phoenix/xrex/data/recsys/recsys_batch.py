@@ -957,11 +957,17 @@ def empty_conversion_delays(batch_size: int, candidate_seq_len: int) -> np.ndarr
 
 
 def empty_history_url_embedding(
-    batch_size: int, history_seq_len: int, history_url_embedding_dim: int
+    batch_size: int,
+    history_seq_len: int,
+    history_url_embedding_dim: int,
+    history_url_page_slots: int = 1,
 ) -> npt.NDArray[np.float16] | None:
     if history_url_embedding_dim <= 0:
         return None
-    return np.zeros((batch_size, history_seq_len, history_url_embedding_dim), np.float16)
+    return np.zeros(
+        (batch_size, history_seq_len, history_url_page_slots * history_url_embedding_dim),
+        np.float16,
+    )
 
 
 def _extend_conversion_delays(post_seq: PostSeq, shape: tuple[int, int]) -> np.ndarray:
@@ -1361,6 +1367,7 @@ def from_record_batch(
     ad_side_fields: tuple[str, ...] = ad_side.AD_SIDE_DEFAULT_FIELDS,
     long_term_author_profile_size: int = 0,
     history_url_id_columns: tuple[str, ...] = (HISTORY_URL_ID_COLUMN,),
+    history_url_page_slots: int = 1,
     distill_teacher: str = "",
     distill_actions: tuple[int, ...] = (),
     distill_bad_spans_ms: tuple[tuple[int, int], ...] = (),
@@ -2387,9 +2394,18 @@ def from_record_batch(
 
     history_url_embedding: npt.NDArray[np.float16] | None = None
     if history_url_embedding_dim > 0:
-        history_url_embedding = alloc.zeros((*hist_shape_2d, history_url_embedding_dim), np.float16)
+        history_url_embedding = alloc.zeros(
+            (*hist_shape_2d, history_url_page_slots * history_url_embedding_dim), np.float16
+        )
         if history_url_embedding_fn is not None and history_url is not None:
-            history_url_embedding_fn(*history_url, history_url_embedding)
+            history_url_embedding_fn(
+                *history_url,
+                history_url_embedding
+                if history_url_page_slots == 1
+                else history_url_embedding.reshape(
+                    *hist_shape_2d, history_url_page_slots, history_url_embedding_dim
+                ),
+            )
 
     history_seq = PostSeq(
         impr_ts=history_impr_ts,

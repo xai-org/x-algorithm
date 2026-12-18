@@ -1,6 +1,5 @@
 use super::{HydratedRequest, PostBatch, PostEvaluation, PostEvaluator, PostObserver};
 use crate::hydration::Hydrators;
-use crate::metrics::families::RETWEET_SOURCES;
 use crate::metrics::RequestMetrics;
 use crate::models::{Evaluation, EvaluationKey, RetweetMerge, TweetId, Verdict};
 use crate::rules::engine::{AdmittedPost, AdmittedUser};
@@ -96,17 +95,6 @@ pub(super) fn collect_sources(hydrated: &HydratedRequest) -> (FxHashSet<TweetId>
         return (source_ids, false);
     }
     let requested: FxHashSet<TweetId> = hydrated.requested_ids().collect();
-    let in_batch = source_ids
-        .iter()
-        .filter(|id| requested.contains(id))
-        .count();
-    let metrics = &hydrated.metrics;
-    metrics.count(&RETWEET_SOURCES, ["in_batch"], in_batch as u64);
-    metrics.count(
-        &RETWEET_SOURCES,
-        ["fetched"],
-        (source_ids.len() - in_batch) as u64,
-    );
     let repeats = requested.len() < hydrated.candidates.len();
     (source_ids, repeats)
 }
@@ -238,8 +226,8 @@ mod tests {
     use crate::scenario::{raw, Scenario};
     use std::time::Duration;
     use xai_core_entities::entities::{ConversationControlArm, PureCoreData};
+    use xai_safety_label_store_proto as sls_pb;
     use xai_visibility_filtering::models::FilteredReason;
-    use xai_visibility_filtering_proto as vf_pb;
     use xai_x_thrift::action::InterstitialReason;
 
     #[test]
@@ -284,7 +272,6 @@ mod tests {
                 placement: Placement::Standalone,
                 source_tweet_id: Some(TweetId(5)),
                 evaluation: Evaluation::complete(retweet.clone()),
-                safety_labels: None,
                 quote_pass: None,
             };
             let sources =
@@ -1066,10 +1053,10 @@ Flock follows-rev[80] super_follows-fwd[] follows-fwd[] blocks-rev[80]",
 
     #[tokio::test]
     async fn a_follower_of_the_source_author_sees_its_fosnr_notice_on_any_retweet() {
-        let fosnr_labels = vf_pb::SafetyLabelMap {
+        let fosnr_labels = sls_pb::SafetyLabelMap {
             labels: HashMap::from([(
                 SafetyLabelType::FOSNR_ABUSE_INSULTS.0,
-                vf_pb::SafetyLabel::default(),
+                sls_pb::SafetyLabel::default(),
             )]),
         };
         let sources = InMemorySources::default()
@@ -1447,12 +1434,16 @@ Flock blocks-rev[30]"
             let switches = &switches;
             let metrics = &metrics;
             async move {
-                let batch = crate::ingress::evaluate_tweets_batch(
+                let batch = crate::ingress::post_batch(
+                    crate::rules::Rpc::EvaluateTweets,
                     evaluator.rule_engine(),
                     switches,
-                    RequestViewer::default(),
                     SafetyLevel::TimelineHomeHydration,
-                    items,
+                    crate::ingress::ParsedPost {
+                        viewer: RequestViewer::default(),
+                        candidates: items,
+                        search: None,
+                    },
                 );
                 let (_, outcomes) = evaluator.run(batch, metrics, &mut NoTrace).await;
                 outcomes
@@ -1505,28 +1496,32 @@ Flock blocks-rev[30]"
             Metrics::none(),
         );
         let switches = ClientSwitches::for_tests();
-        let batch = crate::ingress::evaluate_tweets_batch(
+        let batch = crate::ingress::post_batch(
+            crate::rules::Rpc::EvaluateTweets,
             evaluator.rule_engine(),
             &switches,
-            RequestViewer::default(),
             SafetyLevel::TimelineHomeHydration,
-            vec![
-                PlacedCandidate::standalone(RawCandidate {
-                    tweet_id: TweetId(9),
-                    request_author_id: None,
-                }),
-                PlacedCandidate {
-                    candidate: RawCandidate {
-                        tweet_id: TweetId(4),
+            crate::ingress::ParsedPost {
+                viewer: RequestViewer::default(),
+                candidates: vec![
+                    PlacedCandidate::standalone(RawCandidate {
+                        tweet_id: TweetId(9),
                         request_author_id: None,
+                    }),
+                    PlacedCandidate {
+                        candidate: RawCandidate {
+                            tweet_id: TweetId(4),
+                            request_author_id: None,
+                        },
+                        placement: Placement::InnerQuoted { outer: TweetId(9) },
                     },
-                    placement: Placement::InnerQuoted { outer: TweetId(9) },
-                },
-                PlacedCandidate::standalone(RawCandidate {
-                    tweet_id: TweetId(5),
-                    request_author_id: None,
-                }),
-            ],
+                    PlacedCandidate::standalone(RawCandidate {
+                        tweet_id: TweetId(5),
+                        request_author_id: None,
+                    }),
+                ],
+                search: None,
+            },
         );
         let metrics = Metrics::none().request(
             Endpoint::EvaluateTweets,

@@ -32,7 +32,13 @@ const OUTER: u64 = 9;
 struct Captured(UnboundedSender<Vec<PostEvaluation>>);
 
 impl EntryComparator for Captured {
-    fn compare(&self, _: &RequestViewer, _: SafetyLevel, outcomes: &[PostEvaluation]) {
+    fn compare(
+        &self,
+        _: &RequestViewer,
+        _: SafetyLevel,
+        outcomes: &[PostEvaluation],
+        _: &Hydration,
+    ) {
         self.0.send(outcomes.to_vec()).unwrap();
     }
 }

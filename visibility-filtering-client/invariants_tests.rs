@@ -16,6 +16,8 @@ use tonic::service::Routes;
 use tonic::transport::{Channel, Server};
 use tonic::{Request, Response, Status};
 use xai_strato::MValCodec;
+use xai_visibility_common::client_rpc::{RpcCall, env_override, visibility_tls_domain};
+use xai_visibility_common::testing::Recording;
 use xai_visibility_filtering_proto as vf_pb;
 use xai_visibility_filtering_proto::visibility_filtering_service_server::{
     VisibilityFilteringService, VisibilityFilteringServiceServer,
@@ -43,15 +45,13 @@ use crate::models::{
     Action, DropReason, FilteredReason, KeywordMatch, SafetyResult, SafetyResultReason,
 };
 use crate::notifications::{
-    Notification, NotificationKind, NotificationOutcome, NotificationsClient, PostKind,
+    Notification, NotificationBatch, NotificationKind, NotificationOutcome, PostKind,
     PostNotification,
 };
-use crate::test_support::RecordingReceiver;
 use crate::vf_client::{
-    SafetyLevel, TweetVisibility, VfClient, XAI_VF_MAX_BATCH_SIZE, XaiVfClient,
+    FILTER_TWEETS, SafetyLevel, TweetVisibility, VfClient, XAI_VF_MAX_BATCH_SIZE, XaiVfClient,
     action_from_strato_reason, plan_evaluate_chunks, to_proto_safety_level,
 };
-use crate::vf_rpc::{FILTER_TWEETS, RpcCall, env_override, visibility_tls_domain};
 
 fn write_empty_struct(proto: &mut dyn TOutputProtocol, name: &str) {
     proto
@@ -232,7 +232,7 @@ async fn filter_tweets_preserves_answered_duplicate_and_counts_distinct_failures
 
     let mut ids: Vec<u64> = (1..=XAI_VF_MAX_BATCH_SIZE as u64).collect();
     ids.push(1);
-    let sr = Arc::new(RecordingReceiver::default());
+    let sr = Arc::new(Recording::default());
     let client = XaiVfClient::from_channel(channel.clone())
         .with_timeout_ms(5_000)
         .with_stats(sr.clone());
@@ -245,16 +245,19 @@ async fn filter_tweets_preserves_answered_duplicate_and_counts_distinct_failures
         "failed duplicate chunk must not clobber an already answered verdict for id 1"
     );
     assert_eq!(
-        sr.counter("vf_client_filter_tweets_failed_tweets"),
+        sr.count("vf_client_filter_tweets_failed_tweets", &[]),
         0,
         "no distinct tweet id failed"
     );
     assert_eq!(
-        sr.counter("vf_client_filter_tweets_requests|outcome=completed"),
+        sr.count(
+            "vf_client_filter_tweets_requests",
+            &[("outcome", "completed")]
+        ),
         1
     );
 
-    let sr = Arc::new(RecordingReceiver::default());
+    let sr = Arc::new(Recording::default());
     let client = XaiVfClient::from_channel(channel)
         .with_timeout_ms(5_000)
         .with_stats(sr.clone());
@@ -266,12 +269,15 @@ async fn filter_tweets_preserves_answered_duplicate_and_counts_distinct_failures
     assert_eq!(out.len(), 1);
     assert!(out[&7].is_err());
     assert_eq!(
-        sr.counter("vf_client_filter_tweets_failed_tweets"),
+        sr.count("vf_client_filter_tweets_failed_tweets", &[]),
         1,
         "failed_tweets must match distinct Err entries in returned map"
     );
     assert_eq!(
-        sr.counter("vf_client_filter_tweets_requests|outcome=degraded"),
+        sr.count(
+            "vf_client_filter_tweets_requests",
+            &[("outcome", "degraded")]
+        ),
         1
     );
 }
@@ -308,7 +314,7 @@ async fn filter_tweets_ignores_unsolicited_response_ids() {
     }
 
     let (channel, handle) = serve_vf(UnsolicitedIdService).await;
-    let sr = Arc::new(RecordingReceiver::default());
+    let sr = Arc::new(Recording::default());
     let client = XaiVfClient::from_channel(channel)
         .with_timeout_ms(5_000)
         .with_stats(sr.clone());
@@ -351,14 +357,17 @@ async fn filter_notifications_empty_batch_sends_no_rpc_and_emits_no_metrics() {
         calls: calls.clone(),
     })
     .await;
-    let sr = Arc::new(RecordingReceiver::default());
-    let client = NotificationsClient::from_channel_for_test(channel, Duration::from_secs(1))
+    let sr = Arc::new(Recording::default());
+    let client = XaiVfClient::from_channel(channel)
+        .with_timeout_ms(1_000)
         .with_stats(sr.clone());
     let out = client
         .filter_notifications(
-            xai_x_thrift::safety_level::SafetyLevel::NOTIFICATIONS_FOLLOW,
             7,
-            &[],
+            NotificationBatch::User {
+                safety_level: xai_x_thrift::safety_level::SafetyLevel::NOTIFICATIONS_FOLLOW,
+                notifications: &[],
+            },
         )
         .await;
     handle.abort();
@@ -396,7 +405,7 @@ async fn evaluate_tweets_empty_batch_sends_no_rpc_and_emits_no_metrics() {
         calls: calls.clone(),
     })
     .await;
-    let sr = Arc::new(RecordingReceiver::default());
+    let sr = Arc::new(Recording::default());
     let client = XaiVfClient::from_channel(channel).with_stats(sr.clone());
     let out = client
         .evaluate_tweets(
@@ -1290,7 +1299,7 @@ async fn law_midflight_cancellation_records_cancelled_and_no_latency_across_all_
     })
     .await;
 
-    let sr = Arc::new(RecordingReceiver::default());
+    let sr = Arc::new(Recording::default());
     let vf = XaiVfClient::from_channel(channel.clone())
         .with_timeout_ms(10_000)
         .with_stats(sr.clone());
@@ -1315,16 +1324,18 @@ async fn law_midflight_cancellation_records_cancelled_and_no_latency_across_all_
         ["incr vf_client_evaluate_tweets_requests|outcome=cancelled"]
     );
 
-    let sr = Arc::new(RecordingReceiver::default());
-    let notif =
-        NotificationsClient::from_channel_for_test(channel.clone(), Duration::from_secs(10))
-            .with_stats(sr.clone());
+    let sr = Arc::new(Recording::default());
+    let notif = XaiVfClient::from_channel(channel.clone())
+        .with_timeout_ms(10_000)
+        .with_stats(sr.clone());
     cancel_in_flight(&arrived, async move {
         let _ = notif
             .filter_notifications(
-                ThriftSafetyLevel::NOTIFICATIONS_FOLLOW,
                 7,
-                &[Notification::Follow { actor_id: 1 }],
+                NotificationBatch::User {
+                    safety_level: ThriftSafetyLevel::NOTIFICATIONS_FOLLOW,
+                    notifications: &[Notification::Follow { actor_id: 1 }],
+                },
             )
             .await;
     })
@@ -1334,7 +1345,7 @@ async fn law_midflight_cancellation_records_cancelled_and_no_latency_across_all_
         ["incr vf_client_filter_notifications_requests|outcome=cancelled"]
     );
 
-    let sr = Arc::new(RecordingReceiver::default());
+    let sr = Arc::new(Recording::default());
     let vf = XaiVfClient::from_channel(channel.clone())
         .with_timeout_ms(10_000)
         .with_stats(sr.clone());
@@ -1383,7 +1394,7 @@ fn law_channel_config_and_error_classification_invariants() {
 #[tokio::test]
 async fn rpc_call_caps_extreme_timeouts_without_panicking() {
     for timeout_ms in [360_000_000_000_000_u64, u64::MAX] {
-        let sr = Arc::new(RecordingReceiver::default());
+        let sr = Arc::new(Recording::default());
         let call =
             RpcCall::with_receiver(&FILTER_TWEETS, Some(sr), Duration::from_millis(timeout_ms));
         let resp = call

@@ -1,10 +1,10 @@
 use super::{Rng, Shrink, shrink_vec};
 use crate::clients::socialgraph_client::Graph;
 use crate::filter_tweets::FilterTweetsEndpoint;
+use crate::hydration::decode::tweet::TweetState;
 use crate::hydration::sources::{Fault, InMemorySources, Source};
-use crate::hydration::tweet_source::TweetState;
 use crate::hydration::{BEST_EFFORT_HYDRATION_TIMEOUT, FetcherId, HYDRATION_TIMEOUT};
-use crate::ingress::{evaluate_tweets_batch, filter_tweets_batch};
+use crate::ingress::{ParsedPost, post_batch};
 use crate::metrics::{Endpoint, Metrics, RequestLevel};
 use crate::models::viewer::Client;
 use crate::models::{
@@ -1081,20 +1081,21 @@ impl TweetSpec {
         }
     }
 
-    fn to_label_map(&self) -> vf_pb::SafetyLabelMap {
+    fn to_label_map(&self) -> xai_safety_label_store_proto::SafetyLabelMap {
+        use xai_safety_label_store_proto as sls_pb;
         let labels = self
             .labels
             .iter()
             .map(|l| {
                 let safety_label_source = l.by_agent.then(|| {
-                    vf_pb::safety_label::SafetyLabelSource::ToolAction(vf_pb::ToolAction {
+                    sls_pb::safety_label::SafetyLabelSource::ToolAction(sls_pb::ToolAction {
                         agent_tool: 1,
                         actor_ldap: "agent".to_owned(),
                     })
                 });
                 (
                     l.label_type.0,
-                    vf_pb::SafetyLabel {
+                    sls_pb::SafetyLabel {
                         source: l.source.clone(),
                         safety_label_source,
                         ..Default::default()
@@ -1102,7 +1103,7 @@ impl TweetSpec {
                 )
             })
             .collect();
-        vf_pb::SafetyLabelMap { labels }
+        sls_pb::SafetyLabelMap { labels }
     }
 }
 
@@ -1662,18 +1663,21 @@ pub(crate) async fn run_post_evaluator<O: PostObserver>(
             },
         })
         .collect();
-    let batch = match retweet_merge {
-        RetweetMerge::Merged => {
-            evaluate_tweets_batch(evaluator.rule_engine(), switches, viewer, level, candidates)
-        }
-        RetweetMerge::Unmerged => {
-            filter_tweets_batch(evaluator.rule_engine(), switches, viewer, level, candidates)
-        }
+    let (rpc, endpoint) = match retweet_merge {
+        RetweetMerge::Merged => (crate::rules::Rpc::EvaluateTweets, Endpoint::EvaluateTweets),
+        RetweetMerge::Unmerged => (crate::rules::Rpc::FilterTweets, Endpoint::FilterTweets),
     };
-    let endpoint = match retweet_merge {
-        RetweetMerge::Merged => Endpoint::EvaluateTweets,
-        RetweetMerge::Unmerged => Endpoint::FilterTweets,
-    };
+    let batch = post_batch(
+        rpc,
+        evaluator.rule_engine(),
+        switches,
+        level,
+        ParsedPost {
+            viewer,
+            candidates,
+            search: None,
+        },
+    );
     let metrics = Metrics::none().request(endpoint, RequestLevel::Named(level));
     let (_, outcomes) = evaluator.run(batch, &metrics, observer).await;
     outcomes

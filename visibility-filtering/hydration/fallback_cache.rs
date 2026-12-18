@@ -11,7 +11,13 @@ use crate::hydration::metrics::{FallbackCacheCounts, FallbackCacheResult};
 use crate::metrics::families::FALLBACK_CACHE_ENTRIES;
 use crate::metrics::Metrics;
 
-const CACHE_SHARDS: usize = 64;
+const TARGET_ENTRIES_PER_SHARD: usize = 8_192;
+const MAX_CACHE_SHARDS: usize = 8_192;
+
+const _: () = {
+    assert!(MAX_CACHE_SHARDS.is_power_of_two());
+};
+
 const OCCUPANCY_SAMPLE_INTERVAL: u64 = 1024;
 const NO_WAIT: Option<Duration> = Some(Duration::ZERO);
 
@@ -39,6 +45,13 @@ pub(crate) struct FallbackCaches {
     pub(crate) pure_core_read_through: bool,
 }
 
+fn cache_shards(capacity: usize) -> usize {
+    capacity
+        .div_ceil(TARGET_ENTRIES_PER_SHARD)
+        .clamp(1, MAX_CACHE_SHARDS)
+        .next_power_of_two()
+}
+
 pub(crate) struct FallbackCache<E> {
     cache: &'static str,
     entries: Cache<u64, E>,
@@ -52,7 +65,7 @@ impl<E: Clone + Default> FallbackCache<E> {
     )]
     pub(crate) fn new(cache: &'static str, capacity: usize) -> Self {
         let options = OptionsBuilder::new()
-            .shards(CACHE_SHARDS)
+            .shards(cache_shards(capacity))
             .estimated_items_capacity(capacity)
             .weight_capacity(u64::try_from(capacity).unwrap_or(u64::MAX))
             .build()
@@ -447,5 +460,22 @@ mod tests {
 
         assert!(cache.entries.is_empty());
         assert_eq!(cache.get::<Left>(1), None);
+    }
+
+    #[test]
+    fn cache_shards_scales_with_capacity_and_wires_into_fallback_cache() {
+        assert_eq!(cache_shards(0), 1);
+        assert_eq!(cache_shards(8_192), 1);
+        assert_eq!(cache_shards(8_193), 2);
+        assert_eq!(cache_shards(6_000_000), 1_024);
+        assert_eq!(cache_shards(16_000_000), 2_048);
+        assert_eq!(cache_shards(100_000_000), MAX_CACHE_SHARDS);
+        assert_eq!(cache_shards(usize::MAX), MAX_CACHE_SHARDS);
+
+        let cache: FallbackCache<Pair> = FallbackCache::new("test", 32_768);
+        assert_eq!(cache.entries.num_shards(), 4);
+        cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, found("hit"))]));
+        let stale = cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, failed())]));
+        assert_eq!(stale.hydrated(&1), Some(&found("hit")));
     }
 }

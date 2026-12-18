@@ -1,22 +1,73 @@
+use super::expire_or_warn;
 use crate::clients::strato::{self, EncodeOnlyCodec, ThriftWriter, ToThrift};
+use crate::hydration::batch::RawHydrationBatch;
+#[cfg(test)]
+use crate::hydration::sources::InMemoryCall;
+use crate::hydration::sources::{held_by, source, Backends, Expired, Input, SourceFetch};
 use crate::thrift_read::read_fields;
 use std::collections::HashSet;
 use thrift::protocol::{TInputProtocol, TOutputProtocol, TType};
 use xai_strato::strato_thrift::{strato_decode, MValProtocol, StratoRead};
 use xai_strato::{encode, StratoGrpc};
 
-pub(crate) const CONFIRMED_EMAILS_COLUMN: &str = "notifinfra/service/getObfuscatedUserEmails";
-pub(crate) const VERIFIED_PHONES_COLUMN: &str = "notifinfra/service/getObfuscatedUserPhones";
+pub(in crate::hydration::sources) const CONFIRMED_EMAILS_COLUMN: &str =
+    "notifinfra/service/getObfuscatedUserEmails";
+pub(in crate::hydration::sources) const VERIFIED_PHONES_COLUMN: &str =
+    "notifinfra/service/getObfuscatedUserPhones";
 
 const CORE_SERVICE: i32 = 12;
 
-pub async fn confirmed_emails(grpc: &StratoGrpc, user_ids: &[u64]) -> anyhow::Result<HashSet<u64>> {
+impl SourceFetch for source::ActorEmails {
+    const DECIDES_EXISTENCE: bool = false;
+    type Key = u64;
+    type Reply = RawHydrationBatch<bool>;
+
+    async fn fetch(backends: &Backends, input: &Input<'_>) -> Result<Self::Reply, Expired> {
+        let confirmed = expire_or_warn(
+            confirmed_emails(&backends.strato, input.keys).await,
+            "confirmed email",
+        )?;
+        Ok(held_by(input.keys, confirmed.as_ref()))
+    }
+
+    #[cfg(test)]
+    type World = HashSet<u64>;
+
+    #[cfg(test)]
+    fn in_memory(world: &Self::World, input: &Input<'_>, call: &InMemoryCall<'_>) -> Self::Reply {
+        call.held_in(input.keys, world)
+    }
+}
+
+impl SourceFetch for source::ActorPhones {
+    const DECIDES_EXISTENCE: bool = false;
+    type Key = u64;
+    type Reply = RawHydrationBatch<bool>;
+
+    async fn fetch(backends: &Backends, input: &Input<'_>) -> Result<Self::Reply, Expired> {
+        let verified = expire_or_warn(
+            verified_phones(&backends.strato, input.keys).await,
+            "verified phone",
+        )?;
+        Ok(held_by(input.keys, verified.as_ref()))
+    }
+
+    #[cfg(test)]
+    type World = HashSet<u64>;
+
+    #[cfg(test)]
+    fn in_memory(world: &Self::World, input: &Input<'_>, call: &InMemoryCall<'_>) -> Self::Reply {
+        call.held_in(input.keys, world)
+    }
+}
+
+async fn confirmed_emails(grpc: &StratoGrpc, user_ids: &[u64]) -> anyhow::Result<HashSet<u64>> {
     let bytes = strato::fetch(grpc, CONFIRMED_EMAILS_COLUMN, emails_key(user_ids)).await?;
     Ok(strato::row(strato_decode::<ConfirmedEmails>(&bytes)?)?
         .map_or_else(HashSet::new, |emails| emails.0))
 }
 
-pub async fn verified_phones(grpc: &StratoGrpc, user_ids: &[u64]) -> anyhow::Result<HashSet<u64>> {
+async fn verified_phones(grpc: &StratoGrpc, user_ids: &[u64]) -> anyhow::Result<HashSet<u64>> {
     let bytes = strato::fetch(grpc, VERIFIED_PHONES_COLUMN, phones_key(user_ids)).await?;
     Ok(strato::row(strato_decode::<VerifiedPhones>(&bytes)?)?
         .map_or_else(HashSet::new, |phones| phones.0))
@@ -25,11 +76,11 @@ pub async fn verified_phones(grpc: &StratoGrpc, user_ids: &[u64]) -> anyhow::Res
 const EMAIL_PURPOSES_FIELD: i16 = 5;
 const PHONE_PURPOSES_FIELD: i16 = 3;
 
-pub(crate) fn emails_key(user_ids: &[u64]) -> Vec<u8> {
+pub(in crate::hydration::sources) fn emails_key(user_ids: &[u64]) -> Vec<u8> {
     users_key(user_ids, EMAIL_PURPOSES_FIELD)
 }
 
-pub(crate) fn phones_key(user_ids: &[u64]) -> Vec<u8> {
+pub(in crate::hydration::sources) fn phones_key(user_ids: &[u64]) -> Vec<u8> {
     users_key(user_ids, PHONE_PURPOSES_FIELD)
 }
 

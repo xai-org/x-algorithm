@@ -1,12 +1,12 @@
 use crate::hydration::{Hydrator, Hydrators};
 use crate::models::viewer::ClientSwitchSet;
 use crate::models::{
-    AuthorFeatures, AuthorLabel, ClientCapability, ClientSwitch, ConversationControlFeatures,
-    Decided, DropReason, EdgeSet, FosnrReason, LabelInterstitial, LimitedEngagement,
-    LimitedEngagementReason, MediaInterstitial, MediaRestriction, Notice, NsfwViewerDropReason,
-    PostCandidate, PostEntity, PublicInterest, RequestFacts, SafetyLabelMap, SafetyLabelType,
-    TombstoneReason, TweetFeatures, UserEntity, Verdict, VerifyBlurSupport, Viewer, ViewerAge,
-    ViewerFeatures, ViewerProfile, Withholding,
+    ArticleLifecycle, AuthorFeatures, AuthorLabel, ClientCapability, ClientSwitch,
+    CommunityModeration, ConversationControlFeatures, Decided, DropReason, EdgeSet, FosnrReason,
+    LabelInterstitial, LimitedEngagement, LimitedEngagementReason, MediaInterstitial,
+    MediaRestriction, Notice, NsfwViewerDropReason, PostCandidate, PostEntity, PublicInterest,
+    RequestFacts, SafetyLabelMap, SafetyLabelType, TombstoneReason, TweetFeatures, UserEntity,
+    Verdict, VerifyBlurSupport, Viewer, ViewerAge, ViewerFeatures, ViewerProfile, Withholding,
 };
 use crate::rules::RuleId;
 use std::collections::HashSet;
@@ -621,6 +621,11 @@ impl CandidateBuilder {
         self
     }
 
+    pub(crate) fn author_id(mut self, id: u64) -> Self {
+        self.candidate.author.id = id;
+        self
+    }
+
     pub(crate) fn with_label(mut self, label: SafetyLabelType) -> Self {
         self.labels.insert(label);
         self
@@ -652,12 +657,12 @@ impl CandidateBuilder {
     }
 
     pub(crate) fn with_author_features(mut self, features: AuthorFeatures) -> Self {
-        self.candidate.author = UserEntity {
-            id: self.candidate.author.id,
-            features,
-            labels: self.candidate.author.labels,
-            ..UserEntity::default()
-        };
+        self.candidate.author.features = features;
+        self
+    }
+
+    pub(crate) fn with_failed_node(mut self, node: Hydrator) -> Self {
+        self.candidate.failed = self.candidate.failed.with(node);
         self
     }
 
@@ -702,6 +707,31 @@ impl CandidateBuilder {
 
     pub(crate) fn with_protected_reacted_to_author(mut self) -> Self {
         self.candidate.post.reacted_to_author_is_protected = true;
+        self
+    }
+
+    pub(crate) fn with_community_moderation(mut self, moderation: CommunityModeration) -> Self {
+        self.candidate.post.community_moderation = moderation;
+        self
+    }
+
+    pub(crate) fn with_viewer_is_community_moderator(mut self, is_moderator: Option<bool>) -> Self {
+        self.candidate.post.viewer_is_community_moderator = is_moderator;
+        self
+    }
+
+    pub(crate) fn viewer_removed_from_community(mut self) -> Self {
+        self.candidate.post.viewer_is_removed_from_community = true;
+        self
+    }
+
+    pub(crate) fn with_article_lifecycle(mut self, lifecycle: Option<ArticleLifecycle>) -> Self {
+        self.candidate.post.article_lifecycle = lifecycle;
+        self
+    }
+
+    pub(crate) fn with_article_media(mut self) -> Self {
+        self.candidate.post.article_has_media = true;
         self
     }
 

@@ -482,6 +482,15 @@ impl PostPolicy {
             && self.post.viewer_labels_only_age_gate()
     }
 
+    fn reads_tweet_media_restrictions(&self) -> bool {
+        let mut read = Vec::new();
+        for rule in self.post_rules() {
+            rule.leaves(&mut read);
+        }
+        read.into_iter()
+            .any(|leaf| matches!(leaf, Predicate::Post(post) if post.reads_media_restrictions()))
+    }
+
     fn rule_switches(&self) -> RuleSwitchSet {
         self.user.rule_switches().union(self.post.rule_switches())
     }
@@ -834,6 +843,11 @@ impl RuleEngine {
         Self::with_country_lists(Arc::new(CountryLists::starting_at_default()))
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_tests_with_tweet_core() -> Self {
+        Self::for_tests().with_tweet_for_visibility_core(true)
+    }
+
                             pub fn with_country_lists(country_lists: Arc<CountryLists>) -> Self {
         let mut names = Vec::new();
         let mut levels: Vec<Level> = SafetyLevel::VARIANTS
@@ -946,6 +960,40 @@ impl RuleEngine {
             country_lists,
             levels,
         }
+    }
+
+    pub(crate) fn with_tweet_for_visibility_core(mut self, enabled: bool) -> Self {
+        if !enabled {
+            return self;
+        }
+        let quoted_reads_restrictions = self
+            .levels
+            .get(SafetyLevel::QuotedTweetRules as usize)
+            .is_some_and(|quoted| quoted.policy.reads_tweet_media_restrictions());
+        for (&level, entry) in SafetyLevel::VARIANTS.iter().zip(&mut self.levels) {
+            let quote_reads = matches!(
+                level.spec().quote_entries(),
+                QuoteEntries::JudgedWithQuotePass { .. }
+            ) && quoted_reads_restrictions;
+            if !entry.policy.reads_tweet_media_restrictions() && !quote_reads {
+                entry.plan.enable_tweet_core();
+            }
+            if let Some(post_kinds) = entry.post_kinds.as_mut().filter(|pk| {
+                !pk.policies
+                    .iter()
+                    .any(|(_, p)| p.reads_tweet_media_restrictions())
+            }) {
+                post_kinds.plan.enable_tweet_core();
+            }
+            if let Some(recipient_posts) = entry
+                .recipient_posts
+                .as_mut()
+                .filter(|rp| !rp.retweet_source.reads_tweet_media_restrictions())
+            {
+                recipient_posts.retweet_sources_plan.enable_tweet_core();
+            }
+        }
+        self
     }
 
                     pub(crate) fn admit<'a>(

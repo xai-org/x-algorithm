@@ -56,6 +56,7 @@ class UrlEmbeddingLookupStats:
     positions: int = 0
     filled_positions: int = 0
     fallback_filled_positions: int = 0
+    filled_pages: int = 0
     unique_ids: int = 0
     cache_hits: int = 0
     negative_cache_hits: int = 0
@@ -185,7 +186,9 @@ class HistoryUrlEmbeddingLookup:
         out: npt.NDArray[np.float16],
     ) -> None:
         batch_size, history_len, _ = url_ids.shape
-        assert out.shape == (batch_size, history_len, URL_EMBEDDING_DIM), out.shape
+        assert out.shape[:2] == (batch_size, history_len), out.shape
+        assert out.ndim in (3, 4) and out.shape[-1] == URL_EMBEDDING_DIM, out.shape
+        pages = out[:, :, None, :] if out.ndim == 3 else out
         stats = UrlEmbeddingLookupStats(rows=batch_size)
         with self._lock:
             sampled = self._rng.random(batch_size) < self._sample_rate
@@ -196,12 +199,19 @@ class HistoryUrlEmbeddingLookup:
         if len(rows) > 0:
             unique_ids, inverse = np.unique(url_ids[rows, cols, ranks], return_inverse=True)
             hit, vectors = self._lookup(unique_ids, stats)
-            usable = hit[inverse]
-            filled, first = np.unique(positions[usable], return_index=True)
-            chosen = np.flatnonzero(usable)[first]
-            out[rows[chosen], cols[chosen]] = vectors[inverse[chosen]]
-            stats.filled_positions = len(filled)
-            stats.fallback_filled_positions = int((ranks[chosen] > 0).sum())
+            usable = np.flatnonzero(hit[inverse])
+            if len(usable) > 0:
+                position = positions[usable]
+                starts = np.flatnonzero(np.r_[True, position[1:] != position[:-1]])
+                slot = np.arange(len(usable)) - np.repeat(
+                    starts, np.diff(np.r_[starts, len(usable)])
+                )
+                kept = slot < pages.shape[2]
+                chosen = usable[kept]
+                pages[rows[chosen], cols[chosen], slot[kept]] = vectors[inverse[chosen]]
+                stats.filled_positions = len(starts)
+                stats.fallback_filled_positions = int((ranks[usable[starts]] > 0).sum())
+                stats.filled_pages = len(chosen)
         with self._lock:
             self._pending.add(stats)
             self._totals.add(stats)
@@ -320,7 +330,7 @@ class HistoryUrlEmbeddingLookup:
         totals = self._totals
         rank_logger.info(
             "%s: rows=%d sampled_out=%d positions=%d filled=%d "
-            "fallback_filled=%d unique_ids=%d cache_hits=%d "
+            "fallback_filled=%d filled_pages=%d unique_ids=%d cache_hits=%d "
             "negative_cache_hits=%d redis_hits=%d redis_misses=%d redis_unanswered=%d "
             "mget_calls=%d mget_errors=%d mget_skipped=%d mget_mean_ms=%.1f cache_size=%d "
             "negative_cache_size=%d",
@@ -330,6 +340,7 @@ class HistoryUrlEmbeddingLookup:
             totals.positions,
             totals.filled_positions,
             totals.fallback_filled_positions,
+            totals.filled_pages,
             totals.unique_ids,
             totals.cache_hits,
             totals.negative_cache_hits,

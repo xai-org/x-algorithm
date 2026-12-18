@@ -1,6 +1,6 @@
 use super::{check_prop, shrink_bytes, shrink_vec, Rng, Shrink};
 use crate::clients::strato::answer::{found, no_row, strato_error, Thrift};
-use crate::hydration::tweet_source::{decode_tweet, decode_tweet_state};
+use crate::hydration::decode::tweet::{decode_tweet, decode_tweet_state};
 use crate::models::{MediaFeature, NsfwFeature, PostText, ReactionContext, TweetFeatures};
 use crate::thrift_read::tests::assert_skips_like_thrift;
 use std::num::NonZeroU64;
@@ -508,9 +508,9 @@ impl Shrink for GeneratedTweetWire {
 }
 
 #[test]
-fn tweet_source_round_trips_arbitrary_tweet_features() {
+fn decode_tweet_round_trips_arbitrary_tweet_features() {
     check_prop(
-        "tweet_source_round_trips_arbitrary_tweet_features",
+        "decode_tweet_round_trips_arbitrary_tweet_features",
         300,
         GeneratedTweetWire::generate,
         |wire| {
@@ -530,9 +530,9 @@ fn tweet_source_round_trips_arbitrary_tweet_features() {
 }
 
 #[test]
-fn tweet_source_decoders_never_panic_on_arbitrary_or_corrupted_bytes() {
+fn tweet_decoders_never_panic_on_arbitrary_or_corrupted_bytes() {
     check_prop(
-        "tweet_source_decoders_never_panic_on_arbitrary_or_corrupted_bytes",
+        "tweet_decoders_never_panic_on_arbitrary_or_corrupted_bytes",
         400,
         |rng| {
             let mut bytes = match rng.next_usize(4) {

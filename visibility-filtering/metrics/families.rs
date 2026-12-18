@@ -1,199 +1,98 @@
-use std::fmt;
-use std::marker::PhantomData;
-
-#[derive(Clone, Copy)]
-pub(crate) enum Kind {
-    Counter,
-    Histogram,
-    Gauge,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum RequestLabels {
-    None,
-    Rpc,
-    RpcAndLevel,
-}
-
-impl RequestLabels {
-    pub(crate) const fn labels(self) -> &'static [&'static str] {
-        match self {
-            Self::None => &[],
-            Self::Rpc => &["rpc"],
-            Self::RpcAndLevel => &["rpc", "safety_level"],
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct Family {
-    pub(crate) name: &'static str,
-    pub(crate) kind: Kind,
-    pub(crate) labels: &'static [&'static str],
-    pub(crate) request: RequestLabels,
-}
-
-pub(crate) const MAX_LABELS: usize = 11;
-
-impl Family {
-    const fn new(
-        name: &'static str,
-        kind: Kind,
-        labels: &'static [&'static str],
-        request: RequestLabels,
-    ) -> Self {
-        assert!(labels.len() + request.labels().len() <= MAX_LABELS);
-        Self {
-            name,
-            kind,
-            labels,
-            request,
-        }
-    }
-
-    pub(crate) fn all_labels(&self) -> impl Iterator<Item = &'static str> {
-        self.labels.iter().chain(self.request.labels()).copied()
-    }
-}
+#[cfg(test)]
+pub(crate) use xai_visibility_common::metrics::Family;
+#[cfg(test)]
+use xai_visibility_common::metrics::Kind;
+pub(crate) use xai_visibility_common::metrics::{Counter, Gauge, Histogram, Plain};
 
 pub(crate) struct ByRequest;
-pub(crate) struct Plain;
 
-pub(crate) struct Counter<const N: usize, S> {
-    pub(crate) family: Family,
-    scope: PhantomData<S>,
-}
+impl ByRequest {
+    const fn counter<const N: usize>(
+        name: &'static str,
+        labels: &'static [&'static str; N],
+    ) -> Counter<N, Self> {
+        Counter::scoped(name, labels, &["rpc", "safety_level"])
+    }
 
-pub(crate) struct Histogram<const N: usize, S> {
-    pub(crate) family: Family,
-    scope: PhantomData<S>,
-}
-
-pub(crate) struct Gauge<const N: usize> {
-    pub(crate) family: Family,
-}
-
-impl<const N: usize> Counter<N, ByRequest> {
-    const fn by_request(name: &'static str, labels: &'static [&'static str; N]) -> Self {
-        Self {
-            family: Family::new(name, Kind::Counter, labels, RequestLabels::RpcAndLevel),
-            scope: PhantomData,
-        }
+    const fn histogram<const N: usize>(
+        name: &'static str,
+        labels: &'static [&'static str; N],
+    ) -> Histogram<N, Self> {
+        Histogram::scoped(name, labels, &["rpc"])
     }
 }
 
-impl<const N: usize> Counter<N, Plain> {
-    const fn plain(name: &'static str, labels: &'static [&'static str; N]) -> Self {
-        Self {
-            family: Family::new(name, Kind::Counter, labels, RequestLabels::None),
-            scope: PhantomData,
-        }
-    }
-}
-
-impl<const N: usize> Histogram<N, ByRequest> {
-    const fn by_request(name: &'static str, labels: &'static [&'static str; N]) -> Self {
-        Self {
-            family: Family::new(name, Kind::Histogram, labels, RequestLabels::Rpc),
-            scope: PhantomData,
-        }
-    }
-}
-
-impl<const N: usize> Histogram<N, Plain> {
-    const fn plain(name: &'static str, labels: &'static [&'static str; N]) -> Self {
-        Self {
-            family: Family::new(name, Kind::Histogram, labels, RequestLabels::None),
-            scope: PhantomData,
-        }
-    }
-}
-
-impl<const N: usize> Gauge<N> {
-    const fn new(name: &'static str, labels: &'static [&'static str; N]) -> Self {
-        Self {
-            family: Family::new(name, Kind::Gauge, labels, RequestLabels::None),
-        }
-    }
-}
-
-pub(crate) const REQUESTS: Counter<1, ByRequest> = Counter::by_request("vf_requests", &["outcome"]);
+pub(crate) const REQUESTS: Counter<1, ByRequest> = ByRequest::counter("vf_requests", &["outcome"]);
 
 pub(crate) const REQUEST_LATENCY_MS: Histogram<0, ByRequest> =
-    Histogram::by_request("vf_request_latency_ms", &[]);
+    ByRequest::histogram("vf_request_latency_ms", &[]);
 
 pub(crate) const REQUESTS_BY_DEADLINE: Counter<1, ByRequest> =
-    Counter::by_request("vf_requests_by_deadline", &["outcome"]);
+    ByRequest::counter("vf_requests_by_deadline", &["outcome"]);
 
 pub(crate) const REQUEST_ENTRIES: Histogram<0, ByRequest> =
-    Histogram::by_request("vf_request_entries", &[]);
+    ByRequest::histogram("vf_request_entries", &[]);
 
-pub(crate) const REQUESTS_BY_CALLER: Counter<3, Plain> = Counter::plain(
+pub(crate) const REQUESTS_BY_CALLER: Counter<3, Plain> = Counter::new(
     "vf_requests_by_caller",
     &["caller_identity", "rpc", "outcome"],
 );
 
-pub(crate) const REQUEST_LATENCY_BY_CALLER_MS: Histogram<2, Plain> = Histogram::plain(
+pub(crate) const REQUEST_LATENCY_BY_CALLER_MS: Histogram<2, Plain> = Histogram::new(
     "vf_request_latency_by_caller_ms",
     &["caller_identity", "rpc"],
 );
 
-pub(crate) const VERDICTS: Counter<1, ByRequest> = Counter::by_request("vf_verdicts", &["action"]);
+pub(crate) const VERDICTS: Counter<1, ByRequest> = ByRequest::counter("vf_verdicts", &["action"]);
 
 pub(crate) const VERDICTS_BY_RULE: Counter<2, ByRequest> =
-    Counter::by_request("vf_verdicts_by_rule", &["rule", "action"]);
+    ByRequest::counter("vf_verdicts_by_rule", &["rule", "action"]);
 
 pub(crate) const EVALUATED_CANDIDATES: Counter<1, ByRequest> =
-    Counter::by_request("vf_evaluated_candidates", &["fail_open_defaults"]);
+    ByRequest::counter("vf_evaluated_candidates", &["fail_open_defaults"]);
 
 pub(crate) const UNRESOLVED_TWEETS: Counter<2, ByRequest> =
-    Counter::by_request("vf_unresolved_tweets", &["lookup", "cause"]);
+    ByRequest::counter("vf_unresolved_tweets", &["lookup", "cause"]);
 
 pub(crate) const PHASE_LATENCY_MS: Histogram<2, ByRequest> =
-    Histogram::by_request("vf_phase_latency_ms", &["stage", "sources"]);
+    ByRequest::histogram("vf_phase_latency_ms", &["stage", "sources"]);
 
-pub(crate) const NOTIFICATIONS: Counter<3, ByRequest> = Counter::by_request(
+pub(crate) const NOTIFICATIONS: Counter<3, ByRequest> = ByRequest::counter(
     "vf_notifications",
     &["notification_type", "outcome", "reason"],
 );
 
-pub(crate) const RETWEET_SOURCES: Counter<1, ByRequest> =
-    Counter::by_request("vf_retweet_sources", &["outcome"]);
-
 pub(crate) const QUOTE_PASS_ENTRIES: Counter<1, ByRequest> =
-    Counter::by_request("vf_quote_pass_entries", &["outcome"]);
+    ByRequest::counter("vf_quote_pass_entries", &["outcome"]);
 
 pub(crate) const HYDRATOR_REQUESTS: Counter<3, ByRequest> =
-    Counter::by_request("vf_hydrator_requests", &["backend", "call", "outcome"]);
+    ByRequest::counter("vf_hydrator_requests", &["backend", "call", "outcome"]);
 
 pub(crate) const HYDRATOR_KEYS: Counter<3, ByRequest> =
-    Counter::by_request("vf_hydrator_keys", &["backend", "call", "result"]);
+    ByRequest::counter("vf_hydrator_keys", &["backend", "call", "result"]);
 
 pub(crate) const HYDRATOR_CANDIDATES: Counter<3, ByRequest> =
-    Counter::by_request("vf_hydrator_candidates", &["backend", "call", "result"]);
+    ByRequest::counter("vf_hydrator_candidates", &["backend", "call", "result"]);
 
 pub(crate) const HYDRATOR_LATENCY_MS: Histogram<2, Plain> =
-    Histogram::plain("vf_hydrator_latency_ms", &["backend", "call"]);
+    Histogram::new("vf_hydrator_latency_ms", &["backend", "call"]);
 
 pub(crate) const HYDRATOR_EXPANDED_BATCHES: Counter<2, Plain> =
-    Counter::plain("vf_hydrator_expanded_batches", &["backend", "call"]);
+    Counter::new("vf_hydrator_expanded_batches", &["backend", "call"]);
 
 pub(crate) const HYDRATOR_EXPANDED_KEYS: Counter<2, Plain> =
-    Counter::plain("vf_hydrator_expanded_keys", &["backend", "call"]);
+    Counter::new("vf_hydrator_expanded_keys", &["backend", "call"]);
 
 pub(crate) const HYDRATOR_UNASKED_KEYS: Counter<2, Plain> =
-    Counter::plain("vf_hydrator_unasked_keys", &["backend", "call"]);
-
-pub(crate) const FLOCK_MISSING_KEYS: Counter<2, ByRequest> =
-    Counter::by_request("vf_flock_missing_keys", &["backend", "call"]);
+    Counter::new("vf_hydrator_unasked_keys", &["backend", "call"]);
 
 pub(crate) const HEDGE_ATTEMPTS: Counter<3, Plain> =
-    Counter::plain("vf_hedge_attempts", &["backend", "call", "outcome"]);
+    Counter::new("vf_hedge_attempts", &["backend", "call", "outcome"]);
 
 pub(crate) const FALLBACK_CACHE_KEYS: Counter<3, Plain> =
-    Counter::plain("vf_fallback_cache_keys", &["cache", "column", "result"]);
+    Counter::new("vf_fallback_cache_keys", &["cache", "column", "result"]);
 
-pub(crate) const FALLBACK_CACHE_RESIDENT_KEYS: Counter<3, Plain> = Counter::plain(
+pub(crate) const FALLBACK_CACHE_RESIDENT_KEYS: Counter<3, Plain> = Counter::new(
     "vf_fallback_cache_resident_keys",
     &["cache", "column", "result"],
 );
@@ -202,27 +101,24 @@ pub(crate) const FALLBACK_CACHE_ENTRIES: Gauge<1> =
     Gauge::new("vf_fallback_cache_entries", &["cache"]);
 
 pub(crate) const PURE_CORE_CACHE_BATCHES: Counter<1, ByRequest> =
-    Counter::by_request("vf_pure_core_cache_batches", &["outcome"]);
+    ByRequest::counter("vf_pure_core_cache_batches", &["outcome"]);
 
 pub(crate) const PURE_CORE_CACHE_KEYS: Counter<1, ByRequest> =
-    Counter::by_request("vf_pure_core_cache_keys", &["result"]);
-
-pub(crate) const VIEWER_COUNTRY_LOOKUPS: Counter<1, ByRequest> =
-    Counter::by_request("vf_viewer_country_lookups", &["result"]);
+    ByRequest::counter("vf_pure_core_cache_keys", &["result"]);
 
 pub(crate) const REQUESTS_BY_VIEWER_STATE: Counter<1, ByRequest> =
-    Counter::by_request("vf_requests_by_viewer_state", &["state"]);
+    ByRequest::counter("vf_requests_by_viewer_state", &["state"]);
 
 pub(crate) const TWEET_STATE_KEYS: Counter<1, ByRequest> =
-    Counter::by_request("vf_tweet_state_keys", &["state"]);
+    ByRequest::counter("vf_tweet_state_keys", &["state"]);
 
 pub(crate) const REQUESTS_BY_COUNTRY: Counter<1, Plain> =
-    Counter::plain("vf_requests_by_country", &["country"]);
+    Counter::new("vf_requests_by_country", &["country"]);
 
 pub(crate) const AGE_UNVERIFIED_REQUESTS: Counter<2, Plain> =
-    Counter::plain("vf_age_unverified_requests", &["country", "age"]);
+    Counter::new("vf_age_unverified_requests", &["country", "age"]);
 
-pub(crate) const TWEETYPIE_REFERENCE_COMPARISONS: Counter<11, Plain> = Counter::plain(
+pub(crate) const TWEETYPIE_REFERENCE_COMPARISONS: Counter<11, Plain> = Counter::new(
     "vf_tweetypie_reference_comparisons",
     &[
         "safety_level",
@@ -239,22 +135,22 @@ pub(crate) const TWEETYPIE_REFERENCE_COMPARISONS: Counter<11, Plain> = Counter::
     ],
 );
 
-pub(crate) const TWEETYPIE_REFERENCE_BATCHES: Counter<3, Plain> = Counter::plain(
+pub(crate) const TWEETYPIE_REFERENCE_BATCHES: Counter<3, Plain> = Counter::new(
     "vf_tweetypie_reference_batches",
     &["safety_level", "outcome", "build_sha"],
 );
 
 pub(crate) const FEATURE_SWITCH_LOAD_FAILURES: Counter<1, Plain> =
-    Counter::plain("vf_feature_switch_load_failures", &["file"]);
+    Counter::new("vf_feature_switch_load_failures", &["file"]);
 
 pub(crate) const LIMITED_ACTIONS_POLICY_MISSES: Counter<2, Plain> =
-    Counter::plain("vf_limited_actions_policy_misses", &["reason", "missing"]);
+    Counter::new("vf_limited_actions_policy_misses", &["reason", "missing"]);
 
 pub(crate) const LIMITED_ACTIONS_COPY_KEYS: Gauge<0> =
     Gauge::new("vf_limited_actions_copy_keys", &[]);
 
 pub(crate) const LIMITED_ACTIONS_COPY_DRIFT_CHECKS: Counter<1, Plain> =
-    Counter::plain("vf_limited_actions_copy_drift_checks", &["result"]);
+    Counter::new("vf_limited_actions_copy_drift_checks", &["result"]);
 
 #[cfg(test)]
 pub(crate) const REQUEST_LABEL_EXEMPTIONS: &[(&Family, &str)] = &[
@@ -266,8 +162,14 @@ pub(crate) const REQUEST_LABEL_EXEMPTIONS: &[(&Family, &str)] = &[
         &HYDRATOR_LATENCY_MS.family,
         "its one panel groups by backend and call; rpc waits for a panel that splits by it",
     ),
-    (&HYDRATOR_EXPANDED_BATCHES.family, "no reader"),
-    (&HYDRATOR_EXPANDED_KEYS.family, "no reader"),
+    (
+        &HYDRATOR_EXPANDED_BATCHES.family,
+        "its panel groups by backend and call; rpc waits for a panel that splits by it",
+    ),
+    (
+        &HYDRATOR_EXPANDED_KEYS.family,
+        "its panel groups by backend and call; rpc waits for a panel that splits by it",
+    ),
     (
         &HYDRATOR_UNASKED_KEYS.family,
         "reads 0 on every request; a count is a bug whatever the request",
@@ -302,7 +204,7 @@ pub(crate) const REQUEST_LABEL_EXEMPTIONS: &[(&Family, &str)] = &[
     ),
     (
         &LIMITED_ACTIONS_POLICY_MISSES.family,
-        "EvaluateTweets only; no reader",
+        "EvaluateTweets only; its panel groups by reason and missing",
     ),
     (
         &TWEETYPIE_REFERENCE_COMPARISONS.family,
@@ -331,7 +233,6 @@ pub(crate) const FAMILIES: &[Family] = &[
     FALLBACK_CACHE_KEYS.family,
     FALLBACK_CACHE_RESIDENT_KEYS.family,
     FEATURE_SWITCH_LOAD_FAILURES.family,
-    FLOCK_MISSING_KEYS.family,
     HEDGE_ATTEMPTS.family,
     HYDRATOR_CANDIDATES.family,
     HYDRATOR_EXPANDED_BATCHES.family,
@@ -356,40 +257,18 @@ pub(crate) const FAMILIES: &[Family] = &[
     REQUESTS_BY_COUNTRY.family,
     REQUESTS_BY_DEADLINE.family,
     REQUESTS_BY_VIEWER_STATE.family,
-    RETWEET_SOURCES.family,
     TWEET_STATE_KEYS.family,
     TWEETYPIE_REFERENCE_BATCHES.family,
     TWEETYPIE_REFERENCE_COMPARISONS.family,
     UNRESOLVED_TWEETS.family,
     VERDICTS.family,
     VERDICTS_BY_RULE.family,
-    VIEWER_COUNTRY_LOOKUPS.family,
 ];
-
-impl fmt::Display for Family {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.name)?;
-        match self.kind {
-            Kind::Counter => write!(f, " counter")?,
-            Kind::Histogram => write!(f, " histogram:vm")?,
-            Kind::Gauge => write!(f, " gauge")?,
-        }
-        for key in self.labels {
-            write!(f, " {key}")?;
-        }
-        for key in self.request.labels() {
-            write!(f, " +{key}")?;
-        }
-        writeln!(f)
-    }
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
-
-    const SAFETY_LABEL_SOURCE_PREFIX: &str = "vf_label_source_";
 
     #[test]
     fn the_registry_is_pinned() {
@@ -429,7 +308,7 @@ mod tests {
             let exempt = REQUEST_LABEL_EXEMPTIONS
                 .iter()
                 .any(|(exempt, _)| exempt.name == family.name);
-            let by_request = !matches!(family.request, RequestLabels::None);
+            let by_request = !family.scope_labels.is_empty();
             assert_ne!(
                 by_request, exempt,
                 "{}: record it by request or list it in REQUEST_LABEL_EXEMPTIONS",
@@ -488,8 +367,7 @@ mod tests {
         }
         for (name, _) in &documented {
             assert!(
-                name.starts_with(SAFETY_LABEL_SOURCE_PREFIX)
-                    || FAMILIES.iter().any(|family| family.name == name),
+                FAMILIES.iter().any(|family| family.name == name),
                 "docs/metrics.md documents {name}, which FAMILIES lacks"
             );
         }

@@ -1,4 +1,4 @@
-// mirrored from config feature-switch defaults; last sync 2026-12-16T16:00:39Z
+// mirrored from config feature-switch defaults; last sync 2026-12-17T16:00:32Z
 use xai_feature_switches::param;
 
 param!(
@@ -113,7 +113,6 @@ param!(
         "Experiment29Fou:0.3".to_string(),
         "Experiment8Memy04:0.3".to_string(),
         "Experiment9Memy04:0.3".to_string(),
-        "Experiment20Fou:0.3".to_string(),
         "Experiment21Fou:0.3".to_string(),
         "Experiment4Fou:0".to_string(),
         "Experiment13Fou:0".to_string()
@@ -572,7 +571,7 @@ param!(
     PostUnexploredWeight,
     f64,
     "rust_home_mixer_post_unexplored_weight",
-    0.015
+    0.02
 );
 param!(
     PostVideoWeight,
@@ -1761,6 +1760,12 @@ param!(
     true
 );
 param!(
+    VideoCarouselExcludedSafetyLabels,
+    Vec<String>,
+    "rust_home_mixer_video_carousel_excluded_safety_labels",
+    vec![]
+);
+param!(
     EnableVideoCarouselSeenFilter,
     bool,
     "rust_home_mixer_enable_video_carousel_seen_filter",
@@ -1771,6 +1776,12 @@ param!(
     bool,
     "rust_home_mixer_enable_cross_account_seen_filter",
     false
+);
+param!(
+    CrossAccountSeenInNetworkExemption,
+    String,
+    "rust_home_mixer_cross_account_seen_in_network_exemption",
+    "none"
 );
 param!(
     EnableVideoCarouselTakeFromFeed,

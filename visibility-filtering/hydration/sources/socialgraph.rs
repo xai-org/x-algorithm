@@ -1,13 +1,13 @@
-use super::{source, status_expired, Backends, CallContext, Expired, Input, SourceFetch};
-use crate::clients::socialgraph_client::EdgeQuery;
+use super::{Backends, Expired, Input, SourceFetch, source, status_expired};
+use crate::clients::hedge::is_retryable_status;
+use crate::clients::socialgraph_client::{EdgeQuery, Graph};
 use crate::hydration::batch::{Hydrated, HydrationBatch, RawHydrationBatch};
 use crate::hydration::hydrator::EdgeKey;
-use crate::hydration::metrics::record_flock_missing_keys;
 use rustc_hash::FxHashSet;
+use tracing::warn;
 #[cfg(test)]
 use {
-    super::InMemoryCall,
-    crate::clients::socialgraph_client::{EdgeDirection, Graph},
+    super::InMemoryCall, crate::clients::socialgraph_client::EdgeDirection,
     std::collections::HashSet,
 };
 
@@ -19,18 +19,19 @@ impl SourceFetch for source::Flock {
     async fn fetch(backends: &Backends, input: &Input<'_>) -> Result<Self::Reply, Expired> {
         let queries = input.queries;
         let sets = backends
-            .socialgraph
-            .select_edges(input.viewer_id, queries, input.label, input.metrics)
+            .socialgraph_hedge
+            .run_unary(input.label, is_retryable_status, status_expired, || {
+                backends.socialgraph.select_edges(input.viewer_id, queries)
+            })
             .await;
+        if let Err(ref error) = sets
+            && !status_expired(error)
+        {
+            let graphs: Vec<Graph> = queries.iter().map(|query| query.graph).collect();
+            warn!(%error, ?graphs, "FlockDB select failed");
+        }
         let edges = edge_batches(queries, sets.as_deref());
         select_result(sets.as_deref(), edges)
-    }
-
-    fn count_missing(context: &CallContext<'_>, edges: Self::Reply) -> Self::Reply {
-        let (edges, missing) = missing_sets_read_no_edge(edges);
-        let (backend, call) = context.label;
-        record_flock_missing_keys(context.metrics, backend, call, missing);
-        edges
     }
 
     #[cfg(test)]
@@ -66,7 +67,7 @@ fn edge_batches(
             let answers = query.destination_ids.iter().map(|&destination| {
                 let answer = match set {
                     Err(_) => Hydrated::Failed,
-                    Ok(None) => Hydrated::Partial(false),
+                    Ok(None) => Hydrated::Found(false),
                     Ok(Some(set)) => Hydrated::Found(set.contains(&destination)),
                 };
                 (destination, answer)
@@ -74,26 +75,6 @@ fn edge_batches(
             HydrationBatch::from_hydrated(answers.collect())
         })
         .collect()
-}
-
-fn missing_sets_read_no_edge(
-    edges: Vec<RawHydrationBatch<bool>>,
-) -> (Vec<RawHydrationBatch<bool>>, usize) {
-    let mut missing = FxHashSet::default();
-    let edges = edges
-        .into_iter()
-        .map(|edge| {
-            let mut answers = edge.into_hydrated();
-            for (destination, answer) in &mut answers {
-                if let Hydrated::Partial(holds) = *answer {
-                    *answer = Hydrated::Found(holds);
-                    missing.insert(*destination);
-                }
-            }
-            HydrationBatch::from_hydrated(answers)
-        })
-        .collect();
-    (edges, missing.len())
 }
 
 #[cfg(test)]
@@ -145,9 +126,9 @@ impl FlockWorld {
 mod tests {
     use super::*;
     use crate::clients::socialgraph_client::Graph;
-    use crate::hydration::execute::tests::{executor, VIEWER};
-    use crate::hydration::sources::InMemorySources;
     use crate::hydration::Hydrator;
+    use crate::hydration::sources::InMemorySources;
+    use crate::hydration::test_harness::{VIEWER, executor};
     use crate::rules::SafetyLevel;
     use crate::scenario::raw;
     use tonic::Status;
@@ -189,5 +170,127 @@ mod tests {
             crate::models::EdgeSet::default().with(Hydrator::Blocks)
         );
         assert!(hydrated.failed_ids.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn socialgraph_hedges_slow_primary_retries_unavailable_and_records_metrics() {
+        use crate::clients::hedge::HedgePolicy;
+        use crate::clients::socialgraph_client::SocialgraphClient;
+        use crate::hydration::fetcher::FetcherId;
+        use crate::hydration::sources::{Fetches, SOCIALGRAPH_HEDGE_DELAY, Source};
+        use crate::metrics::Metrics;
+        use crate::metrics::families::HEDGE_ATTEMPTS;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        use tokio::time::{Instant, sleep};
+
+        type Reply = Result<Vec<Option<FxHashSet<u64>>>, Status>;
+
+        struct ScriptedSocialgraph {
+            calls: Arc<AtomicUsize>,
+            attempts: Vec<(Duration, Reply)>,
+        }
+
+        #[tonic::async_trait]
+        impl SocialgraphClient for ScriptedSocialgraph {
+            async fn select_edges(&self, _: Option<u64>, _: &[EdgeQuery]) -> Reply {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                let (delay, reply) = &self.attempts[idx];
+                sleep(*delay).await;
+                reply.clone()
+            }
+        }
+
+        let prod_with = |attempts: Vec<(Duration, Reply)>, hedge: HedgePolicy| {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let client = Arc::new(ScriptedSocialgraph {
+                calls: Arc::clone(&calls),
+                attempts,
+            });
+            let mut prod = crate::hydration::sources::fake_backends::prod_sources();
+            prod.backends.socialgraph = client;
+            prod.backends.socialgraph_hedge = hedge;
+            (prod, calls)
+        };
+
+        let queries = [EdgeQuery::forward(Graph::Blocks, vec![10])];
+        let call_input = Input {
+            keys: &[],
+            viewer_id: Some(VIEWER),
+            fields: &[],
+            queries: &queries,
+            community_posts: &[],
+            label: ("socialgraph", "blocks"),
+            fetcher: FetcherId::from(Source::Flock),
+        };
+        let found = || Ok(vec![Some(FxHashSet::from_iter([10]))]);
+        let empty = || Ok(vec![Some(FxHashSet::default())]);
+
+        let (metrics, recording) = Metrics::recording();
+        let (prod, calls) = prod_with(
+            vec![
+                (Duration::from_millis(80), empty()),
+                (Duration::from_millis(2), found()),
+                (Duration::from_millis(80), empty()),
+            ],
+            HedgePolicy::funded_with(SOCIALGRAPH_HEDGE_DELAY, 1, Arc::new(metrics)),
+        );
+        let start = Instant::now();
+        let batches = Fetches::<source::Flock>::fetch(&prod, &call_input)
+            .await
+            .unwrap();
+        assert_eq!(
+            start.elapsed(),
+            SOCIALGRAPH_HEDGE_DELAY + Duration::from_millis(2)
+        );
+        assert_eq!(batches[0].hydrated(&10), Some(&Hydrated::Found(true)));
+
+        let second_start = Instant::now();
+        let batches = Fetches::<source::Flock>::fetch(&prod, &call_input)
+            .await
+            .unwrap();
+        assert_eq!(second_start.elapsed(), Duration::from_millis(80));
+        assert_eq!(batches[0].hydrated(&10), Some(&Hydrated::Found(false)));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            recording.take_rendered(&HEDGE_ATTEMPTS.family),
+            [
+                "vf_hedge_attempts{backend=socialgraph,call=blocks,outcome=fired} 1",
+                "vf_hedge_attempts{backend=socialgraph,call=blocks,outcome=won} 1",
+                "vf_hedge_attempts{backend=socialgraph,call=blocks,outcome=exhausted} 1",
+            ]
+        );
+
+        let (prod, calls) = prod_with(
+            vec![
+                (
+                    Duration::from_millis(2),
+                    Err(Status::unavailable("restart")),
+                ),
+                (Duration::from_millis(1), found()),
+            ],
+            HedgePolicy::funded(SOCIALGRAPH_HEDGE_DELAY, 1),
+        );
+        let start = Instant::now();
+        let batches = Fetches::<source::Flock>::fetch(&prod, &call_input)
+            .await
+            .unwrap();
+        assert_eq!(start.elapsed(), Duration::from_millis(3));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(batches[0].hydrated(&10), Some(&Hydrated::Found(true)));
+
+        for (status, expect_expired) in [
+            (Status::invalid_argument("bad query"), false),
+            (Status::deadline_exceeded("timeout"), true),
+        ] {
+            let (prod, calls) = prod_with(
+                vec![(Duration::from_millis(2), Err(status))],
+                HedgePolicy::funded(SOCIALGRAPH_HEDGE_DELAY, 1),
+            );
+            let result = Fetches::<source::Flock>::fetch(&prod, &call_input).await;
+            assert_eq!(result.is_err(), expect_expired);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
     }
 }

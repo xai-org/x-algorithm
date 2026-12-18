@@ -334,6 +334,7 @@ struct Compared<'a> {
     country_code: Option<&'a str>,
     tp: &'a TpResult,
     vf: Option<&'a PostEvaluation>,
+    safety_labels: Option<&'a xai_safety_label_store_proto::SafetyLabelMap>,
 }
 
 impl Compared<'_> {
@@ -388,8 +389,7 @@ impl Compared<'_> {
             .map(|(rule, action)| format!("{rule}:{}", <&str>::from(action)))
             .collect();
         let labels: BTreeMap<i32, Option<i64>> = self
-            .vf
-            .and_then(|outcome| outcome.safety_labels.as_ref())
+            .safety_labels
             .into_iter()
             .flat_map(|map| &map.labels)
             .map(|(&label_type, label)| (label_type, label.created_at_msec))
@@ -500,7 +500,6 @@ mod tests {
             placement: Placement::Standalone,
             source_tweet_id: None,
             evaluation: Evaluation::complete(verdict),
-            safety_labels: None,
             quote_pass: None,
         }
     }
@@ -518,6 +517,7 @@ mod tests {
             country_code: Some("us"),
             tp,
             vf,
+            safety_labels: None,
         }
     }
 

@@ -252,33 +252,30 @@ mod tests {
 
     #[tokio::test]
     async fn filter_search_loopback() {
-        use vf_pb::search_visibility_result::Outcome;
+        use xai_visibility_filtering::search::{SearchContext, SearchOutcome, SearchRequest};
 
         let (channel, handle) = serve(server(
             InMemorySources::default().tweet(1, 100).authors(&[100]),
         ))
         .await;
-        let mut client = VisibilityFilteringServiceClient::new(channel)
-            .send_compressed(CompressionEncoding::Zstd)
-            .accept_compressed(CompressionEncoding::Zstd);
-        let response = client
-            .filter_search(vf_pb::FilterSearchRequest {
-                safety_level: 6,
-                viewer_id: None,
-                post_ids: vec![1, 2],
-                search_context: None,
-            })
+        let client = XaiVfClient::from_channel(channel);
+        let outcomes = client
+            .filter_search(
+                SearchRequest {
+                    safety_level: xai_x_thrift::safety_level::SafetyLevel::SEARCH_TOP,
+                    viewer_id: None,
+                    post_ids: &[1, 2],
+                    search_context: SearchContext::default(),
+                },
+                &Default::default(),
+            )
             .await;
         handle.abort();
         assert!(handle.await.unwrap_err().is_cancelled());
 
-        let results = response.unwrap().into_inner().results;
         assert_eq!(
-            results.into_iter().map(|r| r.outcome).collect::<Vec<_>>(),
-            vec![
-                Some(Outcome::Allowed(vf_pb::Allowed {})),
-                Some(Outcome::NotFound(vf_pb::NotFound {})),
-            ]
+            outcomes.unwrap(),
+            vec![SearchOutcome::Allowed, SearchOutcome::NotFound]
         );
     }
 }

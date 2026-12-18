@@ -6,6 +6,8 @@ import traceback
 import uuid
 from datetime import datetime
 
+from pydantic import ValidationError
+
 from grox.core.lm.convo import (
     NO_THINKING_PROMPT,
     THINKING_CONTROL_END,
@@ -197,9 +199,30 @@ def _policy_with_type(
     )
 
 
-class SafetyPtosPolicyCrossValidator:
-    result_pattern = re.compile(r"(.*)<json>(.*)</json>", re.DOTALL)
+def _parse_cross_validation_policy(raw: str) -> SafetyPolicy | None:
+    stripped = raw.strip()
+    close = raw.rfind("</json>")
+    open_ = raw.rfind("<json>", 0, close) if close != -1 else -1
+    if open_ != -1:
+        candidate = raw[open_ + 6 : close]
+    elif stripped.endswith("```"):
+        fence = stripped.rfind("```", 0, len(stripped) - 3)
+        if fence == -1 or (fence > 0 and not stripped[fence - 1].isspace()):
+            return None
+        candidate = stripped[fence + 3 : -3]
+        if candidate[:4].lower() == "json" and candidate[4:5].isspace():
+            candidate = candidate[4:]
+    elif stripped.startswith("{") and stripped.endswith("}"):
+        candidate = stripped
+    else:
+        return None
+    try:
+        return SafetyPolicy.model_validate_json(candidate.strip())
+    except ValidationError:
+        return None
 
+
+class SafetyPtosPolicyCrossValidator:
     def __init__(self):
         eapi_4_5 = grox_config.get_eapi_model(ModelName.EAPI_GROK_4_5_X_ALGO)
         self.eapi_4_5_x_algo = EapiSampler(EapiModelConfig(**eapi_4_5.model_dump()))
@@ -207,13 +230,7 @@ class SafetyPtosPolicyCrossValidator:
         self.eapi_4_1_x_algo = EapiSampler(EapiModelConfig(**eapi_4_1.model_dump()))
 
     def _parse_policy(self, raw: str) -> SafetyPolicy | None:
-        match = self.result_pattern.search(raw)
-        if not match:
-            return None
-        try:
-            return SafetyPolicy.model_validate_json(match.group(2).strip())
-        except Exception:
-            return None
+        return _parse_cross_validation_policy(raw)
 
     def _build_policy_convo(
         self, post: Post, category: SafetyPolicyCategory, system_prompt: str
@@ -753,8 +770,6 @@ class SafetyPtosPolicyClassifier:
 
 
 class SafetyPtosAdultContentCrossValidationJudge:
-    result_pattern = re.compile(r"(.*)<json>(.*)</json>", re.DOTALL)
-
     def __init__(self):
         eapi_cfg = grox_config.get_eapi_model(ModelName.EAPI_GROK_4_5_X_ALGO)
         self.llm = EapiSampler(EapiModelConfig(**eapi_cfg.model_dump()))
@@ -787,9 +802,9 @@ class SafetyPtosAdultContentCrossValidationJudge:
             raw = await self.llm.sample(
                 convo.interleaveToEapi(), conversation_id=convo.conversation_id
             )
-        match = self.result_pattern.search(raw)
-        if not match:
+        policy = _parse_cross_validation_policy(raw)
+        if policy is None:
             raise ValueError(
-                f"Invalid output for adult content cross validation judge: {raw[:500]!r}"
+                f"Invalid output for adult content cross validation judge: {raw[-500:]!r}"
             )
-        return SafetyPolicy.model_validate_json(match.group(2).strip())
+        return policy

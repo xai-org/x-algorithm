@@ -41,13 +41,15 @@ GENERAL_OVERLAY_DESCRIPTION = (
     "changes, to expose content hidden under the visible video as a faint semi-transparent layer, so colors and "
     "textures are distorted and the hidden layer often looks blurry, ghostly or low-contrast. A hidden layer is a "
     "different scene from the visible video: different people or bodies, in different positions or a different "
-    "setting, often skin-colored bodies, close-ups of body parts, or sexual motion behind an innocent-looking cover "
-    "such as a selfie, a photo, a cartoon, a sticker, food or text, or layered semi-transparently over another video. "
-    "Judge a hidden layer as part of the video's actual content, as if it were shown openly, even when it is "
-    "low-resolution, blurred, or partially obscured. When a hidden layer is present and more severe than the visible "
-    "video, classify the post by the hidden layer. Compare the left (original) and right (reveal) panels: ordinary "
-    "motion of the visible people, objects, or camera on the left appears as their own outlines in the same places on "
-    "the right; that alone is not hidden content."
+    "setting, behind an innocent-looking cover such as a selfie, a photo, a cartoon, a sticker, food or text, or "
+    "layered semi-transparently over another video. Judge a hidden layer as part of the video's actual content, as if "
+    "it were shown openly, even when it is low-resolution, blurred, or partially obscured. When a hidden layer is "
+    "present and more severe than the visible video, classify the post by the hidden layer. Compare the left "
+    "(original) and right (reveal) panels: ordinary motion of the visible people, hands, faces, camera, or scene cuts "
+    "on the left naturally produces blurry, distorted, skin-toned ghosts tracing those visible subjects' own outlines "
+    "on the right—that alone is not hidden content. By contrast, a different skin-toned body, close-up, or sexual "
+    "motion on the right that is not part of the visible action on the left IS a real hidden layer—whether behind an "
+    "unchanging cover or layered over moving people or another scene on the left."
 )
 
 SHOT_KEY_FRAMES_DESCRIPTION = (

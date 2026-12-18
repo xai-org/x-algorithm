@@ -1207,6 +1207,7 @@ class PhoenixKafkaDataset(PhoenixDataset):
     history_url_embedding_dc: str = "atla"
     history_url_embedding_required: bool = True
     history_url_ranked_pages: bool = False
+    history_url_page_slots: int = 1
     history_url_embedding_cache_entries: int = 200_000
     history_url_embedding_timeout_s: float = 0.1
     history_url_embedding_sample_rate: float = 1.0
@@ -1408,6 +1409,7 @@ class PhoenixKafkaDataset(PhoenixDataset):
             history_url_embedding_dim=self.history_url_embedding_dim,
             history_url_embedding_fn=history_url_lookup,
             history_url_id_columns=url_id_columns,
+            history_url_page_slots=self.history_url_page_slots,
             candidate_embedding_fn=candidate_mm_lookup,
             read_ads_engagement_counts=self.read_ads_engagement_counts,
             read_ads_ctr_features=self.read_ads_ctr_features,
@@ -1481,6 +1483,11 @@ class PhoenixKafkaDataset(PhoenixDataset):
 
     @cached_property
     def _history_url_lookup(self) -> HistoryUrlEmbeddingLookup | None:
+        if self.history_url_page_slots > 1 and not self.history_url_ranked_pages:
+            raise ValueError(
+                f"history_url_page_slots={self.history_url_page_slots} needs "
+                "history_url_ranked_pages: a row's other pages are its ranked pages"
+            )
         if self.history_url_embedding_dim <= 0:
             return None
         if not self.history_url_embedding_cache:

@@ -33,7 +33,7 @@ impl FilterNotificationsEndpoint {
             Endpoint::FilterNotifications,
             request_level,
             request,
-            |request, context, request_metrics| async move {
+            |request, request_metrics| async move {
                 metrics::record_batch_size(&request_metrics, request.get_ref().notifications.len());
                 let (level, notifications) = ingress::filter_notifications(
                     request.get_ref(),
@@ -43,13 +43,14 @@ impl FilterNotificationsEndpoint {
                 )?;
                 let response = match notifications {
                     NotificationRequest::Users(users) => {
-                        let judged = context
-                            .scope(self.post_evaluator.evaluate_user_notifications(
+                        let judged = self
+                            .post_evaluator
+                            .evaluate_user_notifications(
                                 level,
                                 &users.facts,
                                 &users.rows,
                                 &request_metrics,
-                            ))
+                            )
                             .await;
                         self.client_switches.log_exposures(&users.facts);
                         respond(
@@ -61,13 +62,14 @@ impl FilterNotificationsEndpoint {
                         )
                     }
                     NotificationRequest::Posts(posts) => {
-                        let evaluations = context
-                            .scope(self.post_evaluator.evaluate_post_notifications(
+                        let evaluations = self
+                            .post_evaluator
+                            .evaluate_post_notifications(
                                 level,
                                 &posts.facts,
                                 &posts.rows,
                                 &request_metrics,
-                            ))
+                            )
                             .await;
                         self.client_switches.log_exposures(&posts.facts);
                         respond(

@@ -774,26 +774,28 @@ mod tests {
         }
     }
 
-        #[tokio::test]
-    async fn a_fosnr_label_an_agent_applied_reads_from_twemcache_as_not_proactive() {
+    #[test]
+    fn a_fosnr_label_an_agent_applied_reads_from_proto_as_not_proactive() {
         use crate::models::{Evaluation, Placement};
         use crate::rules::fixtures::{AUTHOR_ID, appealed};
         use crate::rules::{RuleEngine, SafetyLevel};
-        use xai_safety_label_source::testing::FakeLabels;
+        use xai_safety_label_store_proto as sls_pb;
 
-        let captured = std::fs::read(crate::pinned::crate_path(
-            "tests/fixtures/twemcache_agent_fosnr.mval",
-        ))
-        .unwrap();
+        let labels = sls_pb::SafetyLabelMap {
+            labels: std::collections::HashMap::from([(
+                i32::from(SafetyLabelType::FOSNR_VIOLENT_SPEECH),
+                sls_pb::SafetyLabel {
+                    safety_label_source: Some(sls_pb::safety_label::SafetyLabelSource::ToolAction(
+                        sls_pb::ToolAction {
+                            agent_tool: 1,
+                            actor_ldap: "agent".to_owned(),
+                        },
+                    )),
+                    ..sls_pb::SafetyLabel::default()
+                },
+            )]),
+        };
         let mut post = candidate().build();
-        let labels = FakeLabels::default()
-            .cached(post.post.tweet_id, captured)
-            .into_source()
-            .get(&[post.post.tweet_id], None)
-            .await
-            .remove(&post.post.tweet_id)
-            .and_then(Result::ok)
-            .expect("twemcache holds the post's labels");
         post.post.safety_labels = SafetyLabelMap::from_proto_label_types(&labels);
 
         assert_eq!(

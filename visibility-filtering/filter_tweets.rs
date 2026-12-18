@@ -2,7 +2,7 @@ use crate::ingress;
 use crate::metrics::{self as ft_metrics, Endpoint, RequestLevel, RequestMetrics};
 use crate::params::ClientSwitches;
 use crate::post_evaluator::{NoTrace, PostEvaluator};
-use crate::rules::{SafetyLevel, WireLevel};
+use crate::rules::{Rpc, SafetyLevel, WireLevel};
 use crate::treatment;
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
@@ -32,7 +32,7 @@ impl FilterTweetsEndpoint {
             Endpoint::FilterTweets,
             RequestLevel::of(safety_level.as_ref().ok().copied()),
             request,
-            |request, context, metrics| self.handle_inner(request, context, metrics, safety_level),
+            |request, metrics| self.handle_inner(request, metrics, safety_level),
         )
         .await
     }
@@ -40,24 +40,22 @@ impl FilterTweetsEndpoint {
     async fn handle_inner(
         &self,
         request: Request<vf_pb::VisibilityFilterRequest>,
-        context: xai_x_rpc::CallContext,
         metrics: RequestMetrics,
         safety_level: Result<SafetyLevel, Status>,
     ) -> Result<Response<vf_pb::VisibilityFilterResponse>, Status> {
         let req = request.into_inner();
         ft_metrics::record_batch_size(&metrics, req.tweets.len());
         let safety_level = safety_level?;
-        let request = ingress::filter_tweets(req);
-
-        let request = ingress::filter_tweets_batch(
+        let request = ingress::post_batch(
+            Rpc::FilterTweets,
             self.post_evaluator.rule_engine(),
             &self.client_switches,
-            request.viewer,
             safety_level,
-            request.rows,
+            ingress::filter_tweets(req),
         );
-        let (hydrated, outcomes) = context
-            .scope(self.post_evaluator.run(request, &metrics, &mut NoTrace))
+        let (hydrated, outcomes) = self
+            .post_evaluator
+            .run(request, &metrics, &mut NoTrace)
             .await;
         self.client_switches
             .log_exposures(&hydrated.hydration().viewer().facts);

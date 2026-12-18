@@ -62,6 +62,11 @@ _FADE_DARK_LUMA_RATIO = 0.30
 _FADE_SHIFT_LUMA_DELTA = 20.0
 _FADE_COVER_CORR = 0.85
 
+_HARD_CUT_WORK_MAX_DIM = 160
+_HARD_CUT_RAW_NCC = 0.55
+_HARD_CUT_EDGE_NCC = 0.50
+_HARD_CUT_MIN_CONSECUTIVE_FRAMES = 3
+
 
 def _decode_frame(frame_bytes: bytes) -> np.ndarray | None:
     img = cv2.imdecode(np.frombuffer(frame_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
@@ -487,6 +492,105 @@ def _drop_fade_outliers(
     return stack, raw_median
 
 
+def _luma_and_edge_disagree(
+    a_gray: np.ndarray,
+    b_gray: np.ndarray,
+    *,
+    b_zero: np.ndarray | None = None,
+    b_zero_norm: float | None = None,
+    b_band: np.ndarray | None = None,
+    b_band_norm: float | None = None,
+) -> bool:
+    a0 = a_gray - a_gray.mean()
+    a0_norm = float(np.sqrt((a0 * a0).sum()))
+    if b_zero is None or b_zero_norm is None:
+        b_zero = b_gray - b_gray.mean()
+        b_zero_norm = float(np.sqrt((b_zero * b_zero).sum()))
+    if a0_norm < 1e-3 or b_zero_norm < 1e-3:
+        return False
+    raw_ncc = float((a0 * b_zero).sum() / (a0_norm * b_zero_norm + 1e-6))
+    if raw_ncc >= _HARD_CUT_RAW_NCC:
+        return False
+
+    ab = _band_pass(a_gray)
+    ab = ab - ab.mean()
+    ab_norm = float(np.sqrt((ab * ab).sum()))
+    if b_band is None or b_band_norm is None:
+        b_band = _band_pass(b_gray)
+        b_band = b_band - b_band.mean()
+        b_band_norm = float(np.sqrt((b_band * b_band).sum()))
+    if ab_norm < 1e-3 or b_band_norm < 1e-3:
+        return False
+    edge_ncc = float((ab * b_band).sum() / (ab_norm * b_band_norm + 1e-6))
+    return edge_ncc < _HARD_CUT_EDGE_NCC
+
+
+def _has_hard_scene_cut(stack: np.ndarray, raw_median: np.ndarray) -> bool:
+    clean, clean_med = _drop_fade_outliers(stack, raw_median)
+    if len(clean) < _MIN_FRAMES:
+        return False
+    diffs = np.abs(clean[1:].astype(np.float32) - clean[:-1].astype(np.float32)).mean(
+        axis=(1, 2, 3)
+    )
+    if not (diffs > _SHOT_CUT_DIFF).any():
+        return False
+
+    h, w = clean.shape[1:3]
+    scale = min(1.0, _HARD_CUT_WORK_MAX_DIM / max(h, w))
+    size = (max(16, int(w * scale)), max(16, int(h * scale)))
+    grays = np.stack(
+        [
+            cv2.resize(
+                cv2.cvtColor(f, cv2.COLOR_BGR2GRAY), size, interpolation=cv2.INTER_AREA
+            )
+            for f in clean
+        ]
+    ).astype(np.float32)
+
+    cuts = (
+        [0] + [i + 1 for i, d in enumerate(diffs) if d > _SHOT_CUT_DIFF] + [len(clean)]
+    )
+    seg_meds = [
+        np.median(grays[a:b], axis=0).astype(np.float32)
+        for a, b in zip(cuts[:-1], cuts[1:])
+        if b - a >= _HARD_CUT_MIN_CONSECUTIVE_FRAMES
+    ]
+    for i in range(len(seg_meds)):
+        for j in range(i + 1, len(seg_meds)):
+            if _luma_and_edge_disagree(seg_meds[i], seg_meds[j]):
+                return True
+
+    med_gray = cv2.resize(
+        cv2.cvtColor(np.clip(clean_med, 0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY),
+        size,
+        interpolation=cv2.INTER_AREA,
+    ).astype(np.float32)
+    m0 = med_gray - med_gray.mean()
+    m0_norm = float(np.sqrt((m0 * m0).sum()))
+    mb = _band_pass(med_gray)
+    mb = mb - mb.mean()
+    mb_norm = float(np.sqrt((mb * mb).sum()))
+    if m0_norm < 1e-3 or mb_norm < 1e-3:
+        return False
+
+    run = 0
+    for g in grays:
+        if _luma_and_edge_disagree(
+            g,
+            med_gray,
+            b_zero=m0,
+            b_zero_norm=m0_norm,
+            b_band=mb,
+            b_band_norm=mb_norm,
+        ):
+            run += 1
+            if run >= _HARD_CUT_MIN_CONSECUTIVE_FRAMES:
+                return True
+        else:
+            run = 0
+    return False
+
+
 def _make_pair(orig_u8: np.ndarray, reveal_u8: np.ndarray) -> np.ndarray:
     sep = np.full(
         (orig_u8.shape[0], _PAIR_SEPARATOR_PX, 3), _PAIR_SEPARATOR_GRAY, dtype=np.uint8
@@ -714,6 +818,7 @@ def build_general_overlay_exhibits(
         _above_static_noise_floor(raw_p99, raw_p995)
         and raw_p99 <= _MAX_RESIDUAL_P99
         and whole_score >= _MIN_SCORE
+        and not _has_hard_scene_cut(stack, raw_median)
     ):
         opaque_share = _opaque_motion_share(stack, whole_cover_radius)
         if opaque_share <= _MAX_OPAQUE_MOTION_SHARE:

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,6 +19,7 @@ use crate::ais_client::{
     build_multi_entity_request, call_ais, coerce_intake_request,
 };
 use crate::allowlist::{AllowlistEntry, AllowlistRecord};
+use crate::api_doc::ApiError;
 use crate::auth::KeyId;
 use crate::decision::ActionSpec;
 use crate::facts::EntityType;
@@ -25,6 +27,10 @@ use crate::growthbook::DynamicConfig;
 use crate::growthbook_writer::GrowthBookWriter;
 use crate::metrics;
 use xai_abuse_enforcement_types::action_control::LabelPolicy;
+use xai_abuse_enforcement_types::users::{
+    MAX_RESOLVE_IDENTIFIERS, NormalizedIdentifier, ResolvedUserRow, UserResolveRequest,
+    UserResolveResponse, UserResolveStatus, normalize_user_identifier,
+};
 use xai_abuse_proto::enforcement::{AdminAction, AdminActionEvent, ScoreResult};
 
 const PLUGIN_ID: &str = env!("CARGO_PKG_NAME");
@@ -2281,6 +2287,217 @@ pub async fn handle_allowlist_delete_entity(
             )
         }
     }
+}
+
+#[utoipa::path(
+    post,
+    path = "/users/resolve",
+    tag = "allowlist",
+    security(("BearerAuth" = [])),
+    request_body = UserResolveRequest,
+    responses(
+        (status = 200, description = "Per-identifier resolution results in request order", body = UserResolveResponse),
+        (status = 400, description = "Too many identifiers in a single request", body = ApiError),
+        (status = 503, description = "Gizmoduck client not configured", body = ApiError),
+    ),
+)]
+#[tracing::instrument(skip_all, fields(count = req.identifiers.len()))]
+pub async fn handle_users_resolve(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UserResolveRequest>,
+) -> impl IntoResponse {
+    if req.identifiers.len() > MAX_RESOLVE_IDENTIFIERS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!(
+                    "too many identifiers ({} > max {})",
+                    req.identifiers.len(),
+                    MAX_RESOLVE_IDENTIFIERS
+                ),
+                "max_identifiers": MAX_RESOLVE_IDENTIFIERS,
+            })),
+        );
+    }
+    let Some(gd) = state.gd.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "gizmoduck not configured"})),
+        );
+    };
+
+    let normalized: Vec<NormalizedIdentifier> = req
+        .identifiers
+        .iter()
+        .map(|raw| normalize_user_identifier(raw))
+        .collect();
+
+    let mut unique_names: Vec<String> = Vec::new();
+    let mut seen_names: HashMap<String, usize> = HashMap::new();
+    let mut unique_ids: Vec<i64> = Vec::new();
+    let mut seen_ids: HashMap<i64, usize> = HashMap::new();
+
+    for item in &normalized {
+        match item {
+            NormalizedIdentifier::ScreenName(sn) => {
+                let key = sn.to_ascii_lowercase();
+                if let std::collections::hash_map::Entry::Vacant(e) = seen_names.entry(key) {
+                    e.insert(unique_names.len());
+                    unique_names.push(sn.clone());
+                }
+            }
+            NormalizedIdentifier::UserId(uid) => {
+                if let std::collections::hash_map::Entry::Vacant(e) = seen_ids.entry(*uid) {
+                    e.insert(unique_ids.len());
+                    unique_ids.push(*uid);
+                }
+            }
+            NormalizedIdentifier::Invalid(_) => {}
+        }
+    }
+
+    let (name_results, id_results) = tokio::join!(
+        gd.resolve_screen_names(&unique_names),
+        gd.resolve_user_ids(&unique_ids),
+    );
+
+    let mut rows = Vec::with_capacity(req.identifiers.len());
+    let mut resolved = 0usize;
+    let mut not_found = 0usize;
+    let mut errors = 0usize;
+
+    for (raw, item) in req.identifiers.iter().zip(normalized.iter()) {
+        let row = match item {
+            NormalizedIdentifier::Invalid(reason) => {
+                errors += 1;
+                ResolvedUserRow {
+                    input: raw.clone(),
+                    status: UserResolveStatus::Invalid,
+                    user_id: None,
+                    screen_name: None,
+                    suspended: None,
+                    deactivated: None,
+                    error: Some(reason.clone()),
+                }
+            }
+            NormalizedIdentifier::ScreenName(sn) => {
+                let idx = seen_names[&sn.to_ascii_lowercase()];
+                match name_results.get(idx) {
+                    Some(Ok(Some(u))) => {
+                        resolved += 1;
+                        ResolvedUserRow {
+                            input: raw.clone(),
+                            status: UserResolveStatus::Ok,
+                            user_id: Some(u.user_id),
+                            screen_name: u.screen_name.clone().or_else(|| Some(sn.clone())),
+                            suspended: Some(u.suspended),
+                            deactivated: Some(u.deactivated),
+                            error: None,
+                        }
+                    }
+                    Some(Ok(None)) => {
+                        not_found += 1;
+                        ResolvedUserRow {
+                            input: raw.clone(),
+                            status: UserResolveStatus::NotFound,
+                            user_id: None,
+                            screen_name: Some(sn.clone()),
+                            suspended: None,
+                            deactivated: None,
+                            error: None,
+                        }
+                    }
+                    Some(Err(e)) => {
+                        errors += 1;
+                        ResolvedUserRow {
+                            input: raw.clone(),
+                            status: UserResolveStatus::Error,
+                            user_id: None,
+                            screen_name: Some(sn.clone()),
+                            suspended: None,
+                            deactivated: None,
+                            error: Some(e.to_string()),
+                        }
+                    }
+                    None => {
+                        errors += 1;
+                        ResolvedUserRow {
+                            input: raw.clone(),
+                            status: UserResolveStatus::Error,
+                            user_id: None,
+                            screen_name: Some(sn.clone()),
+                            suspended: None,
+                            deactivated: None,
+                            error: Some("missing gizmoduck batch entry".to_string()),
+                        }
+                    }
+                }
+            }
+            NormalizedIdentifier::UserId(uid) => {
+                let idx = seen_ids[uid];
+                match id_results.get(idx) {
+                    Some(Ok(Some(u))) => {
+                        resolved += 1;
+                        ResolvedUserRow {
+                            input: raw.clone(),
+                            status: UserResolveStatus::Ok,
+                            user_id: Some(u.user_id),
+                            screen_name: u.screen_name.clone(),
+                            suspended: Some(u.suspended),
+                            deactivated: Some(u.deactivated),
+                            error: None,
+                        }
+                    }
+                    Some(Ok(None)) => {
+                        not_found += 1;
+                        ResolvedUserRow {
+                            input: raw.clone(),
+                            status: UserResolveStatus::NotFound,
+                            user_id: Some(*uid),
+                            screen_name: None,
+                            suspended: None,
+                            deactivated: None,
+                            error: None,
+                        }
+                    }
+                    Some(Err(e)) => {
+                        errors += 1;
+                        ResolvedUserRow {
+                            input: raw.clone(),
+                            status: UserResolveStatus::Error,
+                            user_id: Some(*uid),
+                            screen_name: None,
+                            suspended: None,
+                            deactivated: None,
+                            error: Some(e.to_string()),
+                        }
+                    }
+                    None => {
+                        errors += 1;
+                        ResolvedUserRow {
+                            input: raw.clone(),
+                            status: UserResolveStatus::Error,
+                            user_id: Some(*uid),
+                            screen_name: None,
+                            suspended: None,
+                            deactivated: None,
+                            error: Some("missing gizmoduck batch entry".to_string()),
+                        }
+                    }
+                }
+            }
+        };
+        rows.push(row);
+    }
+
+    let body = UserResolveResponse {
+        total: rows.len(),
+        resolved,
+        not_found,
+        errors,
+        results: rows,
+    };
+    (StatusCode::OK, Json(serde_json::to_value(body).unwrap()))
 }
 
 
@@ -5381,6 +5598,94 @@ mod tests {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "a plain account reaches AIS"
             );
+        }
+
+        #[tokio::test]
+        async fn users_resolve_handles_mixed_identifiers_and_errors() {
+            let mut alice = AccountShape::default().user(111);
+            alice.profile = Some(xai_x_thrift::user::Profile {
+                screen_name: Some("Alice".to_owned()),
+                ..Default::default()
+            });
+            let mut bob = AccountShape::default().user(222);
+            bob.profile = Some(xai_x_thrift::user::Profile {
+                screen_name: Some("bob_dev".to_owned()),
+                ..Default::default()
+            });
+            bob.safety = Some(xai_x_thrift::user::Safety {
+                suspended: Some(true),
+                ..Default::default()
+            });
+
+            let gd = GizmoduckCoreClient::from_lookup(Arc::new(FixedUsers {
+                users: [(111, alice), (222, bob)].into(),
+                ..Default::default()
+            }));
+            let mut st = Arc::try_unwrap(test_state(json!({}), None, None).await)
+                .ok()
+                .unwrap();
+            st.gd = Some(gd);
+            let st = Arc::new(st);
+
+            let req = UserResolveRequest {
+                identifiers: vec![
+                    "@alice".into(),
+                    "https://x.com/bob_dev".into(),
+                    "111".into(),
+                    "@nobody_here".into(),
+                    "999999".into(),
+                    "bad-handle!".into(),
+                ],
+            };
+            let (code, body) =
+                response(handle_users_resolve(State(st.clone()), Json(req)).await).await;
+            assert_eq!(code, StatusCode::OK, "{body}");
+            let parsed: UserResolveResponse = serde_json::from_value(body).unwrap();
+            assert_eq!(parsed.total, 6);
+            assert_eq!(parsed.resolved, 3);
+            assert_eq!(parsed.not_found, 2);
+            assert_eq!(parsed.errors, 1);
+
+            assert_eq!(parsed.results[0].status, UserResolveStatus::Ok);
+            assert_eq!(parsed.results[0].user_id, Some(111));
+            assert_eq!(parsed.results[0].screen_name.as_deref(), Some("Alice"));
+            assert_eq!(parsed.results[0].suspended, Some(false));
+
+            assert_eq!(parsed.results[1].status, UserResolveStatus::Ok);
+            assert_eq!(parsed.results[1].user_id, Some(222));
+            assert_eq!(parsed.results[1].screen_name.as_deref(), Some("bob_dev"));
+            assert_eq!(parsed.results[1].suspended, Some(true));
+
+            assert_eq!(parsed.results[2].status, UserResolveStatus::Ok);
+            assert_eq!(parsed.results[2].user_id, Some(111));
+            assert_eq!(parsed.results[2].screen_name.as_deref(), Some("Alice"));
+
+            assert_eq!(parsed.results[3].status, UserResolveStatus::NotFound);
+            assert_eq!(parsed.results[3].user_id, None);
+
+            assert_eq!(parsed.results[4].status, UserResolveStatus::NotFound);
+            assert_eq!(parsed.results[4].user_id, Some(999999));
+
+            assert_eq!(parsed.results[5].status, UserResolveStatus::Invalid);
+
+            let too_many = UserResolveRequest {
+                identifiers: vec!["111".into(); MAX_RESOLVE_IDENTIFIERS + 1],
+            };
+            let (code, _) = response(handle_users_resolve(State(st), Json(too_many)).await).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST);
+
+            let no_gd = test_state(json!({}), None, None).await;
+            let (code, _) = response(
+                handle_users_resolve(
+                    State(no_gd),
+                    Json(UserResolveRequest {
+                        identifiers: vec!["@alice".into()],
+                    }),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
         }
     }
 }

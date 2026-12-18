@@ -14,7 +14,7 @@ use crate::util::phoenix_request::parse_experiment_overrides;
 use crate::util::post_annotations::fetch_post_topics;
 use prost::bytes::Bytes;
 use prost::Message;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tonic::async_trait;
@@ -187,14 +187,29 @@ impl VMRanker {
         candidates: &[PostCandidate],
         weighted: &[f64],
     ) -> Vec<PostLabels> {
-        let ids = top_by_weighted(weighted, query.params.get(EngagementLabelsMaxCandidates))
+        let limit = query.params.get(EngagementLabelsMaxCandidates);
+        let mut seen =
+            FxHashSet::with_capacity_and_hasher(limit.min(candidates.len()), Default::default());
+        let ids = top_by_weighted(weighted, candidates.len())
             .into_iter()
-            .map(|i| source_id(&candidates[i]))
+            .flat_map(|i| {
+                std::iter::once(source_id(&candidates[i]))
+                    .chain(pasted_media_post_ids(&candidates[i]))
+            })
+            .filter(|&id| seen.insert(id))
+            .take(limit)
             .collect();
         let by_id = fetch_post_labels(self.safety_label_client.as_ref(), ids).await;
         candidates
             .iter()
-            .map(|c| by_id.get(&source_id(c)).copied().unwrap_or_default())
+            .map(|c| {
+                let own = by_id.get(&source_id(c)).copied().unwrap_or_default();
+                pasted_media_post_ids(c)
+                    .filter_map(|id| by_id.get(&id))
+                    .fold(own, |labels, original| {
+                        labels.with_video_quality_of(*original)
+                    })
+            })
             .collect()
     }
 }
@@ -208,6 +223,13 @@ fn top_by_weighted(weighted: &[f64], limit: usize) -> Vec<usize> {
 
 fn source_id(candidate: &PostCandidate) -> u64 {
     candidate.retweeted_tweet_id.unwrap_or(candidate.tweet_id)
+}
+
+fn pasted_media_post_ids(candidate: &PostCandidate) -> impl Iterator<Item = u64> + '_ {
+    candidate
+        .content_media
+        .iter()
+        .flat_map(|media| media.source_post_ids.iter().copied())
 }
 
 #[async_trait]
@@ -415,6 +437,7 @@ fn record_fallback(reason: &str, candidate_count: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::candidate::ContentMedia;
     use std::collections::HashMap;
     use std::sync::Mutex;
     use tonic::Status;
@@ -443,33 +466,49 @@ mod tests {
 
     #[derive(Default)]
     struct Labels {
-        lookups: Mutex<usize>,
+        lookups: Mutex<Vec<Vec<u64>>>,
     }
 
     #[async_trait]
     impl TweetSafetyLabelClient for Labels {
         async fn get_safety_labels(
             &self,
-            _tweet_ids: Vec<u64>,
+            tweet_ids: Vec<u64>,
         ) -> Result<SafetyLabelsBatch, Status> {
-            *self.lookups.lock().unwrap() += 1;
             let labeled = |types: &[SafetyLabelType]| {
                 types
                     .iter()
                     .map(|label| (*label, SafetyLabel::default()))
                     .collect()
             };
+            let mut labels = HashMap::from([
+                (
+                    1,
+                    labeled(&[
+                        SafetyLabelType::NEGATIVE_SENTIMENT,
+                        SafetyLabelType::VIDEO_NOT_HIGH_RES,
+                    ]),
+                ),
+                (
+                    2,
+                    labeled(&[
+                        SafetyLabelType::VIDEO_HAS_THIRD_PARTY_WATERMARK,
+                        SafetyLabelType::VIDEO_NOT_HIGH_RES,
+                    ]),
+                ),
+                (
+                    4,
+                    labeled(&[
+                        SafetyLabelType::NEGATIVE_SENTIMENT,
+                        SafetyLabelType::VIDEO_STATIC_OR_NEAR_STATIC,
+                    ]),
+                ),
+                (5, labeled(&[SafetyLabelType::NEGATIVE_SENTIMENT])),
+            ]);
+            labels.retain(|id, _| tweet_ids.contains(id));
+            self.lookups.lock().unwrap().push(tweet_ids);
             Ok(SafetyLabelsBatch {
-                labels: HashMap::from([
-                    (1, labeled(&[SafetyLabelType::NEGATIVE_SENTIMENT])),
-                    (
-                        2,
-                        labeled(&[
-                            SafetyLabelType::VIDEO_HAS_THIRD_PARTY_WATERMARK,
-                            SafetyLabelType::VIDEO_NOT_HIGH_RES,
-                        ]),
-                    ),
-                ]),
+                labels,
                 failures: HashMap::new(),
             })
         }
@@ -483,7 +522,7 @@ mod tests {
                 "rust_home_mixer_vm_ranker_send_engagement_ineligible",
                 "true",
             ),
-            ("rust_home_mixer_engagement_labels_max_candidates", "200"),
+            ("rust_home_mixer_engagement_labels_max_candidates", "5"),
             ("rust_home_mixer_value_model_mode", "weighted"),
             ("rust_home_mixer_vm_ranker_send_pacing_inputs", "false"),
             ("rust_home_mixer_vm_ranker_send_post_topics", "false"),
@@ -530,13 +569,33 @@ mod tests {
                 })
                 .collect()
         };
-        let labeled = [(true, [false; 3]), (false, [true, false, true])];
-        let mut candidates: Vec<PostCandidate> = [1, 2]
-            .map(|tweet_id| PostCandidate {
-                tweet_id,
+        let labeled = [
+            (true, [false, false, true]),
+            (true, [false, false, true]),
+            (false, [false, true, false]),
+            (false, [false, true, false]),
+            (false, [false, true, false]),
+            (false, [true, false, true]),
+            (false, [false; 3]),
+        ];
+        let post = |tweet_id, reposted_post_id, pasted_media_post_ids| PostCandidate {
+            tweet_id,
+            retweeted_tweet_id: reposted_post_id,
+            content_media: Some(ContentMedia {
+                source_post_ids: pasted_media_post_ids,
                 ..Default::default()
-            })
-            .into();
+            }),
+            ..Default::default()
+        };
+        let mut candidates = vec![
+            post(10, Some(1), vec![]),
+            post(12, Some(1), vec![]),
+            post(3, None, vec![4]),
+            post(11, Some(6), vec![4]),
+            post(13, Some(6), vec![4]),
+            post(2, None, vec![]),
+            post(5, None, vec![]),
+        ];
 
         let scored = scorer.score(&query(false), &candidates).await;
         for (candidate, scored) in candidates.iter_mut().zip(scored) {
@@ -548,6 +607,6 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&candidates).unwrap()).unwrap();
         scorer.score(&query(true), &cached).await;
         assert_eq!(sent(), labeled);
-        assert_eq!(*labels.lookups.lock().unwrap(), 1);
+        assert_eq!(*labels.lookups.lock().unwrap(), [[1, 3, 4, 6, 2]]);
     }
 }

@@ -1,66 +1,49 @@
-use std::collections::HashMap;
-use std::sync::Mutex;
+use tokio::sync::watch;
+use tokio_stream::wrappers::TcpListenerStream;
+use tonic::codec::CompressionEncoding;
+use tonic::transport::Server;
+use xai_visibility_filtering_proto::visibility_filtering_service_server::{
+    VisibilityFilteringService, VisibilityFilteringServiceServer,
+};
+use xai_x_rpc::balanced_channel::{LbPolicy, LoadBalancedChannel};
+use xai_x_rpc::endpoint_source::{Endpoint, EndpointSource};
+use xai_x_rpc::retry::RetryConfig;
 
-#[derive(Default)]
-pub(crate) struct RecordingReceiver {
-    counters: Mutex<HashMap<String, u64>>,
-    vm_observations: Mutex<HashMap<String, u64>>,
-}
+use crate::vf_client::XaiVfClient;
 
-impl RecordingReceiver {
-    pub(crate) fn counter(&self, key: &str) -> u64 {
-        *self.counters.lock().unwrap().get(key).unwrap_or(&0)
-    }
+struct FixedEndpoints(watch::Receiver<Vec<Endpoint>>);
 
-    pub(crate) fn series(&self) -> Vec<String> {
-        let counters = self.counters.lock().unwrap();
-        let observations = self.vm_observations.lock().unwrap();
-        let mut series: Vec<String> = counters
-            .keys()
-            .map(|key| format!("incr {key}"))
-            .chain(observations.keys().map(|key| format!("observe_vm {key}")))
-            .collect();
-        series.sort();
-        series
+impl EndpointSource for FixedEndpoints {
+    fn watch(self) -> watch::Receiver<Vec<Endpoint>> {
+        self.0
     }
 }
 
-fn key(name: &str, scopes: &[(&str, &str)]) -> String {
-    let mut key = name.to_string();
-    for (k, v) in scopes {
-        key.push('|');
-        key.push_str(k);
-        key.push('=');
-        key.push_str(v);
-    }
-    key
-}
-
-impl xai_stats_receiver::StatsReceiverExt for RecordingReceiver {
-    fn incr(&self, name: &str, scopes: &[(&str, &str)], value: u64) {
-        *self
-            .counters
-            .lock()
-            .unwrap()
-            .entry(key(name, scopes))
-            .or_default() += value;
-    }
-    fn observe(
-        &self,
-        _: &str,
-        _: &[(&str, &str)],
-        _: f64,
-        _: xai_stats_receiver::HistogramBuckets,
-    ) {
-    }
-    fn observe_expo(&self, _: &str, _: &[(&str, &str)], _: f64) {}
-    fn observe_vm(&self, name: &str, scopes: &[(&str, &str)], _: f64) {
-        *self
-            .vm_observations
-            .lock()
-            .unwrap()
-            .entry(key(name, scopes))
-            .or_default() += 1;
-    }
-    fn gauge(&self, _: &str, _: &[(&str, &str)], _: f64) {}
+pub(crate) async fn serve_xds_stub<S: VisibilityFilteringService>(
+    stub: S,
+    timeout_ms: u64,
+) -> (
+    XaiVfClient,
+    tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(
+        Server::builder()
+            .add_service(
+                VisibilityFilteringServiceServer::new(stub)
+                    .accept_compressed(CompressionEncoding::Zstd)
+                    .send_compressed(CompressionEncoding::Zstd),
+            )
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+    let (_endpoints, rx) = watch::channel(vec![Endpoint::single(addr, 1.0)]);
+    let channel = LoadBalancedChannel::builder(FixedEndpoints(rx))
+        .lb_policy(LbPolicy::penalized_peak_ewma())
+        .channel()
+        .await
+        .unwrap()
+        .with_retries(RetryConfig::for_idempotent());
+    let client = XaiVfClient::from_xds_channel(channel, timeout_ms);
+    (client, server)
 }

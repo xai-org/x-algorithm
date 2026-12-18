@@ -1,15 +1,52 @@
 use crate::clients::strato::{self, EncodeOnlyCodec, ThriftWriter, ToThrift};
+use crate::hydration::batch::{Hydrated, HydrationBatch, RawHydrationBatch};
+use crate::hydration::hydrator::EdgeKey;
+use crate::hydration::sources::{all_map_expired, source, Backends, Expired, Input, SourceFetch};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::iter;
 use thrift::protocol::{TInputProtocol, TOutputProtocol};
 use xai_strato::strato_thrift::{strato_decode, MValProtocol, StratoRead};
 use xai_strato::{encode, StratoGrpc};
+#[cfg(test)]
+use {
+    crate::hydration::hydrator::UserPair, crate::hydration::sources::InMemoryCall,
+    std::collections::HashSet,
+};
 
 const IS_MEMBER_COLUMN: &str = "trusted-friends/visibility-filtering/isMember.TrustedFriendsList";
 const IS_OWNER_COLUMN: &str = "trusted-friends/visibility-filtering/isOwner.TrustedFriendsList";
 
-pub async fn batch_is_member_or_owner(
+impl SourceFetch for source::TrustedFriends {
+    const DECIDES_EXISTENCE: bool = false;
+    type Key = EdgeKey;
+    type Reply = RawHydrationBatch<bool>;
+
+    async fn fetch(backends: &Backends, input: &Input<'_>) -> Result<Self::Reply, Expired> {
+        let Some(viewer_id) = input.viewer_id else {
+            return Ok(HydrationBatch::default());
+        };
+        let answers = batch_is_member_or_owner(&backends.strato, viewer_id, input.keys).await;
+        if all_map_expired(input.keys.iter().copied(), &answers) {
+            return Err(Expired);
+        }
+        Ok(HydrationBatch::from_results_with(
+            input.keys.iter().copied(),
+            answers,
+            |answer| Hydrated::from(answer.map(Some)),
+        ))
+    }
+
+    #[cfg(test)]
+    type World = HashSet<UserPair>;
+
+    #[cfg(test)]
+    fn in_memory(world: &Self::World, input: &Input<'_>, call: &InMemoryCall<'_>) -> Self::Reply {
+        call.viewer_edges(input, world)
+    }
+}
+
+async fn batch_is_member_or_owner(
     grpc: &StratoGrpc,
     viewer_id: u64,
     list_ids: &[u64],
@@ -26,7 +63,7 @@ pub async fn batch_is_member_or_owner(
     list_ids.iter().copied().zip(lists).collect()
 }
 
-pub(crate) fn key(list_id: u64, viewer_id: u64) -> Vec<u8> {
+pub(in crate::hydration::sources) fn key(list_id: u64, viewer_id: u64) -> Vec<u8> {
     let view = View {
         user_id: viewer_id.cast_signed(),
     };

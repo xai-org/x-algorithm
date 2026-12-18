@@ -34,8 +34,7 @@ fn lists_countries(control: &ConversationControl) -> bool {
 
 impl Store<'_> {
     fn tweet_features(&self, row: &RequestRow) -> Option<&TweetFeatures> {
-        self.request_fetcher::<source::TesTweetForVisibility>()
-            .get(row.tweet_id?.0)
+        self.tweet_features_by_id(row.tweet_id?.0)
     }
 
     fn article_media_needed(&self, row: &RequestRow, tweet: &TweetFeatures) -> bool {

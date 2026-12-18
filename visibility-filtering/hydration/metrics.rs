@@ -5,12 +5,12 @@ use strum::VariantArray;
 use tracing::debug;
 
 use crate::hydration::batch::{Hydrated, HydrationBatch, RawHydrationBatch};
+use crate::hydration::decode::tweet::TweetState;
 use crate::hydration::sources::Expired;
-use crate::hydration::tweet_source::TweetState;
 use crate::metrics::families::{
-    FALLBACK_CACHE_KEYS, FALLBACK_CACHE_RESIDENT_KEYS, FLOCK_MISSING_KEYS, HYDRATOR_CANDIDATES,
-    HYDRATOR_KEYS, HYDRATOR_LATENCY_MS, HYDRATOR_REQUESTS, PURE_CORE_CACHE_BATCHES,
-    PURE_CORE_CACHE_KEYS, REQUESTS_BY_COUNTRY, TWEET_STATE_KEYS, VIEWER_COUNTRY_LOOKUPS,
+    FALLBACK_CACHE_KEYS, FALLBACK_CACHE_RESIDENT_KEYS, HYDRATOR_CANDIDATES, HYDRATOR_KEYS,
+    HYDRATOR_LATENCY_MS, HYDRATOR_REQUESTS, PURE_CORE_CACHE_BATCHES, PURE_CORE_CACHE_KEYS,
+    REQUESTS_BY_COUNTRY, TWEET_STATE_KEYS,
 };
 use crate::metrics::{Metrics, RequestMetrics};
 use crate::params::CountryList;
@@ -199,10 +199,6 @@ pub(crate) fn record_keyed_hydrator_request<K, V>(
         .observe(&HYDRATOR_LATENCY_MS, [backend, call], latency_ms);
 }
 
-pub(crate) fn record_viewer_country(metrics: &RequestMetrics, result: &'static str) {
-    metrics.count(&VIEWER_COUNTRY_LOOKUPS, [result], 1);
-}
-
 pub(crate) fn record_tweet_states(
     metrics: &RequestMetrics,
     states: RawHydrationBatch<TweetState>,
@@ -257,15 +253,6 @@ pub(crate) fn record_request_country(metrics: &Metrics, request_country: Option<
         [request_country_label(request_country)],
         1,
     );
-}
-
-pub(crate) fn record_flock_missing_keys(
-    metrics: &RequestMetrics,
-    backend: &str,
-    call: &str,
-    keys: usize,
-) {
-    metrics.count(&FLOCK_MISSING_KEYS, [backend, call], keys as u64);
 }
 
 #[derive(Default)]

@@ -941,6 +941,11 @@ def make_trainer(config_name: str, mparams: dict, dataset_type: str) -> RecsysTr
             concat_history_web_conv_time_on_site=mparams.get(
                 "concat_history_web_conv_time_on_site", False
             ),
+            history_bridge_prob_buckets=mparams.get("history_bridge_prob_buckets", 0),
+            history_web_conv_time_on_site_buckets=mparams.get(
+                "history_web_conv_time_on_site_buckets", 0
+            ),
+            history_web_conv_source_emb=mparams.get("history_web_conv_source_emb", False),
             add_history_web_conv_value=mparams.get("add_history_web_conv_value", False),
             wallclock_recency=mparams.get("wallclock_recency", False),
             ads_counts_emb_dim=mparams.get("ads_counts_emb_dim", 0),

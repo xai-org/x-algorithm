@@ -1,9 +1,7 @@
 use crate::evaluated::EvaluationResult;
 use crate::models::{Action, DropReason, FilteredReason, SafetyResult};
-use crate::vf_rpc::{
-    connect_vf_client, decode_exact, make_vf_client, vf_channel_params, CallConfig, VfChannel,
-    DEFAULT_VF_TIMEOUT_MS, EVALUATE_TWEETS, FILTER_TWEETS,
-};
+use crate::notifications::{NotificationBatch, NotificationOutcome};
+use crate::search::{SearchOutcome, SearchRequest};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -14,11 +12,16 @@ use thrift::protocol::{
     TFieldIdentifier, TInputProtocol, TOutputProtocol, TStructIdentifier, TType,
 };
 use tonic::async_trait;
+use tonic::codec::CompressionEncoding;
 use tonic::transport::Channel;
 use xai_strato::{
     decode, encode, MValCodec, StratoGrpc, StratoGrpcConfig, StratoResult, StratoValue,
 };
 use xai_twittercontext_proto::TwitterContextViewer;
+use xai_visibility_common::client_rpc::{
+    build_channel, env_override, visibility_tls_domain, CallConfig, ChannelError, ChannelParams,
+    ClientRpc, VisibilityChannel,
+};
 use xai_visibility_filtering_proto as vf_pb;
 use xai_visibility_filtering_proto::visibility_filtering_service_client::VisibilityFilteringServiceClient;
 
@@ -219,19 +222,151 @@ impl VfClient for StratoVfClient {
 
 pub(crate) const XAI_VF_MAX_BATCH_SIZE: usize = 50;
 
+const DEFAULT_VF_TIMEOUT_MS: u64 = 400;
+const DEFAULT_VF_XDS_LISTENER: &str = "xai-vf-service.prod.visibility:grpc";
+const VF_XDS_LISTENER_ENV: &str = "VF_CLIENT_XDS_LISTENER";
+
+pub(crate) const FILTER_TWEETS: ClientRpc = ClientRpc {
+    requests: "vf_client_filter_tweets_requests",
+    latency_ms: "vf_client_filter_tweets_latency_ms",
+    batch_errors: "vf_client_filter_tweets_batch_errors",
+    batch_latency_ms: None,
+    failed_tweets: Some("vf_client_filter_tweets_failed_tweets"),
+};
+
+const EVALUATE_TWEETS: ClientRpc = ClientRpc {
+    requests: "vf_client_evaluate_tweets_requests",
+    latency_ms: "vf_client_evaluate_tweets_latency_ms",
+    batch_errors: "vf_client_evaluate_tweets_batch_errors",
+    batch_latency_ms: None,
+    failed_tweets: None,
+};
+
+const FILTER_NOTIFICATIONS: ClientRpc = ClientRpc {
+    requests: "vf_client_filter_notifications_requests",
+    latency_ms: "vf_client_filter_notifications_latency_ms",
+    batch_errors: "vf_client_filter_notifications_batch_errors",
+    batch_latency_ms: None,
+    failed_tweets: None,
+};
+
+const FILTER_SEARCH: ClientRpc = ClientRpc {
+    requests: "vf_client_filter_search_requests",
+    latency_ms: "vf_client_filter_search_latency_ms",
+    batch_errors: "vf_client_filter_search_batch_errors",
+    batch_latency_ms: None,
+    failed_tweets: None,
+};
+
+fn vf_xds_listener(override_value: Option<&str>) -> String {
+    env_override(override_value, DEFAULT_VF_XDS_LISTENER.to_owned())
+}
+
+fn make_vf_client(
+    channel: VisibilityChannel,
+) -> VisibilityFilteringServiceClient<VisibilityChannel> {
+    VisibilityFilteringServiceClient::new(channel)
+        .send_compressed(CompressionEncoding::Zstd)
+        .accept_compressed(CompressionEncoding::Zstd)
+}
+
+fn decode_exact<In, Out>(
+    expected: usize,
+    items: Vec<In>,
+    count_err: &str,
+    decode: impl FnMut(In) -> Result<Out>,
+) -> Result<Vec<Out>> {
+    anyhow::ensure!(items.len() == expected, "{count_err}");
+    items.into_iter().map(decode).collect()
+}
+
+#[derive(Clone)]
 pub struct XaiVfClient {
-    client: VisibilityFilteringServiceClient<VfChannel>,
+    client: VisibilityFilteringServiceClient<VisibilityChannel>,
     config: CallConfig,
 }
 
 impl XaiVfClient {
     #[cfg(test)]
+    pub(crate) fn from_xds_channel(
+        channel: xai_x_rpc::retry::RetryingChannel<
+            xai_x_rpc::balanced_channel::LoadBalancedChannel,
+        >,
+        timeout_ms: u64,
+    ) -> Self {
+        Self {
+            client: make_vf_client(VisibilityChannel::Xds(channel)),
+            config: CallConfig::new(Duration::from_millis(timeout_ms)),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_stats(
         mut self,
-        stats: Arc<dyn xai_stats_receiver::StatsReceiverExt>,
+        stats: Arc<xai_visibility_common::testing::Recording>,
     ) -> Self {
         self.config.set_stats(stats);
         self
+    }
+
+    pub async fn filter_tweets(
+        &self,
+        tweet_ids: &[u64],
+        safety_level: SafetyLevel,
+        viewer_id: Option<u64>,
+        country_code: Option<&str>,
+    ) -> HashMap<u64, Result<TweetVisibility>> {
+        if tweet_ids.is_empty() {
+            return HashMap::new();
+        }
+        let call = self.config.start(&FILTER_TWEETS);
+        let country_code = country_code.filter(|c| !c.is_empty()).map(str::to_owned);
+        let safety_level_proto = to_proto_safety_level(safety_level) as i32;
+
+        let chunks = tweet_ids.chunks(XAI_VF_MAX_BATCH_SIZE);
+        let responses = futures::future::join_all(chunks.clone().map(|chunk| {
+            let country_code = country_code.clone();
+            let mut client = self.client.clone();
+            let call = &call;
+            async move {
+                let tweets = chunk
+                    .iter()
+                    .map(|&tweet_id| vf_pb::TweetInput {
+                        tweet_id,
+                        author_id: None,
+                    })
+                    .collect();
+                let request = tonic::Request::new(vf_pb::VisibilityFilterRequest {
+                    safety_level: safety_level_proto,
+                    tweets,
+                    viewer_id,
+                    country_code,
+                });
+                call.send(request, |req| client.filter_tweets(req))
+                    .await
+                    .map(|r| chunk_results(chunk, r.results))
+            }
+        }))
+        .await;
+
+        let mut out: HashMap<u64, Result<TweetVisibility>> =
+            HashMap::with_capacity(tweet_ids.len());
+        for (chunk, answered) in chunks.zip(responses) {
+            match answered {
+                Ok(chunk_map) => out.extend(chunk_map.into_iter().map(|(id, v)| (id, Ok(v)))),
+                Err(status) => {
+                    for &tweet_id in chunk {
+                        out.entry(tweet_id).or_insert_with(|| {
+                            Err(anyhow!("Rust VF filter_tweets error: {status}"))
+                        });
+                    }
+                }
+            }
+        }
+
+        let failed_ids = out.values().filter(|v| v.is_err()).count();
+        call.answered(failed_ids);
+        out
     }
 
     pub async fn evaluate_tweets(
@@ -275,17 +410,90 @@ impl XaiVfClient {
             .context("VF evaluation plan missed a request index")
     }
 
+    pub async fn filter_notifications(
+        &self,
+        recipient_id: u64,
+        batch: NotificationBatch<'_>,
+    ) -> Result<Vec<NotificationOutcome>> {
+        let Some(request) = batch.into_request(recipient_id) else {
+            return Ok(Vec::new());
+        };
+        let call = self.config.start(&FILTER_NOTIFICATIONS);
+        let sent = request.notifications.len();
+        let rpc = tonic::Request::new(request);
+        let mut client = self.client.clone();
+        let outcomes = call
+            .send(rpc, |req| client.filter_notifications(req))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|response| {
+                decode_exact(
+                    sent,
+                    response.results,
+                    "VF notification count mismatch",
+                    |result| NotificationOutcome::decode(result.outcome),
+                )
+            });
+        call.finish(outcomes)
+    }
+
+    pub async fn filter_search(
+        &self,
+        request: SearchRequest<'_>,
+        metadata: &tonic::metadata::MetadataMap,
+    ) -> Result<Vec<SearchOutcome>> {
+        if request.post_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if request.safety_level == xai_x_thrift::safety_level::SafetyLevel::FILTER_NONE {
+            return Ok(vec![SearchOutcome::Allowed; request.post_ids.len()]);
+        }
+        let call = self.config.start(&FILTER_SEARCH);
+        let search_context = Some(request.search_context.into_proto());
+        let chunks = request.post_ids.chunks(XAI_VF_MAX_BATCH_SIZE).map(|chunk| {
+            let mut client = self.client.clone();
+            let call = &call;
+            let mut rpc = tonic::Request::new(vf_pb::FilterSearchRequest {
+                safety_level: request.safety_level.0,
+                viewer_id: request.viewer_id,
+                post_ids: chunk.to_vec(),
+                search_context,
+            });
+            *rpc.metadata_mut() = metadata.clone();
+            async move {
+                let response = call.send(rpc, |req| client.filter_search(req)).await?;
+                decode_exact(
+                    chunk.len(),
+                    response.results,
+                    "VF search count mismatch",
+                    |result| SearchOutcome::decode(result.outcome),
+                )
+            }
+        });
+        let outcomes = futures::future::try_join_all(chunks)
+            .await
+            .map(|chunks| chunks.into_iter().flatten().collect());
+        call.finish(outcomes)
+    }
+
     pub fn from_channel(channel: Channel) -> Self {
         Self {
-            client: make_vf_client(VfChannel::Direct(channel)),
+            client: make_vf_client(VisibilityChannel::Direct(channel)),
             config: CallConfig::new(Duration::from_millis(DEFAULT_VF_TIMEOUT_MS)),
         }
     }
 
     pub async fn connect(datacenter: &str) -> Result<Self> {
-        let params = vf_channel_params("vf-filter-tweets", datacenter);
+        let params = ChannelParams {
+            name: "vf-filter-tweets",
+            listener: vf_xds_listener(std::env::var(VF_XDS_LISTENER_ENV).ok().as_deref()),
+            tls_domain: visibility_tls_domain("visibility-filtering-service", datacenter),
+        };
+        let channel = build_channel(&params).await.map_err(|e| match e {
+            ChannelError::Config(e) | ChannelError::Connect(e) => e,
+        })?;
         Ok(Self {
-            client: connect_vf_client(&params).await?,
+            client: make_vf_client(channel),
             config: CallConfig::new(Duration::from_millis(DEFAULT_VF_TIMEOUT_MS)),
         })
     }
@@ -430,61 +638,9 @@ impl VfClient for XaiVfClient {
         for_user_id: u64,
         context: Option<TwitterContextViewer>,
     ) -> HashMap<u64, Result<TweetVisibility>> {
-        if tweet_ids.is_empty() {
-            return HashMap::new();
-        }
-        let call = self.config.start(&FILTER_TWEETS);
-        let country_code = context
-            .map(|v| v.request_country_code)
-            .filter(|c| !c.is_empty());
-        let safety_level_proto = to_proto_safety_level(safety_level) as i32;
-
-        let chunks = tweet_ids.chunks(XAI_VF_MAX_BATCH_SIZE);
-        let responses = futures::future::join_all(chunks.clone().map(|chunk| {
-            let country_code = country_code.clone();
-            let mut client = self.client.clone();
-            let call = &call;
-            async move {
-                let tweets = chunk
-                    .iter()
-                    .map(|&tweet_id| vf_pb::TweetInput {
-                        tweet_id,
-                        author_id: None,
-                    })
-                    .collect();
-
-                let request = tonic::Request::new(vf_pb::VisibilityFilterRequest {
-                    safety_level: safety_level_proto,
-                    tweets,
-                    viewer_id: Some(for_user_id),
-                    country_code,
-                });
-
-                call.send(request, |req| client.filter_tweets(req))
-                    .await
-                    .map(|r| chunk_results(chunk, r.results))
-            }
-        }))
-        .await;
-
-        let mut out: HashMap<u64, Result<TweetVisibility>> =
-            HashMap::with_capacity(tweet_ids.len());
-        for (chunk, answered) in chunks.zip(responses) {
-            match answered {
-                Ok(chunk_map) => out.extend(chunk_map.into_iter().map(|(id, v)| (id, Ok(v)))),
-                Err(status) => {
-                    for &tweet_id in chunk {
-                        out.entry(tweet_id).or_insert_with(|| {
-                            Err(anyhow!("Rust VF filter_tweets error: {status}"))
-                        });
-                    }
-                }
-            }
-        }
-
-        let failed_ids = out.values().filter(|v| v.is_err()).count();
-        call.answered(failed_ids);
-        out
+        let country_code = context.as_ref().map(|v| v.request_country_code.as_str());
+        self.filter_tweets(&tweet_ids, safety_level, Some(for_user_id), country_code)
+            .await
     }
 }
 
@@ -540,13 +696,14 @@ mod tests {
 mod rust_vf_tests {
     use super::*;
     use crate::models::Action;
-    use crate::test_support::RecordingReceiver;
-    use crate::vf_rpc::{RpcCall, EVALUATION_DEADLINE_EXCEEDED};
     use tokio::sync::Mutex;
     use tokio_stream::wrappers::TcpListenerStream;
-    use tonic::codec::CompressionEncoding;
     use tonic::transport::Server;
     use tonic::{Request, Response, Status};
+    use xai_visibility_common::client_rpc::{
+        grpc_timeout_expired, RpcCall, EVALUATION_DEADLINE_EXCEEDED,
+    };
+    use xai_visibility_common::testing::Recording;
     use xai_visibility_filtering_proto::visibility_filtering_service_server::{
         VisibilityFilteringService, VisibilityFilteringServiceServer,
     };
@@ -666,9 +823,9 @@ mod rust_vf_tests {
         stub: EvaluateStub,
         client_timeout_ms: u64,
         tweet_count: usize,
-    ) -> (Result<Vec<EvaluationResult>>, Arc<RecordingReceiver>) {
+    ) -> (Result<Vec<EvaluationResult>>, Arc<Recording>) {
         let (channel, handle) = serve_stub(stub).await;
-        let sr = Arc::new(RecordingReceiver::default());
+        let sr = Arc::new(Recording::default());
         let client = XaiVfClient::from_channel(channel)
             .with_timeout_ms(client_timeout_ms)
             .with_stats(sr.clone());
@@ -739,11 +896,17 @@ mod rust_vf_tests {
         .await;
         assert!(failed.is_err());
         assert_eq!(
-            sr.counter("vf_client_evaluate_tweets_requests|outcome=failed"),
+            sr.count(
+                "vf_client_evaluate_tweets_requests",
+                &[("outcome", "failed")]
+            ),
             1
         );
         assert_eq!(
-            sr.counter("vf_client_evaluate_tweets_batch_errors|code=unavailable"),
+            sr.count(
+                "vf_client_evaluate_tweets_batch_errors",
+                &[("code", "unavailable")],
+            ),
             1
         );
         let (deadline, sr) = evaluate_against(
@@ -764,7 +927,10 @@ mod rust_vf_tests {
             Some(tonic::Code::DeadlineExceeded)
         );
         assert_eq!(
-            sr.counter("vf_client_evaluate_tweets_requests|outcome=failed"),
+            sr.count(
+                "vf_client_evaluate_tweets_requests",
+                &[("outcome", "failed")]
+            ),
             1
         );
         assert!(sr
@@ -781,16 +947,87 @@ mod rust_vf_tests {
         .await;
         let mut rpc = tonic::Request::new(vf_pb::EvaluateTweetsRequest::default());
         rpc.set_timeout(Duration::from_millis(50));
-        let status = make_vf_client(VfChannel::Direct(channel))
+        let status = make_vf_client(VisibilityChannel::Direct(channel))
             .evaluate_tweets(rpc)
             .await
             .unwrap_err();
         handle.abort();
-        let sr = Arc::new(RecordingReceiver::default());
+        let sr = Arc::new(Recording::default());
         RpcCall::with_receiver(&EVALUATE_TWEETS, Some(sr.clone()), Duration::from_secs(5))
             .batch(Duration::ZERO, Some(&status));
         assert_eq!(
-            sr.counter("vf_client_evaluate_tweets_batch_errors|code=deadline_exceeded"),
+            sr.count(
+                "vf_client_evaluate_tweets_batch_errors",
+                &[("code", "deadline_exceeded")],
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn xds_listener_defaults_and_overrides() {
+        assert_eq!(
+            DEFAULT_VF_XDS_LISTENER,
+            "xai-vf-service.prod.visibility:grpc"
+        );
+        assert_eq!(vf_xds_listener(None), DEFAULT_VF_XDS_LISTENER);
+        assert_eq!(vf_xds_listener(Some("")), DEFAULT_VF_XDS_LISTENER);
+        assert_eq!(vf_xds_listener(Some("  ")), DEFAULT_VF_XDS_LISTENER);
+        assert_eq!(
+            vf_xds_listener(Some("xai-vf-service.staging.visibility:grpc")),
+            "xai-vf-service.staging.visibility:grpc"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_normalizes_tonic_timeout_expired_to_deadline_exceeded() {
+        let (channel, handle) = serve_stub(EvaluateStub {
+            hang: true,
+            ..Default::default()
+        })
+        .await;
+        let mut rpc = tonic::Request::new(vf_pb::EvaluateTweetsRequest::default());
+        rpc.set_timeout(Duration::from_millis(10));
+        let timeout_status = VisibilityFilteringServiceClient::new(channel)
+            .evaluate_tweets(rpc)
+            .await
+            .unwrap_err();
+        handle.abort();
+        assert_eq!(timeout_status.code(), tonic::Code::Cancelled);
+        assert!(grpc_timeout_expired(&timeout_status));
+
+        let sr = Arc::new(Recording::default());
+        let call = RpcCall::with_receiver(&FILTER_TWEETS, Some(sr.clone()), Duration::from_secs(5));
+        let err = call
+            .send(tonic::Request::new(()), |_| async {
+                Err::<tonic::Response<()>, _>(timeout_status)
+            })
+            .await
+            .unwrap_err();
+        let plain_cancel = call
+            .send(tonic::Request::new(()), |_| async {
+                Err::<tonic::Response<()>, _>(tonic::Status::cancelled("caller aborted"))
+            })
+            .await
+            .unwrap_err();
+        call.answered(2);
+
+        assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+        assert_eq!(err.message(), EVALUATION_DEADLINE_EXCEEDED);
+        assert_eq!(plain_cancel.code(), tonic::Code::Cancelled);
+        assert_eq!(plain_cancel.message(), "caller aborted");
+        assert_eq!(
+            sr.count(
+                "vf_client_filter_tweets_batch_errors",
+                &[("code", "deadline_exceeded")],
+            ),
+            1
+        );
+        assert_eq!(
+            sr.count(
+                "vf_client_filter_tweets_batch_errors",
+                &[("code", "cancelled")],
+            ),
             1
         );
     }

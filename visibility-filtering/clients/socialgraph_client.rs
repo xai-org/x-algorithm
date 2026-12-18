@@ -1,23 +1,17 @@
-use crate::clients::hedge::{status_expired, HedgeBudget};
-use crate::metrics::Metrics;
 use anyhow::Context;
 use rustc_hash::FxHashSet;
-use std::time::Duration;
 use tonic::async_trait;
 use tonic::metadata::MetadataMap;
-use tracing::warn;
 use xai_flock_client::{FlockClient, FlockClientConfig, FlockTlsConfig};
 use xai_flock_proto::{
     EdgeState, LongList, Page, QueryTerm, Results, SelectOperation, SelectOperationType,
     SelectQuery, SelectRequest,
 };
 use xai_x_rpc::balanced_channel::LbPolicy;
-use xai_x_rpc::retry::is_retryable_error;
 
 const REVERSE_EDGE_CHUNK_SIZE: usize = 500;
 
 const FLOCK_APERTURE_SIZE: usize = 12;
-const HEDGE_DELAY: Duration = Duration::from_millis(8);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, strum::IntoStaticStr, strum::VariantArray)]
 #[strum(serialize_all = "snake_case")]
@@ -85,8 +79,6 @@ pub trait SocialgraphClient: Send + Sync {
         &self,
         viewer_id: Option<u64>,
         queries: &[EdgeQuery],
-        label: (&'static str, &'static str),
-        metrics: &Metrics,
     ) -> Result<Vec<Option<FxHashSet<u64>>>, tonic::Status>;
 }
 
@@ -176,7 +168,6 @@ fn decode_edge_sets(counts: &[usize], results: Vec<Results>) -> Vec<Option<FxHas
 pub struct ProdSocialgraphClient {
     flock_client: FlockClient,
     metadata: Option<MetadataMap>,
-    hedge_budget: HedgeBudget,
 }
 
 impl ProdSocialgraphClient {
@@ -210,7 +201,6 @@ impl ProdSocialgraphClient {
         Ok(Self {
             flock_client,
             metadata,
-            hedge_budget: HedgeBudget::new(),
         })
     }
 }
@@ -221,46 +211,16 @@ impl SocialgraphClient for ProdSocialgraphClient {
         &self,
         viewer_id: Option<u64>,
         queries: &[EdgeQuery],
-        label: (&'static str, &'static str),
-        metrics: &Metrics,
     ) -> Result<Vec<Option<FxHashSet<u64>>>, tonic::Status> {
-        let (request, counts) = select_request(viewer_id, queries)?;
-        let mut first_request = Some(request);
-        let metadata = self.metadata.as_ref();
-        let response = self
-            .hedge_budget
-            .run_unary(
-                HEDGE_DELAY,
-                metrics,
-                label,
-                |err| is_retryable_error(err),
-                status_expired,
-                || {
-                    let body = first_request.take();
-                    let mut client = self.flock_client.inner().clone();
-                    async move {
-                        let body = match body {
-                            Some(body) => body,
-                            None => select_request(viewer_id, queries)?.0,
-                        };
-                        let mut request = tonic::Request::new(body);
-                        if let Some(metadata) = metadata {
-                            *request.metadata_mut() = metadata.clone();
-                        }
-                        xai_x_rpc::apply_call_deadline(&mut request);
-                        client.select(request).await
-                    }
-                },
-            )
-            .await;
-        match response {
-            Ok(resp) => Ok(decode_edge_sets(&counts, resp.into_inner().results)),
-            Err(e) => {
-                let graphs: Vec<Graph> = queries.iter().map(|query| query.graph).collect();
-                warn!(error = %e, ?graphs, "FlockDB select failed");
-                Err(e)
-            }
+        let (body, counts) = select_request(viewer_id, queries)?;
+        let mut request = tonic::Request::new(body);
+        if let Some(metadata) = &self.metadata {
+            *request.metadata_mut() = metadata.clone();
         }
+        xai_x_rpc::apply_call_deadline(&mut request);
+        let mut client = self.flock_client.inner().clone();
+        let response = client.select(request).await?;
+        Ok(decode_edge_sets(&counts, response.into_inner().results))
     }
 }
 

@@ -1,8 +1,8 @@
 use super::socialgraph::FlockWorld;
 use super::*;
 use crate::clients::socialgraph_client::Graph;
+use crate::hydration::decode::tweet::TweetState;
 use crate::hydration::hydrator::UserPair;
-use crate::hydration::tweet_source::TweetState;
 use crate::models::{ArticleLifecycle, CommunityModeration, TweetFeatures};
 use rustc_hash::FxHashMap;
 use std::collections::HashMap;
@@ -14,7 +14,7 @@ use xai_core_entities::entities::{
     ConversationControl, ConversationControlArm, GizmoduckUser, GizmoduckUserResult, PureCoreData,
     QuotedTweet, Safety, UserResponseState,
 };
-use xai_visibility_filtering_proto as vf_pb;
+use xai_safety_label_store_proto as sls_pb;
 
 pub(crate) fn found_user(user_id: u64) -> GizmoduckUserResult {
     GizmoduckUserResult {
@@ -51,6 +51,13 @@ pub(crate) fn control(
         invite_via_mention: None,
         allowed_country_codes: countries.iter().map(|c| (*c).to_owned()).collect(),
     }
+}
+
+fn strip_media_restrictions(mut tweet: TweetFeatures) -> TweetFeatures {
+    tweet.media.has_dmca_media = false;
+    tweet.media.geo_allow_list.clear();
+    tweet.media.geo_deny_list.clear();
+    tweet
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -227,6 +234,9 @@ impl InMemorySources {
         .hold::<source::TesTweetForVisibility>(|tweets| {
             tweets.entry(tweet_id).or_default();
         })
+        .hold::<source::TesTweetForVisibilityCore>(|tweets| {
+            tweets.entry(tweet_id).or_default();
+        })
     }
 
     pub(crate) fn retweet(
@@ -249,16 +259,26 @@ impl InMemorySources {
         self.hold::<source::TesTweetForVisibility>(|tweets| {
             tweets.remove(&tweet_id);
         })
+        .hold::<source::TesTweetForVisibilityCore>(|tweets| {
+            tweets.remove(&tweet_id);
+        })
     }
 
     pub(crate) fn tweet_features(self, tweet_id: u64, tweet: TweetFeatures) -> Self {
+        let core = strip_media_restrictions(tweet.clone());
         self.hold::<source::TesTweetForVisibility>(|tweets| {
             tweets.insert(tweet_id, tweet);
+        })
+        .hold::<source::TesTweetForVisibilityCore>(|tweets| {
+            tweets.insert(tweet_id, core);
         })
     }
 
     pub(crate) fn community_post(self, tweet_id: u64, community_id: u64) -> Self {
         self.hold::<source::TesTweetForVisibility>(|tweets| {
+            tweets.entry(tweet_id).or_default().community_id = NonZeroU64::new(community_id);
+        })
+        .hold::<source::TesTweetForVisibilityCore>(|tweets| {
             tweets.entry(tweet_id).or_default().community_id = NonZeroU64::new(community_id);
         })
     }
@@ -276,6 +296,9 @@ impl InMemorySources {
         .hold::<source::TesTweetForVisibility>(|tweets| {
             tweets.entry(outer).or_default().quoted_tweet_id = NonZeroU64::new(tweet_id);
         })
+        .hold::<source::TesTweetForVisibilityCore>(|tweets| {
+            tweets.entry(outer).or_default().quoted_tweet_id = NonZeroU64::new(tweet_id);
+        })
     }
 
     pub(crate) fn tweet_state(self, tweet_id: u64, state: TweetState) -> Self {
@@ -284,7 +307,7 @@ impl InMemorySources {
         })
     }
 
-    pub(crate) fn labels(self, tweet_id: u64, labels: vf_pb::SafetyLabelMap) -> Self {
+    pub(crate) fn labels(self, tweet_id: u64, labels: sls_pb::SafetyLabelMap) -> Self {
         self.hold::<source::SafetyLabels>(|held| {
             held.insert(tweet_id, Arc::new(labels));
         })

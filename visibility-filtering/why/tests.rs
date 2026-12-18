@@ -38,8 +38,8 @@ async fn judge(sources: Arc<InMemorySources>, viewer: u64, levels: &[&str]) -> V
 async fn judge_ask(sources: Arc<InMemorySources>, ask: Ask) -> Vec<LevelWhy> {
     let why = Why::new(
         sources,
+        RuleEngine::for_tests(),
         FallbackCaches::default(),
-        Arc::new(CountryLists::starting_at_default()),
         ClientSwitches::for_tests(),
         Metrics::none(),
     );
@@ -278,8 +278,8 @@ async fn vf_why_agrees_with_serving_evaluator_and_wire_endpoints() {
     let switches = ClientSwitches::for_tests();
     let why = Arc::new(Why::new(
         Arc::clone(&sources),
+        RuleEngine::for_tests(),
         FallbackCaches::default(),
-        Arc::new(CountryLists::starting_at_default()),
         switches.clone(),
         Metrics::none(),
     ));
@@ -353,12 +353,19 @@ async fn vf_why_agrees_with_serving_evaluator_and_wire_endpoints() {
                                 request_author_id: None,
                             };
                             let post = PlacedCandidate::standalone(raw);
-                            let mut batch = ingress::filter_tweets_batch(
+                            let mut batch = ingress::post_batch(
+                                Rpc::FilterTweets,
                                 evaluator.rule_engine(),
                                 &switches,
-                                RequestViewer::new(case.world.viewer.id, Some(country.clone())),
                                 level,
-                                vec![post],
+                                ingress::ParsedPost {
+                                    viewer: RequestViewer::new(
+                                        case.world.viewer.id,
+                                        Some(country.clone()),
+                                    ),
+                                    candidates: vec![post],
+                                    search: None,
+                                },
                             );
                             batch.facts =
                                 batch.facts.with_experiments(RequestExperiments::default());
@@ -429,15 +436,19 @@ async fn vf_why_agrees_with_serving_evaluator_and_wire_endpoints() {
                                 .viewer
                                 .client
                                 .context(case.world.viewer.id, Some(country.as_str()));
-                            let batch = ingress::evaluate_tweets_batch(
+                            let batch = ingress::post_batch(
+                                Rpc::EvaluateTweets,
                                 evaluator.rule_engine(),
                                 &switches,
-                                RequestViewer::with_context(
-                                    case.world.viewer.id,
-                                    Some(ctx.clone()),
-                                ),
                                 level,
-                                candidates,
+                                ingress::ParsedPost {
+                                    viewer: RequestViewer::with_context(
+                                        case.world.viewer.id,
+                                        Some(ctx.clone()),
+                                    ),
+                                    candidates,
+                                    search: None,
+                                },
                             );
                             let metrics = Metrics::none()
                                 .request(Endpoint::EvaluateTweets, RequestLevel::Named(level));
@@ -494,8 +505,6 @@ async fn vf_why_agrees_with_serving_evaluator_and_wire_endpoints() {
                             }
                         }
                         Rpc::FilterSearch => {
-                            use vf_pb::search_visibility_result::Outcome as SearchOutcome;
-
                             sources.set(case.world.build_sources());
                             let ctx = case
                                 .world
@@ -506,18 +515,19 @@ async fn vf_why_agrees_with_serving_evaluator_and_wire_endpoints() {
                                 tweet_id: TweetId(case.post),
                                 request_author_id: None,
                             });
-                            let mut batch = ingress::filter_search_batch(
+                            let mut batch = ingress::post_batch(
+                                Rpc::FilterSearch,
                                 evaluator.rule_engine(),
                                 &switches,
-                                ingress::SearchRequest {
+                                level,
+                                ingress::ParsedPost {
                                     viewer: RequestViewer::with_context(
                                         case.world.viewer.id,
                                         Some(ctx.clone()),
                                     ),
-                                    search: crate::models::SearchContext::default(),
-                                    rows: vec![post],
+                                    candidates: vec![post],
+                                    search: None,
                                 },
-                                level,
                             );
                             batch.facts =
                                 batch.facts.with_experiments(RequestExperiments::default());
@@ -545,12 +555,7 @@ async fn vf_why_agrees_with_serving_evaluator_and_wire_endpoints() {
                                 xai_twittercontext::hydrate_twitter_context(&ctx).unwrap(),
                             );
                             let resp = filter_search.handle(req).await.unwrap().into_inner();
-                            let wire_label = match resp.results[0].outcome {
-                                Some(SearchOutcome::Allowed(_)) => label(Class::Allow, NONE),
-                                Some(SearchOutcome::Dropped(_)) => label(Class::Drop, NONE),
-                                Some(SearchOutcome::NotFound(_)) => label(Class::NotFound, NONE),
-                                Some(SearchOutcome::Failed(_)) | None => label(Class::Failed, NONE),
-                            };
+                            let wire_label = search_label(&resp.results[0]);
                             if answer.served != wire_label {
                                 return Err(format!(
                                     "vf-why served label vs FilterSearch wire mismatch on {level:?}:\n  why:  {:?}\n  wire: {:?}",

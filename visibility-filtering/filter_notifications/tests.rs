@@ -612,10 +612,10 @@ async fn a_like_or_a_repost_of_the_recipient_s_repost_drops_when_level_79_withho
     const REPOST_OF_FAILED: u64 = 114;
     const AUTHORLESS_POST: u64 = 115;
     const REPOST_OF_AUTHORLESS: u64 = 116;
-    let spam = || vf_pb::SafetyLabelMap {
+    let spam = || xai_safety_label_store_proto::SafetyLabelMap {
         labels: HashMap::from([(
             SafetyLabelType::SPAM_HIGH_RECALL.0,
-            vf_pb::SafetyLabel::default(),
+            xai_safety_label_store_proto::SafetyLabel::default(),
         )]),
     };
     let sources = world()

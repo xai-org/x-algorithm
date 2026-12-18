@@ -1,5 +1,6 @@
 use crate::config::{ENV_APP_ENV, ENV_REFERENCE};
 use crate::evaluate_tweets::EntryComparator;
+use crate::hydration::Hydration;
 use crate::metrics::Metrics;
 use crate::models::RequestViewer;
 use crate::post_evaluator::PostEvaluation;
@@ -109,8 +110,9 @@ impl EntryComparator for Arc<TweetypieReference> {
         viewer: &RequestViewer,
         safety_level: SafetyLevel,
         outcomes: &[PostEvaluation],
+        hydration: &Hydration,
     ) {
-        self.spawn_entry_comparison(viewer, safety_level, outcomes);
+        self.spawn_entry_comparison(viewer, safety_level, outcomes, hydration);
     }
 }
 
@@ -168,7 +170,6 @@ mod tests {
                 placement: Placement::Standalone,
                 source_tweet_id: None,
                 evaluation: Evaluation::complete(allow()),
-                safety_labels: None,
                 quote_pass: None,
             }]
         };

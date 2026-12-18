@@ -207,11 +207,28 @@ def _check_key(key: str) -> None:
         )
 
 
+def _explicit_o2_keys() -> tuple[str | None, str | None]:
+    for ak_var, sk_var in (
+        ("XAI_O2_ACCESS_KEY_ID", "XAI_O2_SECRET_ACCESS_KEY"),
+        ("O2_ACCESS_KEY_ID", "O2_SECRET_ACCESS_KEY"),
+    ):
+        ak = os.environ.get(ak_var, "").strip()
+        sk = os.environ.get(sk_var, "").strip()
+        if ak and sk:
+            return ak, sk
+    return None, None
+
+
 @functools.cache
 def _object_store() -> pafs.FileSystem:
     endpoint = settings.CHECKPOINT_OBJECT_STORE_ENDPOINT
     parts = urlsplit(endpoint if "://" in endpoint else f"https://{endpoint}")
     os.environ.setdefault("AWS_EC2_METADATA_DISABLED", "true")
+    ak, sk = _explicit_o2_keys()
+    auth_kwargs: dict[str, str] = {}
+    if ak is not None and sk is not None:
+        auth_kwargs["access_key"] = ak
+        auth_kwargs["secret_key"] = sk
     return pafs.S3FileSystem(
         endpoint_override=parts.netloc,
         scheme=parts.scheme,
@@ -220,6 +237,7 @@ def _object_store() -> pafs.FileSystem:
         connect_timeout=10,
         request_timeout=120,
         retry_strategy=pafs.AwsStandardS3RetryStrategy(max_attempts=3),
+        **auth_kwargs,
     )
 
 
@@ -231,6 +249,11 @@ def _s3_client() -> Any:
     endpoint = settings.CHECKPOINT_OBJECT_STORE_ENDPOINT
     endpoint_url = endpoint if "://" in endpoint else f"https://{endpoint}"
     os.environ.setdefault("AWS_EC2_METADATA_DISABLED", "true")
+    ak, sk = _explicit_o2_keys()
+    auth_kwargs: dict[str, str] = {}
+    if ak is not None and sk is not None:
+        auth_kwargs["aws_access_key_id"] = ak
+        auth_kwargs["aws_secret_access_key"] = sk
     return boto3.client(
         "s3",
         endpoint_url=endpoint_url,
@@ -241,6 +264,7 @@ def _s3_client() -> Any:
             read_timeout=120,
             retries={"max_attempts": 3, "mode": "standard"},
         ),
+        **auth_kwargs,
     )
 
 
@@ -635,23 +659,16 @@ def _prepare_rust_o2_upload(fs: pafs.FileSystem) -> bool:
         endpoint = f"https://{endpoint}"
 
     has_mtls = bool((os.environ.get("XAI_RECSYS_O2_MTLS_ROLE") or "").strip())
-    has_any_o2_cred = bool(
-        (
-            os.environ.get("XAI_O2_ACCESS_KEY_ID")
-            or os.environ.get("O2_ACCESS_KEY_ID")
-            or os.environ.get("XAI_O2_SECRET_ACCESS_KEY")
-            or os.environ.get("O2_SECRET_ACCESS_KEY")
-            or ""
-        ).strip()
+    xai_ak_present = "XAI_O2_ACCESS_KEY_ID" in os.environ
+    xai_sk_present = "XAI_O2_SECRET_ACCESS_KEY" in os.environ
+    xai_ak = (os.environ.get("XAI_O2_ACCESS_KEY_ID") or "").strip()
+    xai_sk = (os.environ.get("XAI_O2_SECRET_ACCESS_KEY") or "").strip()
+    o2_ak = (os.environ.get("O2_ACCESS_KEY_ID") or "").strip()
+    o2_sk = (os.environ.get("O2_SECRET_ACCESS_KEY") or "").strip()
+    has_o2_keys = bool(xai_ak and xai_sk) or (
+        not xai_ak_present and not xai_sk_present and bool(o2_ak and o2_sk)
     )
-    has_o2_keys = bool(
-        (os.environ.get("XAI_O2_ACCESS_KEY_ID") or os.environ.get("O2_ACCESS_KEY_ID") or "").strip()
-        and (
-            os.environ.get("XAI_O2_SECRET_ACCESS_KEY")
-            or os.environ.get("O2_SECRET_ACCESS_KEY")
-            or ""
-        ).strip()
-    )
+    has_any_o2_cred = bool(xai_ak or xai_sk or o2_ak or o2_sk)
     aws_key = (os.environ.get("AWS_ACCESS_KEY_ID") or "").strip()
     aws_secret = (os.environ.get("AWS_SECRET_ACCESS_KEY") or "").strip()
     has_session_token = bool((os.environ.get("AWS_SESSION_TOKEN") or "").strip())

@@ -1,3 +1,3 @@
 pub(super) mod author;
-pub(super) mod tweet;
+pub(crate) mod tweet;
 pub(super) mod viewer;

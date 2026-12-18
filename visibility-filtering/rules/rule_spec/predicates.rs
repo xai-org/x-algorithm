@@ -354,6 +354,51 @@ impl PostLeaf {
         RuleCond::Leaf(Predicate::Post(self))
     }
 
+    pub(in crate::rules) const fn reads_media_restrictions(self) -> bool {
+        match self {
+            Self::TweetHasDmcaMedia | Self::TweetMediaGeoRestrictedInRequestCountry => true,
+            Self::TweetCreatedAfter(_)
+            | Self::TweetIsRetweet
+            | Self::TweetHasLabel(_)
+            | Self::TweetNsfwUserFlag
+            | Self::TweetNsfwAdminFlag
+            | Self::TweetLegalTakedownInRequestCountry
+            | Self::TweetLocalLawsTakedownInRequestCountry
+            | Self::TweetIsNullcast
+            | Self::TweetIsCommunityTweet
+            | Self::TweetHasExclusiveContent
+            | Self::TweetIsTrustedFriendsTweet
+            | Self::TweetHasArticle
+            | Self::TweetHasNarrowcastPlace
+            | Self::ViewerIsConversationAuthor
+            | Self::TweetHasConversationControl(_)
+            | Self::ViewerIsConversationRootAuthor
+            | Self::ViewerIsInvitedToConversation
+            | Self::TweetCommunityTweetIsHidden
+            | Self::TweetCommunityTweetAuthorIsRemoved
+            | Self::ViewerIsCommunityModerator
+            | Self::ViewerIsRemovedFromCommunity
+            | Self::TweetArticleIsPublished
+            | Self::ReactedToPostHasLabel(_)
+            | Self::ReactedToAuthorIsProtected
+            | Self::TweetHasMedia
+            | Self::TweetIsSupersededEdit
+            | Self::ViewerAgeVerified
+            | Self::ViewerSuperFollowsAuthor
+            | Self::ViewerIsInConversationRootAuthorNetwork
+            | Self::ViewerIsBlockedByConversationRootAuthor
+            | Self::ViewerHasMatchingMutedKeyword
+            | Self::ViewerHasMatchingMutedKeywordExcludingFollowed
+            | Self::ViewerIsInAllowedCountry
+            | Self::ViewerMutesRetweetsFromAuthor
+            | Self::ViewerIsFollowedByConversationRootAuthor
+            | Self::ViewerFollowsConversationRootAuthor
+            | Self::ViewerSuperFollowsConversationRootAuthor
+            | Self::ViewerIsTrustedFriendsListMemberOrOwner
+            | Self::ViewerIsOutsideNarrowcastPlace => false,
+        }
+    }
+
     pub(in crate::rules) const fn requirements(self) -> Hydrators {
         use Hydrator as H;
         match self {

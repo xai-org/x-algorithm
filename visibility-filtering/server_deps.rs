@@ -1,4 +1,4 @@
-use crate::clients::hedge::HedgeBudget;
+use crate::clients::hedge::{HedgeMetrics, HedgePolicy};
 use crate::clients::sls_client::SlsSafetyLabelsClient;
 use crate::clients::socialgraph_client::ProdSocialgraphClient;
 use crate::clients::wingman_client::ProdWingmanClient;
@@ -6,10 +6,12 @@ use crate::evaluate_tweets::{EntryComparator, EvaluateTweetsEndpoint};
 use crate::filter_notifications::FilterNotificationsEndpoint;
 use crate::filter_search::FilterSearchEndpoint;
 use crate::filter_tweets::FilterTweetsEndpoint;
-use crate::hydration::community_source::CommunitySource;
 use crate::hydration::fallback_cache::FallbackCaches;
-use crate::hydration::sources::{Backends, ProdSources};
-use crate::hydration::tweet_source::TweetSource;
+use crate::hydration::sources::{
+    Backends, ProdSources, CONVERSATION_CONTROL_HEDGE_DELAY, GIZMODUCK_USERS_HEDGE_DELAY,
+    GIZMODUCK_VIEWER_HEDGE_DELAY, SOCIALGRAPH_HEDGE_DELAY, STRATO_HEDGE_DELAY,
+    TWEET_FOR_VISIBILITY_CORE_HEDGE_DELAY, TWEET_FOR_VISIBILITY_HEDGE_DELAY,
+};
 use crate::hydration::{author_fallback_cache, tweet_fallback_cache, Lookup};
 use crate::metrics::{Endpoint, Metrics, RequestLevel};
 use crate::models::{
@@ -129,6 +131,7 @@ pub(crate) async fn serving(
         init_deadline,
         deterministic_aperture(),
         metadata,
+        Arc::new(metrics.clone()),
     )
     .await;
     let fallback_caches = FallbackCaches {
@@ -167,7 +170,8 @@ pub(crate) async fn build(datacenter: &str, metadata: Option<&MetadataMap>) -> S
         crate::params::Experiments::serving(datacenter).await,
     )
     .await;
-    let rule_engine = crate::rules::RuleEngine::with_country_lists(country_lists);
+    let rule_engine = crate::rules::RuleEngine::with_country_lists(country_lists)
+        .with_tweet_for_visibility_core(crate::config::tweet_for_visibility_core());
     let post_evaluator = Arc::new(PostEvaluator::new(
         Arc::new(sources),
         rule_engine,
@@ -216,6 +220,7 @@ pub(crate) async fn prod_sources(
     init_deadline: tokio::time::Instant,
     deterministic_aperture: bool,
     metadata: Option<&MetadataMap>,
+    hedge_metrics: Arc<dyn HedgeMetrics>,
 ) -> ProdSources {
     let tes = init_client_with_retry("tes", init_deadline, || async move {
         let strato = build_xds_strato(
@@ -303,10 +308,20 @@ pub(crate) async fn prod_sources(
         ProdWingmanClient::new(datacenter)
     });
 
-    let sls_listener = crate::config::sls_xds_listener();
-    let sls_tls_name = crate::config::sls_tls_name(datacenter);
+    let sls_params = xai_visibility_common::safety_label_wire::channel_params(
+        "safety-label-store-xds",
+        datacenter,
+    );
+    let sls_metrics = Arc::clone(&hedge_metrics);
     let safety_labels = init_client_with_retry("sls", init_deadline, || {
-        SlsSafetyLabelsClient::new(&sls_listener, &sls_tls_name, deterministic_aperture)
+        SlsSafetyLabelsClient::new(
+            &sls_params,
+            deterministic_aperture,
+            HedgePolicy::new(
+                crate::clients::sls_client::SLS_HEDGE_DELAY,
+                Arc::clone(&sls_metrics),
+            ),
+        )
     });
 
     let connecting = Box::pin(async {
@@ -349,26 +364,37 @@ pub(crate) async fn prod_sources(
         Arc::new(socialgraph);
     let wingman_client = Arc::new(wingman);
 
-    let communities = CommunitySource {
-        grpc_client: stratoserver.clone(),
-    };
-    let tweet_source = TweetSource {
-        grpc_client: Arc::clone(&tes_client.grpc_client),
-    };
+    let tes_strato = Arc::clone(&tes_client.grpc_client);
     ProdSources::new(Backends {
         tes: tes_client,
-        conversation_control_hedge: HedgeBudget::new(),
-        tweet_for_visibility_hedge: HedgeBudget::new(),
-        tweets: tweet_source,
+        tes_strato,
+        conversation_control_hedge: HedgePolicy::new(
+            CONVERSATION_CONTROL_HEDGE_DELAY,
+            Arc::clone(&hedge_metrics),
+        ),
+        tweet_for_visibility_hedge: HedgePolicy::new(
+            TWEET_FOR_VISIBILITY_HEDGE_DELAY,
+            Arc::clone(&hedge_metrics),
+        ),
+        tweet_for_visibility_core_hedge: HedgePolicy::new(
+            TWEET_FOR_VISIBILITY_CORE_HEDGE_DELAY,
+            Arc::clone(&hedge_metrics),
+        ),
         gizmoduck: Arc::new(gizmoduck),
-        gizmoduck_viewer_hedge: HedgeBudget::new(),
-        gizmoduck_users_hedge: HedgeBudget::new(),
+        gizmoduck_viewer_hedge: HedgePolicy::new(
+            GIZMODUCK_VIEWER_HEDGE_DELAY,
+            Arc::clone(&hedge_metrics),
+        ),
+        gizmoduck_users_hedge: HedgePolicy::new(
+            GIZMODUCK_USERS_HEDGE_DELAY,
+            Arc::clone(&hedge_metrics),
+        ),
         socialgraph: sg_client,
+        socialgraph_hedge: HedgePolicy::new(SOCIALGRAPH_HEDGE_DELAY, Arc::clone(&hedge_metrics)),
         strato: stratoserver,
-        stratoserver_hedge: HedgeBudget::new(),
+        stratoserver_hedge: HedgePolicy::new(STRATO_HEDGE_DELAY, hedge_metrics),
         wingman: wingman_client,
         safety_labels,
-        communities,
     })
 }
 

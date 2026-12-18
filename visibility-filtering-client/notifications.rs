@@ -1,15 +1,8 @@
 use std::num::NonZeroU64;
-use std::time::Duration;
 
 use anyhow::{bail, Result};
 use xai_visibility_filtering_proto as vf_pb;
-use xai_visibility_filtering_proto::visibility_filtering_service_client::VisibilityFilteringServiceClient;
 use xai_x_thrift::safety_level::SafetyLevel;
-
-use crate::vf_rpc::{
-    connect_vf_client, decode_exact, vf_channel_params, CallConfig, VfChannel,
-    DEFAULT_VF_TIMEOUT_MS, FILTER_NOTIFICATIONS,
-};
 
 #[derive(
     Debug,
@@ -201,122 +194,58 @@ impl NotificationOutcome {
     }
 }
 
-pub struct NotificationsClient {
-    client: VisibilityFilteringServiceClient<VfChannel>,
-    config: CallConfig,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationBatch<'a> {
+    User {
+        safety_level: SafetyLevel,
+        notifications: &'a [Notification],
+    },
+    Post(&'a [PostNotification]),
 }
 
-impl NotificationsClient {
-    pub async fn connect(datacenter: &str) -> Result<Self> {
-        let params = vf_channel_params("vf-notifications", datacenter);
-        Ok(Self {
-            client: connect_vf_client(&params).await?,
-            config: CallConfig::new(Duration::from_millis(DEFAULT_VF_TIMEOUT_MS)),
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn from_channel_for_test(
-        channel: tonic::transport::Channel,
-        timeout: Duration,
-    ) -> Self {
-        Self {
-            client: crate::vf_rpc::make_vf_client(VfChannel::Direct(channel)),
-            config: CallConfig::new(timeout),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_stats(
-        mut self,
-        stats: std::sync::Arc<dyn xai_stats_receiver::StatsReceiverExt>,
-    ) -> Self {
-        self.config.set_stats(stats);
-        self
-    }
-
-    pub async fn filter_notifications(
-        &self,
-        safety_level: SafetyLevel,
+impl NotificationBatch<'_> {
+    pub(crate) fn into_request(
+        self,
         recipient_id: u64,
-        notifications: &[Notification],
-    ) -> Result<Vec<NotificationOutcome>> {
-        if notifications.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.send_notifications(
-            safety_level,
-            recipient_id,
-            notifications.iter().map(|n| n.into_proto()).collect(),
-        )
-        .await
-    }
-
-    pub async fn filter_post_notifications(
-        &self,
-        recipient_id: u64,
-        notifications: &[PostNotification],
-    ) -> Result<Vec<NotificationOutcome>> {
-        let Some(first) = notifications.first() else {
-            return Ok(Vec::new());
+    ) -> Option<vf_pb::FilterNotificationsRequest> {
+        let (safety_level, notifications) = match self {
+            Self::User {
+                safety_level,
+                notifications,
+            } => {
+                if notifications.is_empty() {
+                    return None;
+                }
+                (
+                    safety_level,
+                    notifications.iter().map(|n| n.into_proto()).collect(),
+                )
+            }
+            Self::Post(notifications) => {
+                let first = notifications.first()?;
+                (
+                    first.kind.kind().level(),
+                    notifications.iter().map(|n| n.into_proto()).collect(),
+                )
+            }
         };
-        self.send_notifications(
-            first.kind.kind().level(),
-            recipient_id,
-            notifications.iter().map(|n| n.into_proto()).collect(),
-        )
-        .await
-    }
-
-    async fn send_notifications(
-        &self,
-        safety_level: SafetyLevel,
-        recipient_id: u64,
-        notifications: Vec<vf_pb::Notification>,
-    ) -> Result<Vec<NotificationOutcome>> {
-        let call = self.config.start(&FILTER_NOTIFICATIONS);
-
-        let sent = notifications.len();
-        let rpc = tonic::Request::new(vf_pb::FilterNotificationsRequest {
+        Some(vf_pb::FilterNotificationsRequest {
             safety_level: safety_level.0,
             recipient_id,
             notifications,
-        });
-        let mut client = self.client.clone();
-        let outcomes = call
-            .send(rpc, |req| client.filter_notifications(req))
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|response| {
-                decode_exact(
-                    sent,
-                    response.results,
-                    "VF notification count mismatch",
-                    |result| NotificationOutcome::decode(result.outcome),
-                )
-            });
-        call.finish(outcomes)
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::RecordingReceiver;
-    use crate::vf_rpc::make_vf_client;
+    use crate::test_support::serve_xds_stub;
     use std::sync::{Arc, Mutex};
-    use tokio::sync::watch;
-    use tokio_stream::wrappers::TcpListenerStream;
-    use tonic::codec::CompressionEncoding;
-    use tonic::transport::Server;
     use tonic::{Request, Response, Status};
     use vf_pb::notification_visibility_result::Outcome;
-    use vf_pb::visibility_filtering_service_server::{
-        VisibilityFilteringService, VisibilityFilteringServiceServer,
-    };
-    use xai_x_rpc::balanced_channel::{LbPolicy, LoadBalancedChannel};
-    use xai_x_rpc::endpoint_source::{Endpoint, EndpointSource};
-    use xai_x_rpc::retry::RetryConfig;
+    use vf_pb::visibility_filtering_service_server::VisibilityFilteringService;
+    use xai_visibility_common::testing::Recording;
 
     const RECIPIENT: u64 = 7;
 
@@ -359,56 +288,22 @@ mod tests {
 
     impl VisibilityFilteringService for UnimplementedStub {}
 
-    struct FixedEndpoints(watch::Receiver<Vec<Endpoint>>);
-
-    impl EndpointSource for FixedEndpoints {
-        fn watch(self) -> watch::Receiver<Vec<Endpoint>> {
-            self.0
-        }
-    }
-
-    async fn serve<S: VisibilityFilteringService>(
-        stub: S,
-        timeout_ms: u64,
-    ) -> (
-        NotificationsClient,
-        tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
-    ) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(
-            Server::builder()
-                .add_service(
-                    VisibilityFilteringServiceServer::new(stub)
-                        .accept_compressed(CompressionEncoding::Zstd)
-                        .send_compressed(CompressionEncoding::Zstd),
-                )
-                .serve_with_incoming(TcpListenerStream::new(listener)),
-        );
-        let (_endpoints, rx) = watch::channel(vec![Endpoint::single(addr, 1.0)]);
-        let channel = LoadBalancedChannel::builder(FixedEndpoints(rx))
-            .lb_policy(LbPolicy::penalized_peak_ewma())
-            .channel()
-            .await
-            .unwrap()
-            .with_retries(RetryConfig::for_idempotent());
-        let client = NotificationsClient {
-            client: make_vf_client(VfChannel::Xds(channel)),
-            config: CallConfig::new(Duration::from_millis(timeout_ms)),
-        };
-        (client, server)
-    }
-
     async fn filter_against<S: VisibilityFilteringService>(
         stub: S,
         timeout_ms: u64,
         notifications: &[Notification],
-    ) -> (Result<Vec<NotificationOutcome>>, Arc<RecordingReceiver>) {
-        let (client, server) = serve(stub, timeout_ms).await;
-        let sr = Arc::new(RecordingReceiver::default());
+    ) -> (Result<Vec<NotificationOutcome>>, Arc<Recording>) {
+        let (client, server) = serve_xds_stub(stub, timeout_ms).await;
+        let sr = Arc::new(Recording::default());
         let result = client
             .with_stats(sr.clone())
-            .filter_notifications(SafetyLevel::NOTIFICATIONS_FOLLOW, RECIPIENT, notifications)
+            .filter_notifications(
+                RECIPIENT,
+                NotificationBatch::User {
+                    safety_level: SafetyLevel::NOTIFICATIONS_FOLLOW,
+                    notifications,
+                },
+            )
             .await;
         server.abort();
         (result, sr)
@@ -483,7 +378,7 @@ mod tests {
     async fn post_notifications_go_out_at_level_72_each_kind_as_its_own_message() {
         use vf_pb::notification::Kind;
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let (client, server) = serve(
+        let (client, server) = serve_xds_stub(
             AnswerStub {
                 requests: requests.clone(),
                 answer: by_actor,
@@ -497,14 +392,14 @@ mod tests {
             post_id: NonZeroU64::new(20).unwrap(),
         };
         let outcomes = client
-            .filter_post_notifications(
+            .filter_notifications(
                 RECIPIENT,
-                &[
+                NotificationBatch::Post(&[
                     post(PostKind::Mention),
                     post(PostKind::Reply),
                     post(PostKind::MediaTagged),
                     post(PostKind::Quote),
-                ],
+                ]),
             )
             .await;
         server.abort();
@@ -654,7 +549,10 @@ mod tests {
         let (deadline, sr) = filter_against(HangStub, 50, &notifications).await;
         assert_eq!(code(deadline), Some(tonic::Code::DeadlineExceeded));
         assert_eq!(
-            sr.counter("vf_client_filter_notifications_requests|outcome=failed"),
+            sr.count(
+                "vf_client_filter_notifications_requests",
+                &[("outcome", "failed")],
+            ),
             1
         );
         assert!(sr

@@ -531,5 +531,18 @@ fn search_drop_reason(rule: RuleId) -> SearchDropReason {
         .map_or(SearchDropReason::Unspecified, |&(_, reason)| reason)
 }
 
+pub(crate) fn search_reason_label(reason: SearchDropReason) -> &'static str {
+    match reason {
+        SearchDropReason::Unspecified => "unspecified",
+        SearchDropReason::AuthorInactive => "author_inactive",
+        SearchDropReason::AuthorProtected => "author_protected",
+        SearchDropReason::ViewerBlocksAuthor => "viewer_blocks_author",
+        SearchDropReason::ViewerMutesAuthor => "viewer_mutes_author",
+        SearchDropReason::SafeSearch => "safe_search",
+        SearchDropReason::Spam => "spam",
+        SearchDropReason::Takedown => "takedown",
+    }
+}
+
 #[cfg(test)]
 mod tests;

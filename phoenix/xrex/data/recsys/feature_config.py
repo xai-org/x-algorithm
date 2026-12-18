@@ -61,6 +61,7 @@ class BoolFeature(enum.IntEnum):
 
 
 WEB_CONV_TRACKING_INTEGRATION_CARDINALITY = 8
+HISTORY_WEB_CONV_SOURCE_CARDINALITY = 32
 
 
 class FloatFeature(enum.IntEnum):

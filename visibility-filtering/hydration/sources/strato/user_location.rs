@@ -1,4 +1,10 @@
+use super::expire_or_warn;
 use crate::clients::strato::{self, EncodeOnlyCodec, ThriftWriter, ToThrift};
+use crate::hydration::batch::{Hydrated, HydrationBatch, RawHydrationBatch};
+use crate::hydration::hydrator::EdgeKey;
+#[cfg(test)]
+use crate::hydration::sources::InMemoryCall;
+use crate::hydration::sources::{source, Backends, Expired, Input, SourceFetch};
 use crate::thrift_read::read_fields;
 use std::collections::HashSet;
 use thrift::protocol::{TInputProtocol, TOutputProtocol, TType};
@@ -14,12 +20,48 @@ const GEODUCK_IDL_DEFAULT_FLAGS: [(i16, bool); 3] = [(3, false), (4, false), (5,
 const FOUND: i16 = 1;
 const PLACE_MAP: i16 = 5;
 
-pub async fn places(grpc: &StratoGrpc, user_id: u64) -> anyhow::Result<HashSet<u64>> {
+impl SourceFetch for source::UserLocation {
+    const DECIDES_EXISTENCE: bool = false;
+    type Key = EdgeKey;
+    type Reply = RawHydrationBatch<bool>;
+
+    async fn fetch(backends: &Backends, input: &Input<'_>) -> Result<Self::Reply, Expired> {
+        let Some(viewer_id) = input.viewer_id else {
+            return Ok(HydrationBatch::default());
+        };
+        let places = expire_or_warn(
+            places(&backends.strato, viewer_id).await,
+            "Geoduck userLocation",
+        )?;
+        Ok(HydrationBatch::from_hydrated(
+            input
+                .keys
+                .iter()
+                .map(|&place| {
+                    let outside = places.as_ref().map_or(Hydrated::Failed, |places| {
+                        Hydrated::Found(!places.contains(&place))
+                    });
+                    (place, outside)
+                })
+                .collect(),
+        ))
+    }
+
+    #[cfg(test)]
+    type World = HashSet<u64>;
+
+    #[cfg(test)]
+    fn in_memory(world: &Self::World, input: &Input<'_>, call: &InMemoryCall<'_>) -> Self::Reply {
+        call.keyed_with(input.keys, |place| Some(!world.contains(&place)))
+    }
+}
+
+async fn places(grpc: &StratoGrpc, user_id: u64) -> anyhow::Result<HashSet<u64>> {
     let bytes = strato::fetch(grpc, USER_LOCATION_COLUMN, key(user_id)).await?;
     decode_places(&bytes, user_id)
 }
 
-pub(crate) fn key(user_id: u64) -> Vec<u8> {
+pub(in crate::hydration::sources) fn key(user_id: u64) -> Vec<u8> {
     let view = UserLocationRequest {
         user_id: user_id.cast_signed(),
     };

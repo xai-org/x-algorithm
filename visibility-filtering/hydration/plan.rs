@@ -4,6 +4,7 @@ use crate::hydration::fetcher::FetcherId;
 use crate::hydration::hydrator::{Edge, NodeSpec, Part, RequestRows};
 use crate::hydration::inventory::{Stake, Tier};
 use crate::hydration::relation::Relation;
+use crate::hydration::sources::Source;
 use crate::hydration::{Hydrator, Hydrators, BEST_EFFORT_HYDRATION_TIMEOUT, HYDRATION_TIMEOUT};
 use crate::rules::{Rpc, SafetyLevel};
 use std::fmt;
@@ -22,6 +23,7 @@ pub(crate) struct HydrationPlan {
     logged_out_nodes: Hydrators,
     deciding_existence: Hydrators,
     viewer_labels_only_age_gate: bool,
+    use_tweet_core: bool,
     follows_demand: Option<EdgeDemand>,
 }
 
@@ -201,6 +203,7 @@ impl HydrationPlan {
                 .filter(|node| spec_of(*node).stake() == Stake::Exists)
                 .fold(Hydrators::empty(), Hydrators::with),
             viewer_labels_only_age_gate: false,
+            use_tweet_core: false,
             follows_demand,
         }
     }
@@ -208,6 +211,20 @@ impl HydrationPlan {
     pub(crate) fn with_viewer_labels_only_age_gate(mut self, only_age_gate: bool) -> Self {
         self.viewer_labels_only_age_gate = only_age_gate;
         self
+    }
+
+    pub(crate) fn enable_tweet_core(&mut self) {
+        if !self.nodes.contains(Hydrator::Tweet) {
+            return;
+        }
+        self.use_tweet_core = true;
+        let spec = self.node_spec(Hydrator::Tweet);
+        for group in &mut self.groups {
+            if group.nodes.contains(Hydrator::Tweet) {
+                group.fetcher = spec.fetcher();
+                group.label = spec.label();
+            }
+        }
     }
 
     pub(super) fn viewer_labels_only_age_gate(&self) -> bool {
@@ -250,8 +267,12 @@ impl HydrationPlan {
             == Hydrators::VIEWER_AGE_VERIFICATION
     }
 
-    pub(super) fn reads_tweet(&self) -> bool {
+    pub(crate) fn reads_tweet(&self) -> bool {
         self.nodes.contains(Hydrator::Tweet)
+    }
+
+    pub(crate) fn uses_tweet_core(&self) -> bool {
+        self.use_tweet_core
     }
 
     pub(super) fn callable(&self, viewer_id: Option<u64>) -> Hydrators {
@@ -276,12 +297,17 @@ impl HydrationPlan {
     }
 
     pub(super) fn node_spec(&self, node: Hydrator) -> NodeSpec {
-        node_spec_with(
+        let mut spec = node_spec_with(
             node,
             self.rows,
             self.quote_only,
             self.demand(node).is_some(),
-        )
+        );
+        if self.use_tweet_core && node == Hydrator::Tweet {
+            spec.part = Part::Column(Source::TesTweetForVisibilityCore);
+            spec.call = "tweet_for_visibility_core";
+        }
+        spec
     }
 
     pub(super) fn node_input(&self, node: Hydrator) -> Option<Hydrator> {
@@ -656,6 +682,23 @@ mod tests {
                             "{level:?}: landing {trigger:?} fails to wake {:?}",
                             group.label()
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tweet_core_plan_keeps_group_labels_unique_and_aligned_with_node_specs() {
+        let engine = RuleEngine::for_tests_with_tweet_core();
+        for &level in SafetyLevel::VARIANTS {
+            for plan in level_plans(&engine, level) {
+                assert!(plan.reads_tweet() || !plan.uses_tweet_core(), "{level:?}");
+                let labels: Vec<(&str, &str)> = plan.groups().map(Group::label).collect();
+                for (position, group) in plan.groups().enumerate() {
+                    assert!(!labels[..position].contains(&group.label()), "{level:?}");
+                    for node in group.nodes.iter() {
+                        assert_eq!(plan.node_spec(node).label(), group.label(), "{level:?}");
                     }
                 }
             }

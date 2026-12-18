@@ -2,6 +2,7 @@ use super::{
     get_tweet_fields, tweetypie_request_params, BatchOutcome, Compared, Lens, TpResult,
     TweetypieParams, TweetypieReference, TWEETYPIE_TIMEOUT,
 };
+use crate::hydration::Hydration;
 use crate::models::viewer::Client;
 use crate::models::{Placement, RequestViewer, TweetId};
 use crate::post_evaluator::PostEvaluation;
@@ -10,6 +11,7 @@ use crate::rules::SafetyLevel;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::time::timeout;
+use xai_safety_label_store_proto as sls_pb;
 use xai_twittercontext_proto::TwitterContextViewer;
 
 impl Lens {
@@ -38,12 +40,15 @@ impl TweetypieReference {
         viewer: &RequestViewer,
         safety_level: SafetyLevel,
         outcomes: &[PostEvaluation],
+        hydration: &Hydration,
     ) {
         let viewer_id = viewer.id().unwrap_or(0);
         if !self.sample.selects(viewer_id, outcomes) {
             return;
         }
-        let Some(entries) = entry_comparisons(safety_level, outcomes) else {
+        let Some(entries) = entry_comparisons(safety_level, outcomes, |id| {
+            hydration.safety_labels(id).cloned()
+        }) else {
             return;
         };
         let client = TwitterContextViewer {
@@ -91,6 +96,7 @@ impl TweetypieReference {
             country_code: country_code.as_deref(),
             tp,
             vf: Some(&served.outcome),
+            safety_labels: served.safety_labels.as_deref(),
         }));
         BatchOutcome::Compared
     }
@@ -100,6 +106,7 @@ struct Served {
     lens: Lens,
     fetched: TweetId,
     outcome: PostEvaluation,
+    safety_labels: Option<Arc<sls_pb::SafetyLabelMap>>,
 }
 
 struct EntryComparisons {
@@ -111,6 +118,7 @@ struct EntryComparisons {
 fn entry_comparisons(
     safety_level: SafetyLevel,
     outcomes: &[PostEvaluation],
+    safety_labels: impl Fn(TweetId) -> Option<Arc<sls_pb::SafetyLabelMap>>,
 ) -> Option<EntryComparisons> {
     let params = tweetypie_request_params(safety_level)?;
     let outers: HashSet<TweetId> = outcomes
@@ -138,17 +146,20 @@ fn entry_comparisons(
         if !fetched.contains(&id) {
             fetched.push(id);
         }
+        let labels = safety_labels(outcome.tweet_id);
         if outcome.quote_pass.is_some() {
             served.push(Served {
                 lens: Lens::QuotePass,
                 fetched: id,
                 outcome: outcome.clone(),
+                safety_labels: labels.clone(),
             });
         }
         served.push(Served {
             lens,
             fetched: id,
             outcome: outcome.clone(),
+            safety_labels: labels,
         });
     }
     (!served.is_empty()).then_some(EntryComparisons {
@@ -247,7 +258,7 @@ mod tests {
             entry(2, quoting(20)),
         ];
         let selected = |level, outcomes: &[PostEvaluation]| {
-            entry_comparisons(level, outcomes).map(|entries| {
+            entry_comparisons(level, outcomes, |_| None).map(|entries| {
                 let served: Vec<_> = entries
                     .served
                     .iter()
@@ -318,7 +329,7 @@ mod tests {
             outcome: PassOutcome::Passed,
             author_rule: None,
         });
-        let lenses: Vec<_> = entry_comparisons(SafetyLevel::DesTweetDetail, &request)
+        let lenses: Vec<_> = entry_comparisons(SafetyLevel::DesTweetDetail, &request, |_| None)
             .unwrap()
             .served
             .iter()
@@ -366,7 +377,8 @@ mod tests {
                 ..entry(3, Placement::Standalone)
             },
         ];
-        let entries = entry_comparisons(SafetyLevel::TimelineHomeHydration, &request).unwrap();
+        let entries =
+            entry_comparisons(SafetyLevel::TimelineHomeHydration, &request, |_| None).unwrap();
         assert_eq!(entries.fetched, [TweetId(1), TweetId(2), TweetId(3)]);
         let tp = TpResult {
             label: pair("allow", NONE),

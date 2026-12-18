@@ -29,11 +29,11 @@ pub(crate) fn crate_path(path: &str) -> PathBuf {
 }
 
 pub(crate) fn dashboard_tuple(name: &str) -> BTreeSet<String> {
-    let dashboard = fs::read_to_string(crate_path("scripts/dashboard.py")).unwrap();
+    let dashboard = fs::read_to_string(crate_path("scripts/vf_dashboard/metrics.py")).unwrap();
     let (tuple, _) = dashboard
         .split_once(&format!("\n{name} = ("))
         .and_then(|(_, rest)| rest.split_once("\n)"))
-        .unwrap_or_else(|| panic!("scripts/dashboard.py assigns no tuple to {name}"));
+        .unwrap_or_else(|| panic!("scripts/vf_dashboard/metrics.py assigns no tuple to {name}"));
     tuple
         .split(',')
         .map(|item| item.trim().trim_matches('"'))

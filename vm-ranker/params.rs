@@ -1,4 +1,4 @@
-// mirrored from config feature-switch defaults; last sync 2026-12-16T16:00:39Z
+// mirrored from config feature-switch defaults; last sync 2026-12-17T16:00:32Z
 use xai_feature_switches::param;
 
 param!(
@@ -103,7 +103,7 @@ param!(
     PostUnexploredWeight,
     f64,
     "rust_home_mixer_post_unexplored_weight",
-    0.015
+    0.02
 );
 param!(
     PostUnexploredIncludeOutOfNetwork,

@@ -6,6 +6,7 @@ use strum::VariantArray;
 use tonic::{Request, Status};
 use xai_stats_receiver::StatsReceiverExt;
 use xai_visibility_common::deadline::{DeadlineOutcome, RequestOutcome};
+use xai_visibility_common::metrics as common_metrics;
 #[cfg(test)]
 pub(crate) use xai_visibility_common::testing::Recorded;
 #[cfg(test)]
@@ -19,8 +20,10 @@ use crate::treatment;
 
 pub(crate) mod families;
 
+#[cfg(test)]
+use families::Family;
 use families::{
-    ByRequest, Counter, Family, Gauge, Histogram, Plain, EVALUATED_CANDIDATES, MAX_LABELS,
+    ByRequest, Counter, Gauge, Histogram, Plain, EVALUATED_CANDIDATES, HEDGE_ATTEMPTS,
     NOTIFICATIONS, PHASE_LATENCY_MS, REQUESTS, REQUESTS_BY_CALLER, REQUESTS_BY_DEADLINE,
     REQUEST_ENTRIES, REQUEST_LATENCY_BY_CALLER_MS, REQUEST_LATENCY_MS, UNRESOLVED_TWEETS, VERDICTS,
     VERDICTS_BY_RULE,
@@ -98,7 +101,9 @@ impl Metrics {
         values: [&str; N],
         n: u64,
     ) {
-        count(self, &family.family, &values, &[], n);
+        if let Some(sink) = &self.sink {
+            common_metrics::count(&**sink, family, values, &[], n);
+        }
     }
 
     pub(crate) fn observe<const N: usize>(
@@ -107,50 +112,16 @@ impl Metrics {
         values: [&str; N],
         value: f64,
     ) {
-        observe(self, &family.family, &values, &[], value);
+        if let Some(sink) = &self.sink {
+            common_metrics::observe(&**sink, family, values, &[], value);
+        }
     }
 
     pub(crate) fn set<const N: usize>(&self, family: &Gauge<N>, values: [&str; N], value: f64) {
-        self.emit(&family.family, &values, &[], |sink, name, pairs| {
-            sink.gauge(name, pairs, value);
-        });
-    }
-
-    fn emit(
-        &self,
-        family: &Family,
-        own: &[&str],
-        request: &[&str],
-        record: impl FnOnce(&dyn StatsReceiverExt, &str, &[(&str, &str)]),
-    ) {
-        let Some(sink) = &self.sink else {
-            return;
-        };
-        let mut pairs = [("", ""); MAX_LABELS];
-        let mut len = 0;
-        for (pair, (key, &value)) in pairs
-            .iter_mut()
-            .zip(family.all_labels().zip(own.iter().chain(request)))
-        {
-            *pair = (key, value);
-            len += 1;
+        if let Some(sink) = &self.sink {
+            common_metrics::set(&**sink, family, values, value);
         }
-        record(&**sink, family.name, pairs.get(..len).unwrap_or_default());
     }
-}
-
-fn count(metrics: &Metrics, family: &Family, own: &[&str], request: &[&str], n: u64) {
-    if n > 0 {
-        metrics.emit(family, own, request, |sink, name, pairs| {
-            sink.incr(name, pairs, n);
-        });
-    }
-}
-
-fn observe(metrics: &Metrics, family: &Family, own: &[&str], request: &[&str], value: f64) {
-    metrics.emit(family, own, request, |sink, name, pairs| {
-        sink.observe_vm(name, pairs, value);
-    });
 }
 
 #[derive(Clone)]
@@ -167,8 +138,10 @@ impl RequestMetrics {
         values: [&str; N],
         n: u64,
     ) {
-        let request = [self.endpoint.into(), self.level.into()];
-        count(&self.metrics, &family.family, &values, &request, n);
+        if let Some(sink) = &self.metrics.sink {
+            let request = [self.endpoint.into(), self.level.into()];
+            common_metrics::count(&**sink, family, values, &request, n);
+        }
     }
 
     pub(crate) fn observe<const N: usize>(
@@ -177,8 +150,10 @@ impl RequestMetrics {
         values: [&str; N],
         value: f64,
     ) {
-        let request = [self.endpoint.into()];
-        observe(&self.metrics, &family.family, &values, &request, value);
+        if let Some(sink) = &self.metrics.sink {
+            let request = [self.endpoint.into()];
+            common_metrics::observe(&**sink, family, values, &request, value);
+        }
     }
 
     pub(crate) fn at_level(&self, level: SafetyLevel) -> Self {
@@ -292,12 +267,22 @@ fn record_fail_open_defaults(
     }
 }
 
+impl crate::clients::hedge::HedgeMetrics for Metrics {
+    fn record(
+        &self,
+        (backend, call): crate::clients::hedge::HedgeLabel,
+        outcome: crate::clients::hedge::HedgeOutcome,
+    ) {
+        self.count(&HEDGE_ATTEMPTS, [backend, call, outcome.into()], 1);
+    }
+}
+
 pub(crate) async fn observe_request<R, T, F>(
     metrics: &Metrics,
     endpoint: Endpoint,
     level: RequestLevel,
     request: Request<R>,
-    handle: impl FnOnce(Request<R>, xai_x_rpc::CallContext, RequestMetrics) -> F,
+    handle: impl FnOnce(Request<R>, RequestMetrics) -> F,
 ) -> Result<T, Status>
 where
     F: Future<Output = Result<T, Status>>,
@@ -313,12 +298,9 @@ where
         start: Instant::now(),
         outcome: RequestOutcome::Cancelled,
     };
-    let result = handle(
-        request,
-        crate::hydration::request_context(entered, grpc_timeout),
-        metrics,
-    )
-    .await;
+    let result = crate::hydration::request_context(entered, grpc_timeout)
+        .scope(handle(request, metrics))
+        .await;
     guard.outcome = if result.is_ok() {
         RequestOutcome::Success
     } else {
@@ -426,16 +408,14 @@ impl Recording {
 #[cfg(test)]
 impl Metrics {
     pub(crate) fn recording() -> (Self, Arc<Recording>) {
-        let inner = Arc::new(CommonRecording::with_validator(|name, scopes| {
-            let declared = families::FAMILIES.iter().any(|family| {
-                family.name == name
-                    && family.all_labels().count() == scopes.len()
-                    && family
-                        .all_labels()
-                        .zip(scopes)
-                        .all(|(declared, &(key, _))| declared == key)
-            });
-            assert!(declared, "{name}{scopes:?} matches no family in FAMILIES");
+        let inner = Arc::new(CommonRecording::with_validator(|name, kind, scopes| {
+            let declared = families::FAMILIES
+                .iter()
+                .any(|family| family.matches(name, kind, scopes));
+            assert!(
+                declared,
+                "{name} ({kind:?}){scopes:?} matches no family in FAMILIES"
+            );
         }));
         let sink: Arc<dyn StatsReceiverExt> = Arc::<CommonRecording>::clone(&inner);
         (Self::new(Some(sink)), Arc::new(Recording(inner)))
@@ -529,16 +509,22 @@ mod tests {
                 RequestLevel::Named(SafetyLevel::NotificationsWriterV2),
                 "notifications_writer_v2",
             ),
+            (
+                Endpoint::FilterSearch,
+                RequestLevel::Named(SafetyLevel::SearchTop),
+                "search_top",
+            ),
         ] {
             let (metrics, recording) = Metrics::recording();
-            let served = observe_request(
-                &metrics,
-                endpoint,
-                level,
-                Request::new(()),
-                |_, _, _| async { Ok::<_, Status>(()) },
-            )
-            .await;
+            let served =
+                observe_request(&metrics, endpoint, level, Request::new(()), |_, _| async {
+                    assert!(
+                        xai_x_rpc::current_deadline().is_some(),
+                        "observe_request scopes a CallContext deadline"
+                    );
+                    Ok::<_, Status>(())
+                })
+                .await;
             assert!(served.is_ok());
             let recorded: Vec<Vec<(String, String)>> = recording
                 .take(&REQUESTS.family)

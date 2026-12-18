@@ -2051,6 +2051,7 @@ class PhoenixDataset(Dataset):
     multimodal_embedding_type: EmbeddingType | None = None
 
     history_url_embedding_dim: int = 0
+    history_url_page_slots: int = 1
 
     use_conversion_labels: bool = False
     conversion_label_window_ms: int = 7 * 24 * 60 * 60 * 1000
@@ -2758,6 +2759,7 @@ class PhoenixDataset(Dataset):
                         read_feed_position=self.read_feed_position,
                         id_list_specs=id_list_specs,
                         history_url_embedding_dim=self.history_url_embedding_dim,
+                        history_url_page_slots=self.history_url_page_slots,
                         read_ads_engagement_counts=self.read_ads_engagement_counts,
                         read_ads_ctr_features=self.read_ads_ctr_features,
                         per_candidate_sample_weight=self.per_candidate_sample_weight,
@@ -3015,7 +3017,10 @@ class PhoenixDataset(Dataset):
                 line_item_objective=None,
                 safety_label_mask=np.zeros((batch_size, history_seq_len), dtype=np.int64),
                 embedding=empty_history_url_embedding(
-                    batch_size, history_seq_len, self.history_url_embedding_dim
+                    batch_size,
+                    history_seq_len,
+                    self.history_url_embedding_dim,
+                    self.history_url_page_slots,
                 ),
                 search_query_embeddings=None,
                 post_creation_ts_sec=np.zeros((batch_size, history_seq_len), dtype=np.int32),
@@ -3238,7 +3243,10 @@ class PhoenixToyDataset(PhoenixDataset):
                 line_item_objective=None,
                 safety_label_mask=np.zeros((batch_size, self.history_seq_len), dtype=np.int64),
                 embedding=empty_history_url_embedding(
-                    batch_size, self.history_seq_len, self.history_url_embedding_dim
+                    batch_size,
+                    self.history_seq_len,
+                    self.history_url_embedding_dim,
+                    self.history_url_page_slots,
                 ),
                 search_query_embeddings=None,
                 post_creation_ts_sec=np.zeros((batch_size, self.history_seq_len), dtype=np.int32),

@@ -1,15 +1,6 @@
-use std::time::Duration;
-
 use anyhow::{bail, Result};
 use xai_visibility_filtering_proto as vf_pb;
-use xai_visibility_filtering_proto::visibility_filtering_service_client::VisibilityFilteringServiceClient;
 use xai_x_thrift::safety_level::SafetyLevel;
-
-use crate::vf_client::XAI_VF_MAX_BATCH_SIZE;
-use crate::vf_rpc::{
-    connect_vf_client, decode_exact, vf_channel_params, CallConfig, VfChannel,
-    DEFAULT_VF_TIMEOUT_MS, FILTER_SEARCH,
-};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchPreferences {
@@ -90,7 +81,7 @@ impl SearchContext {
         }
     }
 
-    fn into_proto(self) -> vf_pb::SearchContext {
+    pub(crate) fn into_proto(self) -> vf_pb::SearchContext {
         vf_pb::SearchContext {
             preferences: Some(self.preferences.into_proto()),
             query_scope: self.query_scope.into_proto() as i32,
@@ -117,7 +108,9 @@ pub enum SearchOutcome {
 }
 
 impl SearchOutcome {
-    fn decode(outcome: Option<vf_pb::search_visibility_result::Outcome>) -> Result<Self> {
+    pub(crate) fn decode(
+        outcome: Option<vf_pb::search_visibility_result::Outcome>,
+    ) -> Result<Self> {
         use vf_pb::search_visibility_result::Outcome;
         Ok(match outcome {
             Some(Outcome::Allowed(_)) => Self::Allowed,
@@ -133,92 +126,16 @@ impl SearchOutcome {
     }
 }
 
-pub struct SearchClient {
-    client: VisibilityFilteringServiceClient<VfChannel>,
-    config: CallConfig,
-}
-
-impl SearchClient {
-    pub async fn connect(datacenter: &str) -> Result<Self> {
-        let params = vf_channel_params("vf-search", datacenter);
-        Ok(Self {
-            client: connect_vf_client(&params).await?,
-            config: CallConfig::new(Duration::from_millis(DEFAULT_VF_TIMEOUT_MS)),
-        })
-    }
-
-    pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.config.set_timeout_ms(timeout_ms);
-        self
-    }
-
-    #[cfg(test)]
-    fn with_stats(
-        mut self,
-        stats: std::sync::Arc<dyn xai_stats_receiver::StatsReceiverExt>,
-    ) -> Self {
-        self.config.set_stats(stats);
-        self
-    }
-
-    pub async fn filter_search(
-        &self,
-        request: SearchRequest<'_>,
-        metadata: &tonic::metadata::MetadataMap,
-    ) -> Result<Vec<SearchOutcome>> {
-        if request.post_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        if request.safety_level == SafetyLevel::FILTER_NONE {
-            return Ok(vec![SearchOutcome::Allowed; request.post_ids.len()]);
-        }
-        let call = self.config.start(&FILTER_SEARCH);
-        let search_context = Some(request.search_context.into_proto());
-        let chunks = request.post_ids.chunks(XAI_VF_MAX_BATCH_SIZE).map(|chunk| {
-            let mut client = self.client.clone();
-            let call = &call;
-            let mut rpc = tonic::Request::new(vf_pb::FilterSearchRequest {
-                safety_level: request.safety_level.0,
-                viewer_id: request.viewer_id,
-                post_ids: chunk.to_vec(),
-                search_context,
-            });
-            *rpc.metadata_mut() = metadata.clone();
-            async move {
-                let response = call.send(rpc, |req| client.filter_search(req)).await?;
-                decode_exact(
-                    chunk.len(),
-                    response.results,
-                    "VF search count mismatch",
-                    |result| SearchOutcome::decode(result.outcome),
-                )
-            }
-        });
-        let outcomes = futures::future::try_join_all(chunks)
-            .await
-            .map(|chunks| chunks.into_iter().flatten().collect());
-        call.finish(outcomes)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::RecordingReceiver;
-    use crate::vf_rpc::make_vf_client;
+    use crate::test_support::serve_xds_stub;
+    use crate::vf_client::XAI_VF_MAX_BATCH_SIZE;
     use std::sync::{Arc, Mutex};
-    use tokio::sync::watch;
-    use tokio_stream::wrappers::TcpListenerStream;
-    use tonic::codec::CompressionEncoding;
-    use tonic::transport::Server;
     use tonic::{Request, Response, Status};
     use vf_pb::search_visibility_result::Outcome;
-    use vf_pb::visibility_filtering_service_server::{
-        VisibilityFilteringService, VisibilityFilteringServiceServer,
-    };
-    use xai_x_rpc::balanced_channel::{LbPolicy, LoadBalancedChannel};
-    use xai_x_rpc::endpoint_source::{Endpoint, EndpointSource};
-    use xai_x_rpc::retry::RetryConfig;
+    use vf_pb::visibility_filtering_service_server::VisibilityFilteringService;
+    use xai_visibility_common::testing::Recording;
 
     type Answer = fn(&vf_pb::FilterSearchRequest) -> Vec<vf_pb::SearchVisibilityResult>;
 
@@ -256,46 +173,6 @@ mod tests {
 
     impl VisibilityFilteringService for UnimplementedStub {}
 
-    struct FixedEndpoints(watch::Receiver<Vec<Endpoint>>);
-
-    impl EndpointSource for FixedEndpoints {
-        fn watch(self) -> watch::Receiver<Vec<Endpoint>> {
-            self.0
-        }
-    }
-
-    async fn serve<S: VisibilityFilteringService>(
-        stub: S,
-        timeout_ms: u64,
-    ) -> (
-        SearchClient,
-        tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
-    ) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(
-            Server::builder()
-                .add_service(
-                    VisibilityFilteringServiceServer::new(stub)
-                        .accept_compressed(CompressionEncoding::Zstd)
-                        .send_compressed(CompressionEncoding::Zstd),
-                )
-                .serve_with_incoming(TcpListenerStream::new(listener)),
-        );
-        let (_endpoints, rx) = watch::channel(vec![Endpoint::single(addr, 1.0)]);
-        let channel = LoadBalancedChannel::builder(FixedEndpoints(rx))
-            .lb_policy(LbPolicy::penalized_peak_ewma())
-            .channel()
-            .await
-            .unwrap()
-            .with_retries(RetryConfig::for_idempotent());
-        let client = SearchClient {
-            client: make_vf_client(VfChannel::Xds(channel)),
-            config: CallConfig::new(Duration::from_millis(timeout_ms)),
-        };
-        (client, server)
-    }
-
     fn by_post_id(request: &vf_pb::FilterSearchRequest) -> Vec<vf_pb::SearchVisibilityResult> {
         request
             .post_ids
@@ -317,7 +194,7 @@ mod tests {
     #[tokio::test]
     async fn encodes_context_chunks_batches_and_decodes_all_outcomes() {
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let (client, server) = serve(
+        let (client, server) = serve_xds_stub(
             AnswerStub {
                 requests: requests.clone(),
                 answer: by_post_id,
@@ -325,7 +202,7 @@ mod tests {
             1_000,
         )
         .await;
-        let sr = Arc::new(RecordingReceiver::default());
+        let sr = Arc::new(Recording::default());
         let mut post_ids = vec![10, 11, 12, 13, 14];
         post_ids.resize(XAI_VF_MAX_BATCH_SIZE + 2, 10);
         let search_context = SearchContext {
@@ -379,8 +256,8 @@ mod tests {
             ]
         );
 
-        let (no_filter_client, no_filter_server) = serve(UnimplementedStub, 1_000).await;
-        let no_filter_sr = Arc::new(RecordingReceiver::default());
+        let (no_filter_client, no_filter_server) = serve_xds_stub(UnimplementedStub, 1_000).await;
+        let no_filter_sr = Arc::new(Recording::default());
         let allowed = no_filter_client
             .with_stats(no_filter_sr.clone())
             .filter_search(
@@ -412,7 +289,7 @@ mod tests {
         };
         let meta = tonic::metadata::MetadataMap::new();
 
-        let (client, server) = serve(
+        let (client, server) = serve_xds_stub(
             AnswerStub {
                 requests: Arc::default(),
                 answer: |r| {
@@ -428,7 +305,7 @@ mod tests {
         server.abort();
         assert_eq!(err.to_string(), "VF search count mismatch");
 
-        let (client, server) = serve(
+        let (client, server) = serve_xds_stub(
             AnswerStub {
                 requests: Arc::default(),
                 answer: |r| {
@@ -444,8 +321,8 @@ mod tests {
         server.abort();
         assert_eq!(err.to_string(), "missing VF search outcome");
 
-        let (client, server) = serve(UnimplementedStub, 1_000).await;
-        let sr = Arc::new(RecordingReceiver::default());
+        let (client, server) = serve_xds_stub(UnimplementedStub, 1_000).await;
+        let sr = Arc::new(Recording::default());
         let err = client
             .with_stats(sr.clone())
             .filter_search(req, &meta)
@@ -465,7 +342,7 @@ mod tests {
             ]
         );
 
-        let (client, server) = serve(HangStub, 50).await;
+        let (client, server) = serve_xds_stub(HangStub, 50).await;
         let err = client.filter_search(req, &meta).await.unwrap_err();
         server.abort();
         assert_eq!(

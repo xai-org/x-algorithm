@@ -17,6 +17,8 @@ use crate::metrics;
 use crate::safety_checks::TestAccountPolicy;
 
 const GET_V2_USER: &str = "gizmoduck/internal_get/get-V2.User";
+const GET_BY_SCREEN_NAME: &str = "gizmoduck/service/getByScreenName.ScreenName";
+const STRATO_NOT_FOUND: i32 = 6;
 
 const QUERY_FIELDS: &[QueryFields] = &[
     QueryFields::SAFETY,
@@ -26,6 +28,16 @@ const QUERY_FIELDS: &[QueryFields] = &[
     QueryFields::ROLES,
     QueryFields::ACCOUNT,
 ];
+
+const RESOLVE_FIELDS: &[QueryFields] = &[QueryFields::PROFILE, QueryFields::SAFETY];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedGizmoduckUser {
+    pub user_id: i64,
+    pub screen_name: Option<String>,
+    pub suspended: bool,
+    pub deactivated: bool,
+}
 
 const REDACTED_EMAIL: &str = "<redacted>";
 
@@ -37,10 +49,34 @@ pub(crate) trait UserLookup: Send + Sync {
         context: LookupContext,
         fields: &HashSet<QueryFields>,
     ) -> Result<Option<UserResult>>;
+
+    async fn get_users_by_screen_name(
+        &self,
+        screen_names: &[String],
+        context: LookupContext,
+        fields: &HashSet<QueryFields>,
+    ) -> Vec<Result<Option<UserResult>>>;
+
+    async fn get_users_by_id(
+        &self,
+        user_ids: &[i64],
+        context: LookupContext,
+        fields: &HashSet<QueryFields>,
+    ) -> Vec<Result<Option<UserResult>>>;
 }
 
 struct StratoUserLookup {
     grpc: StratoGrpc,
+}
+
+fn map_strato_result(
+    res: std::result::Result<Option<UserResult>, StratoFetchError>,
+) -> Result<Option<UserResult>> {
+    match res {
+        Ok(val) => Ok(val),
+        Err(StratoFetchError::Strato(err)) if err.code == STRATO_NOT_FOUND => Ok(None),
+        Err(err) => Err(err.into_anyhow()),
+    }
 }
 
 #[async_trait]
@@ -59,6 +95,62 @@ impl UserLookup for StratoUserLookup {
             .pop()
             .ok_or_else(|| anyhow!("gizmoduck: empty batch for user_id={user_id}"))?
             .map_err(StratoFetchError::into_anyhow)
+    }
+
+    async fn get_users_by_screen_name(
+        &self,
+        screen_names: &[String],
+        context: LookupContext,
+        fields: &HashSet<QueryFields>,
+    ) -> Vec<Result<Option<UserResult>>> {
+        if screen_names.is_empty() {
+            return Vec::new();
+        }
+        let col: Column<(String, (LookupContext, &HashSet<QueryFields>)), UserResult, Thrift> =
+            Column::fetch(GET_BY_SCREEN_NAME);
+        let batch_size = GizmoduckRpcConstants::max_batch_size().max(1);
+        let mut out = Vec::with_capacity(screen_names.len());
+        for chunk in screen_names.chunks(batch_size) {
+            let keys = chunk
+                .iter()
+                .map(|sn| (sn.clone(), (context.clone(), fields)));
+            let rows = self.grpc.fetch_many(&col, keys).await;
+            let got = rows.len();
+            out.extend(rows.into_iter().map(map_strato_result));
+            for sn in chunk.iter().skip(got) {
+                out.push(Err(anyhow!(
+                    "gizmoduck: short batch response for screen_name={sn}"
+                )));
+            }
+        }
+        out
+    }
+
+    async fn get_users_by_id(
+        &self,
+        user_ids: &[i64],
+        context: LookupContext,
+        fields: &HashSet<QueryFields>,
+    ) -> Vec<Result<Option<UserResult>>> {
+        if user_ids.is_empty() {
+            return Vec::new();
+        }
+        let col: Column<(i64, (LookupContext, &HashSet<QueryFields>)), UserResult, Thrift> =
+            Column::fetch(GET_V2_USER);
+        let batch_size = GizmoduckRpcConstants::max_batch_size().max(1);
+        let mut out = Vec::with_capacity(user_ids.len());
+        for chunk in user_ids.chunks(batch_size) {
+            let keys = chunk.iter().map(|&uid| (uid, (context.clone(), fields)));
+            let rows = self.grpc.fetch_many(&col, keys).await;
+            let got = rows.len();
+            out.extend(rows.into_iter().map(map_strato_result));
+            for &uid in chunk.iter().skip(got) {
+                out.push(Err(anyhow!(
+                    "gizmoduck: short batch response for user_id={uid}"
+                )));
+            }
+        }
+        out
     }
 }
 
@@ -202,6 +294,69 @@ impl GizmoduckCoreClient {
 
         Ok(facts)
     }
+
+    #[tracing::instrument(skip(self, screen_names), fields(count = screen_names.len()))]
+    pub async fn resolve_screen_names(
+        &self,
+        screen_names: &[String],
+    ) -> Vec<Result<Option<ResolvedGizmoduckUser>>> {
+        if screen_names.is_empty() {
+            return Vec::new();
+        }
+        let context = resolve_lookup_context();
+        let fields: HashSet<QueryFields> = RESOLVE_FIELDS.iter().copied().collect();
+        self.inner
+            .get_users_by_screen_name(screen_names, context, &fields)
+            .await
+            .into_iter()
+            .map(|res| res.map(|opt| opt.and_then(|r| r.user).and_then(|u| resolved_of(&u))))
+            .collect()
+    }
+
+    #[tracing::instrument(skip(self, user_ids), fields(count = user_ids.len()))]
+    pub async fn resolve_user_ids(
+        &self,
+        user_ids: &[i64],
+    ) -> Vec<Result<Option<ResolvedGizmoduckUser>>> {
+        if user_ids.is_empty() {
+            return Vec::new();
+        }
+        let context = resolve_lookup_context();
+        let fields: HashSet<QueryFields> = RESOLVE_FIELDS.iter().copied().collect();
+        self.inner
+            .get_users_by_id(user_ids, context, &fields)
+            .await
+            .into_iter()
+            .map(|res| res.map(|opt| opt.and_then(|r| r.user).and_then(|u| resolved_of(&u))))
+            .collect()
+    }
+}
+
+fn resolve_lookup_context() -> LookupContext {
+    LookupContext {
+        include_soft_users: true,
+        include_deactivated: true,
+        include_suspended: Some(true),
+        ..Default::default()
+    }
+}
+
+fn resolved_of(user: &User) -> Option<ResolvedGizmoduckUser> {
+    let user_id = user.id?;
+    let screen_name = user
+        .profile
+        .as_ref()
+        .and_then(|p| p.screen_name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let safety = user.safety.as_ref();
+    Some(ResolvedGizmoduckUser {
+        user_id,
+        screen_name,
+        suspended: safety.and_then(|s| s.suspended).unwrap_or(false),
+        deactivated: safety.and_then(|s| s.deactivated).unwrap_or(false),
+    })
 }
 
 fn facts_of(user: &User) -> GizmoduckFacts {
@@ -369,12 +524,63 @@ pub(crate) mod test_support {
                 ..Default::default()
             }))
         }
+
+        async fn get_users_by_screen_name(
+            &self,
+            screen_names: &[String],
+            context: LookupContext,
+            _fields: &HashSet<QueryFields>,
+        ) -> Vec<Result<Option<UserResult>>> {
+            let mut out = Vec::with_capacity(screen_names.len());
+            for sn in screen_names {
+                let row = self
+                    .0
+                    .get_by_screen_name_with_context(sn, context.clone())
+                    .await;
+                out.push(row.map(|opt| {
+                    opt.map(|r: GizmoduckUserResult| UserResult {
+                        user: r.user.as_ref().map(thrift_user),
+                        ..Default::default()
+                    })
+                }));
+            }
+            out
+        }
+
+        async fn get_users_by_id(
+            &self,
+            user_ids: &[i64],
+            context: LookupContext,
+            fields: &HashSet<QueryFields>,
+        ) -> Vec<Result<Option<UserResult>>> {
+            let fields: Vec<QueryFields> = fields.iter().copied().collect();
+            let mut rows = self
+                .0
+                .get_users_with_context(user_ids.to_vec(), Some(context), &fields)
+                .await;
+            user_ids
+                .iter()
+                .map(|uid| {
+                    let row = rows.remove(uid).ok_or_else(|| {
+                        anyhow::anyhow!("gizmoduck core: empty batch for user_id={uid}")
+                    })?;
+                    Ok(row?.map(|r: GizmoduckUserResult| UserResult {
+                        user: r.user.as_ref().map(thrift_user),
+                        ..Default::default()
+                    }))
+                })
+                .collect()
+        }
     }
 
     fn thrift_user(u: &GizmoduckUser) -> User {
         User {
             id: Some(u.user_id as i64),
             user_type: u.user_type.map(|t| UserType(t as i32)),
+            profile: (!u.profile.screen_name.is_empty()).then(|| Profile {
+                screen_name: Some(u.profile.screen_name.clone()),
+                ..Default::default()
+            }),
             safety: Some(Safety {
                 suspended: Some(u.safety.suspended),
                 deactivated: Some(u.safety.deactivated),
@@ -484,6 +690,49 @@ pub(crate) mod test_support {
                 user: self.users.get(&user_id).cloned(),
                 ..Default::default()
             }))
+        }
+
+        async fn get_users_by_screen_name(
+            &self,
+            screen_names: &[String],
+            _context: LookupContext,
+            _fields: &HashSet<QueryFields>,
+        ) -> Vec<Result<Option<UserResult>>> {
+            screen_names
+                .iter()
+                .map(|sn| {
+                    if self.fail {
+                        anyhow::bail!("gizmoduck unavailable");
+                    }
+                    let found = self
+                        .users
+                        .values()
+                        .find(|u| {
+                            u.profile
+                                .as_ref()
+                                .and_then(|p| p.screen_name.as_deref())
+                                .is_some_and(|name| name.eq_ignore_ascii_case(sn))
+                        })
+                        .cloned();
+                    Ok(found.map(|user| UserResult {
+                        user: Some(user),
+                        ..Default::default()
+                    }))
+                })
+                .collect()
+        }
+
+        async fn get_users_by_id(
+            &self,
+            user_ids: &[i64],
+            context: LookupContext,
+            fields: &HashSet<QueryFields>,
+        ) -> Vec<Result<Option<UserResult>>> {
+            let mut out = Vec::with_capacity(user_ids.len());
+            for &uid in user_ids {
+                out.push(self.get_user(uid, context.clone(), fields).await);
+            }
+            out
         }
     }
 }
@@ -906,5 +1155,49 @@ mod tests {
                 "{verified_type:?} {org:?} {affiliate:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_screen_names_and_user_ids_return_canonical_handles_and_state() {
+        let mut user = AccountShape::default().user(UID);
+        user.profile = Some(xai_x_thrift::user::Profile {
+            screen_name: Some("Example_User".to_owned()),
+            ..Default::default()
+        });
+        user.safety = Some(ThriftSafety {
+            suspended: Some(true),
+            deactivated: Some(false),
+            ..Default::default()
+        });
+        let users = Arc::new(FixedUsers {
+            users: [(UID, user)].into(),
+            ..Default::default()
+        });
+        let client = GizmoduckCoreClient::from_lookup(users);
+
+        let by_name = client
+            .resolve_screen_names(&["example_user".to_owned(), "missing_handle".to_owned()])
+            .await;
+        assert_eq!(by_name.len(), 2);
+        let found = by_name[0].as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(found.user_id, UID);
+        assert_eq!(found.screen_name.as_deref(), Some("Example_User"));
+        assert!(found.suspended);
+        assert!(!found.deactivated);
+        assert!(by_name[1].as_ref().unwrap().is_none());
+
+        let by_id = client.resolve_user_ids(&[UID, 9999]).await;
+        assert_eq!(by_id.len(), 2);
+        assert_eq!(
+            by_id[0]
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .screen_name
+                .as_deref(),
+            Some("Example_User")
+        );
+        assert!(by_id[1].as_ref().unwrap().is_none());
     }
 }

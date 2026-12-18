@@ -241,6 +241,10 @@ message PredictNextActionsRequest {
   bool returnTeacherembExport = 34;
 
   GenderAgeCountryTaxonomies gender_age_country = 35;
+
+  bytes organic_stream = 36;
+
+  EngagementCounts viewer_surface_engagement_counts = 37;
 }
 
 message ReplyRankingContext {
@@ -1951,6 +1955,10 @@ message AdInfo {
   GenderAgeCountryPost gender_age_country = 40;
 
   repeated bytes dpa_product_sids = 41;
+
+  EngagementCounts ad_surface_engagement_counts = 42;
+
+  EngagementCounts viewer_taxonomy_engagement_counts = 43;
 }
 
 message AdTargeting {
@@ -2188,6 +2196,7 @@ enum UserActionAggregationType {
   IMMERSIVE_LONG_DWELL_HOME_POSITIVES = 39;
   IMMERSIVE_LONG_DWELL_GALLERY_3S_VIEWER_AUTHOR = 40;
   DENSE_WITH_LONG_DWELL_HOME_EXCURSION_ALL_COVERED = 41;
+  DENSE_WITH_LONG_DWELL_HOME_EXCURSION_ALL_COVERED_RECENT_DWELL = 42;
   IMMERSIVE_HOME_POSITIVES_PROFILE_VISIT = 44;
   IMMERSIVE_HOME_POSITIVES_WATCH_TIME = 45;
   reserved 33, 35;
@@ -2200,6 +2209,7 @@ message UserActionAggregationResponse {
   repeated bytes columnar_sequences = 4;
   repeated RawHistoryInfo raw_histories = 5;
   repeated ViewedPosts viewed_posts = 6;
+  repeated bytes organic_streams = 7;
 }
 
 message ViewedPosts {

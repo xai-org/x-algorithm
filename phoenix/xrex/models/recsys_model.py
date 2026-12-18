@@ -62,6 +62,7 @@ from xrex.data.recsys.feature_config import (
     DPA_SID_LEVEL_NAMES,
     DPA_SID_NUM_LEVELS,
     ENGAGEMENT_COUNT_BUCKET_MAP,
+    HISTORY_WEB_CONV_SOURCE_CARDINALITY,
     POST_NSFW_LABELS_CARDINALITY,
     BoolFeature,
     CategoricalFeature,
@@ -1202,8 +1203,8 @@ class ContextFeaturesConfig(Config):
 
     enable_web_conv_tracking_integration: bool = False
     """Embed web_conv_tracking_integration (webConvTrackingIntegrationSeq: the
-    pixel / Shopify / CAPI code of a web-conversion history row, 0 elsewhere) on
-    history positions only; candidates carry no web-conversion rows. The ads
+    pixel / Shopify / CAPI / X Money / MMP code of a conversion-shaped history
+    row, 0 elsewhere) on history positions only; candidates carry none. The ads
     lineage reading the Rust web_conversion_history store opts in via the CLI
     override ``enable_web_conv_tracking_integration=True``. Warm-starting from a
     checkpoint trained without it needs ``no_loading='unified_ctx_history_proj'``."""
@@ -2028,6 +2029,8 @@ class RecsysAggregatedModelConfig(Config):
     multimodal_embedding_type: EmbeddingType | None = None
 
     history_url_embedding_dim: int = 0
+    history_url_page_slots: int = 1
+    history_page_match_buckets: int = 0
 
     search_query_embedding_dim: int = 0
 
@@ -2057,6 +2060,9 @@ class RecsysAggregatedModelConfig(Config):
     concat_history_bridge_prob: bool = False
     concat_history_web_conv_time_on_site: bool = False
     web_conv_time_on_site_norm_scale: float = 1800.0
+    history_bridge_prob_buckets: int = 0
+    history_web_conv_time_on_site_buckets: int = 0
+    history_web_conv_source_emb: bool = False
     add_history_web_conv_value: bool = False
     web_conv_value_usd_cap: float = 10_000.0
     web_conv_value_ratio_cap: float = 50.0
@@ -2189,6 +2195,40 @@ class RecsysAggregatedModelConfig(Config):
                 f"history_url_embedding_dim={self.history_url_embedding_dim}: must be >= 0 "
                 "and is only wired on the legacy (feature_prep_enabled=False) path"
             )
+        if self.history_url_page_slots < 1:
+            raise ValueError(f"history_url_page_slots={self.history_url_page_slots} must be >= 1")
+        if self.history_page_match_buckets:
+            mm_dim = (
+                EMBEDDING_CONFIG[self.multimodal_embedding_type][1]
+                if self.multimodal_embedding_type is not None
+                else 0
+            )
+            if (
+                self.history_page_match_buckets < 3
+                or self.history_url_embedding_dim != mm_dim
+                or self.use_seqpack
+            ):
+                raise ValueError(
+                    f"history_page_match_buckets={self.history_page_match_buckets} needs >= 3 "
+                    "buckets, history_url_embedding_dim equal to the multimodal_embedding_type "
+                    f"width ({self.history_url_embedding_dim} vs {mm_dim}) and use_seqpack=False"
+                )
+        if self.feature_prep_enabled and (
+            self.history_bridge_prob_buckets
+            or self.history_web_conv_time_on_site_buckets
+            or self.history_web_conv_source_emb
+        ):
+            raise ValueError(
+                "history_bridge_prob_buckets, history_web_conv_time_on_site_buckets and "
+                "history_web_conv_source_emb are only wired on the legacy "
+                "(feature_prep_enabled=False) path"
+            )
+        for name, buckets in (
+            ("history_bridge_prob_buckets", self.history_bridge_prob_buckets),
+            ("history_web_conv_time_on_site_buckets", self.history_web_conv_time_on_site_buckets),
+        ):
+            if buckets == 1 or buckets < 0:
+                raise ValueError(f"{name}={buckets}: 0 (off) or >= 2 (bucket 0 is no signal)")
 
         if self.model_config.num_candidate_only_layers:
             if self.transformer_output_only:
@@ -2700,6 +2740,70 @@ def normalize_web_conv_time_on_site(millis: jax.Array, scale_secs: float) -> jax
     return jnp.log1p(secs) / jnp.log1p(jnp.float32(scale_secs))
 
 
+def compute_web_conv_time_on_site_bucket(millis: jax.Array, num_buckets: int) -> jax.Array:
+    secs = jnp.floor(millis.astype(jnp.float32) / 1000.0)
+    return compute_engagement_count_bucket(secs, num_buckets - 1)
+
+
+HISTORY_BRIDGE_PROB_FLOOR = 0.5
+
+
+def compute_bridge_prob_bucket(prob: jax.Array, num_buckets: int) -> jax.Array:
+    p = jnp.clip(prob.astype(jnp.float32), 0.0, 1.0)
+    above_floor = (p - HISTORY_BRIDGE_PROB_FLOOR) / (1.0 - HISTORY_BRIDGE_PROB_FLOOR)
+    bucket = 1 + jnp.floor(jnp.clip(above_floor, 0.0, 1.0) * (num_buckets - 2)).astype(jnp.int32)
+    bucket = jnp.clip(bucket, 1, num_buckets - 1)
+    return jnp.where(p <= 0.0, 0, bucket)
+
+
+class HistoryRowCodes(NamedTuple):
+
+    name: str
+    codes: jax.Array
+    cardinality: int
+
+
+HISTORY_PAGE_MATCH_AGE_EDGES_S = (3_600, 21_600, 86_400, 259_200, 604_800, 2_592_000)
+HISTORY_PAGE_MATCH_AGE_BUCKETS = len(HISTORY_PAGE_MATCH_AGE_EDGES_S) + 2
+
+
+def history_page_match_codes(
+    candidate_vectors: jax.Array,
+    candidate_author_hashes: jax.Array,
+    candidate_ts: jax.Array,
+    history_pages: jax.Array,
+    history_author_hashes: jax.Array,
+    history_ts: jax.Array,
+    similarity_buckets: int,
+) -> tuple[jax.Array, jax.Array]:
+    f32 = jnp.float32
+    candidates = candidate_vectors.astype(history_pages.dtype)
+    candidate_norm = jnp.sqrt(jnp.sum(jnp.square(candidate_vectors.astype(f32)), axis=-1))
+    cos = jnp.full(candidate_norm.shape + history_pages.shape[1:2], -2.0, f32)
+    for k in range(history_pages.shape[2]):
+        page = history_pages[:, :, k]
+        dots = jnp.einsum("bcd,bhd->bch", candidates, page, preferred_element_type=f32)
+        page_norm = jnp.sqrt(jnp.sum(jnp.square(page.astype(f32)), axis=-1))
+        norms = candidate_norm[:, :, None] * page_norm[:, None, :]
+        cos = jnp.maximum(cos, jnp.where(norms > 0, dots / jnp.maximum(norms, 1e-12), -2.0))
+    same_author = jnp.all(
+        candidate_author_hashes[:, :, None, :] == history_author_hashes[:, None, :, :], axis=-1
+    )
+    age_edges = jnp.asarray(HISTORY_PAGE_MATCH_AGE_EDGES_S, dtype=jnp.int32)
+    codes = []
+    for scoped in (cos, jnp.where(same_author, cos, -2.0)):
+        best_row = jnp.argmax(scoped, axis=-1)
+        best = jnp.take_along_axis(scoped, best_row[..., None], axis=-1)[..., 0]
+        sim_bucket = 1 + jnp.floor(jnp.clip(best, 0.0, 1.0) * (similarity_buckets - 2))
+        sim_bucket = jnp.clip(sim_bucket.astype(jnp.int32), 1, similarity_buckets - 1)
+        row_ts = jnp.take_along_axis(history_ts, best_row, axis=-1)
+        age = jnp.maximum(candidate_ts.astype(jnp.int32) - row_ts.astype(jnp.int32), 0)
+        age_bucket = 1 + jnp.searchsorted(age_edges, age, side="right").astype(jnp.int32)
+        code = sim_bucket * HISTORY_PAGE_MATCH_AGE_BUCKETS + age_bucket
+        codes.append(jnp.where(best > -1.5, code, 0))
+    return codes[0], codes[1]
+
+
 WEB_CONV_VALUE_USD_IDX = 6
 WEB_CONV_VALUE_RATIO_IDX = 7
 
@@ -2824,6 +2928,8 @@ def block_history_reduce(
     history_web_conv_time_on_site: jnp.ndarray | None = None,
     history_url_embeddings: jnp.ndarray | None = None,
     history_web_conv_value: jnp.ndarray | None = None,
+    history_row_codes: Sequence[HistoryRowCodes] = (),
+    history_url_page_slots: int = 1,
 ) -> tuple[jax.Array, jax.Array]:
     num_item_hashes = hash_keys.num_item_hashes
     num_author_hashes = hash_keys.num_author_hashes
@@ -2866,7 +2972,24 @@ def block_history_reduce(
         post_author_embedding.astype(proj_mat_3.dtype), proj_mat_3
     ).astype(post_author_embedding.dtype)
     if history_url_embeddings is not None:
-        url_dim = history_url_embeddings.shape[-1]
+        pages = history_url_embeddings.reshape(
+            *history_url_embeddings.shape[:-1], history_url_page_slots, -1
+        )
+        url_dim = pages.shape[-1]
+        url = pages[..., 0, :].astype(jnp.float32)
+        if history_url_page_slots > 1:
+            page_gain = get_parameter(
+                "hist_url_page_gain",
+                [history_url_page_slots],
+                dtype=jnp.float32,
+                init=lambda shape, dtype: jnp.zeros(shape, dtype).at[0].set(1.0),
+                pspec=P(None),
+                lr_multiplier=lr_multiplier_func(url_dim),
+            )
+            url = sum(
+                page_gain[k] * pages[..., k, :].astype(jnp.float32)
+                for k in range(history_url_page_slots)
+            )
         hist_url_proj_mat = get_parameter(
             "hist_url_proj_mat",
             [url_dim, D],
@@ -2876,7 +2999,7 @@ def block_history_reduce(
             lr_multiplier=lr_multiplier_func(url_dim),
         )
         history_post_author_embedding = history_post_author_embedding + jnp.dot(
-            history_url_embeddings.astype(hist_url_proj_mat.dtype), hist_url_proj_mat
+            url.astype(hist_url_proj_mat.dtype), hist_url_proj_mat
         ).astype(history_post_author_embedding.dtype)
     if history_web_conv_value is not None:
         value_dirs = get_parameter(
@@ -2913,6 +3036,22 @@ def block_history_reduce(
                     hidden_dim=continuous_action_hidden_dim,
                 )
                 post_action_embedding_seq += action_embedding
+
+    for row_codes in history_row_codes:
+        table = get_parameter(
+            row_codes.name,
+            [row_codes.cardinality, D],
+            dtype=jnp.float32,
+            init=hk.initializers.Constant(0.0),
+            pspec=P(None, None),
+            lr_multiplier=lr_multiplier_func(row_codes.cardinality),
+        )
+        codes = jnp.clip(row_codes.codes, 0, row_codes.cardinality - 1)
+        rows = jnp.dot(jax.nn.one_hot(codes, row_codes.cardinality, dtype=table.dtype), table)
+        rows = rows * (codes != 0)[..., None].astype(rows.dtype)
+        post_action_embedding_seq = post_action_embedding_seq + rows.astype(
+            post_action_embedding_seq.dtype
+        )
 
     history_padding_mask = (history_post_hashes[:, :, 0] != 0).reshape(B, -1)
 
@@ -5213,6 +5352,51 @@ class RecsysAggregatedModel(hk.Module):
         return candidate_embeddings + emb.astype(candidate_embeddings.dtype)
 
     @hk.transparent
+    def _maybe_add_history_page_match_embedding(
+        self,
+        candidate_embeddings: jax.Array,
+        recsys_features_batch: RecsysFeaturesBatch,
+        candidate_vectors: jax.Array | None,
+        history_url_embeddings: jax.Array | None,
+        candidate_author_hashes: jax.Array,
+        history_author_hashes: jax.Array,
+    ) -> jax.Array:
+        _config = self.config
+        buckets = _config.history_page_match_buckets
+        if not buckets or candidate_vectors is None or history_url_embeddings is None:
+            return candidate_embeddings
+        B, H = history_url_embeddings.shape[:2]
+        pages = jax.lax.stop_gradient(
+            history_url_embeddings.reshape(B, H, _config.history_url_page_slots, -1)
+        )
+        codes = history_page_match_codes(
+            jax.lax.stop_gradient(candidate_vectors),
+            candidate_author_hashes,
+            cast_jax(recsys_features_batch["candidate_seq"]["impr_ts"]),
+            pages,
+            history_author_hashes,
+            cast_jax(recsys_features_batch["history_seq"]["impr_ts"]),
+            buckets,
+        )
+        rows = buckets * HISTORY_PAGE_MATCH_AGE_BUCKETS
+        D = candidate_embeddings.shape[-1]
+        for name, code in zip(
+            ("cand_page_match_any_emb", "cand_page_match_same_author_emb"), codes
+        ):
+            table = get_parameter(
+                name,
+                [rows, D],
+                dtype=jnp.float32,
+                init=hk.initializers.Constant(0.0),
+                pspec=P(None, None),
+                lr_multiplier=_config.model_config.scale_config.emb_lr_multiplier(rows),
+            )
+            emb = jnp.dot(jax.nn.one_hot(code, rows, dtype=table.dtype), table)
+            emb = emb * (code != 0)[..., None].astype(emb.dtype)
+            candidate_embeddings = candidate_embeddings + emb.astype(candidate_embeddings.dtype)
+        return candidate_embeddings
+
+    @hk.transparent
     def _maybe_add_dpa_sid_embedding(
         self,
         candidate_embeddings: jax.Array,
@@ -5341,30 +5525,71 @@ class RecsysAggregatedModel(hk.Module):
         history_bridge_prob: jax.Array | None = None
         history_web_conv_time_on_site: jax.Array | None = None
         history_web_conv_value: jax.Array | None = None
+        history_row_codes: list[HistoryRowCodes] = []
         history_continuous_actions = recsys_features_batch["history_seq"]["continuous_actions"]
         if history_continuous_actions is not None:
             ca = cast_jax(history_continuous_actions)
             if ca.shape[-1] > 1:
                 history_dwell_time = ca[:, :, 1]
             _bridge_idx = recsys_pb2.ContinuousActionName.BRIDGE_PROBABILITY
-            if _config.concat_history_bridge_prob and ca.shape[-1] > _bridge_idx:
-                history_bridge_prob = ca[:, :, _bridge_idx]
+            if ca.shape[-1] > _bridge_idx:
+                if _config.concat_history_bridge_prob:
+                    history_bridge_prob = ca[:, :, _bridge_idx]
+                if _config.history_bridge_prob_buckets > 0:
+                    history_row_codes.append(
+                        HistoryRowCodes(
+                            "hist_bridge_prob_bucket_emb",
+                            compute_bridge_prob_bucket(
+                                ca[:, :, _bridge_idx], _config.history_bridge_prob_buckets
+                            ),
+                            _config.history_bridge_prob_buckets,
+                        )
+                    )
             if _config.add_history_web_conv_value and ca.shape[-1] > WEB_CONV_VALUE_RATIO_IDX:
                 history_web_conv_value = normalize_web_conv_value(
                     ca[:, :, [WEB_CONV_VALUE_USD_IDX, WEB_CONV_VALUE_RATIO_IDX]],
                     _config.web_conv_value_usd_cap,
                     _config.web_conv_value_ratio_cap,
                 )
-        if _config.concat_history_web_conv_time_on_site:
+        if (
+            _config.concat_history_web_conv_time_on_site
+            or _config.history_web_conv_time_on_site_buckets > 0
+        ):
             history_int64 = recsys_features_batch["history_seq"].get("int64_features")
             _tos_idx = [
                 Int64Feature.webConvTimeOnSiteInferredMsSeq,
                 Int64Feature.webConvTimeOnSiteMeasuredMsSeq,
             ]
             if history_int64 is not None and history_int64.shape[-1] > max(_tos_idx):
-                history_web_conv_time_on_site = normalize_web_conv_time_on_site(
-                    cast_jax(history_int64)[:, :, _tos_idx],
-                    _config.web_conv_time_on_site_norm_scale,
+                tos_ms = cast_jax(history_int64)[:, :, _tos_idx]
+                if _config.concat_history_web_conv_time_on_site:
+                    history_web_conv_time_on_site = normalize_web_conv_time_on_site(
+                        tos_ms, _config.web_conv_time_on_site_norm_scale
+                    )
+                if _config.history_web_conv_time_on_site_buckets > 0:
+                    tos_buckets = compute_web_conv_time_on_site_bucket(
+                        tos_ms, _config.history_web_conv_time_on_site_buckets
+                    )
+                    for k, name in enumerate(
+                        ("hist_web_conv_tos_inferred_emb", "hist_web_conv_tos_measured_emb")
+                    ):
+                        history_row_codes.append(
+                            HistoryRowCodes(
+                                name,
+                                tos_buckets[..., k],
+                                _config.history_web_conv_time_on_site_buckets,
+                            )
+                        )
+        if _config.history_web_conv_source_emb:
+            raw_hist_cat = recsys_features_batch["history_seq"].get("categorical_features")
+            _source_idx = CategoricalFeature.webConvTrackingIntegrationSeq.value
+            if raw_hist_cat is not None and raw_hist_cat.shape[-1] > _source_idx:
+                history_row_codes.append(
+                    HistoryRowCodes(
+                        "hist_web_conv_source_emb",
+                        cast_jax(raw_hist_cat)[:, :, _source_idx].astype(jnp.int32),
+                        HISTORY_WEB_CONV_SOURCE_CARDINALITY,
+                    )
                 )
 
         if ctx_config.enable_engagement_counts:
@@ -5451,14 +5676,16 @@ class RecsysAggregatedModel(hk.Module):
                 multimodal_embeddings = cast_jax(embedding)
 
         history_url_embeddings: jax.Array | None = None
+        history_url_width = _config.history_url_embedding_dim * _config.history_url_page_slots
         if _config.history_url_embedding_dim > 0:
             history_embedding = recsys_features_batch["history_seq"].get("embedding")
             assert history_embedding is not None, (
                 "history_seq embedding must be present when history_url_embedding_dim > 0"
             )
-            assert history_embedding.shape[-1] == _config.history_url_embedding_dim, (
+            assert history_embedding.shape[-1] == history_url_width, (
                 f"history_seq embedding width {history_embedding.shape[-1]} != "
-                f"history_url_embedding_dim {_config.history_url_embedding_dim}"
+                f"history_url_embedding_dim {_config.history_url_embedding_dim} x "
+                f"history_url_page_slots {_config.history_url_page_slots}"
             )
             history_url_embeddings = (
                 history_embedding
@@ -5573,15 +5800,18 @@ class RecsysAggregatedModel(hk.Module):
                 history_url_embeddings=(
                     None
                     if history_url_embeddings is None
-                    else history_url_embeddings.reshape(
-                        num_devices, -1, _config.history_url_embedding_dim
-                    )
+                    else history_url_embeddings.reshape(num_devices, -1, history_url_width)
                 ),
                 history_web_conv_value=(
                     None
                     if history_web_conv_value is None
                     else history_web_conv_value.reshape(num_devices, -1, 2)
                 ),
+                history_row_codes=[
+                    row_codes._replace(codes=row_codes.codes.reshape(num_devices, -1))
+                    for row_codes in history_row_codes
+                ],
+                history_url_page_slots=_config.history_url_page_slots,
             )
             if _sid_recon and _sid_post_emb_h is not None:
                 history_embeddings += _sid_post_emb_h.astype(history_embeddings.dtype)
@@ -5708,6 +5938,8 @@ class RecsysAggregatedModel(hk.Module):
                 history_web_conv_time_on_site=history_web_conv_time_on_site,
                 history_url_embeddings=history_url_embeddings,
                 history_web_conv_value=history_web_conv_value,
+                history_row_codes=history_row_codes,
+                history_url_page_slots=_config.history_url_page_slots,
             )
             if _sid_recon and _sid_post_emb_h is not None:
                 history_embeddings += _sid_post_emb_h.astype(history_embeddings.dtype)
@@ -5749,6 +5981,14 @@ class RecsysAggregatedModel(hk.Module):
             )
             candidate_embeddings = self._maybe_add_dpa_sid_embedding(
                 candidate_embeddings, recsys_features_batch
+            )
+            candidate_embeddings = self._maybe_add_history_page_match_embedding(
+                candidate_embeddings,
+                recsys_features_batch,
+                multimodal_embeddings,
+                history_url_embeddings,
+                candidate_auth_hashes,
+                history_auth_hashes,
             )
             if _config.has_side_inputs:
                 history_embeddings, candidate_embeddings = self._add_side_inputs(

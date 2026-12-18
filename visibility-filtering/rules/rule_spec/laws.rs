@@ -1374,3 +1374,141 @@ fn author_follows_viewer_gating_covers_every_wired_rule() {
         }
     }
 }
+
+#[test]
+fn tweet_for_visibility_core_routes_only_non_media_restriction_levels() {
+    use crate::hydration::HydrationPlan;
+    use crate::rules::safety_level::{Judging, QuoteEntries};
+    use crate::rules::RuleEngine;
+
+    let mut base = candidate().build();
+    base.post.tweet_features.media.has_media = true;
+    base.post.tweet_features.media.has_uploaded_media = true;
+    let mut dmca = base.clone();
+    dmca.post.tweet_features.media.has_dmca_media = true;
+    let mut geo_allow = base.clone();
+    geo_allow.post.tweet_features.media.geo_allow_list = vec!["us".to_owned()];
+    let mut geo_deny = base.clone();
+    geo_deny.post.tweet_features.media.geo_deny_list = vec!["gb".to_owned()];
+    let probes = [dmca, geo_allow, geo_deny];
+    for leaf in wired_leaves() {
+        let Predicate::Post(post_leaf) = leaf else {
+            continue;
+        };
+        let sensitive = probes.iter().any(|restricted| {
+            ["us", "gb"].into_iter().any(|country| {
+                let viewer_features = ViewerFeatures {
+                    facts: RequestFacts::default().with_country(country),
+                    ..viewer(VIEWER_ID)
+                };
+                leaf.holds(&test_context(&viewer_features, restricted))
+                    != leaf.holds(&test_context(&viewer_features, &base))
+            })
+        });
+        assert_eq!(
+            sensitive,
+            post_leaf.reads_media_restrictions(),
+            "{post_leaf:?}"
+        );
+    }
+
+    let list_reads_restrictions = |lists: crate::rules::levels::LevelLists| {
+        let mut leaves = Vec::new();
+        for rule in lists.user.iter().copied().chain(lists.post_rules()) {
+            rule.leaves(&mut leaves);
+        }
+        leaves
+            .iter()
+            .any(|leaf| matches!(leaf, Predicate::Post(p) if p.reads_media_restrictions()))
+    };
+    let quoted_reads_restrictions = SafetyLevel::QuotedTweetRules
+        .judged_lists()
+        .any(|(_, lists)| list_reads_restrictions(lists));
+
+    let off = RuleEngine::for_tests();
+    let on = RuleEngine::for_tests_with_tweet_core();
+    let (mut full, mut core) = (Vec::new(), Vec::new());
+    let mut check = |slot: (&'static str, &'static str),
+                     off_plan: &HydrationPlan,
+                     on_plan: &HydrationPlan,
+                     reads_restrictions: bool| {
+        assert!(!off_plan.uses_tweet_core(), "{slot:?} disabled");
+        if !on_plan.reads_tweet() {
+            return;
+        }
+        assert!(off_plan.to_string().contains("tes/tweet_for_visibility "));
+        assert_eq!(on_plan.uses_tweet_core(), !reads_restrictions, "{slot:?}");
+        let call = if reads_restrictions {
+            full.push(slot);
+            "tes/tweet_for_visibility "
+        } else {
+            core.push(slot);
+            "tes/tweet_for_visibility_core "
+        };
+        assert!(on_plan.to_string().contains(call), "{slot:?}: {on_plan}");
+    };
+
+    for &level in SafetyLevel::VARIANTS {
+        let name: &'static str = level.into();
+        let (mut has_kinds, mut kinds_restricted) = (false, false);
+        let quote_reads = matches!(
+            level.spec().quote_entries(),
+            QuoteEntries::JudgedWithQuotePass { .. }
+        ) && quoted_reads_restrictions;
+        for (judging, lists) in level.judged_lists() {
+            let reads_restrictions = list_reads_restrictions(lists);
+            match judging {
+                Judging::Level => check(
+                    (name, "level"),
+                    off.plan(level),
+                    on.plan(level),
+                    reads_restrictions || quote_reads,
+                ),
+                Judging::RetweetSource => {
+                    let off_posts = off.recipient_posts(level).unwrap();
+                    let on_posts = on.recipient_posts(level).unwrap();
+                    check(
+                        (name, "retweet_source"),
+                        &off_posts.retweet_sources_plan,
+                        &on_posts.retweet_sources_plan,
+                        reads_restrictions,
+                    );
+                }
+                Judging::PostKind(_) => {
+                    has_kinds = true;
+                    kinds_restricted |= reads_restrictions;
+                }
+            }
+        }
+        if has_kinds {
+            let off_plan = off.post_kinds_plan(level).unwrap();
+            let on_plan = on.post_kinds_plan(level).unwrap();
+            check((name, "post_kinds"), off_plan, on_plan, kinds_restricted);
+        }
+    }
+
+    full.sort();
+    core.sort();
+    assert_eq!(
+        full,
+        [
+            ("immersive_expanded_recommendations", "level"),
+            ("timeline_home", "level"),
+            ("timeline_home_recommendations", "level"),
+        ]
+    );
+    assert_eq!(
+        core,
+        [
+            ("des_tweet_detail", "level"),
+            ("notifications_writer_v2", "post_kinds"),
+            ("notifications_writer_v2", "retweet_source"),
+            ("search_latest", "level"),
+            ("search_photo", "level"),
+            ("search_top", "level"),
+            ("search_video", "level"),
+            ("timeline_home_hydration", "level"),
+            ("timeline_home_promoted_hydration", "level"),
+        ]
+    );
+}

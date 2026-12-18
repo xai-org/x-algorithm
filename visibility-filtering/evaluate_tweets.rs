@@ -1,9 +1,10 @@
-use crate::ingress::{self, Entry};
+use crate::hydration::Hydration;
+use crate::ingress::{self, Entry, ParsedPost};
 use crate::metrics::{self as ft_metrics, Endpoint, RequestLevel, RequestMetrics};
 use crate::models::{Evaluation, RequestViewer};
 use crate::params::ClientSwitches;
 use crate::post_evaluator::{NoTrace, PostEvaluation, PostEvaluator};
-use crate::rules::{SafetyLevel, WireLevel};
+use crate::rules::{Rpc, SafetyLevel, WireLevel};
 use crate::treatment;
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
@@ -17,6 +18,7 @@ pub(crate) trait EntryComparator: Send + Sync {
         viewer: &RequestViewer,
         safety_level: SafetyLevel,
         outcomes: &[PostEvaluation],
+        hydration: &Hydration,
     );
 }
 
@@ -50,18 +52,17 @@ impl EvaluateTweetsEndpoint {
             Endpoint::EvaluateTweets,
             RequestLevel::of(safety_level.as_ref().ok().copied()),
             request,
-            |request, context, metrics| async move {
+            |request, metrics| async move {
                 let twitter_context =
                     xai_twittercontext::extract_twitter_context(request.metadata());
-                context
-                    .scope(self.handle_inner(
-                        request.into_inner(),
-                        twitter_context,
-                        &metrics,
-                        safety_level,
-                    ))
-                    .await
-                    .map(Response::new)
+                self.handle_inner(
+                    request.into_inner(),
+                    twitter_context,
+                    &metrics,
+                    safety_level,
+                )
+                .await
+                .map(Response::new)
             },
         )
         .await
@@ -76,10 +77,8 @@ impl EvaluateTweetsEndpoint {
     ) -> Result<vf_pb::EvaluateTweetsResponse, Status> {
         ft_metrics::record_batch_size(metrics, req.tweets.len());
         let safety_level = safety_level?;
-        let ingress::Request {
-            viewer,
-            rows: entries,
-        } = ingress::evaluate_tweets(&req, twitter_context, safety_level);
+        let ingress::EvaluateRequest { viewer, entries } =
+            ingress::evaluate_tweets(&req, twitter_context, safety_level);
         let candidates = entries
             .iter()
             .filter_map(|entry| match entry {
@@ -87,17 +86,22 @@ impl EvaluateTweetsEndpoint {
                 Entry::NotJudged => None,
             })
             .collect();
-        let request = ingress::evaluate_tweets_batch(
+        let request = ingress::post_batch(
+            Rpc::EvaluateTweets,
             self.post_evaluator.rule_engine(),
             &self.client_switches,
-            viewer.clone(),
             safety_level,
-            candidates,
+            ParsedPost {
+                viewer,
+                candidates,
+                search: None,
+            },
         );
-        let (_, outcomes) = self
+        let (hydrated, outcomes) = self
             .post_evaluator
             .run(request, metrics, &mut NoTrace)
             .await;
+        let viewer = hydrated.viewer();
         let mut evaluated = outcomes.iter().peekable();
         let answers: Vec<Answer> = entries
             .iter()
@@ -135,7 +139,7 @@ impl EvaluateTweetsEndpoint {
             Answer::NotJudged | Answer::Unpaired | Answer::Evaluated(_) => None,
         });
         let policies = self.client_switches.served_limited_actions_policies(
-            &viewer,
+            viewer,
             served_with_policies
                 .flat_map(|evaluation| evaluation.verdict().limited_engagement_reasons()),
             metrics.plain(),
@@ -163,7 +167,7 @@ impl EvaluateTweetsEndpoint {
             })
             .collect();
         if let Some(comparator) = &self.comparator {
-            comparator.compare(&viewer, safety_level, &outcomes);
+            comparator.compare(viewer, safety_level, &outcomes, hydrated.hydration());
         }
         Ok(vf_pb::EvaluateTweetsResponse { results })
     }

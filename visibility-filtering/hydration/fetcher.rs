@@ -62,10 +62,6 @@ impl<V, K: Copy + Eq + Hash> Fetcher<V, K> {
         keys
     }
 
-    pub(super) fn has_claimed(&self) -> bool {
-        !self.states.is_empty()
-    }
-
     pub(super) fn is_incomplete(&self, key: K) -> bool {
         self.states
             .get(&key)

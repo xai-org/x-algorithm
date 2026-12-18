@@ -1,6 +1,6 @@
 pub use xai_x_thrift::tweet_safety_label::SafetyLabelType;
 
-use xai_visibility_filtering_proto as vf_pb;
+use xai_safety_label_store_proto as sls_pb;
 
 #[derive(Clone, Debug, Default)]
 struct LabelSet {
@@ -87,14 +87,14 @@ impl SafetyLabelMap {
         self
     }
 
-    pub fn from_proto_label_types(proto: &vf_pb::SafetyLabelMap) -> Self {
+    pub fn from_proto_label_types(proto: &sls_pb::SafetyLabelMap) -> Self {
         let mut map = Self::default();
         for (&label_type, label) in &proto.labels {
             let label_type = SafetyLabelType(label_type);
             map.types.insert(label_type);
             if matches!(
                 label.safety_label_source,
-                Some(vf_pb::safety_label::SafetyLabelSource::ToolAction(_))
+                Some(sls_pb::safety_label::SafetyLabelSource::ToolAction(_))
             ) {
                 map.by_agent.insert(label_type);
             }

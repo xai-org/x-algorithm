@@ -5,15 +5,15 @@ use crate::models::{
 use crate::params::{ClientSwitches, RequestedSwitches};
 use crate::post_evaluator::PostBatch;
 use crate::rules::{
-    judged_notification, Judged, LevelError, QuoteEntries, RuleEngine, SafetyLevel, WireLevel,
+    judged_notification, Judged, LevelError, QuoteEntries, Rpc, RuleEngine, SafetyLevel, WireLevel,
 };
 use tonic::Status;
 use xai_twittercontext_proto::TwitterContextViewer;
 use xai_visibility_filtering_proto as vf_pb;
 
-pub(crate) struct Request<R> {
+pub(crate) struct EvaluateRequest {
     pub(crate) viewer: RequestViewer,
-    pub(crate) rows: R,
+    pub(crate) entries: Vec<Entry>,
 }
 
 pub(crate) enum Entry {
@@ -63,19 +63,19 @@ pub(crate) fn notification_level(number: i32) -> Result<SafetyLevel, Status> {
     })
 }
 
-pub(crate) struct SearchRequest {
+pub(crate) struct ParsedPost {
     pub(crate) viewer: RequestViewer,
-    pub(crate) search: SearchContext,
-    pub(crate) rows: Vec<PlacedCandidate>,
+    pub(crate) candidates: Vec<PlacedCandidate>,
+    pub(crate) search: Option<SearchContext>,
 }
 
 pub(crate) fn filter_search(
     request: &vf_pb::FilterSearchRequest,
     context: Option<TwitterContextViewer>,
-) -> SearchRequest {
+) -> ParsedPost {
     let viewer = RequestViewer::with_context(request.viewer_id, context);
     let search = SearchContext::from_proto(request.search_context, viewer.id().is_some());
-    let rows = request
+    let candidates = request
         .post_ids
         .iter()
         .map(|&post_id| {
@@ -85,17 +85,15 @@ pub(crate) fn filter_search(
             })
         })
         .collect();
-    SearchRequest {
+    ParsedPost {
         viewer,
-        search,
-        rows,
+        candidates,
+        search: Some(search),
     }
 }
 
-pub(crate) fn filter_tweets(
-    request: vf_pb::VisibilityFilterRequest,
-) -> Request<Vec<PlacedCandidate>> {
-    let rows = request
+pub(crate) fn filter_tweets(request: vf_pb::VisibilityFilterRequest) -> ParsedPost {
+    let candidates = request
         .tweets
         .iter()
         .map(|tweet| {
@@ -105,9 +103,10 @@ pub(crate) fn filter_tweets(
             })
         })
         .collect();
-    Request {
+    ParsedPost {
         viewer: RequestViewer::new(request.viewer_id, request.country_code),
-        rows,
+        candidates,
+        search: None,
     }
 }
 
@@ -115,12 +114,12 @@ pub(crate) fn evaluate_tweets(
     request: &vf_pb::EvaluateTweetsRequest,
     context: Option<TwitterContextViewer>,
     level: SafetyLevel,
-) -> Request<Vec<Entry>> {
+) -> EvaluateRequest {
     let judges_quote_entries = match level.spec().quote_entries() {
         QuoteEntries::NotJudged => false,
         QuoteEntries::Judged | QuoteEntries::JudgedWithQuotePass { .. } => true,
     };
-    let rows = request
+    let entries = request
         .tweets
         .iter()
         .map(|tweet| {
@@ -140,9 +139,9 @@ pub(crate) fn evaluate_tweets(
             })
         })
         .collect();
-    Request {
+    EvaluateRequest {
         viewer: RequestViewer::with_context(request.viewer_id, context),
-        rows,
+        entries,
     }
 }
 
@@ -228,85 +227,47 @@ pub(crate) fn filter_notifications(
     Ok((level, request))
 }
 
-fn post_batch(
-    client_switches: &ClientSwitches,
-    viewer: RequestViewer,
-    safety_level: SafetyLevel,
-    candidates: Vec<PlacedCandidate>,
-    retweet_merge: RetweetMerge,
-    switches: RequestedSwitches,
-) -> PostBatch {
-    let facts = client_switches.resolve_facts(viewer, switches);
-    PostBatch {
-        facts,
-        safety_level,
-        candidates,
-        retweet_merge,
-    }
-}
-
-pub(crate) fn filter_tweets_batch(
+pub(crate) fn post_batch(
+    rpc: Rpc,
     rule_engine: &RuleEngine,
     client_switches: &ClientSwitches,
-    viewer: RequestViewer,
     safety_level: SafetyLevel,
-    candidates: Vec<PlacedCandidate>,
+    post: ParsedPost,
 ) -> PostBatch {
-    post_batch(
-        client_switches,
-        viewer,
-        safety_level,
-        candidates,
-        RetweetMerge::Unmerged,
-        RequestedSwitches {
-            client_capability: false,
-            rule_switches: rule_engine.rule_switches(safety_level),
-            experiments: rule_engine.experiments(safety_level),
-        },
-    )
-}
-
-pub(crate) fn evaluate_tweets_batch(
-    rule_engine: &RuleEngine,
-    client_switches: &ClientSwitches,
-    viewer: RequestViewer,
-    safety_level: SafetyLevel,
-    candidates: Vec<PlacedCandidate>,
-) -> PostBatch {
-    post_batch(
-        client_switches,
-        viewer,
-        safety_level,
-        candidates,
-        RetweetMerge::Merged,
-        RequestedSwitches {
-            client_capability: rule_engine.reads_client_capability(safety_level),
-            rule_switches: rule_engine.rule_switches(safety_level),
-            experiments: Default::default(),
-        },
-    )
-}
-
-pub(crate) fn filter_search_batch(
-    rule_engine: &RuleEngine,
-    client_switches: &ClientSwitches,
-    request: SearchRequest,
-    safety_level: SafetyLevel,
-) -> PostBatch {
-    let facts = client_switches
-        .resolve_facts(
-            request.viewer,
+    let (retweet_merge, switches) = match rpc {
+        Rpc::FilterTweets => (
+            RetweetMerge::Unmerged,
             RequestedSwitches {
                 client_capability: false,
                 rule_switches: rule_engine.rule_switches(safety_level),
                 experiments: rule_engine.experiments(safety_level),
             },
-        )
-        .with_search(request.search);
+        ),
+        Rpc::EvaluateTweets => (
+            RetweetMerge::Merged,
+            RequestedSwitches {
+                client_capability: rule_engine.reads_client_capability(safety_level),
+                rule_switches: rule_engine.rule_switches(safety_level),
+                experiments: Default::default(),
+            },
+        ),
+        Rpc::FilterSearch => (
+            RetweetMerge::Merged,
+            RequestedSwitches {
+                client_capability: false,
+                rule_switches: rule_engine.rule_switches(safety_level),
+                experiments: rule_engine.experiments(safety_level),
+            },
+        ),
+    };
+    let mut facts = client_switches.resolve_facts(post.viewer, switches);
+    if matches!(rpc, Rpc::FilterSearch) {
+        facts = facts.with_search(post.search.unwrap_or_default());
+    }
     PostBatch {
         facts,
         safety_level,
-        candidates: request.rows,
-        retweet_merge: RetweetMerge::Merged,
+        candidates: post.candidates,
+        retweet_merge,
     }
 }

@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from typing import Literal
 
 import haiku as hk
 import jax
 import jax.numpy as jnp
 import numpy as np
+import numpy.typing as npt
 import optax
 from jax.sharding import PartitionSpec as P
 
 from xai_configlib import configclass
 from xai_proto import recsys_pb2
 from xrex.data.recsys.constants import engagement_to_ids
-from xrex.data.recsys.feature_config import BoolFeature, UserCategoricalFeature
+from xrex.data.recsys.feature_config import BoolFeature, CategoricalFeature, UserCategoricalFeature
 from xrex.data.recsys.reply_features import (
     REPLY_AUTHOR_FOLLOWER_COUNT_INT64_INDEX,
     REPLY_AUTHOR_VERIFIED_INT64_INDEX,
@@ -54,15 +56,24 @@ from xrex.models.recsys_model import (
     metric_loss,
     metric_rce,
 )
+from xrex.models.recsys_reply_arch import (
+    ALLOWED_ARCH_MODES,
+    DWELL_BUCKETS,
+    SMALL_FAN_IN_FLOOR,
+    SURFACE_VOCAB,
+    ReplyCandidateInputs,
+    ReplyUserInputs,
+    forward_reply_arch,
+    masked_mean,
+)
 from xrex.models.recsys_sid import _load_sid_decoder
 from xrex.models.sharding_context import ShardingContext
 
 _LOG_SCALE = 4.0
 _RATE_PRIOR = 100.0
 _COS_BUCKETS = 34
-_DWELL_BUCKETS = 24
-_SURFACE_VOCAB = 16
 _DWELL_INDEX = int(recsys_pb2.ContinuousActionName.DWELL_TIME)
+_CLIENT_APP_IDS = (129032, 191841, 258901, 557701, 1082764, 3033300, 14191373, 17698388)
 _POSITION_EDGES = (1, 2, 3, 4, 5, 6, 8, 11, 16, 26, 41)
 _GROX_SCORE_NUM_BUCKETS = 26
 _SID_PREFIX_MAX_LEN = 4
@@ -145,10 +156,15 @@ def _log1p(x: jax.Array) -> jax.Array:
     return jnp.log1p(jnp.maximum(jnp.asarray(x).astype(jnp.float32), 0.0)) / _LOG_SCALE
 
 
-def _log_rate(num: jax.Array, den: jax.Array) -> jax.Array:
+def _log_rate(
+    num: jax.Array,
+    den: jax.Array,
+    prior_den: float = _RATE_PRIOR,
+    prior_rate: float = 0.01,
+) -> jax.Array:
     num = jnp.maximum(jnp.asarray(num).astype(jnp.float32), 0.0)
     den = jnp.maximum(jnp.asarray(den).astype(jnp.float32), 0.0)
-    return (jnp.log(num + 1.0) - jnp.log(den + _RATE_PRIOR)) / _LOG_SCALE
+    return (jnp.log(num + prior_den * prior_rate) - jnp.log(den + prior_den)) / _LOG_SCALE
 
 
 @jax.custom_vjp
@@ -220,10 +236,14 @@ def _f32(x: jax.Array) -> jax.Array:
     return jnp.asarray(x).astype(jnp.float32)
 
 
-def _masked_mean(x: jax.Array, w: jax.Array) -> jax.Array:
-    w = w.astype(jnp.float32)
-    denom = jnp.maximum(w.sum(axis=1, keepdims=True), 1.0)
-    return ((x.astype(jnp.float32) * w[..., None]).sum(axis=1) / denom).astype(x.dtype)
+def _page_ts(impr_ts: jax.Array, cand_mask: jax.Array | None = None) -> jax.Array:
+    if impr_ts.shape[1] == 0:
+        return jnp.zeros((impr_ts.shape[0],), impr_ts.dtype)
+    return (
+        jnp.max(impr_ts, axis=1)
+        if cand_mask is None
+        else jnp.max(jnp.where(cand_mask, impr_ts, 0), axis=1)
+    )
 
 
 def _action_group_ids(num_actions: int) -> tuple[list[int], list[int]]:
@@ -423,7 +443,10 @@ def compute_reply_ranker_loss(
     return cross_entropy_loss, stats
 
 
-def reply_user_debias_stats(batch: RecsysFeaturesBatch) -> jax.Array:
+def reply_user_debias_stats(
+    batch: RecsysFeaturesBatch,
+    cand_mask: jax.Array | None = None,
+) -> jax.Array:
     hs = batch["history_seq"]
     post_hashes = jnp.asarray(hs["post_hashes"])[:, 1:]
     valid = post_hashes[..., 0] != 0
@@ -461,7 +484,7 @@ def reply_user_debias_stats(batch: RecsysFeaturesBatch) -> jax.Array:
         )
 
     hist_ts = jnp.asarray(hs["impr_ts"])[:, 1:]
-    page_ts = jnp.max(jnp.asarray(batch["candidate_seq"]["impr_ts"]), axis=1)
+    page_ts = _page_ts(jnp.asarray(batch["candidate_seq"]["impr_ts"]), cand_mask)
     ts_known = valid & (hist_ts > 0) & (page_ts[:, None] > 0)
     age_sec = jnp.maximum(page_ts[:, None] - hist_ts, 0).astype(jnp.float32)
     denom_ts = jnp.maximum(ts_known.astype(jnp.float32).sum(-1), 1.0)
@@ -505,11 +528,18 @@ class ReplyUserDebias(hk.Module):
         H = len(cfg.user_debias_heads)
         hidden = cfg.user_debias_hidden_dim
         scale_cfg = cfg.model_config.scale_config
+        cat_specs = [
+            ("country", cfg.user_categorical_vocab_size),
+            ("language", cfg.user_categorical_vocab_size),
+            ("gender", cfg.user_categorical_vocab_size),
+            ("age", cfg.user_categorical_vocab_size),
+        ]
+        if cfg.use_client_id:
+            cat_specs.append(("client_app", len(_CLIENT_APP_IDS) + 1))
         parts: list[jax.Array] = []
         if cfg.user_debias_source in ("stats", "both"):
             parts.append(rms_normalize(stats.astype(jnp.float32), 1.0, 1e-5))
-            vocab = cfg.user_categorical_vocab_size
-            for cname, ids in zip(("country", "language", "gender", "age"), cat_ids, strict=True):
+            for (cname, vocab), ids in zip(cat_specs, cat_ids, strict=True):
                 table = get_parameter(
                     f"{cname}_table",
                     [vocab, _USER_DEBIAS_CAT_DIM],
@@ -593,6 +623,10 @@ class RecsysReplyTwoTowerV2Config(RecsysAggregatedModelConfig):
     use_view_known_rate_guard: bool = False
     extra_live_engagements: tuple[str, ...] = ()
     use_viewer_propensity: bool = False
+    use_client_id: bool = False
+    use_local_time_features: bool = False
+    use_extra_reply_features: bool = False
+    use_rich_reply_history_features: bool = False
 
     negfb_loss_weight: float = 1.0
     user_debias_enabled: bool = False
@@ -616,6 +650,32 @@ class RecsysReplyTwoTowerV2Config(RecsysAggregatedModelConfig):
     )
     lever_metrics: bool = True
 
+    arch_mode: str = "two_tower"
+    arch_width: int = 384
+    arch_heads: int = 8
+    arch_hist_layers: int = 2
+    arch_decoder_layers: int = 4
+    arch_pre_mix_layers: int = 1
+    arch_ffn_mult: float = 3.0
+    arch_inducing_tokens: int = 0
+    arch_ple_levels: int = 2
+    arch_ple_expert_dim: int = 256
+    arch_ple_shared_experts: int = 2
+    arch_ple_task_experts: int = 1
+    arch_ple_expert_mult: float = 1.5
+    arch_ple_fuse_shared: bool = False
+    arch_ple_head_lr_scale: float = 1.0
+    arch_qk_norm: bool = True
+    arch_viewer_in_mem: bool = False
+    arch_interest_cross: bool = False
+    arch_dcn_layers: int = 0
+    arch_dcn_rank: int = 64
+    arch_cr_include_post: bool = False
+    arch_xattn_rich_bias: bool = False
+    arch_xattn_pair_bias: bool = False
+    arch_hist_self_bias: bool = False
+    arch_head_bias_prior: bool = False
+
     def make(self, sharding_context: ShardingContext) -> "RecsysReplyTwoTowerV2Model":
         for lc in self.continuous_action_losses:
             if lc.loss_type != "tweedie" or lc.action_index >= self.num_continuous_actions:
@@ -635,6 +695,18 @@ class RecsysReplyTwoTowerV2Config(RecsysAggregatedModelConfig):
                 f"got ({self.head_extra_layers}, {self.head_hidden_dim})"
             )
         num_actions = self.model_config.output_vocab_size
+        if num_actions is None or num_actions <= 0:
+            raise ValueError(
+                f"model_config.output_vocab_size must be a positive int, got {num_actions!r}"
+            )
+        for name, val in (
+            ("emb_table_width", self.emb_table_width),
+            ("num_interests", self.num_interests),
+            ("head_tower_rank", self.head_tower_rank),
+            ("bilinear_rank", self.bilinear_rank),
+        ):
+            if val < 1:
+                raise ValueError(f"{name} must be >= 1, got {val!r}")
         for eng in self.extra_live_engagements:
             if eng not in _PRIMARY_IDS:
                 raise ValueError(f"unknown extra_live_engagements entry: {eng!r}")
@@ -710,6 +782,44 @@ class RecsysReplyTwoTowerV2Config(RecsysAggregatedModelConfig):
                 raise ValueError(f"user_debias_heads: {head} is a negfb head")
             if self.user_debias_enabled and ids[0] >= num_actions:
                 raise ValueError(f"user_debias_heads: {head} has no head below {num_actions}")
+        if self.arch_mode not in ALLOWED_ARCH_MODES:
+            raise ValueError(
+                f"arch_mode must be one of {ALLOWED_ARCH_MODES}, got {self.arch_mode!r}"
+            )
+        if self.arch_mode != "two_tower":
+            if self.arch_inducing_tokens != 0:
+                raise ValueError(
+                    f"arch_inducing_tokens must be 0 (pointwise), got {self.arch_inducing_tokens!r}"
+                )
+            if (
+                self.arch_heads < 1
+                or self.arch_width < 16
+                or self.arch_width % self.arch_heads != 0
+            ):
+                raise ValueError(
+                    f"arch_width ({self.arch_width!r}) must be >= 16 and divisible by "
+                    f"arch_heads ({self.arch_heads!r})"
+                )
+            for name, val, min_val in (
+                ("arch_hist_layers", self.arch_hist_layers, 0),
+                ("arch_decoder_layers", self.arch_decoder_layers, 1),
+                ("arch_pre_mix_layers", self.arch_pre_mix_layers, 0),
+                ("arch_ple_levels", self.arch_ple_levels, 0),
+                ("arch_ple_expert_dim", self.arch_ple_expert_dim, 16),
+                ("arch_ple_shared_experts", self.arch_ple_shared_experts, 1),
+                ("arch_ple_task_experts", self.arch_ple_task_experts, 1),
+                ("arch_dcn_layers", self.arch_dcn_layers, 0),
+                ("arch_dcn_rank", self.arch_dcn_rank, 1),
+            ):
+                if val < min_val:
+                    raise ValueError(f"{name} must be >= {min_val}, got {val!r}")
+            for name, val in (
+                ("arch_ffn_mult", self.arch_ffn_mult),
+                ("arch_ple_head_lr_scale", self.arch_ple_head_lr_scale),
+                ("arch_ple_expert_mult", self.arch_ple_expert_mult),
+            ):
+                if not math.isfinite(val) or val <= 0.0:
+                    raise ValueError(f"{name} must be finite and > 0, got {val!r}")
         cfg = self
         if self.use_post_sid and self.sid_decoder_path:
             stages, _ = _load_sid_decoder(self.sid_decoder_path)
@@ -739,21 +849,45 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
     def _dtype(self) -> jnp.dtype:
         return DTYPE_BY_NAME[self.config.fprop_dtype]
 
-    def _weight(self, name: str, shape: list[int], zeros: bool = False) -> jax.Array:
+    @property
+    def _output_vocab_size(self) -> int:
+        v = self.config.model_config.output_vocab_size
+        assert v is not None and v > 0
+        return v
+
+    def _weight(
+        self,
+        name: str,
+        shape: list[int],
+        zeros: bool = False,
+        *,
+        fan_in: int | None = None,
+        lr_multiplier: float | None = None,
+        init_scale: float = 1.0,
+    ) -> jax.Array:
         cfg = self.config
-        fan_in = shape[0]
-        init = hk.initializers.TruncatedNormal(stddev=1.0 / math.sqrt(fan_in))
+        effective_fan_in = shape[0] if fan_in is None else fan_in
+        init = hk.initializers.TruncatedNormal(stddev=init_scale / math.sqrt(effective_fan_in))
+        effective_lr_multiplier = (
+            cfg.model_config.scale_config.hidden_lr_multiplier(effective_fan_in)
+            if lr_multiplier is None
+            else lr_multiplier
+        )
         return get_parameter(
             name,
             shape,
             dtype=jnp.float32,
             init=hk.initializers.Constant(0.0) if zeros else init,
             pspec=P(*([None] * len(shape))),
-            lr_multiplier=cfg.model_config.scale_config.hidden_lr_multiplier(fan_in),
+            lr_multiplier=effective_lr_multiplier,
         )
 
     def _vector(
-        self, name: str, dim: int, init_value: float = 0.0, lr_multiplier: float = 1.0
+        self,
+        name: str,
+        dim: int,
+        init_value: float | npt.NDArray[np.float32] = 0.0,
+        lr_multiplier: float = 1.0,
     ) -> jax.Array:
         return get_parameter(
             name,
@@ -783,11 +917,36 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
             lr_multiplier=cfg.model_config.scale_config.emb_lr_multiplier(d),
         )
 
+    def _arch_small_lr_multiplier(self, fan_in: int) -> float | None:
+        if self.config.arch_mode == "two_tower":
+            return None
+        return self.config.model_config.scale_config.hidden_lr_multiplier(
+            max(fan_in, SMALL_FAN_IN_FLOOR)
+        )
+
     def _dense(
-        self, name: str, x: jax.Array, out_dim: int, *, bias: bool = False, zeros: bool = False
+        self,
+        name: str,
+        x: jax.Array,
+        out_dim: int,
+        *,
+        bias: bool = False,
+        zeros: bool = False,
+        fan_in: int | None = None,
+        lr_multiplier: float | None = None,
     ) -> jax.Array:
-        w = self._weight(name, [x.shape[-1], out_dim], zeros=zeros)
-        y = jnp.dot(x.astype(w.dtype), w).astype(self._dtype)
+        w = self._weight(
+            name,
+            [x.shape[-1], out_dim],
+            zeros=zeros,
+            fan_in=fan_in,
+            lr_multiplier=lr_multiplier,
+        )
+        if self.config.arch_mode == "two_tower":
+            y = jnp.dot(x.astype(w.dtype), w).astype(self._dtype)
+        else:
+            dt = self._dtype
+            y = jnp.dot(x.astype(dt), w.astype(dt)).astype(dt)
         if bias:
             y = y + self._vector(f"{name}_b", out_dim).astype(y.dtype)
         return y
@@ -827,16 +986,99 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
         return jnp.maximum(arr[:, int(slot)].astype(jnp.int32), 0)
 
     @staticmethod
+    def _client_index(batch: RecsysFeaturesBatch, cand_mask: jax.Array | None = None) -> jax.Array:
+        app = jnp.asarray(batch["candidate_seq"]["client_app_id"]).astype(jnp.int32)
+        if app.shape[1] == 0:
+            return jnp.zeros((app.shape[0],), jnp.int32)
+        hit = app[..., None] == jnp.asarray(_CLIENT_APP_IDS, jnp.int32)
+        idx = jnp.where(hit.any(-1), jnp.argmax(hit, axis=-1) + 1, 0)
+        if cand_mask is not None:
+            idx = jnp.where(cand_mask, idx, 0)
+        return jnp.max(idx, axis=1)
+
+    @staticmethod
+    def _cand_request_cat(
+        batch: RecsysFeaturesBatch, slot: int, cand_mask: jax.Array | None = None
+    ) -> jax.Array:
+        cs = batch["candidate_seq"]
+        cat = jnp.asarray(cs["categorical_features"])
+        if cat.shape[-1] <= int(slot) or cat.shape[1] == 0:
+            return jnp.zeros((cat.shape[0],), jnp.int32)
+        valid = jnp.asarray(cs["post_hashes"])[:, :, 0] != 0 if cand_mask is None else cand_mask
+        vals = jnp.maximum(cat[:, :, int(slot)].astype(jnp.int32), 0)
+        return jnp.max(jnp.where(valid, vals, 0), axis=1)
+
+    def _request_cand_mask(self, batch: RecsysFeaturesBatch) -> jax.Array | None:
+        if self.config.arch_mode == "two_tower":
+            return None
+        valid = jnp.asarray(batch["candidate_seq"]["post_hashes"])[:, :, 0] != 0
+        keep = valid & (self._injected_mask(batch) == 0.0)
+        return jnp.where(jnp.any(keep, axis=1, keepdims=True), keep, valid)
+
+    @staticmethod
+    def _hist_cat(batch: RecsysFeaturesBatch, slot: int) -> jax.Array:
+        cat = jnp.asarray(batch["history_seq"]["categorical_features"])
+        if cat.shape[-1] <= int(slot):
+            return jnp.zeros((cat.shape[0], cat.shape[1] - 1), jnp.int32)
+        return jnp.maximum(cat[:, 1:, int(slot)].astype(jnp.int32), 0)
+
+    @staticmethod
+    def _hist_int64(batch: RecsysFeaturesBatch, slot: int) -> jax.Array:
+        i64 = jnp.asarray(batch["history_seq"]["int64_features"])
+        if i64.shape[-1] <= int(slot):
+            return jnp.zeros((i64.shape[0], i64.shape[1] - 1), jnp.int64)
+        return jnp.maximum(i64[:, 1:, int(slot)], 0)
+
+    @staticmethod
+    def _hist_followed(batch: RecsysFeaturesBatch) -> jax.Array:
+        bf = jnp.asarray(batch["history_seq"]["bool_features"])
+        slot = int(BoolFeature.isAuthorFollowedByViewerSeq)
+        if bf.shape[-1] <= slot:
+            return jnp.zeros((bf.shape[0], bf.shape[1] - 1), jnp.bool_)
+        return bf[:, 1:, slot].astype(jnp.bool_)
+
+    @staticmethod
+    def _hash_eq(query: jax.Array, history_hashes: jax.Array) -> jax.Array:
+        extra = query.ndim - 2
+        hq = history_hashes.reshape(
+            history_hashes.shape[0], *([1] * extra), *history_hashes.shape[1:]
+        )
+        return (jnp.all(query[..., None, :] == hq, axis=-1) & (query[..., :1] != 0)).astype(
+            jnp.float32
+        )
+
+    @staticmethod
+    def _action_match_counts(
+        query: jax.Array, hist: dict[str, jax.Array], key: str, action_id: int
+    ) -> jax.Array:
+        if action_id >= hist["actions"].shape[-1]:
+            return jnp.zeros(query.shape[:-1], jnp.float32)
+        h = hist[key]
+        extra = query.ndim - 2
+        eq = RecsysReplyTwoTowerV2Model._hash_eq(query, h)
+        act = (
+            hist["actions"][..., action_id]
+            .astype(jnp.float32)
+            .reshape(h.shape[0], *([1] * extra), h.shape[1])
+        )
+        return (eq * act).sum(-1)
+
+    @staticmethod
     def _injected_mask(batch: RecsysFeaturesBatch) -> jax.Array:
         injected = jnp.asarray(batch["candidate_seq"]["int64_features"])[
             :, :, REPLY_INJECTED_NEGATIVE_INT64_INDEX
         ]
         return jnp.clip(injected, 0, 1).astype(jnp.float32)
 
-    def _sids(self, batch: RecsysFeaturesBatch, side: str) -> jax.Array | None:
+    def _sids(
+        self, batch: RecsysFeaturesBatch, side: Literal["candidate_seq", "history_seq"]
+    ) -> jax.Array | None:
         if not self.config.use_post_sid:
             return None
-        return jnp.asarray(batch[side]["post_sids"]).astype(jnp.int32)
+        post_sids = batch[side].get("post_sids")
+        if post_sids is None:
+            raise ValueError(f"use_post_sid=True requires {side}['post_sids'] in batch")
+        return jnp.asarray(post_sids).astype(jnp.int32)
 
     def _decode(self, sids: jax.Array | None) -> jax.Array | None:
         if sids is None or self._content_dim == 0:
@@ -861,20 +1103,25 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
         author_emb: jax.Array,
         sids: jax.Array | None,
         content: jax.Array | None,
-    ) -> jax.Array:
+    ) -> tuple[jax.Array, dict[str, jax.Array]]:
         cfg = self.config
         D = cfg.emb_table_width
-        blocks = [
-            self._norm("item_post_norm", self._dense("item_post_proj", post_emb, D)),
-            self._norm("item_author_norm", self._dense("item_author_proj", author_emb, D)),
-        ]
+        parts: dict[str, jax.Array] = {
+            "post": self._norm("item_post_norm", self._dense("item_post_proj", post_emb, D)),
+            "author": self._norm(
+                "item_author_norm", self._dense("item_author_proj", author_emb, D)
+            ),
+        }
         if sids is not None:
-            blocks.append(self._norm("item_sid_norm", self._sid_embedding(sids)))
+            parts["sid"] = self._norm("item_sid_norm", self._sid_embedding(sids))
         if content is not None:
-            blocks.append(
-                self._norm("item_content_norm", self._dense("item_content_proj", content, D))
+            parts["content"] = self._norm(
+                "item_content_norm", self._dense("item_content_proj", content, D)
             )
-        return self._dense("item_mix", jnp.concatenate(blocks, axis=-1), D, bias=True)
+        mixed = self._dense(
+            "item_mix", jnp.concatenate(list(parts.values()), axis=-1), D, bias=True
+        )
+        return mixed, parts
 
     def _history_context(
         self,
@@ -883,11 +1130,12 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
         hist_sids: jax.Array | None,
         hist_content: jax.Array | None,
     ) -> dict[str, jax.Array]:
-        cfg = self.config
         post_hashes = jnp.asarray(batch["history_seq"]["post_hashes"])
         auth_hashes = jnp.asarray(batch["history_seq"]["auth_hashes"])
         B, S = post_hashes.shape[0], post_hashes.shape[1]
-        items = self._item_encoder(
+        assert emb.history_post_embeddings is not None
+        assert emb.history_author_embeddings is not None
+        items, hist_parts = self._item_encoder(
             emb.history_post_embeddings.reshape((B, S, -1)),
             emb.history_author_embeddings.reshape((B, S, -1)),
             hist_sids,
@@ -895,11 +1143,12 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
         )
         actions = jnp.asarray(batch["history_seq"]["actions"])[:, 1:].astype(jnp.float32)
         valid = post_hashes[:, 1:, 0] != 0
-        pos_ids, neg_ids = _action_group_ids(cfg.model_config.output_vocab_size)
+        pos_ids, neg_ids = _action_group_ids(self._output_vocab_size)
         pos = (actions[..., jnp.array(pos_ids, jnp.int32)].sum(-1) > 0) & valid
         neg = (actions[..., jnp.array(neg_ids, jnp.int32)].sum(-1) > 0) & valid
         return {
             "items": items,
+            "authors": hist_parts["author"],
             "valid": valid,
             "actions": actions * valid[..., None],
             "pos": pos,
@@ -916,12 +1165,10 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         h = hist[key]
         extra = query.ndim - 2
-        hq = h.reshape(h.shape[0], *([1] * extra), *h.shape[1:])
-        eq = jnp.all(query[..., None, :] == hq, axis=-1) & (query[..., :1] != 0)
+        eqf = RecsysReplyTwoTowerV2Model._hash_eq(query, h)
         valid, pos, neg = (
             hist[k].reshape(h.shape[0], *([1] * extra), h.shape[1]) for k in ("valid", "pos", "neg")
         )
-        eqf = eq.astype(jnp.float32)
         return (
             (eqf * valid).sum(-1),
             (eqf * pos).sum(-1),
@@ -984,9 +1231,7 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
         kh = self._dense("interest_k", kv, D).reshape(B, S1 + 1, H, dh)
         vh = self._dense("interest_v", kv, D).reshape(B, S1 + 1, H, dh)
         logits = jnp.einsum("bmhd,bshd->bhms", qh, kh).astype(jnp.float32) / math.sqrt(dh)
-        act_w = self._weight(
-            "interest_action_bias", [cfg.model_config.output_vocab_size, M], zeros=True
-        )
+        act_w = self._weight("interest_action_bias", [self._output_vocab_size, M], zeros=True)
         rec_w = self._weight("interest_recency_bias", [cfg.count_num_buckets, M], zeros=True)
         bias = (
             jnp.dot(hist["actions"], act_w.astype(jnp.float32))
@@ -1000,17 +1245,19 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
         out = jnp.einsum("bhms,bshd->bmhd", w, vh).reshape(B, M, D)
         return self._norm("interest_out_norm", q + self._dense("interest_out", out, D))
 
-    def build_user_tower(
+    def _build_user_and_focal_inputs(
         self,
         batch: RecsysFeaturesBatch,
         emb: RecsysEmbeddings,
         hist: dict[str, jax.Array],
-    ) -> tuple[jax.Array, jax.Array]:
+    ) -> ReplyUserInputs:
         cfg = self.config
         D, nb, po = cfg.emb_table_width, cfg.count_num_buckets, cfg.count_buckets_per_octave
         B = hist["items"].shape[0]
         dt = self._dtype
+        req_mask = self._request_cand_mask(batch)
 
+        assert emb.user_embeddings is not None
         user_vec = self._dense("user_id_proj", emb.user_embeddings.reshape((B, -1)), D)
         vocab = cfg.user_categorical_vocab_size
         user_cat = self._bag(
@@ -1019,6 +1266,42 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
                 for feat in UserCategoricalFeature
             ]
         )
+        if cfg.use_client_id:
+            user_cat = user_cat + self._bag(
+                [
+                    (
+                        "user_client_table",
+                        len(_CLIENT_APP_IDS) + 1,
+                        self._client_index(batch, req_mask),
+                    )
+                ],
+                zeros=True,
+            )
+        if cfg.use_local_time_features:
+            user_cat = user_cat + self._bag(
+                [
+                    (
+                        "user_timezone_table",
+                        32,
+                        self._cand_request_cat(batch, CategoricalFeature.timezoneSeq, req_mask),
+                    ),
+                    (
+                        "user_local_hour_table",
+                        25,
+                        self._cand_request_cat(
+                            batch, CategoricalFeature.localHourOfDaySeq, req_mask
+                        ),
+                    ),
+                    (
+                        "user_local_dow_table",
+                        8,
+                        self._cand_request_cat(
+                            batch, CategoricalFeature.localDayOfWeekSeq, req_mask
+                        ),
+                    ),
+                ],
+                zeros=True,
+            )
 
         focal_fav = self._user_int64(batch, ReplyUserInt64Feature.focalFavCount)
         focal_reply = self._user_int64(batch, ReplyUserInt64Feature.focalReplyCount)
@@ -1031,7 +1314,7 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
         in_history = jnp.clip(
             self._user_int64(batch, ReplyUserInt64Feature.focalInViewerHistory), 0, 2
         )
-        page_ts = jnp.max(jnp.asarray(batch["candidate_seq"]["impr_ts"]), axis=1)
+        page_ts = _page_ts(jnp.asarray(batch["candidate_seq"]["impr_ts"]), req_mask)
         focal_age_known = (focal_ts > 0) & (page_ts > 0)
         focal_age_min = jnp.maximum(page_ts - focal_ts, 0).astype(jnp.float32) / 60.0
 
@@ -1086,19 +1369,16 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
             ]
         )
         focal_item = hist["items"][:, 0]
-        focal_in = jnp.concatenate(
-            [
-                focal_item,
-                self._norm(
-                    "focal_numeric_norm", self._dense("focal_numeric_proj", focal_numeric, D)
-                ),
-                self._norm("focal_bag_norm", focal_bag),
-            ],
-            axis=-1,
+        focal_numeric_norm = self._norm(
+            "focal_numeric_norm",
+            self._dense(
+                "focal_numeric_proj",
+                focal_numeric,
+                D,
+                lr_multiplier=self._arch_small_lr_multiplier(focal_numeric.shape[-1]),
+            ),
         )
-        f = self._norm(
-            "focal_out_norm", focal_item + self._mlp("focal_mlp", focal_in, cfg.tower_hidden_dim, D)
-        )
+        focal_bag_norm = self._norm("focal_bag_norm", focal_bag)
 
         hs = batch["history_seq"]
         hist_ts = jnp.asarray(hs["impr_ts"])[:, 1:]
@@ -1106,33 +1386,111 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
         rec_min = jnp.maximum(page_ts[:, None] - hist_ts, 0).astype(jnp.float32) / 60.0
         recency = known_log_bucket(rec_min, rec_known, nb, po)
         dwell = jnp.asarray(hs["continuous_actions"])[:, 1:, _DWELL_INDEX]
+        dwell_bucket = known_log_bucket(dwell, dwell > 0, DWELL_BUCKETS, po)
         surface = jnp.asarray(hs["product_surface"])[:, 1:]
-        act_table = self._table("hist_action_table", cfg.model_config.output_vocab_size)
+        act_table = self._table("hist_action_table", self._output_vocab_size)
         tokens = (
             hist["items"][:, 1:]
             + jnp.dot(hist["actions"], act_table.astype(jnp.float32)).astype(dt)
             + self._bag(
                 [
                     ("hist_recency_bucket", nb, recency),
-                    (
-                        "hist_dwell_bucket",
-                        _DWELL_BUCKETS,
-                        known_log_bucket(dwell, dwell > 0, _DWELL_BUCKETS, po),
-                    ),
-                    ("hist_surface", _SURFACE_VOCAB, surface),
+                    ("hist_dwell_bucket", DWELL_BUCKETS, dwell_bucket),
+                    ("hist_surface", SURFACE_VOCAB, surface),
                 ]
             )
         )
+        if cfg.use_local_time_features:
+            tokens = tokens + self._bag(
+                [
+                    (
+                        "hist_local_hour_table",
+                        25,
+                        self._hist_cat(batch, CategoricalFeature.localHourOfDaySeq),
+                    ),
+                    (
+                        "hist_local_dow_table",
+                        8,
+                        self._hist_cat(batch, CategoricalFeature.localDayOfWeekSeq),
+                    ),
+                ],
+                zeros=True,
+            )
+        if cfg.use_rich_reply_history_features:
+            h_fav = self._hist_int64(batch, REPLY_FAV_COUNT_INT64_INDEX)
+            h_rep = self._hist_int64(batch, REPLY_REPLY_COUNT_INT64_INDEX)
+            h_ret = self._hist_int64(batch, REPLY_REPOST_COUNT_INT64_INDEX)
+            h_view = self._hist_int64(batch, REPLY_VIEW_COUNT_INT64_INDEX)
+            h_fol = self._hist_followed(batch).astype(jnp.int32)
+            h_num = jnp.stack(
+                [
+                    _log1p(h_fav),
+                    _log1p(h_rep),
+                    _log1p(h_ret),
+                    _log1p(h_view),
+                    jnp.where(h_view > 0, _log_rate(h_fav, h_view, 1000.0, 0.01), 0.0),
+                    _f32(h_fol),
+                ],
+                axis=-1,
+            )
+            meta_name = "hist0_meta_proj" if cfg.arch_mode == "two_tower" else "arch_hist_meta_proj"
+            tokens = (
+                tokens
+                + self._dense(
+                    meta_name,
+                    h_num,
+                    D,
+                    zeros=True,
+                    lr_multiplier=self._arch_small_lr_multiplier(h_num.shape[-1]),
+                )
+                + self._bag(
+                    [
+                        ("hist_fav_bucket", nb, log_bucket(h_fav, nb, po)),
+                        ("hist_view_bucket", nb, known_log_bucket(h_view, h_view > 0, nb, po)),
+                        ("hist_followed", 2, h_fol),
+                    ],
+                    zeros=True,
+                )
+            )
         tokens = self._norm("hist_token_norm", tokens)
+        return ReplyUserInputs(
+            user_vec=user_vec,
+            user_cat=user_cat,
+            focal_in=jnp.concatenate([focal_item, focal_numeric_norm, focal_bag_norm], axis=-1),
+            focal_item=focal_item,
+            hist_tokens=tokens,
+            recency=recency,
+            hist_dwell_bucket=dwell_bucket,
+            hist_surface=jnp.clip(surface.astype(jnp.int32), 0, SURFACE_VOCAB - 1),
+        )
+
+    def build_user_tower(
+        self,
+        batch: RecsysFeaturesBatch,
+        emb: RecsysEmbeddings,
+        hist: dict[str, jax.Array],
+    ) -> tuple[jax.Array, jax.Array]:
+        cfg = self.config
+        D = cfg.emb_table_width
+        B = hist["items"].shape[0]
+        inputs = self._build_user_and_focal_inputs(batch, emb, hist)
+        user_vec = inputs.user_vec
+        user_cat = inputs.user_cat
+        focal_item = inputs.focal_item
+        f = self._norm(
+            "focal_out_norm",
+            focal_item + self._mlp("focal_mlp", inputs.focal_in, cfg.tower_hidden_dim, D),
+        )
+        tokens = inputs.hist_tokens
         for i in range(cfg.num_history_layers):
             tokens = self._history_layer(f"hist{i}", tokens, hist["valid"], cfg.num_attn_heads)
         if cfg.history_encoder_layers:
             tokens = tokens + self._history_encoder(tokens, hist["valid"])
 
         ctx = self._norm("interest_ctx_norm", f + self._norm("user_id_norm", user_vec))
-        interests = self._interest_pool(tokens, hist, recency, ctx)
-        pos_mean = self._norm("hist_pos_norm", _masked_mean(tokens, hist["pos"]))
-        neg_mean = self._norm("hist_neg_norm", _masked_mean(tokens, hist["neg"]))
+        interests = self._interest_pool(tokens, hist, inputs.recency, ctx)
+        pos_mean = self._norm("hist_pos_norm", masked_mean(tokens, hist["pos"]))
+        neg_mean = self._norm("hist_neg_norm", masked_mean(tokens, hist["neg"]))
         u_in = jnp.concatenate(
             [
                 self._norm("user_id_norm", user_vec),
@@ -1147,21 +1505,34 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
         u = self._norm("user_out_norm", self._mlp("user_mlp", u_in, cfg.tower_hidden_dim, D))
         return u, jnp.concatenate([f[:, None], interests], axis=1)
 
-    def build_candidate_tower(
+    def _build_candidate_inputs(
         self,
         batch: RecsysFeaturesBatch,
         emb: RecsysEmbeddings,
         sids: jax.Array | None,
         content: jax.Array | None,
-    ) -> tuple[jax.Array, jax.Array]:
+    ) -> ReplyCandidateInputs:
         cfg = self.config
         D, nb, po = cfg.emb_table_width, cfg.count_num_buckets, cfg.count_buckets_per_octave
         cs = batch["candidate_seq"]
         post_hashes = jnp.asarray(cs["post_hashes"])
         B, C = post_hashes.shape[0], post_hashes.shape[1]
-        item = self._item_encoder(
-            emb.candidate_post_embeddings.reshape((B, C, -1)),
-            emb.candidate_author_embeddings.reshape((B, C, -1)),
+        assert emb.candidate_post_embeddings is not None
+        assert emb.candidate_author_embeddings is not None
+
+        def _cand_flat_dim(arr: jax.Array, hashes: jax.Array) -> int:
+            if C > 0:
+                return -1
+            return math.prod(arr.shape[2:]) if arr.ndim >= 4 else hashes.shape[-1] * arr.shape[-1]
+
+        auth_hashes = jnp.asarray(cs["auth_hashes"])
+        item, cand_parts = self._item_encoder(
+            emb.candidate_post_embeddings.reshape(
+                (B, C, _cand_flat_dim(emb.candidate_post_embeddings, post_hashes))
+            ),
+            emb.candidate_author_embeddings.reshape(
+                (B, C, _cand_flat_dim(emb.candidate_author_embeddings, auth_hashes))
+            ),
             sids,
             content,
         )
@@ -1206,7 +1577,7 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
                 _view_rate(fav),
                 _view_rate(reply),
                 _view_rate(repost),
-                jnp.where(negfb_known, _log_rate(negfb, view), 0.0),
+                jnp.where(negfb_known, _view_rate(negfb), 0.0),
                 jnp.where(age_known, _log1p(_f32(fav) / (age_h + 2.0)), 0.0),
                 jnp.where(age_known, _log1p(_f32(reply) / (age_h + 2.0)), 0.0),
                 _log_rate(fav, followers),
@@ -1235,16 +1606,86 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
         for name, vocab, ids in placement_feature_buckets(i64):
             e = _small_table_take(self._table(name, vocab, None, zeros=True), ids)
             bag = bag + jnp.where((ids > 0)[..., None], e, 0).astype(self._dtype)
-        x = jnp.concatenate(
+        cand_num_proj = self._dense(
+            "cand_numeric_proj",
+            numeric,
+            D,
+            lr_multiplier=self._arch_small_lr_multiplier(numeric.shape[-1]),
+        )
+        if cfg.use_extra_reply_features:
+            numeric_x = jnp.stack(
+                [
+                    jnp.where(view > 0, _log_rate(fav, view, 1000.0, 0.003), 0.0),
+                    jnp.where(view > 0, _log_rate(reply, view, 1000.0, 5e-5), 0.0),
+                    jnp.where(view > 0, _log_rate(repost, view, 1000.0, 1e-4), 0.0),
+                    jnp.where(view > 0, _log_rate(quote, view, 1000.0, 3e-5), 0.0),
+                    jnp.where(negfb_known & (view > 0), _log_rate(negfb, view, 1000.0, 5e-5), 0.0),
+                    jnp.where(negfb_known, _log_rate(negfb, fav, 10.0, 0.01), 0.0),
+                    _log_rate(reply, fav, 10.0, 0.05),
+                    _log_rate(repost, fav, 10.0, 0.05),
+                    _log_rate(quote, fav, 10.0, 0.02),
+                    jnp.where(followers > 0, _log_rate(fav, followers, 1000.0, 0.005), 0.0),
+                ],
+                axis=-1,
+            )
+            cand_num_proj = cand_num_proj + self._dense(
+                "cand_numeric_x_proj",
+                numeric_x,
+                D,
+                zeros=True,
+                lr_multiplier=self._arch_small_lr_multiplier(numeric_x.shape[-1]),
+            )
+            bag = bag + self._bag(
+                [("cand_quote_bucket", nb, log_bucket(quote, nb, po))],
+                zeros=True,
+            )
+
+        verified = jnp.clip(i64[..., REPLY_AUTHOR_VERIFIED_INT64_INDEX], 0, 4)
+        focal_follows = jnp.clip(i64[..., REPLY_FOCAL_AUTHOR_FOLLOWS_INT64_INDEX], 0, 2)
+        focal_author_reply = jnp.clip(i64[..., REPLY_FOCAL_AUTHOR_REPLY_INT64_INDEX], 0, 2)
+        self_reply = jnp.clip(i64[..., REPLY_SELF_REPLY_INT64_INDEX], 0, 2)
+        followed = jnp.asarray(cs["bool_features"])[..., BoolFeature.isAuthorFollowedByViewerSeq]
+        cand_author_scalars = jnp.stack(
             [
-                item,
-                self._norm("cand_numeric_norm", self._dense("cand_numeric_proj", numeric, D)),
-                self._norm("cand_bag_norm", bag),
+                _log1p(followers),
+                _f32(followers > 0),
+                _f32(verified >= 2),
+                _f32(verified >= 3),
+                _f32(verified == 4),
+                _f32(verified > 0),
+                _f32(focal_follows == 2),
+                _f32(focal_follows > 0),
+                _f32(focal_author_reply == 2),
+                _f32(focal_author_reply > 0),
+                _f32(self_reply == 2),
+                _f32(self_reply > 0),
+                _f32(followed),
             ],
             axis=-1,
         )
+        return ReplyCandidateInputs(
+            cand_item=item,
+            cand_parts=cand_parts,
+            cand_num_norm=self._norm("cand_numeric_norm", cand_num_proj),
+            cand_bag_norm=self._norm("cand_bag_norm", bag),
+            cand_author_scalars=cand_author_scalars,
+            candidate_mask=post_hashes[:, :, 0] != 0,
+        )
+
+    def build_candidate_tower(
+        self,
+        batch: RecsysFeaturesBatch,
+        emb: RecsysEmbeddings,
+        sids: jax.Array | None,
+        content: jax.Array | None,
+    ) -> tuple[jax.Array, jax.Array]:
+        cfg = self.config
+        D = cfg.emb_table_width
+        inputs = self._build_candidate_inputs(batch, emb, sids, content)
+        item = inputs.cand_item
+        x = jnp.concatenate([item, inputs.cand_num_norm, inputs.cand_bag_norm], axis=-1)
         c = self._norm("cand_out_norm", item + self._mlp("cand_mlp", x, cfg.tower_hidden_dim, D))
-        return c, post_hashes[:, :, 0] != 0
+        return c, inputs.candidate_mask
 
     def _pair_features(
         self,
@@ -1252,6 +1693,7 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
         hist: dict[str, jax.Array],
         cand_content: jax.Array | None,
         focal_content: jax.Array | None,
+        hist_content: jax.Array | None = None,
     ) -> jax.Array:
         cfg = self.config
         Dp, nb, po = cfg.pair_dim, cfg.count_num_buckets, cfg.count_buckets_per_octave
@@ -1356,9 +1798,104 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
             ],
             dim=Dp,
         )
+        pair_num_proj = self._dense(
+            "pair_numeric_proj",
+            cont,
+            Dp,
+            lr_multiplier=self._arch_small_lr_multiplier(cont.shape[-1]),
+        )
+        pair_x: jax.Array | None = None
+        if cfg.use_extra_reply_features:
+            impr_ts = jnp.asarray(cs["impr_ts"])
+            age_known = (impr_ts > 0) & (created > 0)
+            page_ts = _page_ts(impr_ts, self._request_cand_mask(batch))
+            focal_age_known = (focal_ts > 0) & (page_ts > 0)
+            age_min = jnp.maximum(impr_ts - created, 0).astype(jnp.float32) / 60.0
+            focal_age_min = jnp.maximum(page_ts - focal_ts, 0).astype(jnp.float32) / 60.0
+            both_age = age_known & focal_age_known[:, None]
+            rel_age = jnp.where(both_age, _log1p(age_min) - _log1p(focal_age_min[:, None]), 0.0)
+            followers_rel = _relative(
+                i64[..., REPLY_AUTHOR_FOLLOWER_COUNT_INT64_INDEX],
+                ReplyUserInt64Feature.focalAuthorFollowerCount,
+            )
+            if cand_content is not None and hist_content is not None and hist_content.shape[1] > 0:
+                cc_known = jnp.sum(cand_content**2, -1) > 0.5
+                hc_known = jnp.sum(hist_content**2, -1) > 0.5
+                sim_hc = jnp.einsum("bcr,bsr->bcs", cand_content, hist_content)
+                pair_valid = cc_known[:, :, None] & hc_known[:, None, :]
+
+                def _cos_stats(key: str) -> tuple[jax.Array, jax.Array, jax.Array]:
+                    m = pair_valid & hist[key][:, None, :]
+                    cnt = m.astype(jnp.float32).sum(-1)
+                    mean_c = jnp.where(cnt > 0, (sim_hc * m).sum(-1) / jnp.maximum(cnt, 1.0), 0.0)
+                    max_c = jnp.where(cnt > 0, jnp.max(jnp.where(m, sim_hc, -2.0), axis=-1), 0.0)
+                    return mean_c, max_c, _f32(cnt > 0)
+
+                pos_mean_cos, pos_max_cos, has_pos_cos = _cos_stats("pos")
+                neg_mean_cos, neg_max_cos, has_neg_cos = _cos_stats("neg")
+                _, any_max_cos, _ = _cos_stats("valid")
+            else:
+                z = jnp.zeros((B, C), jnp.float32)
+                pos_mean_cos = pos_max_cos = neg_mean_cos = neg_max_cos = any_max_cos = (
+                    has_pos_cos
+                ) = has_neg_cos = z
+            pair_x = jnp.stack(
+                [
+                    followers_rel,
+                    rel_age,
+                    _f32(both_age),
+                    pos_mean_cos,
+                    pos_max_cos,
+                    neg_mean_cos,
+                    neg_max_cos,
+                    any_max_cos,
+                    has_pos_cos,
+                    has_neg_cos,
+                ],
+                axis=-1,
+            )
+            bag = bag + self._bag(
+                [
+                    ("pair_author_neg_bucket", nb, log_bucket(a_neg, nb, po)),
+                    ("pair_post_pos_bucket", nb, log_bucket(p_pos, nb, po)),
+                    ("pair_post_neg_bucket", nb, log_bucket(p_neg, nb, po)),
+                ],
+                dim=Dp,
+                zeros=True,
+            )
+        if cfg.use_rich_reply_history_features:
+            clk_id = _PRIMARY_IDS["IsClicked"][0]
+            dwl_id = _PRIMARY_IDS["IsRecapDwelled"][0]
+            a_fav = self._action_match_counts(cand_auth, hist, "auth_hashes", _FAV_ID)
+            a_clk = self._action_match_counts(cand_auth, hist, "auth_hashes", clk_id)
+            a_dwl = self._action_match_counts(cand_auth, hist, "auth_hashes", dwl_id)
+            p_fav = self._action_match_counts(cand_post, hist, "post_hashes", _FAV_ID)
+            p_clk = self._action_match_counts(cand_post, hist, "post_hashes", clk_id)
+            pair_rich = jnp.stack(
+                [_log1p(a_fav), _log1p(a_clk), _log1p(a_dwl), _log1p(p_fav), _log1p(p_clk)],
+                axis=-1,
+            )
+            pair_rich_in = (
+                jnp.concatenate([pair_x, pair_rich], axis=-1) if pair_x is not None else pair_rich
+            )
+            pair_num_proj = pair_num_proj + self._dense(
+                "pair_numeric_rich_proj",
+                pair_rich_in,
+                Dp,
+                zeros=True,
+                lr_multiplier=self._arch_small_lr_multiplier(pair_rich_in.shape[-1]),
+            )
+        elif pair_x is not None:
+            pair_num_proj = pair_num_proj + self._dense(
+                "pair_numeric_x_proj",
+                pair_x,
+                Dp,
+                zeros=True,
+                lr_multiplier=self._arch_small_lr_multiplier(pair_x.shape[-1]),
+            )
         x = jnp.concatenate(
             [
-                self._norm("pair_numeric_norm", self._dense("pair_numeric_proj", cont, Dp)),
+                self._norm("pair_numeric_norm", pair_num_proj),
                 self._norm("pair_bag_norm", bag),
             ],
             axis=-1,
@@ -1366,12 +1903,12 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
         return jax.nn.silu(self._dense("pair_mix", x, Dp, bias=True))
 
     def _live_ids(self) -> list[int]:
-        V = self.config.model_config.output_vocab_size
+        V = self._output_vocab_size
         ids = {i for v in engagement_to_ids(self.config.metric_group).values() for i in v}
         return sorted(i for i in ids if 0 <= i < V)
 
     def _extra_live_ids(self) -> list[int]:
-        V = self.config.model_config.output_vocab_size
+        V = self._output_vocab_size
         live = set(self._live_ids())
         ids = {i for eng in self.config.extra_live_engagements for i in _PRIMARY_IDS[eng]}
         return sorted(i for i in ids if 0 <= i < V and i not in live)
@@ -1399,9 +1936,10 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
         interests: jax.Array,
         pair: jax.Array,
         prop: jax.Array | None = None,
+        debias_stats: jax.Array | None = None,
     ) -> tuple[jax.Array, jax.Array]:
         cfg = self.config
-        D, V = cfg.emb_table_width, cfg.model_config.output_vocab_size
+        D, V = cfg.emb_table_width, self._output_vocab_size
         H1, H2 = cfg.head_hidden_dim, cfg.head_hidden_dim // 2
         dt = self._dtype
 
@@ -1415,6 +1953,19 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
         h = self._dense("head_in", x, H1) + self._dense("head_in_user", u, H1, bias=True)[:, None]
         if prop is not None:
             h = h + self._dense("head_in_prop", prop, H1, zeros=True)[:, None]
+        if debias_stats is not None:
+            h = (
+                h
+                + self._dense(
+                    "head_in_debias_stats",
+                    rms_normalize(debias_stats.astype(self._dtype), 1.0, 1e-5),
+                    H1,
+                    zeros=True,
+                )[:, None]
+            )
+        if cfg.use_rich_reply_history_features:
+            f_vec = interests[:, 0, :].astype(dt)
+            h = h + self._dense("head_in_cf", c * f_vec[:, None, :], H1, zeros=True)
         h = jax.nn.silu(self._norm("head_in_norm", h))
         for i in range(cfg.head_extra_layers):
             r = jax.nn.silu(
@@ -1449,13 +2000,16 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
     def _eval_user_debias(
         self, batch: RecsysFeaturesBatch, recsys_embeddings: RecsysEmbeddings
     ) -> tuple[jax.Array, jax.Array]:
-        stats = reply_user_debias_stats(batch)
+        req_mask = self._request_cand_mask(batch)
+        stats = reply_user_debias_stats(batch, req_mask)
         cat_ids = [
             self._user_categorical(batch, UserCategoricalFeature.userCountryCode),
             self._user_categorical(batch, UserCategoricalFeature.userLanguageCode),
             self._user_categorical(batch, UserCategoricalFeature.userGender),
             self._user_categorical(batch, UserCategoricalFeature.userAgeBracket),
         ]
+        if self.config.use_client_id:
+            cat_ids.append(self._client_index(batch, req_mask))
         B = stats.shape[0]
         assert recsys_embeddings.user_embeddings is not None
         return ReplyUserDebias(self.config)(
@@ -1580,17 +2134,44 @@ class RecsysReplyTwoTowerV2Model(hk.Module):
         hist_content = self._decode(hist_sids)
 
         hist = self._history_context(batch, recsys_embeddings, hist_sids, hist_content)
-        u, interests = self.build_user_tower(batch, recsys_embeddings, hist)
-        c, candidate_mask = self.build_candidate_tower(
-            batch, recsys_embeddings, cand_sids, cand_content
-        )
         focal_content = hist_content[:, 0] if hist_content is not None else None
-        pair = self._pair_features(batch, hist, cand_content, focal_content)
+        hist_item_content = hist_content[:, 1:] if hist_content is not None else None
         prop = None
         if self.config.use_viewer_propensity:
             prop = viewer_propensity(hist["actions"], hist["valid"])
-        logits, continuous = self._head(c, u, interests, pair, prop=prop)
-        return logits, continuous, candidate_mask
+        debias_stats = None
+        if self.config.use_rich_reply_history_features:
+            debias_stats = reply_user_debias_stats(batch, self._request_cand_mask(batch))
+        if self.config.arch_mode == "two_tower":
+            u, interests = self.build_user_tower(batch, recsys_embeddings, hist)
+            c, candidate_mask = self.build_candidate_tower(
+                batch, recsys_embeddings, cand_sids, cand_content
+            )
+            pair = self._pair_features(batch, hist, cand_content, focal_content, hist_item_content)
+            logits, continuous = self._head(
+                c, u, interests, pair, prop=prop, debias_stats=debias_stats
+            )
+            return logits, continuous, candidate_mask
+
+        user_inputs = self._build_user_and_focal_inputs(batch, recsys_embeddings, hist)
+        cand_inputs = self._build_candidate_inputs(
+            batch, recsys_embeddings, cand_sids, cand_content
+        )
+        pair = self._pair_features(batch, hist, cand_content, focal_content, hist_item_content)
+        return forward_reply_arch(
+            self,
+            batch,
+            hist,
+            user_inputs,
+            cand_inputs,
+            pair,
+            prop,
+            debias_stats,
+            cand_sids=cand_sids,
+            hist_sids=hist_sids,
+            cand_content=cand_content,
+            hist_item_content=hist_item_content,
+        )
 
     @hk.transparent
     def __call__(

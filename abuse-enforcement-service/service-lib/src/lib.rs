@@ -440,6 +440,85 @@ struct ScoreResultProcessor {
 }
 
 
+fn parse_note_score_logit(note: &str) -> (Option<f64>, Option<f64>) {
+    fn word_boundary_before(text: &str, i: usize) -> bool {
+        match text[..i].chars().next_back() {
+            None => true,
+            Some(c) => !(c.is_alphanumeric() || c == '_'),
+        }
+    }
+    fn skip_ws(text: &str, i: usize) -> usize {
+        let rest = &text[i..];
+        i + (rest.len() - rest.trim_start_matches(char::is_whitespace).len())
+    }
+    fn number_after(text: &str, i: usize) -> Option<f64> {
+        let bytes = text.as_bytes();
+        let mut j = skip_ws(text, i);
+        if j < bytes.len() && (bytes[j] == b'=' || bytes[j] == b':') {
+            j = skip_ws(text, j + 1);
+        }
+        let start = j;
+        if j < bytes.len() && bytes[j] == b'-' {
+            j += 1;
+        }
+        let int_start = j;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        let int_len = j - int_start;
+        let mut end = j;
+        if j + 1 < bytes.len() && bytes[j] == b'.' && bytes[j + 1].is_ascii_digit() {
+            let mut k = j + 1;
+            while k < bytes.len() && bytes[k].is_ascii_digit() {
+                k += 1;
+            }
+            end = k;
+        } else if int_len == 0 {
+            return None;
+        }
+        let v: f64 = std::str::from_utf8(&bytes[start..end]).ok()?.parse().ok()?;
+        v.is_finite().then_some(v)
+    }
+    fn find_number(text: &str, word: &str, allow_d: bool, boundary: bool) -> Option<f64> {
+        let bytes = text.as_bytes();
+        let w = word.as_bytes();
+        let mut i = 0;
+        while i + w.len() <= bytes.len() {
+            if bytes[i..i + w.len()].eq_ignore_ascii_case(w)
+                && (!boundary || word_boundary_before(text, i))
+            {
+                let after = i + w.len();
+                if let Some(v) = number_after(text, after) {
+                    return Some(v);
+                }
+                if allow_d
+                    && after < bytes.len()
+                    && bytes[after].eq_ignore_ascii_case(&b'd')
+                    && let Some(v) = number_after(text, after + 1)
+                {
+                    return Some(v);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    let score = find_number(note, "score", true, false)
+        .or_else(|| find_number(note, "similarity", false, true));
+    let logit = find_number(note, "logit", false, true);
+    (score, logit)
+}
+
+fn confidence_from_level_row(level: &str) -> i32 {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "low" => abuse_proto::Confidence::Low as i32,
+        "mid" | "medium" => abuse_proto::Confidence::Mid as i32,
+        "high" => abuse_proto::Confidence::High as i32,
+        _ => abuse_proto::Confidence::Unspecified as i32,
+    }
+}
+
 fn decision_outcome(
     score: &abuse_proto::ScoreResult,
     source_topic: &str,
@@ -449,6 +528,36 @@ fn decision_outcome(
 ) -> abuse_proto::DecisionOutcome {
     let summary = score.summary.as_ref();
     let (entity_type, entity_id) = Facts::resolve_target(score);
+    let head = crate::facts::head_label(score).to_owned();
+    let fired_heads = summary.map(|s| s.fired_heads.clone()).unwrap_or_default();
+    let (note_score, note_logit) = parse_note_score_logit(&score.enforcement_note);
+    let finite_nonzero = |v: f64| (v.is_finite() && v != 0.0).then_some(v);
+    let driving_score = fired_heads
+        .iter()
+        .find(|h| !head.is_empty() && h.name == head)
+        .or_else(|| fired_heads.first())
+        .and_then(|h| finite_nonzero(h.score));
+    let raw_head_score = score
+        .raw_head_scores
+        .first()
+        .copied()
+        .and_then(finite_nonzero);
+
+    let resolved_score = note_score
+        .or_else(|| finite_nonzero(score.score))
+        .or(driving_score)
+        .or(raw_head_score)
+        .unwrap_or(0.0);
+    let resolved_raw_score = note_logit
+        .or_else(|| finite_nonzero(score.raw_score))
+        .unwrap_or(0.0);
+    let resolved_confidence = if score.confidence != 0 {
+        score.confidence
+    } else {
+        info.get("level_row")
+            .map_or(0, |s| confidence_from_level_row(s))
+    };
+
     abuse_proto::DecisionOutcome {
         decided_at_ms: now_millis(),
         source_topic: source_topic.to_owned(),
@@ -458,13 +567,13 @@ fn decision_outcome(
         status,
         dry_run,
         info,
-        head: crate::facts::head_label(score).to_owned(),
-        fired_heads: summary.map(|s| s.fired_heads.clone()).unwrap_or_default(),
+        head,
+        fired_heads,
         labels: summary.map(|s| s.labels.clone()).unwrap_or_default(),
         score_id: score.score_id.clone(),
-        confidence: score.confidence,
-        raw_score: score.raw_score,
-        score: score.score,
+        confidence: resolved_confidence,
+        raw_score: resolved_raw_score,
+        score: resolved_score,
         calibration_id: score.calibration_id.clone(),
         confidence_evidence: score.confidence_evidence.clone(),
         in_reply_to_user_id: score.in_reply_to_user_id,
@@ -3094,6 +3203,7 @@ pub fn build_api_router(state: Arc<service::AppState>, api_keys: auth::ApiKeys) 
         .route("/rules", get(service::handle_rules_get))
         .route("/allowlist", get(handle_allowlist_list))
         .route("/allowlist/bulk", post(handle_allowlist_bulk))
+        .route("/users/resolve", post(service::handle_users_resolve))
         .route(
             "/allowlist/{user_id}",
             get(handle_allowlist_get)
@@ -6859,5 +6969,53 @@ rules:
         .unwrap_err();
         assert!(format!("{err:#}").contains("gizmoduck"), "{err:#}");
         assert_eq!(h.holds.calls(), 0);
+    }
+
+    #[test]
+    fn decision_outcome_fm17_score_logit_and_level_fallbacks() {
+        let mut sr = abuse_proto::ScoreResult {
+            user_id: 42,
+            model_version: "reply_v1".into(),
+            enforcement_note: "SCORE: 0.99989007 (logit 9.12) vs bar 0.99987661 (logit 9.0)."
+                .into(),
+            summary: Some(abuse_proto::SummaryCounters {
+                labels: vec!["grok_distilled_reply_author".into()],
+                fired_heads: vec![abuse_proto::FiredHead {
+                    name: "GrokDistilledReplyAuthor".into(),
+                    score: 0.88,
+                    threshold: 0.5,
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut info = BTreeMap::new();
+        info.insert("level_row".into(), "high".into());
+        let out = decision_outcome(&sr, "t", "success".into(), false, info);
+        assert!((out.score - 0.99989007).abs() < 1e-12);
+        assert!((out.raw_score - 9.12).abs() < 1e-12);
+        assert_eq!(out.confidence, abuse_proto::Confidence::High as i32);
+
+        sr.enforcement_note = "free-text rationale with no number".into();
+        let out2 = decision_outcome(&sr, "t", "success".into(), false, BTreeMap::new());
+        assert!((out2.score - 0.88).abs() < 1e-12);
+        assert_eq!(out2.raw_score, 0.0);
+        assert_eq!(out2.confidence, 0);
+        assert!(out2.info.is_empty());
+
+        sr.score = 0.97;
+        sr.raw_score = 3.45;
+        sr.confidence = abuse_proto::Confidence::Mid as i32;
+        sr.enforcement_note = "SCORE: 0.50 (logit 0.10)".into();
+        let out3 = decision_outcome(&sr, "t", "success".into(), false, BTreeMap::new());
+        assert!((out3.score - 0.50).abs() < 1e-12);
+        assert!((out3.raw_score - 0.10).abs() < 1e-12);
+        assert_eq!(out3.confidence, abuse_proto::Confidence::Mid as i32);
+
+        sr.enforcement_note = "free-text rationale with no number".into();
+        let out4 = decision_outcome(&sr, "t", "success".into(), false, BTreeMap::new());
+        assert!((out4.score - 0.97).abs() < 1e-12);
+        assert!((out4.raw_score - 3.45).abs() < 1e-12);
+        assert_eq!(out4.confidence, abuse_proto::Confidence::Mid as i32);
     }
 }

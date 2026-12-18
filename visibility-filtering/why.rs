@@ -7,11 +7,11 @@ use crate::models::viewer::Client;
 use crate::models::{
     Evaluation, EvaluationKey, PlacedCandidate, Placement, RawCandidate, RequestViewer, TweetId,
 };
-use crate::params::{ClientSwitches, CountryLists, Experiments};
+use crate::params::{ClientSwitches, Experiments};
 use crate::post_evaluator::{self, MergeSelection, PostEvaluation, PostEvaluator};
 use crate::quote::PassOutcome;
 use crate::result_label::{
-    evaluate_tweets_label, filter_label, label, state_label, Class, Label, NONE,
+    evaluate_tweets_label, filter_label, label, search_label, state_label, Class, Label, NONE,
 };
 use crate::rules::{RequestExperiments, Rpc, RuleEngine, SafetyLevel};
 use crate::server_deps;
@@ -101,8 +101,9 @@ impl Why {
         let serving = server_deps::serving(datacenter, None, Experiments::none()).await;
         Self::new(
             Arc::new(serving.sources),
+            RuleEngine::with_country_lists(serving.country_lists)
+                .with_tweet_for_visibility_core(crate::config::tweet_for_visibility_core()),
             serving.fallback_caches,
-            serving.country_lists,
             serving.client_switches,
             serving.metrics,
         )
@@ -110,15 +111,15 @@ impl Why {
 
     fn new(
         sources: Arc<impl Sources + 'static>,
+        rule_engine: RuleEngine,
         fallback_caches: FallbackCaches,
-        country_lists: Arc<CountryLists>,
         client_switches: ClientSwitches,
         metrics: Metrics,
     ) -> Self {
         Self {
             post_evaluator: PostEvaluator::new(
                 sources,
-                RuleEngine::with_country_lists(country_lists),
+                rule_engine,
                 Arc::new(fallback_caches),
                 metrics,
             ),
@@ -145,67 +146,47 @@ impl Why {
             tweet_id: TweetId(tweet_id),
             request_author_id: None,
         };
-        let (requested, request, endpoint) = match rpc {
-            Rpc::FilterTweets => {
-                let post = PlacedCandidate::standalone(raw(ask.post));
-                let mut batch = ingress::filter_tweets_batch(
-                    self.post_evaluator.rule_engine(),
-                    &self.client_switches,
-                    RequestViewer::new(ask.viewer, Some(ask.country.clone())),
-                    level,
-                    vec![post],
-                );
-                batch.facts = batch.facts.with_experiments(RequestExperiments::default());
-                (post, batch, Endpoint::FilterTweets)
-            }
-            Rpc::FilterSearch => {
-                let post = PlacedCandidate::standalone(raw(ask.post));
-                let search = ingress::SearchRequest {
-                    viewer: RequestViewer::with_context(
-                        ask.viewer,
-                        Some(ask.client.context(ask.viewer, Some(ask.country.as_str()))),
-                    ),
-                    search: crate::models::SearchContext::default(),
-                    rows: vec![post],
+        let viewer = match rpc {
+            Rpc::FilterTweets => RequestViewer::new(ask.viewer, Some(ask.country.clone())),
+            Rpc::FilterSearch | Rpc::EvaluateTweets => RequestViewer::with_context(
+                ask.viewer,
+                Some(ask.client.context(ask.viewer, Some(ask.country.as_str()))),
+            ),
+        };
+        let (requested, candidates) = match (rpc, ask.quoted_by) {
+            (Rpc::EvaluateTweets, Some(outer)) => {
+                let inner = PlacedCandidate {
+                    candidate: raw(ask.post),
+                    placement: Placement::InnerQuoted {
+                        outer: TweetId(outer),
+                    },
                 };
-                let mut batch = ingress::filter_search_batch(
-                    self.post_evaluator.rule_engine(),
-                    &self.client_switches,
-                    search,
-                    level,
-                );
-                batch.facts = batch.facts.with_experiments(RequestExperiments::default());
-                (post, batch, Endpoint::FilterSearch)
+                (inner, vec![PlacedCandidate::standalone(raw(outer)), inner])
             }
-            Rpc::EvaluateTweets => {
-                let (requested, candidates) = match ask.quoted_by {
-                    Some(outer) => {
-                        let inner = PlacedCandidate {
-                            candidate: raw(ask.post),
-                            placement: Placement::InnerQuoted {
-                                outer: TweetId(outer),
-                            },
-                        };
-                        (inner, vec![PlacedCandidate::standalone(raw(outer)), inner])
-                    }
-                    None => {
-                        let post = PlacedCandidate::standalone(raw(ask.post));
-                        (post, vec![post])
-                    }
-                };
-                let batch = ingress::evaluate_tweets_batch(
-                    self.post_evaluator.rule_engine(),
-                    &self.client_switches,
-                    RequestViewer::with_context(
-                        ask.viewer,
-                        Some(ask.client.context(ask.viewer, Some(ask.country.as_str()))),
-                    ),
-                    level,
-                    candidates,
-                );
-                (requested, batch, Endpoint::EvaluateTweets)
+            _ => {
+                let post = PlacedCandidate::standalone(raw(ask.post));
+                (post, vec![post])
             }
         };
+        let endpoint = match rpc {
+            Rpc::FilterTweets => Endpoint::FilterTweets,
+            Rpc::FilterSearch => Endpoint::FilterSearch,
+            Rpc::EvaluateTweets => Endpoint::EvaluateTweets,
+        };
+        let mut request = ingress::post_batch(
+            rpc,
+            self.post_evaluator.rule_engine(),
+            &self.client_switches,
+            level,
+            ingress::ParsedPost {
+                viewer,
+                candidates,
+                search: None,
+            },
+        );
+        request.facts = request
+            .facts
+            .with_experiments(RequestExperiments::default());
         let metrics = self
             .post_evaluator
             .metrics()
@@ -232,15 +213,7 @@ impl Why {
                 || label(Class::Missing, NONE),
                 |outcome| filter_label(&treatment::filter_tweets_result(&outcome)),
             ),
-            Rpc::FilterSearch => {
-                use xai_visibility_filtering_proto::search_visibility_result::Outcome;
-                match treatment::search_result(&evaluation).outcome {
-                    Some(Outcome::Allowed(_)) => label(Class::Allow, NONE),
-                    Some(Outcome::Dropped(_)) => label(Class::Drop, NONE),
-                    Some(Outcome::NotFound(_)) => label(Class::NotFound, NONE),
-                    Some(Outcome::Failed(_)) | None => label(Class::Failed, NONE),
-                }
-            }
+            Rpc::FilterSearch => search_label(&treatment::search_result(&evaluation)),
             Rpc::EvaluateTweets => match outcome.as_ref().and_then(PostEvaluation::rerendered) {
                 Some(rerendered) => state_label(&treatment::rerendered_state(rerendered.reason)),
                 None => {
