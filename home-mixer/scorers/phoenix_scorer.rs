@@ -12,6 +12,9 @@ use crate::params::{
 use crate::scorers::page_decode_rerank_scorer::{
     page_decode_params, record_decode_picks_returned, record_decode_request_sent,
 };
+use crate::side_effects::served_post_head_outputs_cache_side_effect::{
+    head_outputs, scoring_layout,
+};
 use crate::util::egress::PredictionDispatch;
 use crate::util::phoenix_request::{author_counts_for, build_prediction_request};
 use crate::util::post_engagers::record_sent_post_engagers;
@@ -29,7 +32,7 @@ use xai_vm_ranker_proto::RankResponse;
 use xai_candidate_pipeline::component_library::models::PhoenixScores;
 use xai_candidate_pipeline::component_library::utils::current_timestamp_millis;
 use xai_candidate_pipeline::scorer::Scorer;
-use xai_recsys_proto::{ContinuousActionName, ProductSurface};
+use xai_recsys_proto::{ActionName, ContinuousActionName, ProductSurface};
 
 pub const PHOENIX_RANKER_KILL_SWITCH_DECIDER: &str = "disable_home_mixer_phoenix_ranker";
 
@@ -174,6 +177,7 @@ impl Scorer<ScoredPostsQuery, PostCandidate> for PhoenixScorer {
 
         let home_excursion_scores = query.params.get(EnableHomeExcursionScores);
         let continuous_indices = query.params.get(VMRankerContinuousIndices);
+        let layout = scoring_layout(query, predictions.answering_cluster().unwrap_or(cluster));
         candidates
             .iter()
             .map(|c| {
@@ -183,6 +187,8 @@ impl Scorer<ScoredPostsQuery, PostCandidate> for PhoenixScorer {
                 } else {
                     predictions.candidate_scores(&c.get_original_tweet_id())
                 };
+                let scores =
+                    with_dormant_in_network_heads(&predictions, c.get_original_tweet_id(), scores);
                 PostCandidate {
                     phoenix_scores: PhoenixScores {
                         completion_score: predictions.candidate_action_prob(
@@ -203,6 +209,9 @@ impl Scorer<ScoredPostsQuery, PostCandidate> for PhoenixScorer {
                     backbone_scores: predictions
                         .candidate_backbone_scores(&c.get_original_tweet_id())
                         .map(Box::new),
+                    head_outputs: layout.as_ref().map(|layout| {
+                        head_outputs(layout, &predictions, c.get_original_tweet_id())
+                    }),
                     served_slate_context: predictions
                         .candidate_slate_context(&c.get_original_tweet_id())
                         .map(|context| Box::new(context.into())),
@@ -222,6 +231,7 @@ impl Scorer<ScoredPostsQuery, PostCandidate> for PhoenixScorer {
     fn update(&self, candidate: &mut PostCandidate, scored: PostCandidate) {
         candidate.phoenix_scores = scored.phoenix_scores;
         candidate.backbone_scores = scored.backbone_scores;
+        candidate.head_outputs = scored.head_outputs;
         candidate.served_slate_context = scored.served_slate_context;
         candidate.prediction_request_id = scored.prediction_request_id;
         candidate.last_scored_at_ms = scored.last_scored_at_ms;
@@ -303,6 +313,23 @@ fn with_home_excursion_heads(predictions: &PredictNextActions, tweet_id: u64) ->
     }
 }
 
+fn with_dormant_in_network_heads(
+    predictions: &PredictNextActions,
+    tweet_id: u64,
+    scores: PhoenixScores,
+) -> PhoenixScores {
+    let prob = |action: ActionName| predictions.candidate_action_prob(&tweet_id, action as usize);
+    PhoenixScores {
+        dormant_in_network_favorite_score: prob(ActionName::ClientNotificationOpen),
+        dormant_in_network_dwell_score: prob(ActionName::ClientNotificationClick),
+        dormant_in_network_large_dwell_score: prob(ActionName::ClientNotificationDismiss),
+        dormant_in_network_large_favorite_score: prob(ActionName::ClientNotificationImpression),
+        dormant_in_network_retweet_score: prob(ActionName::ClientAppEnter),
+        dormant_in_network_favorite_or_retweet_score: prob(ActionName::ClientProfileClick),
+        ..scores
+    }
+}
+
 fn continuous_values(
     predictions: &PredictNextActions,
     tweet_id: u64,
@@ -322,4 +349,72 @@ fn home_future_time_5m_secs(predictions: &PredictNextActions, tweet_id: u64) -> 
     predictions
         .candidate_continuous_value(&tweet_id, HOME_FUTURE_TIME_5M_INDEX)
         .map(|value| value * HOME_FUTURE_TIME_5M_SCALE_SECS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xai_recsys_proto::{
+        CandidateDistributionSet, NextActionDistribution, PredictNextActionsResponse, TweetInfo,
+    };
+
+    #[test]
+    fn dormant_in_network_heads_are_read_from_their_output_columns() {
+        let columns: [(u32, f32); 6] = [
+            (50, 0.11),
+            (51, 0.12),
+            (53, 0.13),
+            (56, 0.14),
+            (54, 0.15),
+            (57, 0.16),
+        ];
+        let predictions = PredictNextActions::new(PredictNextActionsResponse {
+            distribution_sets: vec![CandidateDistributionSet {
+                candidate_distributions: vec![NextActionDistribution {
+                    candidate: Some(TweetInfo {
+                        tweet_id: 1,
+                        ..Default::default()
+                    }),
+                    index_to_logits: columns
+                        .iter()
+                        .map(|&(column, prob)| (column, prob.ln()))
+                        .collect(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let scores = with_dormant_in_network_heads(
+            &predictions,
+            1,
+            PhoenixScores {
+                favorite_score: Some(0.5),
+                ..Default::default()
+            },
+        );
+        let got = [
+            scores.dormant_in_network_favorite_score,
+            scores.dormant_in_network_dwell_score,
+            scores.dormant_in_network_large_dwell_score,
+            scores.dormant_in_network_large_favorite_score,
+            scores.dormant_in_network_retweet_score,
+            scores.dormant_in_network_favorite_or_retweet_score,
+        ];
+        for ((column, want), got) in columns.into_iter().zip(got) {
+            let got = got.unwrap();
+            assert!(
+                (got - f64::from(want)).abs() < 1e-6,
+                "column {column}: got {got} want {want}"
+            );
+        }
+        assert_eq!(scores.favorite_score, Some(0.5));
+
+        let shared = predictions.candidate_scores(&1);
+        assert_eq!(shared.dormant_in_network_favorite_score, None);
+        assert_eq!(shared.dormant_in_network_favorite_or_retweet_score, None);
+        let unscored = with_dormant_in_network_heads(&predictions, 2, PhoenixScores::default());
+        assert_eq!(unscored.dormant_in_network_favorite_score, None);
+    }
 }

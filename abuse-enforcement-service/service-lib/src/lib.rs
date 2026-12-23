@@ -2147,7 +2147,7 @@ enum Admission {
 }
 
 impl ScoreResultProcessor {
-                            async fn admit(&self, score: &abuse_proto::ScoreResult) -> Admission {
+                                async fn admit(&self, score: &abuse_proto::ScoreResult) -> Admission {
         let msg_labels: Vec<&str> = score
             .summary
             .as_ref()
@@ -2186,8 +2186,16 @@ impl ScoreResultProcessor {
         let control = resolve_control(&self.ctx, score, entity_type);
         let admits = if control.unknown {
             dropped == "no_match"
+        } else if self.ctx.action_control.admits_unlisted(entity_type, head) {
+            true
         } else {
-            self.ctx.action_control.admits_unlisted(entity_type, head)
+            let classifier_recording = control.recording()
+                && control.forced.is_none()
+                && control
+                    .matched
+                    .as_ref()
+                    .is_some_and(|m| m.record.classifier.is_some());
+            classifier_recording && dropped == "no_match"
         };
         if !admits {
             return Admission::Dropped(dropped);

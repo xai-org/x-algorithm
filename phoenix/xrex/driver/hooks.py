@@ -33,6 +33,7 @@ from xrex.utils.metadata import (
     checkpoint_dir_or_default,
     metadata_file_exists,
     read_metadata_file,
+    resolve_checkpoint_dir,
 )
 
 logger = logging.getLogger(__name__)
@@ -335,8 +336,21 @@ class WandbHook(DriverHook):
         wandb = _import_wandb()
 
         config = config.to_dict()
+        ckpt_dir_cfg = None
+        if isinstance(config.get("checkpoint_config"), Mapping):
+            ckpt_dir_cfg = config["checkpoint_config"].get("checkpoint_dir")
+        if ckpt_dir_cfg is None:
+            resolved_default_ckpt_dir = resolve_checkpoint_dir(None)
+        else:
+            try:
+                resolved_default_ckpt_dir = resolve_checkpoint_dir(None)
+            except ValueError:
+                resolved_default_ckpt_dir = None
+        effective_launch_ckpt_dir = (
+            resolved_default_ckpt_dir or os.getenv("CHECKPOINT_DIR") or launch_env.CHECKPOINT_DIR
+        )
         config["launch_env"] = {
-            "CHECKPOINT_DIR": launch_env.CHECKPOINT_DIR,
+            "CHECKPOINT_DIR": effective_launch_ckpt_dir,
             "CLUSTER": launch_env.CLUSTER,
             "CLOUD": launch_env.CLOUD,
             "CONFIG": launch_env.CONFIG,
@@ -768,6 +782,9 @@ class CheckpointMonitoringHook(DriverHook):
         keep_last_n = ckpt_config.checkpoint_keep_last_n
         keep_every_n = ckpt_config.checkpoint_keep_every_nth
         checkpoint_every_n = ckpt_config.checkpoint_every_n
+        nfs_free_o2 = checkpoint_o2.is_nfs_free_o2(ckpt_config.checkpoint_dir) and not bool(
+            getattr(ckpt_config, "encrypt", False)
+        )
         o2_cleaner = None
         o2_root = checkpoint_o2.o2_root(ckpt_config.checkpoint_dir)
         if o2_root is not None:
@@ -789,7 +806,10 @@ class CheckpointMonitoringHook(DriverHook):
                 continue
 
             if signal == CheckpointMonitoringState.RUN_CLEANUP:
-                _checkpoint_cleaner(ckpt_dir, keep_last_n, keep_every_n, run_id, checkpoint_every_n)
+                if not nfs_free_o2:
+                    _checkpoint_cleaner(
+                        ckpt_dir, keep_last_n, keep_every_n, run_id, checkpoint_every_n
+                    )
                 if o2_cleaner is not None:
                     o2_cleaner.maybe_clean()
             elif signal == CheckpointMonitoringState.SHUTDOWN:

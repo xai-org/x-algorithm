@@ -64,6 +64,29 @@ def get_checkpoint_path(self, ctx) -> str:
     return ctx.run.checkpoint_path(self.checkpoint_config.checkpoint_dir, self.elapsed_samples)
 
 
+def _maybe_cleanup_local_o2_scratch(self, ctx, *, exclude_paths: tuple[str, ...] = ()) -> None:
+    if getattr(self, "_o2_local_scratch_cleaned", False):
+        return
+    self._o2_local_scratch_cleaned = True
+    ckpt_cfg = getattr(self, "checkpoint_config", None)
+    if ckpt_cfg is None:
+        return
+    ckpt_dir = getattr(ckpt_cfg, "checkpoint_dir", None)
+    if not checkpoint_o2.is_nfs_free_o2(ckpt_dir) or getattr(ckpt_cfg, "encrypt", False):
+        return
+    run = getattr(ctx, "run", None)
+    run_name = getattr(run, "name", None) or getattr(self, "name", "")
+    try:
+        checkpoint_o2.cleanup_stale_local_scratch(
+            ckpt_dir,
+            run_name,
+            process_index=jax.process_index(),
+            exclude_paths=exclude_paths,
+        )
+    except Exception:
+        rank_logger.warning("Startup sweep of local O2 scratch failed", exc_info=True)
+
+
 def _o2_uploader(self) -> checkpoint_o2.Uploader:
     uploader = getattr(self, "_o2_checkpoint_uploader", None)
     if uploader is None:
@@ -97,6 +120,8 @@ def save_checkpoint(
         checkpoint_o2.is_nfs_free_o2(self.checkpoint_config.checkpoint_dir)
         and not encrypt_checkpoint
     )
+    if nfs_free_o2:
+        self._maybe_cleanup_local_o2_scratch(self.ctx, exclude_paths=(path,))
     o2_url = None
     if checkpoint_o2.o2_root(self.checkpoint_config.checkpoint_dir) is not None:
         o2_url = checkpoint_o2.checkpoint_url(self.checkpoint_config.checkpoint_dir, path)
@@ -248,4 +273,5 @@ def save_checkpoint(
 def install(trainer_cls) -> None:
     trainer_cls.barrier = barrier
     trainer_cls.get_checkpoint_path = get_checkpoint_path
+    trainer_cls._maybe_cleanup_local_o2_scratch = _maybe_cleanup_local_o2_scratch
     trainer_cls.save_checkpoint = save_checkpoint

@@ -31,7 +31,8 @@ pub(crate) use rule_spec::RuleId;
 #[cfg(test)]
 pub(crate) use rule_spec::laws::ACCEPTED_BEST_EFFORT_READS;
 pub(crate) use safety_level::{
-    Judged, LevelError, LevelSpec, QuoteEntries, RerenderReason, WireLevel, judged_notification,
+    Judged, LevelError, LevelSpec, QuoteEntries, RerenderReason, TweetypieVisibilityPolicy,
+    WireLevel, judged_notification,
 };
 pub use safety_level::{Rpc, SafetyLevel};
 

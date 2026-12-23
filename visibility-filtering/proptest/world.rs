@@ -14,7 +14,7 @@ use crate::models::{
 };
 use crate::params::ClientSwitches;
 use crate::post_evaluator::{PostEvaluation, PostEvaluator, PostObserver};
-use crate::rules::{Rpc, SafetyLevel};
+use crate::rules::{Rpc, RuleEngine, SafetyLevel};
 use crate::scenario::{Wire, tweet_data};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -1549,40 +1549,11 @@ impl Shrink for WorldSpec {
 }
 
 pub(crate) fn proto_level_for(level: SafetyLevel) -> Option<vf_pb::SafetyLevel> {
-    if !level.is_carried_by(Rpc::FilterTweets) {
-        return None;
-    }
-    (0..=255)
-        .filter_map(|n| vf_pb::SafetyLevel::try_from(n).ok())
-        .find(|&proto| {
-            SafetyLevel::parse(crate::rules::WireLevel::FilterTweets(proto)) == Ok(level)
-        })
+    level.spec().filter_tweets_proto()
 }
 
 pub(crate) fn thrift_level_for(level: SafetyLevel) -> Option<i32> {
-    if !level.is_carried_by(Rpc::EvaluateTweets) {
-        return None;
-    }
-    xai_x_thrift::safety_level::SafetyLevel::ENUM_VALUES
-        .iter()
-        .copied()
-        .find(|&thrift| {
-            SafetyLevel::parse(crate::rules::WireLevel::EvaluateTweets(thrift.0)) == Ok(level)
-        })
-        .map(|thrift| thrift.0)
-}
-
-pub(crate) fn search_level_for(level: SafetyLevel) -> Option<i32> {
-    if !level.is_carried_by(Rpc::FilterSearch) {
-        return None;
-    }
-    xai_x_thrift::safety_level::SafetyLevel::ENUM_VALUES
-        .iter()
-        .copied()
-        .find(|&thrift| {
-            SafetyLevel::parse(crate::rules::WireLevel::FilterSearch(thrift.0)) == Ok(level)
-        })
-        .map(|thrift| thrift.0)
+    level.spec().evaluate_tweets_thrift().map(|thrift| thrift.0)
 }
 
 pub(crate) fn best_effort_fetchers() -> Vec<FetcherId> {
@@ -1703,6 +1674,10 @@ impl WorldHarness {
             wire,
             filter_tweets,
         }
+    }
+
+    pub(crate) fn rule_engine(&self) -> &RuleEngine {
+        self.wire.post_evaluator().rule_engine()
     }
 
     pub(crate) async fn evaluate_world<O: PostObserver>(

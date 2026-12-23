@@ -1,23 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 X.AI Corp.
+use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::LazyLock;
+use std::task::{Context, Poll};
+use std::time::Instant;
+
 use axum::http;
 use axum::response::IntoResponse;
 use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
-use lazy_static::lazy_static;
 use prometheus::{HistogramVec, register_histogram_vec};
-use std::convert::Infallible;
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll};
-use std::time::Instant;
 use tonic::server::NamedService;
 use tower::Service;
 
-use crate::request_metrics::{grpc_status_label, latency_buckets_ms};
+use crate::{grpc_status_label, latency_buckets_ms};
 
-lazy_static! {
-    static ref GRPC_SERVER_LATENCY_MS: HistogramVec = register_histogram_vec!(
+static GRPC_SERVER_LATENCY_MS: LazyLock<HistogramVec> = LazyLock::new(|| {
+    register_histogram_vec!(
         "recsys_engine_grpc_server_latency_ms",
         "Full server-side gRPC latency in ms, from request arrival at the \
          transport to the last response frame handed to it, by RPC method and \
@@ -26,8 +27,8 @@ lazy_static! {
         &["method", "grpc_status"],
         latency_buckets_ms()
     )
-    .unwrap();
-}
+    .unwrap()
+});
 
 fn method_label(path: &str) -> &str {
     path.rsplit('/')
@@ -176,9 +177,11 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use http_body_util::BodyExt;
     use std::collections::VecDeque;
+
+    use http_body_util::BodyExt;
+
+    use super::*;
 
     struct ScriptedBody {
         frames: VecDeque<Frame<Bytes>>,
@@ -191,7 +194,7 @@ mod tests {
         fn poll_frame(
             mut self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
-        ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
             Poll::Ready(self.frames.pop_front().map(Ok))
         }
 

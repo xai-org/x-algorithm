@@ -24,7 +24,7 @@ impl Store<'_> {
         match self.resolve(row, id, tweet_misses) {
             Ok(author_id) => HydratedTweet::Resolved {
                 candidate: self.candidate(row, position, id, author_id),
-                safety_labels: None,
+                has_safety_labels: false,
             },
             Err(reason) => HydratedTweet::Unresolved {
                 reason,
@@ -186,12 +186,9 @@ impl Store<'_> {
             post: PostEntity {
                 tweet_id: id,
                 source_tweet_id: self.source_tweet_id(tweet_id).map(|source| source.0),
+                is_reply: self.is_reply(tweet_id),
                 tweet_features: TweetFeatures::default(),
-                safety_labels: self
-                    .request_fetcher::<source::SafetyLabels>()
-                    .get(id)
-                    .map(|labels| SafetyLabelMap::from_proto_label_types(labels))
-                    .unwrap_or_default(),
+                safety_labels: SafetyLabelMap::default(),
                 conversation_control: self.control(row).cloned().map(|control| {
                     ConversationControlFeatures {
                         viewer_country: self
@@ -235,7 +232,7 @@ impl Store<'_> {
                         row,
                         position,
                     )
-                    .map(|labels| SafetyLabelMap::from_proto_label_types(labels))
+                    .cloned()
                     .unwrap_or_default(),
                 reacted_to_author_is_protected: self
                     .read::<source::GizmoduckAuthor>(Hydrator::ReactedToAuthorSafety, row, position)

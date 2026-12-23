@@ -79,7 +79,7 @@ impl Metrics {
         Self { sink }
     }
 
-    pub(crate) fn none() -> Self {
+    pub(crate) const fn none() -> Self {
         Self { sink: None }
     }
 
@@ -132,6 +132,16 @@ pub(crate) struct RequestMetrics {
 }
 
 impl RequestMetrics {
+    #[cfg(test)]
+    pub(crate) fn none() -> &'static Self {
+        static NONE: RequestMetrics = RequestMetrics {
+            metrics: Metrics::none(),
+            endpoint: Endpoint::FilterTweets,
+            level: RequestLevel::Unknown,
+        };
+        &NONE
+    }
+
     pub(crate) fn count<const N: usize>(
         &self,
         family: &Counter<N, ByRequest>,

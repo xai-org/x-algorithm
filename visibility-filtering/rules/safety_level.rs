@@ -1,8 +1,11 @@
 use crate::hydration::{AuthorNotFound, RequestRows};
-use crate::models::NotificationKind;
-use crate::rules::levels::{self, LevelRules, PostRules};
-use crate::rules::rule_spec::rule::UserRule;
+use crate::models::{Deletion, NotificationKind, Placement, TombstoneReason};
+#[cfg(test)]
+use crate::rules::levels::RuleRow;
+use crate::rules::levels::{self, LevelRules, RuleGroups};
 use crate::rules::RuleId;
+#[cfg(test)]
+use std::iter::once;
 use strum::VariantArray;
 use xai_visibility_filtering_proto as vf_pb;
 use xai_x_thrift::safety_level::SafetyLevel as ThriftLevel;
@@ -10,8 +13,8 @@ use xai_x_thrift::safety_level::SafetyLevel as ThriftLevel;
 #[derive(Clone, Copy)]
 pub(crate) enum Judged {
     Actor,
-    ActorOnRecipientPost(PostRules),
-    ActorPost(PostRules),
+    ActorOnRecipientPost(RuleGroups),
+    ActorPost(RuleGroups),
 }
 
 pub(crate) const fn judged_notification(kind: NotificationKind) -> Judged {
@@ -19,7 +22,8 @@ pub(crate) const fn judged_notification(kind: NotificationKind) -> Judged {
         NotificationKind::Follow
         | NotificationKind::FollowRequestAccepted
         | NotificationKind::ContactJoined
-        | NotificationKind::AddedToList => Judged::Actor,
+        | NotificationKind::AddedToList
+        | NotificationKind::ListSubscription => Judged::Actor,
         NotificationKind::Like | NotificationKind::Repost => {
             Judged::ActorOnRecipientPost(levels::NOTIFICATIONS_WRITER_V2_RETWEET_SOURCE)
         }
@@ -58,7 +62,12 @@ pub enum SafetyLevel {
     TimelineHomeRecommendations,
     TimelineHomeHydration,
     TimelineHomePromotedHydration,
+    TweetDetail,
     DesTweetDetail,
+    ConversationFocalTweet,
+    ExploreNsfwRecommendations,
+    SearchHydration,
+    ConversationReply,
     ImmersiveExpandedRecommendations,
     QuotedTweetRules,
     NotificationsFollow,
@@ -85,11 +94,11 @@ pub(crate) enum LevelError {
 pub(crate) enum LevelSpec {
     Posts(PostLevel),
     QuotePass {
-        rules: &'static [&'static [&'static UserRule]],
+        rules: RuleGroups,
     },
     Notifications {
         thrift: ThriftLevel,
-        rules: &'static [&'static [&'static UserRule]],
+        rules: RuleGroups,
     },
 }
 
@@ -97,9 +106,40 @@ pub(crate) struct PostLevel {
     proto: Option<vf_pb::SafetyLevel>,
     evaluate_tweets: Option<ThriftLevel>,
     filter_search: Option<ThriftLevel>,
-    rules: PostRules,
+    rules: RuleGroups,
     unspecified_drop_is_exact: bool,
     quote_entries: QuoteEntries,
+    deleted_tweet_tombstone: DeletedTweetTombstone,
+    tweetypie_visibility_policy: Option<TweetypieVisibilityPolicy>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeletedTweetTombstone {
+    None,
+    BounceAndQuoted,
+    All,
+}
+
+impl DeletedTweetTombstone {
+    const fn tombstones(self, deletion: Deletion, placement: Placement) -> bool {
+        match (self, deletion, placement) {
+            (Self::All, _, _)
+            | (Self::BounceAndQuoted, Deletion::BounceDeleted, _)
+            | (Self::BounceAndQuoted, Deletion::Deleted, Placement::InnerQuoted { .. }) => true,
+            (
+                Self::BounceAndQuoted,
+                Deletion::Deleted,
+                Placement::Standalone | Placement::RetweetSource,
+            )
+            | (Self::None, _, _) => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TweetypieVisibilityPolicy {
+    UserVisible,
+    NoFiltering,
 }
 
 #[derive(Clone, Copy)]
@@ -107,7 +147,7 @@ pub(crate) enum QuoteEntries {
     NotJudged,
     Judged,
     JudgedWithQuotePass {
-        rerenders: &'static [(RuleId, RerenderReason)],
+        rerenders: &'static [(RuleId, Option<RerenderReason>)],
     },
 }
 
@@ -119,25 +159,113 @@ pub(crate) enum RerenderReason {
     AuthorBlocksViewer,
     AuthorProtected,
     Unspecified,
+    Tombstone(TombstoneReason),
 }
 
-static TIMELINE_HOME_HYDRATION_QUOTE_RERENDERS: [(RuleId, RerenderReason); 8] = [
-    (RuleId::DeactivatedAuthor, RerenderReason::AuthorDeactivated),
-    (RuleId::ErasedAuthor, RerenderReason::AuthorDeactivated),
-    (RuleId::OffboardedAuthor, RerenderReason::AuthorInactive),
-    (RuleId::SuspendedAuthor, RerenderReason::AuthorSuspended),
+static TIMELINE_HOME_HYDRATION_QUOTE_RERENDERS: [(RuleId, Option<RerenderReason>); 8] = [
+    (
+        RuleId::DeactivatedAuthor,
+        Some(RerenderReason::AuthorDeactivated),
+    ),
+    (
+        RuleId::ErasedAuthor,
+        Some(RerenderReason::AuthorDeactivated),
+    ),
+    (
+        RuleId::OffboardedAuthor,
+        Some(RerenderReason::AuthorInactive),
+    ),
+    (
+        RuleId::SuspendedAuthor,
+        Some(RerenderReason::AuthorSuspended),
+    ),
     (
         RuleId::QuotedAuthorBlocksQuotingAuthor,
-        RerenderReason::AuthorBlocksViewer,
+        Some(RerenderReason::AuthorBlocksViewer),
     ),
-    (RuleId::ViewerBlocksAuthor, RerenderReason::Unspecified),
+    (
+        RuleId::ViewerBlocksAuthor,
+        Some(RerenderReason::Unspecified),
+    ),
     (
         RuleId::QuotedViewerMutesAuthorNotFollowing,
-        RerenderReason::Unspecified,
+        Some(RerenderReason::Unspecified),
     ),
     (
         RuleId::ProtectedQuotedAuthor,
-        RerenderReason::AuthorProtected,
+        Some(RerenderReason::AuthorProtected),
+    ),
+];
+
+static CONVERSATION_FOCAL_TWEET_QUOTE_RERENDERS: [(RuleId, Option<RerenderReason>); 8] = [
+    (
+        RuleId::DeactivatedAuthor,
+        Some(RerenderReason::Tombstone(
+            TombstoneReason::DeactivatedAuthor,
+        )),
+    ),
+    (
+        RuleId::ErasedAuthor,
+        Some(RerenderReason::Tombstone(
+            TombstoneReason::DeactivatedAuthor,
+        )),
+    ),
+    (
+        RuleId::OffboardedAuthor,
+        Some(RerenderReason::Tombstone(TombstoneReason::Unspecified)),
+    ),
+    (
+        RuleId::SuspendedAuthor,
+        Some(RerenderReason::Tombstone(TombstoneReason::SuspendedAuthor)),
+    ),
+    (
+        RuleId::QuotedAuthorBlocksQuotingAuthor,
+        Some(RerenderReason::AuthorBlocksViewer),
+    ),
+    (RuleId::ViewerBlocksAuthor, None),
+    (RuleId::QuotedViewerMutesAuthorNotFollowing, None),
+    (
+        RuleId::ProtectedQuotedAuthor,
+        Some(RerenderReason::Tombstone(TombstoneReason::ProtectedAuthor)),
+    ),
+];
+
+static CONVERSATION_REPLY_QUOTE_RERENDERS: [(RuleId, Option<RerenderReason>); 8] = [
+    (
+        RuleId::DeactivatedAuthor,
+        Some(RerenderReason::Tombstone(
+            TombstoneReason::DeactivatedAuthor,
+        )),
+    ),
+    (
+        RuleId::ErasedAuthor,
+        Some(RerenderReason::Tombstone(TombstoneReason::Unspecified)),
+    ),
+    (
+        RuleId::OffboardedAuthor,
+        Some(RerenderReason::Tombstone(TombstoneReason::Unspecified)),
+    ),
+    (
+        RuleId::SuspendedAuthor,
+        Some(RerenderReason::Tombstone(TombstoneReason::SuspendedAuthor)),
+    ),
+    (
+        RuleId::QuotedAuthorBlocksQuotingAuthor,
+        Some(RerenderReason::Tombstone(
+            TombstoneReason::AuthorBlocksViewer,
+        )),
+    ),
+    (
+        RuleId::ViewerBlocksAuthor,
+        Some(RerenderReason::Tombstone(TombstoneReason::Unspecified)),
+    ),
+    (
+        RuleId::QuotedViewerMutesAuthorNotFollowing,
+        Some(RerenderReason::Tombstone(TombstoneReason::Unspecified)),
+    ),
+    (
+        RuleId::ProtectedQuotedAuthor,
+        Some(RerenderReason::Tombstone(TombstoneReason::ProtectedAuthor)),
     ),
 ];
 
@@ -159,6 +287,8 @@ impl SafetyLevel {
                 rules: levels::FILTER_ALL,
                 unspecified_drop_is_exact: true,
                 quote_entries: QuoteEntries::NotJudged,
+                deleted_tweet_tombstone: DeletedTweetTombstone::None,
+                tweetypie_visibility_policy: None,
             }),
             SafetyLevel::TimelineHome => LevelSpec::Posts(PostLevel {
                 proto: Some(vf_pb::SafetyLevel::TimelineHome),
@@ -167,6 +297,8 @@ impl SafetyLevel {
                 rules: levels::TIMELINE_HOME,
                 unspecified_drop_is_exact: false,
                 quote_entries: QuoteEntries::NotJudged,
+                deleted_tweet_tombstone: DeletedTweetTombstone::None,
+                tweetypie_visibility_policy: None,
             }),
             SafetyLevel::TimelineHomeRecommendations => LevelSpec::Posts(PostLevel {
                 proto: Some(vf_pb::SafetyLevel::TimelineHomeRecommendations),
@@ -175,6 +307,8 @@ impl SafetyLevel {
                 rules: levels::TIMELINE_HOME_RECOMMENDATIONS,
                 unspecified_drop_is_exact: false,
                 quote_entries: QuoteEntries::NotJudged,
+                deleted_tweet_tombstone: DeletedTweetTombstone::None,
+                tweetypie_visibility_policy: None,
             }),
             SafetyLevel::TimelineHomeHydration => LevelSpec::Posts(PostLevel {
                 proto: None,
@@ -185,6 +319,8 @@ impl SafetyLevel {
                 quote_entries: QuoteEntries::JudgedWithQuotePass {
                     rerenders: &TIMELINE_HOME_HYDRATION_QUOTE_RERENDERS,
                 },
+                deleted_tweet_tombstone: DeletedTweetTombstone::None,
+                tweetypie_visibility_policy: Some(TweetypieVisibilityPolicy::UserVisible),
             }),
             SafetyLevel::TimelineHomePromotedHydration => LevelSpec::Posts(PostLevel {
                 proto: None,
@@ -193,6 +329,20 @@ impl SafetyLevel {
                 rules: levels::TIMELINE_HOME_PROMOTED_HYDRATION,
                 unspecified_drop_is_exact: false,
                 quote_entries: QuoteEntries::Judged,
+                deleted_tweet_tombstone: DeletedTweetTombstone::None,
+                tweetypie_visibility_policy: Some(TweetypieVisibilityPolicy::NoFiltering),
+            }),
+            SafetyLevel::TweetDetail => LevelSpec::Posts(PostLevel {
+                proto: None,
+                evaluate_tweets: Some(ThriftLevel::TWEET_DETAIL),
+                filter_search: None,
+                rules: levels::TWEET_DETAIL,
+                unspecified_drop_is_exact: false,
+                quote_entries: QuoteEntries::JudgedWithQuotePass {
+                    rerenders: &TIMELINE_HOME_HYDRATION_QUOTE_RERENDERS,
+                },
+                deleted_tweet_tombstone: DeletedTweetTombstone::None,
+                tweetypie_visibility_policy: Some(TweetypieVisibilityPolicy::UserVisible),
             }),
             SafetyLevel::DesTweetDetail => LevelSpec::Posts(PostLevel {
                 proto: None,
@@ -203,6 +353,56 @@ impl SafetyLevel {
                 quote_entries: QuoteEntries::JudgedWithQuotePass {
                     rerenders: &TIMELINE_HOME_HYDRATION_QUOTE_RERENDERS,
                 },
+                deleted_tweet_tombstone: DeletedTweetTombstone::None,
+                tweetypie_visibility_policy: Some(TweetypieVisibilityPolicy::UserVisible),
+            }),
+            SafetyLevel::ConversationFocalTweet => LevelSpec::Posts(PostLevel {
+                proto: None,
+                evaluate_tweets: Some(ThriftLevel::CONVERSATION_FOCAL_TWEET),
+                filter_search: None,
+                rules: levels::CONVERSATION_FOCAL_TWEET,
+                unspecified_drop_is_exact: false,
+                quote_entries: QuoteEntries::JudgedWithQuotePass {
+                    rerenders: &CONVERSATION_FOCAL_TWEET_QUOTE_RERENDERS,
+                },
+                deleted_tweet_tombstone: DeletedTweetTombstone::BounceAndQuoted,
+                tweetypie_visibility_policy: Some(TweetypieVisibilityPolicy::UserVisible),
+            }),
+            SafetyLevel::ExploreNsfwRecommendations => LevelSpec::Posts(PostLevel {
+                proto: None,
+                evaluate_tweets: Some(ThriftLevel::EXPLORE_NSFW_RECOMMENDATIONS),
+                filter_search: None,
+                rules: levels::EXPLORE_NSFW_RECOMMENDATIONS,
+                unspecified_drop_is_exact: false,
+                quote_entries: QuoteEntries::JudgedWithQuotePass {
+                    rerenders: &TIMELINE_HOME_HYDRATION_QUOTE_RERENDERS,
+                },
+                deleted_tweet_tombstone: DeletedTweetTombstone::None,
+                tweetypie_visibility_policy: Some(TweetypieVisibilityPolicy::UserVisible),
+            }),
+            SafetyLevel::SearchHydration => LevelSpec::Posts(PostLevel {
+                proto: None,
+                evaluate_tweets: Some(ThriftLevel::SEARCH_HYDRATION),
+                filter_search: None,
+                rules: levels::SEARCH_HYDRATION,
+                unspecified_drop_is_exact: false,
+                quote_entries: QuoteEntries::JudgedWithQuotePass {
+                    rerenders: &TIMELINE_HOME_HYDRATION_QUOTE_RERENDERS,
+                },
+                deleted_tweet_tombstone: DeletedTweetTombstone::None,
+                tweetypie_visibility_policy: Some(TweetypieVisibilityPolicy::UserVisible),
+            }),
+            SafetyLevel::ConversationReply => LevelSpec::Posts(PostLevel {
+                proto: None,
+                evaluate_tweets: Some(ThriftLevel::CONVERSATION_REPLY),
+                filter_search: None,
+                rules: levels::CONVERSATION_REPLY,
+                unspecified_drop_is_exact: false,
+                quote_entries: QuoteEntries::JudgedWithQuotePass {
+                    rerenders: &CONVERSATION_REPLY_QUOTE_RERENDERS,
+                },
+                deleted_tweet_tombstone: DeletedTweetTombstone::All,
+                tweetypie_visibility_policy: Some(TweetypieVisibilityPolicy::UserVisible),
             }),
             SafetyLevel::ImmersiveExpandedRecommendations => LevelSpec::Posts(PostLevel {
                 proto: Some(vf_pb::SafetyLevel::ImmersiveExpandedRecommendations),
@@ -211,6 +411,8 @@ impl SafetyLevel {
                 rules: levels::IMMERSIVE_EXPANDED_RECOMMENDATIONS,
                 unspecified_drop_is_exact: false,
                 quote_entries: QuoteEntries::NotJudged,
+                deleted_tweet_tombstone: DeletedTweetTombstone::None,
+                tweetypie_visibility_policy: None,
             }),
             SafetyLevel::QuotedTweetRules => LevelSpec::QuotePass {
                 rules: levels::QUOTED_TWEET_RULES,
@@ -230,6 +432,8 @@ impl SafetyLevel {
                 rules: levels::SEARCH_TOP,
                 unspecified_drop_is_exact: false,
                 quote_entries: QuoteEntries::NotJudged,
+                deleted_tweet_tombstone: DeletedTweetTombstone::None,
+                tweetypie_visibility_policy: None,
             }),
             SafetyLevel::SearchLatest => LevelSpec::Posts(PostLevel {
                 proto: None,
@@ -238,6 +442,8 @@ impl SafetyLevel {
                 rules: levels::SEARCH_LATEST,
                 unspecified_drop_is_exact: false,
                 quote_entries: QuoteEntries::NotJudged,
+                deleted_tweet_tombstone: DeletedTweetTombstone::None,
+                tweetypie_visibility_policy: None,
             }),
             SafetyLevel::SearchPhoto => LevelSpec::Posts(PostLevel {
                 proto: None,
@@ -246,6 +452,8 @@ impl SafetyLevel {
                 rules: levels::SEARCH_PHOTO,
                 unspecified_drop_is_exact: false,
                 quote_entries: QuoteEntries::NotJudged,
+                deleted_tweet_tombstone: DeletedTweetTombstone::None,
+                tweetypie_visibility_policy: None,
             }),
             SafetyLevel::SearchVideo => LevelSpec::Posts(PostLevel {
                 proto: None,
@@ -254,6 +462,8 @@ impl SafetyLevel {
                 rules: levels::SEARCH_VIDEO,
                 unspecified_drop_is_exact: false,
                 quote_entries: QuoteEntries::NotJudged,
+                deleted_tweet_tombstone: DeletedTweetTombstone::None,
+                tweetypie_visibility_policy: None,
             }),
         }
     }
@@ -293,7 +503,7 @@ impl SafetyLevel {
         matches!(self.spec(), LevelSpec::Notifications { thrift, .. } if thrift == kind.level())
     }
 
-    pub(super) fn post_kinds(self) -> impl Iterator<Item = (NotificationKind, PostRules)> {
+    pub(super) fn post_kinds(self) -> impl Iterator<Item = (NotificationKind, RuleGroups)> {
         NotificationKind::VARIANTS
             .iter()
             .copied()
@@ -304,7 +514,7 @@ impl SafetyLevel {
             })
     }
 
-    pub(super) fn retweet_source_rules(self) -> Option<PostRules> {
+    pub(super) fn retweet_source_rules(self) -> Option<RuleGroups> {
         NotificationKind::VARIANTS
             .iter()
             .filter(|&&kind| self.judges(kind))
@@ -315,28 +525,22 @@ impl SafetyLevel {
     }
 
     #[cfg(test)]
-    pub(super) fn judged_lists(self) -> impl Iterator<Item = (Judging, levels::LevelLists)> {
-        std::iter::once((Judging::Level, self.spec().rules().lists()))
+    pub(super) fn judged_lists(self) -> impl Iterator<Item = (Judging, Vec<RuleRow>)> {
+        once((Judging::Level, self.spec().rules().rows()))
             .chain(
                 self.post_kinds()
-                    .map(|(kind, rules)| (Judging::PostKind(kind), rules.lists())),
+                    .map(|(kind, rules)| (Judging::PostKind(kind), levels::flatten(rules))),
             )
             .chain(
                 self.retweet_source_rules()
-                    .map(|rules| (Judging::RetweetSource, rules.lists())),
+                    .map(|rules| (Judging::RetweetSource, levels::flatten(rules))),
             )
     }
 
     #[cfg(test)]
     pub(crate) fn wired_rule_ids(self) -> Vec<RuleId> {
         self.judged_lists()
-            .flat_map(|(_, lists)| {
-                lists
-                    .user
-                    .into_iter()
-                    .map(|r| r.id)
-                    .chain(lists.post.into_iter().map(|row| row.rule.id))
-            })
+            .flat_map(|(_, rows)| rows.into_iter().map(|row| row.rule.id))
             .collect()
     }
 
@@ -361,7 +565,7 @@ impl SafetyLevel {
 impl LevelSpec {
     pub(super) const fn rules(&self) -> LevelRules {
         match self {
-            Self::Posts(post) => LevelRules::UserThenPost(post.rules),
+            Self::Posts(post) => LevelRules::Post(post.rules),
             Self::QuotePass { rules } | Self::Notifications { rules, .. } => {
                 LevelRules::UserOnly(rules)
             }
@@ -396,9 +600,42 @@ impl LevelSpec {
         }
     }
 
+    pub(crate) const fn filter_tweets_proto(&self) -> Option<vf_pb::SafetyLevel> {
+        match self {
+            Self::Posts(post) => post.proto,
+            Self::QuotePass { .. } | Self::Notifications { .. } => None,
+        }
+    }
+
     pub(crate) const fn evaluate_tweets_thrift(&self) -> Option<ThriftLevel> {
         match self {
             Self::Posts(post) => post.evaluate_tweets,
+            Self::QuotePass { .. } | Self::Notifications { .. } => None,
+        }
+    }
+
+    pub(crate) const fn filter_search_thrift(&self) -> Option<ThriftLevel> {
+        match self {
+            Self::Posts(post) => post.filter_search,
+            Self::QuotePass { .. } | Self::Notifications { .. } => None,
+        }
+    }
+
+    pub(crate) const fn tombstones_deleted_tweet(
+        &self,
+        deletion: Deletion,
+        placement: Placement,
+    ) -> bool {
+        let policy = match self {
+            Self::Posts(post) => post.deleted_tweet_tombstone,
+            Self::QuotePass { .. } | Self::Notifications { .. } => DeletedTweetTombstone::None,
+        };
+        policy.tombstones(deletion, placement)
+    }
+
+    pub(crate) const fn tweetypie_visibility_policy(&self) -> Option<TweetypieVisibilityPolicy> {
+        match self {
+            Self::Posts(post) => post.tweetypie_visibility_policy,
             Self::QuotePass { .. } | Self::Notifications { .. } => None,
         }
     }
@@ -418,65 +655,77 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_filter_tweets_level_reaches_its_level() {
-        let reached: Vec<_> = (0..=255)
+    fn every_filter_tweets_proto_level_round_trips_through_spec() {
+        let protos: Vec<_> = (0..=255)
             .filter_map(|number| vf_pb::SafetyLevel::try_from(number).ok())
-            .map(|proto| {
-                (
-                    proto,
-                    SafetyLevel::parse(WireLevel::FilterTweets(proto)).ok(),
-                )
-            })
             .collect();
-        assert_eq!(
-            reached,
-            [
-                (vf_pb::SafetyLevel::FilterAll, Some(SafetyLevel::FilterAll)),
-                (
-                    vf_pb::SafetyLevel::TimelineHome,
-                    Some(SafetyLevel::TimelineHome)
-                ),
-                (
-                    vf_pb::SafetyLevel::TimelineHomeRecommendations,
-                    Some(SafetyLevel::TimelineHomeRecommendations)
-                ),
-                (
-                    vf_pb::SafetyLevel::ImmersiveExpandedRecommendations,
-                    Some(SafetyLevel::ImmersiveExpandedRecommendations)
-                ),
-            ]
-        );
+        assert!(!protos.is_empty());
+        for proto in protos {
+            let level = SafetyLevel::parse(WireLevel::FilterTweets(proto))
+                .unwrap_or_else(|err| panic!("{proto:?} not served: {err:?}"));
+            assert_eq!(level.spec().filter_tweets_proto(), Some(proto));
+        }
+        for &level in SafetyLevel::VARIANTS {
+            if let Some(proto) = level.spec().filter_tweets_proto() {
+                assert_eq!(
+                    SafetyLevel::parse(WireLevel::FilterTweets(proto)),
+                    Ok(level)
+                );
+            }
+        }
     }
 
     #[test]
-    fn evaluate_tweets_serves_these_thrift_levels() {
-        let served: Vec<_> = ThriftLevel::ENUM_VALUES
-            .iter()
-            .filter_map(|&thrift| {
-                SafetyLevel::parse(WireLevel::EvaluateTweets(thrift.0))
-                    .ok()
-                    .map(|level| (thrift, level))
-            })
-            .collect();
+    fn every_thrift_ingress_round_trips_through_spec_and_rejects_unknown_numbers() {
+        for &level in SafetyLevel::VARIANTS {
+            let spec = level.spec();
+            if let Some(thrift) = spec.evaluate_tweets_thrift() {
+                assert!(ThriftLevel::ENUM_VALUES.contains(&thrift), "{level:?}");
+                assert_eq!(
+                    SafetyLevel::parse(WireLevel::EvaluateTweets(thrift.0)),
+                    Ok(level),
+                    "{level:?}"
+                );
+            }
+            if let Some(thrift) = spec.filter_search_thrift() {
+                assert!(ThriftLevel::ENUM_VALUES.contains(&thrift), "{level:?}");
+                assert_eq!(
+                    SafetyLevel::parse(WireLevel::FilterSearch(thrift.0)),
+                    Ok(level),
+                    "{level:?}"
+                );
+            }
+            if let LevelSpec::Notifications { thrift, .. } = spec {
+                assert!(ThriftLevel::ENUM_VALUES.contains(&thrift), "{level:?}");
+                assert_eq!(
+                    SafetyLevel::notification_level(thrift.0),
+                    Ok(level),
+                    "{level:?}"
+                );
+            }
+            assert!(
+                !(spec.evaluate_tweets_thrift().is_some() && spec.filter_search_thrift().is_some()),
+                "{level:?} cannot carry both EvaluateTweets and FilterSearch"
+            );
+            assert!(
+                spec.tweetypie_visibility_policy().is_none()
+                    || spec.evaluate_tweets_thrift().is_some(),
+                "{level:?} sets tweetypie_visibility_policy without an EvaluateTweets Thrift ID"
+            );
+        }
+
+        let unknown = 99_999;
         assert_eq!(
-            served,
-            [
-                (ThriftLevel::TIMELINE_HOME, SafetyLevel::TimelineHome),
-                (ThriftLevel::FILTER_ALL, SafetyLevel::FilterAll),
-                (
-                    ThriftLevel::TIMELINE_HOME_RECOMMENDATIONS,
-                    SafetyLevel::TimelineHomeRecommendations
-                ),
-                (
-                    ThriftLevel::TIMELINE_HOME_HYDRATION,
-                    SafetyLevel::TimelineHomeHydration
-                ),
-                (
-                    ThriftLevel::TIMELINE_HOME_PROMOTED_HYDRATION,
-                    SafetyLevel::TimelineHomePromotedHydration
-                ),
-                (ThriftLevel::DES_TWEET_DETAIL, SafetyLevel::DesTweetDetail),
-            ]
+            SafetyLevel::parse(WireLevel::EvaluateTweets(unknown)),
+            Err(LevelError::Unknown)
+        );
+        assert_eq!(
+            SafetyLevel::parse(WireLevel::FilterSearch(unknown)),
+            Err(LevelError::Unknown)
+        );
+        assert_eq!(
+            SafetyLevel::notification_level(unknown),
+            Err(LevelError::Unknown)
         );
     }
 
@@ -494,41 +743,11 @@ mod tests {
     }
 
     #[test]
-    fn every_served_level_takes_the_number_the_thrift_enum_gives_it() {
-        let numbers: Vec<_> = SafetyLevel::VARIANTS
-            .iter()
-            .map(|level| wire_ids(&level.spec()).1)
-            .collect();
-        assert_eq!(
-            numbers,
-            [
-                Some(16),
-                Some(8),
-                Some(61),
-                Some(82),
-                Some(124),
-                Some(152),
-                None,
-                None,
-                Some(246),
-                Some(72),
-                Some(6),
-                Some(7),
-                Some(93),
-                Some(94),
-            ]
-        );
-    }
-
-    #[test]
     fn each_level_has_rules_an_ingress_and_wire_ids_of_its_own() {
         for &level in SafetyLevel::VARIANTS {
             let spec = level.spec();
-            let lists = spec.rules().lists();
-            assert!(
-                !lists.user.is_empty() || !lists.post.is_empty(),
-                "{level:?} wires no rule"
-            );
+            let rows = spec.rules().rows();
+            assert!(!rows.is_empty(), "{level:?} wires no rule");
             let (proto, thrift) = wire_ids(&spec);
             if let LevelSpec::Posts(_) = spec {
                 assert!(

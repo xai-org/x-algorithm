@@ -155,13 +155,11 @@ impl AdmissionController {
         if q < self.batch_size {
             return false;
         }
-        let remaining_us = match remaining_us {
-            Some(r) => r,
-            None => return false,
+        let Some(remaining_us) = remaining_us else {
+            return false;
         };
-        let eta_us = match self.predicted_eta_us(queue_depth) {
-            Some(eta) => eta,
-            None => return false,
+        let Some(eta_us) = self.predicted_eta_us(queue_depth) else {
+            return false;
         };
         eta_us.saturating_add(self.margin_us) > remaining_us
     }
@@ -314,11 +312,8 @@ mod tests {
         c.record_service_time_us(100_000);
         assert_eq!(c.predicted_eta_us(0), Some(200_000));
         assert_eq!(c.predicted_eta_us(320), Some(1_200_000));
-        let cfg2 = {
-            let mut x = cfg(true);
-            x.pipeline_depth = 1;
-            x
-        };
+        let mut cfg2 = cfg(true);
+        cfg2.pipeline_depth = 1;
         let bad = AdmissionController::new(cfg2);
         bad.record_service_time_us(500_000);
         assert_eq!(bad.predicted_eta_us(32), Some(1_500_000));

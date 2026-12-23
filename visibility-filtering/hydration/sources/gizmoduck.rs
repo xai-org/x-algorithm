@@ -3,7 +3,7 @@ use super::{
     CallContext, Expired, Input, SourceFetch,
 };
 use crate::clients::gizmoduck_client::{get_users, get_viewer};
-use crate::clients::hedge::{HedgeBatch, HedgeLabel, HedgePolicy};
+use crate::clients::hedge::{HedgeBatch, HedgeLabel, HedgePolicy, NotFoundPolicy};
 use crate::hydration::batch::{Hydrated, HydrationBatch, RawHydrationBatch};
 use crate::hydration::decode::author::{
     decoded_actor, decoded_author, AuthorSafetyColumn, AuthorWithLabelsColumn, DecodedActor,
@@ -12,7 +12,6 @@ use crate::hydration::decode::author::{
 use crate::hydration::decode::viewer::{decode_viewer, DecodedViewer};
 use crate::hydration::execute::fall_back;
 use rustc_hash::FxHashMap;
-use std::convert::identity;
 use tracing::warn;
 use xai_core_entities::entities::{GizmoduckUserResult, UserResponseState};
 use xai_core_entities::gizmoduck_client::{GizmoduckClient, QueryFields};
@@ -20,20 +19,24 @@ use xai_core_entities::rpc_constants::{GizmoduckRpcConstants, RpcConstants};
 #[cfg(test)]
 use {super::InMemoryCall, std::collections::HashMap, xai_core_entities::entities::GizmoduckUser};
 
-struct ViewerAttempt {
-    hydrated: Hydrated<DecodedViewer>,
+struct SingleAttempt<V> {
+    hydrated: Hydrated<V>,
     error: Option<anyhow::Error>,
 }
 
-impl ViewerAttempt {
+impl<V> SingleAttempt<V> {
     fn is_expired(&self) -> bool {
         self.error.as_ref().is_some_and(error_expired)
     }
 }
 
-impl HedgeBatch<u64> for ViewerAttempt {
-    fn is_complete(&self, _: &[u64]) -> bool {
-        matches!(self.hydrated, Hydrated::Found(_))
+impl<V> HedgeBatch<u64> for SingleAttempt<V> {
+    fn is_complete(&self, _: &[u64], not_found: NotFoundPolicy) -> bool {
+        match self.hydrated {
+            Hydrated::Found(_) => true,
+            Hydrated::NotFound => not_found == NotFoundPolicy::Complete,
+            Hydrated::Partial(_) | Hydrated::Failed | Hydrated::Unanswered => false,
+        }
     }
 
     fn has_any_ok(&self) -> bool {
@@ -83,18 +86,18 @@ fn decoded_viewer(
 async fn fetch_viewer(
     gizmoduck: &(dyn GizmoduckClient + Send + Sync),
     hedge: &HedgePolicy,
-    label: (&'static str, &'static str),
+    label: HedgeLabel,
     viewer_id: u64,
     fields: &[QueryFields],
 ) -> Result<RawHydrationBatch<DecodedViewer>, Expired> {
     let attempt = hedge
-        .run_batch(label, &[viewer_id], || async {
+        .run_batch(label, &[viewer_id], NotFoundPolicy::Incomplete, || async {
             match get_viewer(gizmoduck, viewer_id, fields).await {
-                Ok(result) => ViewerAttempt {
+                Ok(result) => SingleAttempt {
                     hydrated: decoded_viewer(result, fields),
                     error: None,
                 },
-                Err(error) => ViewerAttempt {
+                Err(error) => SingleAttempt {
                     hydrated: Hydrated::Failed,
                     error: Some(error),
                 },
@@ -130,6 +133,7 @@ async fn fetch_users<T: Send>(
         label,
         keys,
         GizmoduckRpcConstants::max_batch_size(),
+        NotFoundPolicy::Incomplete,
         |chunk| async move {
             let mut users = get_users(gizmoduck, chunk, fields).await;
             let all_expired = all_map_expired(chunk.iter().map(|&key| key.cast_signed()), &users);
@@ -145,16 +149,6 @@ async fn fetch_users<T: Send>(
                 batch: HydrationBatch::from_hydrated(results),
                 all_expired,
             }
-        },
-        identity,
-        |_, attempts| {
-            let mut results = FxHashMap::with_capacity_and_hasher(keys.len(), Default::default());
-            for attempt in attempts {
-                for (key, hydrated) in attempt.batch.into_hydrated() {
-                    results.entry(key).or_insert(hydrated);
-                }
-            }
-            HydrationBatch::from_hydrated(results)
         },
     )
     .await
@@ -1211,32 +1205,70 @@ country_specific_nsfw_content_gating:
             assert_eq!(agreed.hydrated(&10), Some(&Hydrated::NotFound));
         }
 
-        #[test]
-        fn viewer_attempt_merge_requires_both_failed_attempts_to_expire() {
-            use super::super::{DecodedViewer, ViewerAttempt};
-            use crate::clients::hedge::HedgeBatch;
+        #[tokio::test(start_paused = true)]
+        async fn viewer_hedge_requires_both_failed_attempts_to_expire() {
+            use crate::hydration::sources::Expired;
             use tonic::Status;
 
-            let failed = |status| ViewerAttempt {
-                hydrated: Hydrated::Failed,
-                error: Some(anyhow::Error::new(status)),
+            let run = |first: Result<Option<GizmoduckUserResult>, Status>,
+                       second: Result<Option<GizmoduckUserResult>, Status>| async move {
+                let calls = Arc::new(AtomicUsize::new(0));
+                let client = ScriptedGizmoduck::with_handler(move |ids| {
+                    let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                    let reply = if attempt == 0 {
+                        first.clone()
+                    } else {
+                        second.clone()
+                    };
+                    Box::pin(async move {
+                        let ms = if attempt == 0 { 25 } else { 5 };
+                        sleep(Duration::from_millis(ms)).await;
+                        ids.into_iter()
+                            .map(|id| (id, reply.clone().map_err(anyhow::Error::new)))
+                            .collect()
+                    })
+                });
+                fetch_viewer(
+                    &client,
+                    &viewer_hedge(1),
+                    ("gizmoduck", "viewer_profile"),
+                    VIEWER,
+                    &[QueryFields::ACCOUNT],
+                )
+                .await
             };
-            let expired = || failed(Status::deadline_exceeded("deadline"));
-            let unavailable = || failed(Status::unavailable("down"));
 
-            let (both_expired, rescued) = expired().merge(expired());
-            assert!(!rescued);
-            assert!(both_expired.is_expired());
-            assert!(!expired().merge(unavailable()).0.is_expired());
-            assert!(!unavailable().merge(expired()).0.is_expired());
-            let found = ViewerAttempt {
-                hydrated: Hydrated::Found(DecodedViewer::default()),
-                error: None,
+            let expired = || Err(Status::deadline_exceeded("deadline"));
+            let unavailable = || Err(Status::unavailable("down"));
+            let found = || {
+                Ok(Some(user_result(
+                    VIEWER,
+                    UserResponseState::Found,
+                    false,
+                    true,
+                )))
             };
-            let (merged, rescued) = expired().merge(found);
-            assert!(rescued);
-            assert!(!merged.is_expired());
-            assert!(matches!(merged.hydrated, Hydrated::Found(_)));
+
+            assert_eq!(run(expired(), expired()).await.err(), Some(Expired));
+            assert!(matches!(
+                run(expired(), unavailable())
+                    .await
+                    .unwrap()
+                    .hydrated(&VIEWER),
+                Some(Hydrated::Failed)
+            ));
+            assert!(matches!(
+                run(unavailable(), expired())
+                    .await
+                    .unwrap()
+                    .hydrated(&VIEWER),
+                Some(Hydrated::Failed)
+            ));
+            let rescued = run(expired(), found()).await.unwrap();
+            assert!(rescued
+                .hydrated(&VIEWER)
+                .and_then(Hydrated::value)
+                .is_some_and(|v| v.profile.allows_sensitive_media));
         }
 
         #[tokio::test(start_paused = true)]

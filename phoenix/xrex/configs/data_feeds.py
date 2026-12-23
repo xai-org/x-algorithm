@@ -67,11 +67,13 @@ GROUP_IDS: dict[str, str] = {
     "immersive_page_rl": "user_action_sequence_immersive_page_rl",
     "immersive_page_rl_cread": "user_action_sequence_immersive_page_rl_cread",
     "immersive_page_rl_cread_critic_only": "user_action_sequence_immersive_page_rl_cread_critic_only",
+    "immersive_page_rl_cread_critic_only_entry": "user_action_sequence_immersive_page_rl_cread_critic_only_entry",
     "xrecsys_two_tower": "user_action_sequence_xrecsys_two_tower",
     "xrecsys_two_tower_combined": "user_action_sequence_xrecsys_two_tower_combined",
     "xrecsys_two_tower_combined_gb300": "user_action_sequence_xrecsys_two_tower_combined",
     "xrecsys_two_tower_home_only": "user_action_sequence_xrecsys_two_tower_home_only",
     "xrecsys_two_tower_home_only_gb300": "user_action_sequence_xrecsys_two_tower_home_only",
+    "xrecsys_two_tower_home_only_post_id": "user_action_sequence_xrecsys_two_tower_home_only",
     "xrecsys_two_tower_immersive_only": "user_action_sequence_xrecsys_two_tower_immersive_only",
     "xrecsys_two_tower_immersive_only_gb300": "user_action_sequence_xrecsys_two_tower_immersive_only",
     "xrecsys_two_tower_immersive_only_post_id": "user_action_sequence_xrecsys_two_tower_immersive_only",
@@ -121,6 +123,14 @@ def _page_records(mparams) -> bool:
     return page_rl is not None and page_rl.enabled
 
 
+def _entry_token_kwargs(mparams) -> dict:
+    return {
+        "entry_token": mparams.get("entry_token", False),
+        "entry_token_initial_only": mparams.get("entry_token_initial_only", True),
+        "entry_token_dropout": mparams.get("entry_token_dropout", 0.0),
+    }
+
+
 def _ranking_aggregated_kafka(mparams, hash_table, use_post_sid, sid_num_levels, config_name):
     return PhoenixKafkaDataset(
         **phoenix_kafka_kwargs(),
@@ -154,6 +164,7 @@ def _ranking_aggregated_kafka(mparams, hash_table, use_post_sid, sid_num_levels,
         read_ranker_group_features=mparams.get("read_ranker_group_features", False),
         ad_side_fields=mparams.get("ad_side_fields", "campaign,line_item,creative"),
         page_records=_page_records(mparams),
+        **_entry_token_kwargs(mparams),
         read_feed_position=bool(mparams.get("ft_position_debias_slots")),
         teacher_ad_table_refresh_s=600.0,
     )
@@ -194,6 +205,7 @@ def _ranking_rust_kafka(mparams, hash_table, use_post_sid, sid_num_levels, confi
         read_ranker_group_features=mparams.get("read_ranker_group_features", False),
         ad_side_fields=mparams.get("ad_side_fields", "campaign,line_item,creative"),
         page_records=_page_records(mparams),
+        **_entry_token_kwargs(mparams),
         read_feed_position=bool(mparams.get("ft_position_debias_slots")),
         teacher_ad_table_refresh_s=600.0,
     )
@@ -236,6 +248,7 @@ def _ranking_kafka_dispatcher(mparams, hash_table, use_post_sid, sid_num_levels,
         read_ranker_group_features=mparams.get("read_ranker_group_features", False),
         ad_side_fields=mparams.get("ad_side_fields", "campaign,line_item,creative"),
         page_records=_page_records(mparams),
+        **_entry_token_kwargs(mparams),
         teacher_ad_table_refresh_s=600.0,
     )
 
@@ -262,6 +275,7 @@ def _ranking_offline_kafka_dump(mparams, hash_table, use_post_sid, sid_num_level
         ads_pixel_head_masking=mparams.get("ads_pixel_head_masking", False),
         ads_late_window_heads=mparams.get("ads_late_window_heads", False),
         page_records=_page_records(mparams),
+        **_entry_token_kwargs(mparams),
         read_feed_position=bool(mparams.get("ft_position_debias_slots")),
     )
 

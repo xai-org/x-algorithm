@@ -2,7 +2,7 @@ use super::{
     all_expired, all_map_expired, hedge_chunks, source, Backends, BatchAttempt, CallContext,
     Expired, Input, SourceFetch,
 };
-use crate::clients::hedge::HedgePolicy;
+use crate::clients::hedge::{HedgePolicy, NotFoundPolicy};
 use crate::clients::strato;
 use crate::hydration::batch::{Hydrated, HydrationBatch, RawHydrationBatch};
 use crate::hydration::decode::tweet::{
@@ -75,19 +75,14 @@ async fn fetch_tweet_column(
         input.label,
         input.keys,
         TESRpcConstants::max_batch_size(),
+        NotFoundPolicy::Complete,
         |chunk| async move {
-            let batch = fetch_tes_column(grpc, column, chunk).await;
-            let all_expired = all_expired(chunk.len(), &batch);
-            BatchAttempt { batch, all_expired }
-        },
-        |values| tweet_batch(input.keys, values, decode_tweet),
-        |chunks, attempts| {
-            let mut results =
-                FxHashMap::with_capacity_and_hasher(input.keys.len(), Default::default());
-            for (chunk, attempt) in chunks.zip(attempts) {
-                insert_tweet_results(&mut results, chunk, attempt.batch, decode_tweet);
+            let values = fetch_tes_column(grpc, column, chunk).await;
+            let all_expired = all_expired(chunk.len(), &values);
+            BatchAttempt {
+                batch: tweet_batch(chunk, values, decode_tweet),
+                all_expired,
             }
-            HydrationBatch::from_hydrated(results)
         },
     )
     .await
@@ -160,29 +155,10 @@ impl SourceFetch for source::TesConversationControl {
             input.label,
             input.keys,
             TESRpcConstants::max_batch_size(),
+            NotFoundPolicy::Complete,
             |chunk| async move {
                 let controls = backends.tes.get_conversation_controls(chunk.to_vec()).await;
-                let all_expired = all_map_expired(chunk.iter().copied(), &controls);
-                BatchAttempt {
-                    batch: controls,
-                    all_expired,
-                }
-            },
-            |controls| HydrationBatch::from_results(input.keys.iter().copied(), controls),
-            |chunks, attempts| {
-                let mut results =
-                    FxHashMap::with_capacity_and_hasher(input.keys.len(), Default::default());
-                for (chunk, mut attempt) in chunks.zip(attempts) {
-                    for &key in chunk {
-                        results.entry(key).or_insert_with(|| {
-                            attempt
-                                .batch
-                                .remove(&key)
-                                .map_or(Hydrated::Unanswered, Hydrated::from)
-                        });
-                    }
-                }
-                HydrationBatch::from_hydrated(results)
+                BatchAttempt::from_results(chunk.iter().copied(), controls)
             },
         )
         .await
@@ -254,16 +230,6 @@ fn tweet_batch<V>(
     decode: fn(&Bytes) -> anyhow::Result<Option<V>>,
 ) -> RawHydrationBatch<V> {
     let mut results = FxHashMap::with_capacity_and_hasher(tweet_ids.len(), Default::default());
-    insert_tweet_results(&mut results, tweet_ids, values, decode);
-    HydrationBatch::from_hydrated(results)
-}
-
-fn insert_tweet_results<V>(
-    results: &mut FxHashMap<u64, Hydrated<V>>,
-    tweet_ids: &[u64],
-    values: Vec<anyhow::Result<Bytes>>,
-    decode: fn(&Bytes) -> anyhow::Result<Option<V>>,
-) {
     let mut values = values.into_iter();
     for &tweet_id in tweet_ids {
         let hydrated = match values.next() {
@@ -272,6 +238,7 @@ fn insert_tweet_results<V>(
         };
         results.entry(tweet_id).or_insert(hydrated);
     }
+    HydrationBatch::from_hydrated(results)
 }
 
 #[cfg(test)]

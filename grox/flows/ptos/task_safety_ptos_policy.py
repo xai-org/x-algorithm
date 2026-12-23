@@ -4,7 +4,6 @@ from grox.core.tasks.task import Task, TaskWithPost, TaskResultCategory
 from monitor.metrics import Metrics
 from grox.core.schedules.types import TaskContext
 from grox.core.data_loaders.data_types import Post
-from grox.core.lm.post import PostRenderer
 from grox.flows.ptos.state import (
     SafetyPolicy,
     SafetyPolicyCategory,
@@ -19,7 +18,7 @@ from grox.flows.ptos.classifier import (
 )
 from grox.config.config import ModelName
 from grox.flows.ptos.mode import SafetyPtosMode
-from grox.flows.ptos.constants import GEMMA, HIGH_FAV_THRESHOLD
+from grox.flows.ptos.constants import GEMMA
 from grox.flows.ptos.prior_nsfw import post_is_already_flagged_nsfw
 
 logger = logging.getLogger(__name__)
@@ -136,13 +135,11 @@ class TaskSafetyPtosPolicyDetection(TaskWithPost):
         violations: list[SafetyPtosViolatedPolicy],
         metric_prefix: str,
     ) -> SafetyPtosViolatedPolicy | None:
-        if not mode.is_deluxe or post.get_fav_count() < HIGH_FAV_THRESHOLD:
-            return None
         if any(v.category == SafetyPolicyCategory.AdultContent for v in violations):
             return None
-        if not PostRenderer.has_media(post) or await post_is_already_flagged_nsfw(
-            ctx, post
-        ):
+        if not mode.triggers_high_fav_adult_recheck(
+            ctx.payload.task_type, post
+        ) or await post_is_already_flagged_nsfw(ctx, post):
             return None
 
         recheck = SafetyPtosViolatedPolicy(

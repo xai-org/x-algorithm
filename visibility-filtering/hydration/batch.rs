@@ -1,3 +1,4 @@
+use crate::clients::hedge::{HedgeBatch, NotFoundPolicy};
 use rustc_hash::FxHashMap;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -161,10 +162,13 @@ impl<K: Eq + Hash, V> Default for HydrationBatch<K, V> {
     }
 }
 
-impl<K: Eq + Hash, V> crate::clients::hedge::HedgeBatch<K> for HydrationBatch<K, V> {
-    fn is_complete(&self, keys: &[K]) -> bool {
-        keys.iter()
-            .all(|key| matches!(self.hydrated(key), Some(Hydrated::Found(_))))
+impl<K: Eq + Hash, V> HedgeBatch<K> for HydrationBatch<K, V> {
+    fn is_complete(&self, keys: &[K], not_found: NotFoundPolicy) -> bool {
+        keys.iter().all(|key| match self.hydrated(key) {
+            Some(Hydrated::Found(_)) => true,
+            Some(Hydrated::NotFound) => not_found == NotFoundPolicy::Complete,
+            Some(Hydrated::Partial(_) | Hydrated::Failed | Hydrated::Unanswered) | None => false,
+        })
     }
 
     fn has_any_ok(&self) -> bool {
@@ -205,5 +209,24 @@ mod tests {
             HydrationBatch::from_results([1, 2], HashMap::from([(1, Ok::<_, &str>(Some(7)))]));
 
         assert_eq!(batch.hydrated(&2), Some(&Hydrated::Unanswered));
+    }
+
+    #[test]
+    fn hedge_completeness_follows_explicit_not_found_policy() {
+        let batch: HydrationBatch<u64, u32> =
+            HydrationBatch::from_hydrated(FxHashMap::from_iter([
+                (1, Hydrated::Found(7)),
+                (2, Hydrated::NotFound),
+            ]));
+        assert!(batch.is_complete(&[1, 2], NotFoundPolicy::Complete));
+        assert!(!batch.is_complete(&[1, 2], NotFoundPolicy::Incomplete));
+        assert!(batch.is_complete(&[1], NotFoundPolicy::Incomplete));
+
+        let with_partial: HydrationBatch<u64, u32> =
+            HydrationBatch::from_hydrated(FxHashMap::from_iter([
+                (1, Hydrated::Found(7)),
+                (2, Hydrated::Partial(8)),
+            ]));
+        assert!(!with_partial.is_complete(&[1, 2], NotFoundPolicy::Complete));
     }
 }

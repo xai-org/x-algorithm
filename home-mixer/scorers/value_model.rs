@@ -42,6 +42,12 @@ pub(crate) fn weights_for(query: &ScoredPostsQuery) -> ValueModelWeights {
         user_video_continuation: 0.0,
         profile_visit_secs: 0.0,
         future_time_5m: 0.0,
+        dormant_in_network_favorite: 0.0,
+        dormant_in_network_dwell: 0.0,
+        dormant_in_network_large_dwell: 0.0,
+        dormant_in_network_large_favorite: 0.0,
+        dormant_in_network_retweet: 0.0,
+        dormant_in_network_favorite_or_retweet: 0.0,
         min_video_duration_ms: params.get(MinVideoDurationMs),
         enable_quoted_vqv_duration_check: params.get(EnableQuotedVqvDurationCheck),
         bidirectional_follow_reply_weight_boost: params.get(BidirectionalFollowReplyWeightBoost),
@@ -134,5 +140,12 @@ fn shared_phoenix_scores(s: &PhoenixScores) -> xai_value_model::PhoenixScores {
         home_video_continuation_secs: s.home_video_continuation_secs,
         home_profile_visit_secs: s.home_profile_visit_secs,
         home_future_time_5m_secs: s.home_future_time_5m_secs,
+        dormant_in_network_favorite_score: s.dormant_in_network_favorite_score,
+        dormant_in_network_dwell_score: s.dormant_in_network_dwell_score,
+        dormant_in_network_large_dwell_score: s.dormant_in_network_large_dwell_score,
+        dormant_in_network_large_favorite_score: s.dormant_in_network_large_favorite_score,
+        dormant_in_network_retweet_score: s.dormant_in_network_retweet_score,
+        dormant_in_network_favorite_or_retweet_score: s
+            .dormant_in_network_favorite_or_retweet_score,
     }
 }

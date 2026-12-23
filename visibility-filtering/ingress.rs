@@ -234,31 +234,18 @@ pub(crate) fn post_batch(
     safety_level: SafetyLevel,
     post: ParsedPost,
 ) -> PostBatch {
-    let (retweet_merge, switches) = match rpc {
-        Rpc::FilterTweets => (
-            RetweetMerge::Unmerged,
-            RequestedSwitches {
-                client_capability: false,
-                rule_switches: rule_engine.rule_switches(safety_level),
-                experiments: rule_engine.experiments(safety_level),
-            },
-        ),
+    let (retweet_merge, client_capability) = match rpc {
+        Rpc::FilterTweets => (RetweetMerge::Unmerged, false),
         Rpc::EvaluateTweets => (
             RetweetMerge::Merged,
-            RequestedSwitches {
-                client_capability: rule_engine.reads_client_capability(safety_level),
-                rule_switches: rule_engine.rule_switches(safety_level),
-                experiments: Default::default(),
-            },
+            rule_engine.reads_client_capability(safety_level),
         ),
-        Rpc::FilterSearch => (
-            RetweetMerge::Merged,
-            RequestedSwitches {
-                client_capability: false,
-                rule_switches: rule_engine.rule_switches(safety_level),
-                experiments: rule_engine.experiments(safety_level),
-            },
-        ),
+        Rpc::FilterSearch => (RetweetMerge::Merged, false),
+    };
+    let switches = RequestedSwitches {
+        client_capability,
+        rule_switches: rule_engine.rule_switches(safety_level),
+        experiments: rule_engine.experiments(safety_level),
     };
     let mut facts = client_switches.resolve_facts(post.viewer, switches);
     if matches!(rpc, Rpc::FilterSearch) {

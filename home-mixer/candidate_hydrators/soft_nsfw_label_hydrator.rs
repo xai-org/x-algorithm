@@ -11,9 +11,10 @@ use xai_candidate_pipeline::component_library::utils::{
     build_moka_cache_tweet_age, MokaCache, TweetAgeExpiry,
 };
 use xai_candidate_pipeline::hydrator::{CacheStore, TwoPhaseHydrator};
-use xai_safety_label_store_client::TweetSafetyLabelClient;
+use xai_safety_label_store_client::{
+    SafetyLabelType, TweetSafetyLabelClient, TweetSafetyLabelClientExt,
+};
 use xai_stats_receiver::global_stats_receiver;
-use xai_x_thrift::tweet_safety_label::SafetyLabelType;
 
 const CACHE_SIZE: u64 = 2_000_000;
 const COMPONENT: &str = "SoftNsfwLabelHydrator";
@@ -76,18 +77,14 @@ impl SoftNsfwLabelHydrator {
             .collect();
         let batch = self
             .client
-            .get_safety_labels(tweet_ids.clone())
+            .has_safety_label(&tweet_ids, SafetyLabelType::SOFT_NSFW)
             .await
             .map_err(|e| format!("SoftNsfw label lookup failed: {e}"))?;
         let mut fetched = HashMap::with_capacity(tweet_ids.len());
-        for tweet_id in tweet_ids {
-            if batch.failures.contains_key(&tweet_id) {
+        for (&tweet_id, result) in tweet_ids.iter().zip(batch.results()) {
+            let Ok(soft) = result else {
                 continue;
-            }
-            let soft = batch
-                .labels
-                .get(&tweet_id)
-                .is_some_and(|labels| labels.contains_key(&SafetyLabelType::SOFT_NSFW));
+            };
             self.cache.insert(tweet_id, soft).await;
             fetched.insert(tweet_id, soft);
         }
@@ -174,65 +171,30 @@ mod tests {
         candidate, enabled_query, new_user_id, old_user_id, query,
     };
     use crate::filters::new_user_soft_nsfw_filter::NewUserSoftNsfwFilter;
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    use tonic::Status;
     use xai_candidate_pipeline::filter::Filter;
-    use xai_safety_label_store::types::SafetyLabelMap;
-    use xai_safety_label_store_client::{SafetyLabelFailure, SafetyLabelsBatch};
-    use xai_x_thrift::tweet_safety_label::SafetyLabel;
+    use xai_safety_label_store_client::{
+        InMemoryTweetSafetyLabelClient, LabelPresenceSpec, SafetyLabelFailure,
+    };
 
-    struct FakeVfClient {
-        result: Result<SafetyLabelsBatch, Status>,
-        requested: Mutex<Vec<u64>>,
-    }
-
-    impl FakeVfClient {
-        fn new(result: Result<SafetyLabelsBatch, Status>) -> Arc<Self> {
-            Arc::new(Self {
-                result,
-                requested: Mutex::new(Vec::new()),
+    fn client_with_soft_nsfw(ids: &[u64]) -> InMemoryTweetSafetyLabelClient {
+        ids.iter()
+            .fold(InMemoryTweetSafetyLabelClient::new(), |client, &id| {
+                client.with_tweet_labels(id, [SafetyLabelType::SOFT_NSFW])
             })
-        }
-
-        fn requested(&self) -> Vec<u64> {
-            let mut ids = self.requested.lock().unwrap().clone();
-            ids.sort();
-            ids
-        }
     }
 
-    #[async_trait]
-    impl TweetSafetyLabelClient for FakeVfClient {
-        async fn get_safety_labels(
-            &self,
-            tweet_ids: Vec<u64>,
-        ) -> Result<SafetyLabelsBatch, Status> {
-            self.requested.lock().unwrap().extend(tweet_ids);
-            self.result.clone()
-        }
+    fn requested_ids(client: &InMemoryTweetSafetyLabelClient) -> Vec<u64> {
+        let mut ids: Vec<u64> = client.presence_tweet_ids().into_iter().flatten().collect();
+        ids.sort();
+        ids
     }
 
-    fn labels(types: &[SafetyLabelType]) -> SafetyLabelMap {
-        types.iter().map(|t| (*t, SafetyLabel::default())).collect()
-    }
-
-    fn soft_nsfw_batch(soft_nsfw_ids: &[u64]) -> SafetyLabelsBatch {
-        SafetyLabelsBatch {
-            labels: soft_nsfw_ids
-                .iter()
-                .map(|&id| (id, labels(&[SafetyLabelType::SOFT_NSFW])))
-                .collect(),
-            failures: HashMap::new(),
-        }
-    }
-
-    fn hydrator(client: Arc<FakeVfClient>) -> SoftNsfwLabelHydrator {
+    fn hydrator(client: Arc<InMemoryTweetSafetyLabelClient>) -> SoftNsfwLabelHydrator {
         SoftNsfwLabelHydrator::new(client)
     }
 
     async fn hydrate_then_filter(
-        client: Arc<FakeVfClient>,
+        client: Arc<InMemoryTweetSafetyLabelClient>,
         query: &ScoredPostsQuery,
         mut candidates: Vec<PostCandidate>,
     ) -> Vec<u64> {
@@ -251,7 +213,7 @@ mod tests {
     #[tokio::test]
     async fn out_of_network_soft_nsfw_post_is_removed() {
         let kept = hydrate_then_filter(
-            FakeVfClient::new(Ok(soft_nsfw_batch(&[1]))),
+            Arc::new(client_with_soft_nsfw(&[1])),
             &enabled_query(),
             vec![
                 candidate(1, Some(false), None),
@@ -271,20 +233,19 @@ mod tests {
             author_id: followed,
             ..candidate(1, Some(true), None)
         };
-        let client = FakeVfClient::new(Ok(soft_nsfw_batch(&[1])));
+        let client = Arc::new(client_with_soft_nsfw(&[1]));
         let kept = hydrate_then_filter(client.clone(), &query, vec![in_network]).await;
         assert_eq!(kept, vec![1]);
-        assert!(client.requested().is_empty());
+        assert!(requested_ids(&client).is_empty());
     }
 
     #[tokio::test]
     async fn lookup_failure_keeps_the_post() {
-        let failed_batch = SafetyLabelsBatch {
-            labels: HashMap::new(),
-            failures: HashMap::from([(1, SafetyLabelFailure::BatchFailed)]),
-        };
+        let client = Arc::new(
+            InMemoryTweetSafetyLabelClient::new().with_failure(1, SafetyLabelFailure::BatchFailed),
+        );
         let kept = hydrate_then_filter(
-            FakeVfClient::new(Ok(failed_batch)),
+            client,
             &enabled_query(),
             vec![candidate(1, Some(false), None)],
         )
@@ -295,7 +256,7 @@ mod tests {
     #[tokio::test]
     async fn failed_call_keeps_every_post() {
         let kept = hydrate_then_filter(
-            FakeVfClient::new(Err(Status::unavailable("down"))),
+            Arc::new(InMemoryTweetSafetyLabelClient::failing_unavailable("down")),
             &enabled_query(),
             vec![
                 candidate(1, Some(false), None),
@@ -310,10 +271,10 @@ mod tests {
     async fn cached_candidates_are_labeled_only_when_unlabeled() {
         let mut cached = enabled_query();
         cached.has_cached_posts = true;
-        let h = hydrator(FakeVfClient::new(Ok(soft_nsfw_batch(&[]))));
+        let h = hydrator(Arc::new(InMemoryTweetSafetyLabelClient::new()));
         assert!(h.enable(&cached));
 
-        let client = FakeVfClient::new(Ok(soft_nsfw_batch(&[2])));
+        let client = Arc::new(client_with_soft_nsfw(&[2]));
         let kept = hydrate_then_filter(
             client.clone(),
             &cached,
@@ -325,26 +286,72 @@ mod tests {
         )
         .await;
         assert_eq!(kept, vec![3]);
-        assert_eq!(client.requested(), vec![2]);
+        assert_eq!(requested_ids(&client), vec![2]);
     }
 
     #[tokio::test]
     async fn skips_the_call_when_nothing_needs_a_label() {
-        let client = FakeVfClient::new(Err(Status::unavailable("unused")));
+        let client = Arc::new(InMemoryTweetSafetyLabelClient::failing_unavailable(
+            "unused",
+        ));
         let h = hydrator(client.clone());
         let query = enabled_query();
         let mut candidates = vec![candidate(1, Some(false), Some(false))];
         let fetched = h.fetch(&query, &candidates).await.unwrap();
         h.apply(&query, &mut candidates, fetched);
         assert_eq!(candidates[0].soft_nsfw, Some(false));
-        assert!(client.requested().is_empty());
+        assert!(requested_ids(&client).is_empty());
     }
 
     #[test]
     fn gated_like_the_filter() {
-        let h = hydrator(FakeVfClient::new(Ok(soft_nsfw_batch(&[]))));
+        let h = hydrator(Arc::new(InMemoryTweetSafetyLabelClient::new()));
         assert!(h.enable(&query(new_user_id(), true, 86_400)));
         assert!(!h.enable(&query(new_user_id(), false, 86_400)));
         assert!(!h.enable(&query(old_user_id(), true, 86_400)));
+    }
+
+    #[tokio::test]
+    async fn uses_presence_rpc_and_maps_flags_failures_and_cache() {
+        let client = Arc::new(
+            InMemoryTweetSafetyLabelClient::new()
+                .with_tweet_labels(1, [SafetyLabelType::SOFT_NSFW])
+                .with_failure(3, SafetyLabelFailure::LookupFailed),
+        );
+        let h = hydrator(client.clone());
+        let query = enabled_query();
+        let mut candidates = vec![
+            candidate(1, Some(false), None),
+            candidate(2, Some(false), None),
+            candidate(3, Some(false), None),
+        ];
+
+        let fetched = h.fetch(&query, &candidates).await.unwrap();
+        h.apply(&query, &mut candidates, fetched);
+
+        assert!(client.label_requests().is_empty());
+        assert_eq!(
+            client.presence_specs(),
+            vec![LabelPresenceSpec::for_label(SafetyLabelType::SOFT_NSFW)]
+        );
+        assert_eq!(candidates[0].soft_nsfw, Some(true));
+        assert_eq!(candidates[1].soft_nsfw, Some(false));
+        assert_eq!(candidates[2].soft_nsfw, None);
+
+        let mut second = vec![
+            candidate(1, Some(false), None),
+            candidate(2, Some(false), None),
+            candidate(3, Some(false), None),
+        ];
+        let fetched = h.fetch(&query, &second).await.unwrap();
+        h.apply(&query, &mut second, fetched);
+
+        assert_eq!(second[0].soft_nsfw, Some(true));
+        assert_eq!(second[1].soft_nsfw, Some(false));
+        assert_eq!(second[2].soft_nsfw, None);
+        assert!(client.label_requests().is_empty());
+        let calls = client.presence_tweet_ids();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1], vec![3]);
     }
 }

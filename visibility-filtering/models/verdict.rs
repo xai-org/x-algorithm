@@ -31,13 +31,20 @@ pub enum Verdict {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
     SoftIntervention(FosnrReason),
+    SoftInterventionAbusiveQuality(FosnrReason),
+    Interstitial(FosnrReason),
     Appealable(FosnrReason),
 }
 
 impl Notice {
     pub(crate) const fn kind(&self) -> ActionKind {
         match self {
+            Self::SoftIntervention(reason) if reason.level == 3 => {
+                ActionKind::FosnrSoftIntervention
+            }
             Self::SoftIntervention(_) => ActionKind::SoftIntervention,
+            Self::SoftInterventionAbusiveQuality(_) => ActionKind::FosnrSoftIntervention,
+            Self::Interstitial(_) => ActionKind::FosnrInterstitial,
             Self::Appealable(_) => ActionKind::Appealable,
         }
     }
@@ -100,15 +107,34 @@ fn matches_snake(pascal: &str, snake: &str) -> bool {
 pub enum LabelInterstitial {
     PublicInterest(PublicInterest),
     EmergencyDynamic(Box<EmergencyCopy>),
+    Fosnr(FosnrReason),
+    AuthorMediaWarning(AuthorMediaWarningReason),
+    ViewerBlocksAuthor,
+    ViewerMutesAuthor,
+    MatchesMutedKeyword(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+pub enum AuthorMediaWarningReason {
+    Nudity,
+    Violence,
 }
 
 impl LabelInterstitial {
-    pub fn limited_engagement_reason(&self) -> LimitedEngagementReason {
+    pub fn limited_engagement_reason(&self) -> Option<LimitedEngagementReason> {
         match self {
-            Self::PublicInterest(notice) => notice
-                .limit
-                .unwrap_or(LimitedEngagementReason::NonCompliant),
-            Self::EmergencyDynamic(_) => LimitedEngagementReason::NonCompliant,
+            Self::PublicInterest(notice) => Some(
+                notice
+                    .limit
+                    .unwrap_or(LimitedEngagementReason::NonCompliant),
+            ),
+            Self::EmergencyDynamic(_) => Some(LimitedEngagementReason::NonCompliant),
+            Self::Fosnr(_)
+            | Self::AuthorMediaWarning(_)
+            | Self::ViewerBlocksAuthor
+            | Self::ViewerMutesAuthor
+            | Self::MatchesMutedKeyword(_) => None,
         }
     }
 }
@@ -229,7 +255,27 @@ impl LimitedEngagement {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
 pub enum TombstoneReason {
+    Unspecified,
+    DeactivatedAuthor,
+    SuspendedAuthor,
+    ProtectedAuthor,
+    AuthorBlocksViewer,
     Bounced,
+    ExclusiveTweet,
+    CommunityTweetHidden,
+    LegalDemandsWithheldMedia,
+    LegalDemandsWithheldPost,
+    LocalLawsWithheldMedia,
+    LocalLawsWithheldPost,
+    NsfwLoggedOut,
+    #[strum(serialize = "underage")]
+    NsfwViewerIsUnderage,
+    #[strum(serialize = "no_stated_age")]
+    NsfwViewerHasNoStatedAge,
+    #[strum(serialize = "graphic_underage")]
+    GraphicViewerIsUnderage,
+    #[strum(serialize = "graphic_no_stated_age")]
+    GraphicViewerHasNoStatedAge,
     #[strum(serialize = "age_verification")]
     SensitiveViewerAgeVerification,
     UpdateAppIos,
@@ -307,10 +353,10 @@ impl Verdict {
             } => (
                 label_interstitial
                     .as_ref()
-                    .map(|interstitial| interstitial.value.limited_engagement_reason()),
+                    .and_then(|interstitial| interstitial.value.limited_engagement_reason()),
                 engagement.as_ref(),
             ),
-            Self::Withheld(_) | Self::Fosnr(_) => (None, None),
+            Self::Fosnr(_) | Self::Withheld(_) => (None, None),
         };
         interstitial
             .into_iter()

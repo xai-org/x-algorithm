@@ -9,8 +9,8 @@ use crate::filter_tweets::FilterTweetsEndpoint;
 use crate::hydration::fallback_cache::FallbackCaches;
 use crate::hydration::sources::{
     Backends, ProdSources, CONVERSATION_CONTROL_HEDGE_DELAY, GIZMODUCK_USERS_HEDGE_DELAY,
-    GIZMODUCK_VIEWER_HEDGE_DELAY, SOCIALGRAPH_HEDGE_DELAY, STRATO_HEDGE_DELAY,
-    TWEET_FOR_VISIBILITY_CORE_HEDGE_DELAY, TWEET_FOR_VISIBILITY_HEDGE_DELAY,
+    GIZMODUCK_VIEWER_HEDGE_DELAY, SOCIALGRAPH_HEDGE_DELAY, STRATOSERVER_MAX_BATCH_SIZE,
+    STRATO_HEDGE_DELAY, TWEET_FOR_VISIBILITY_CORE_HEDGE_DELAY, TWEET_FOR_VISIBILITY_HEDGE_DELAY,
 };
 use crate::hydration::{author_fallback_cache, tweet_fallback_cache, Lookup};
 use crate::metrics::{Endpoint, Metrics, RequestLevel};
@@ -401,7 +401,6 @@ pub(crate) async fn prod_sources(
 const STRATO_REQUEST_TIMEOUT: Duration = crate::hydration::HYDRATION_TIMEOUT;
 const STRATO_CONNECT_TIMEOUT: Duration = Duration::from_millis(400);
 const STRATO_APERTURE_SIZE: usize = 32;
-const STRATOSERVER_MAX_BATCH_SIZE: usize = 250;
 const XDS_EAGER_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) struct XdsStratoParams {

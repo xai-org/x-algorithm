@@ -71,14 +71,16 @@ impl CallRequest<'_> {
         &self.queries
     }
 
-    pub(super) fn input(&self) -> Input<'_> {
+    pub(super) fn input<'a>(&'a self, metrics: &'a RequestMetrics) -> Input<'a> {
         Input {
             keys: &self.keys,
             viewer_id: self.viewer_id,
             fields: self.fields,
             queries: &self.queries,
             community_posts: &self.community_posts,
+            safety_labels: self.group.safety_labels(),
             label: self.group.label(),
+            metrics,
             #[cfg(test)]
             fetcher: self.group.fetcher,
         }
@@ -176,6 +178,12 @@ impl<'p> Store<'p> {
         raw: &[RawCandidate],
         retweet_merge: RetweetMerge,
     ) -> Self {
+        debug_assert!(
+            plan.unconfigured_safety_label_group().is_none(),
+            "{:?} {:?} plans safety labels without a non-empty SafetyLabelQuery",
+            plan.level(),
+            plan.unconfigured_safety_label_group()
+        );
         let callable = plan.callable(facts.viewer_id());
         Self {
             plan,
@@ -367,6 +375,12 @@ impl<'p> Store<'p> {
         self.request_fetcher::<source::TesPureCoreData>()
             .get(tweet_id.0)?
             .source_tweet_id
+    }
+
+    fn is_reply(&self, tweet_id: TweetId) -> bool {
+        self.request_fetcher::<source::TesPureCoreData>()
+            .get(tweet_id.0)
+            .is_some_and(|core| core.is_reply)
     }
 
         fn community_post(&self, row: &RequestRow) -> Option<CommunityPost> {
@@ -839,7 +853,7 @@ impl<'p> Store<'p> {
             match tweet {
                 HydratedTweet::Resolved {
                     candidate,
-                    safety_labels,
+                    has_safety_labels,
                 } => {
                     candidate.post.tweet_features = if self.plan.uses_tweet_core() {
                         self.take::<source::TesTweetForVisibilityCore>(id.0)
@@ -847,7 +861,10 @@ impl<'p> Store<'p> {
                         self.take::<source::TesTweetForVisibility>(id.0)
                     }
                     .unwrap_or_default();
-                    *safety_labels = labels;
+                    if let Some(labels) = labels {
+                        candidate.post.safety_labels = labels;
+                        *has_safety_labels = true;
+                    }
                 }
                 HydratedTweet::Unresolved { safety_labels, .. } => *safety_labels = labels,
             }
@@ -1034,6 +1051,7 @@ mod tests {
             author_id: AuthorId(author),
             source_tweet_id: None,
             source_author_id: None,
+            is_reply: false,
             reply_to: None,
         };
         let raw =
@@ -1083,6 +1101,7 @@ mod tests {
             author_id: AuthorId(10),
             source_tweet_id: None,
             source_author_id: None,
+            is_reply: false,
             reply_to: None,
         };
         let cores =
@@ -1117,6 +1136,7 @@ mod tests {
             author_id: AuthorId(10),
             source_tweet_id: Some(TweetId(5)),
             source_author_id: Some(AuthorId(20)),
+            is_reply: false,
             reply_to: None,
         };
         let cores =

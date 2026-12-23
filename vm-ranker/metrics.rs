@@ -174,7 +174,7 @@ lazy_static! {
         &["value_model_id"]
     )
     .unwrap();
-            pub static ref DPP_SEED_CONTEXT: CounterVec = register_counter_vec!(
+    pub static ref DPP_SEED_CONTEXT: CounterVec = register_counter_vec!(
         Opts::new(
             "vm_ranker_dpp_seed_context_total",
             "Rank requests with a seed_tweet_id, by whether the seed embedding was found"
@@ -182,7 +182,7 @@ lazy_static! {
         &["result"]
     )
     .unwrap();
-            pub static ref DPP_RESCALING: HistogramVec = register_histogram_vec!(
+    pub static ref DPP_RESCALING: HistogramVec = register_histogram_vec!(
         HistogramOpts::new(
             "vm_ranker_dpp_rescaling",
             "Per-request count of DPP-selected candidates by rescaling direction"
@@ -191,7 +191,7 @@ lazy_static! {
         &["direction"]
     )
     .unwrap();
-        pub static ref DPP_TOP_K_OVERLAP: HistogramVec = register_histogram_vec!(
+    pub static ref DPP_TOP_K_OVERLAP: HistogramVec = register_histogram_vec!(
         HistogramOpts::new(
             "vm_ranker_dpp_top_k_overlap",
             "Overlap count between DPP-selected items and original top-K (by input score)"
@@ -200,7 +200,7 @@ lazy_static! {
         &["k"]
     )
     .unwrap();
-            pub static ref DPP_SELECTED_COUNT: HistogramVec = register_histogram_vec!(
+    pub static ref DPP_SELECTED_COUNT: HistogramVec = register_histogram_vec!(
         HistogramOpts::new(
             "vm_ranker_dpp_selected_count",
             "Number of items selected by greedy DPP per request"
@@ -209,7 +209,7 @@ lazy_static! {
         &["top_k"]
     )
     .unwrap();
-            pub static ref DPP_LOG_DET: HistogramVec = register_histogram_vec!(
+    pub static ref DPP_LOG_DET: HistogramVec = register_histogram_vec!(
         HistogramOpts::new(
             "vm_ranker_dpp_log_det",
             "Log-determinant of the DPP-selected subset (measures diversity volume)"
@@ -218,7 +218,7 @@ lazy_static! {
         &["top_k"]
     )
     .unwrap();
-                pub static ref DPP_AVG_SIMILARITY: HistogramVec = register_histogram_vec!(
+    pub static ref DPP_AVG_SIMILARITY: HistogramVec = register_histogram_vec!(
         HistogramOpts::new(
             "vm_ranker_dpp_avg_similarity",
             "Average pairwise cosine similarity before/after DPP (lower = more diverse)"
@@ -227,7 +227,7 @@ lazy_static! {
         &["stage"]
     )
     .unwrap();
-                    pub static ref DPP_TERMINAL_CV: HistogramVec = register_histogram_vec!(
+    pub static ref DPP_TERMINAL_CV: HistogramVec = register_histogram_vec!(
         HistogramOpts::new(
             "vm_ranker_dpp_terminal_cv",
             "Conditional variance of the best unchosen item when DPP stopped selecting"
@@ -238,7 +238,7 @@ lazy_static! {
         &["reason"]
     )
     .unwrap();
-                pub static ref DPP_POOL_SIZE: HistogramVec = register_histogram_vec!(
+    pub static ref DPP_POOL_SIZE: HistogramVec = register_histogram_vec!(
         HistogramOpts::new(
             "vm_ranker_dpp_pool_size",
             "Number of candidates in the DPP pool after pre-filtering"
@@ -247,7 +247,7 @@ lazy_static! {
         &["max_selected_rank"]
     )
     .unwrap();
-                    pub static ref DPP_POOL_SCORES: HistogramVec = register_histogram_vec!(
+    pub static ref DPP_POOL_SCORES: HistogramVec = register_histogram_vec!(
         HistogramOpts::new(
             "vm_ranker_dpp_pool_scores",
             "Score distribution summary of candidates in the DPP pool"
@@ -259,7 +259,7 @@ lazy_static! {
         &["stat"]
     )
     .unwrap();
-            pub static ref DPP_EMBEDDING_MISS_RATIO: HistogramVec = register_histogram_vec!(
+    pub static ref DPP_EMBEDDING_MISS_RATIO: HistogramVec = register_histogram_vec!(
         HistogramOpts::new(
             "vm_ranker_dpp_embedding_miss_ratio",
             "Fraction of DPP candidate pool items with missing embeddings (zero vector)"

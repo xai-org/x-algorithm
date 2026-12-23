@@ -231,6 +231,7 @@ mod tests {
             ..Default::default()
         };
         let response = RetrieveTopKCandidatesResponse {
+            encoded: None,
             top_k_candidates: vec![ScoredCandidates {
                 user_id: 1,
                 candidates: vec![

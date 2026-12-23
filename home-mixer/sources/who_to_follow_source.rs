@@ -1,4 +1,5 @@
 use crate::clients::who_to_follow_client::WhoToFollowClient;
+use crate::filters::licensed_gambling_content_filter::licensed_gambling_blocked_user_ids;
 use crate::models::query::{RequestType, ScoredPostsQuery};
 use crate::params::EnableWhoToFollowModule;
 use std::sync::Arc;
@@ -33,6 +34,12 @@ impl Source<ScoredPostsQuery, FeedItem> for WhoToFollowSource {
             .get_wtf_recommendations(request)
             .await
             .map_err(|e| format!("WhoToFollowSource: {e}"))?;
+
+        if let Some(blocked) = licensed_gambling_blocked_user_ids(query) {
+            response
+                .user_recommendations
+                .retain(|rec| !u64::try_from(rec.user_id).is_ok_and(|uid| blocked.contains(&uid)));
+        }
 
         if response.user_recommendations.is_empty() {
             return Ok(vec![]);
@@ -118,4 +125,94 @@ fn get_excluded_user_ids(query: &ScoredPostsQuery) -> Vec<i64> {
         })
         .take(EXCLUDED_USER_IDS_LIMIT)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tonic::Status;
+    use xai_account_recommendations_mixer_proto::{RecommendedUser, WhoToFollowResponse};
+    use xai_core_entities::entities::RestrictedContentCategory;
+
+    struct StubWhoToFollowClient(Vec<i64>);
+
+    #[async_trait]
+    impl WhoToFollowClient for StubWhoToFollowClient {
+        async fn get_wtf_recommendations(
+            &self,
+            _request: AccountRecommendationsMixerRequest,
+        ) -> Result<WhoToFollowResponse, Status> {
+            Ok(WhoToFollowResponse {
+                header: None,
+                footer: None,
+                user_recommendations: self
+                    .0
+                    .iter()
+                    .map(|&user_id| RecommendedUser {
+                        user_id,
+                        ..Default::default()
+                    })
+                    .collect(),
+                display_options: None,
+            })
+        }
+    }
+
+    fn query_with_gambling_opt_out(enabled: bool, blocked: &[u64]) -> ScoredPostsQuery {
+        let fs = xai_feature_switches::FeatureSwitches::new(vec![]).unwrap();
+        let mut results =
+            fs.match_recipient(&xai_feature_switches::RecipientBuilder::new().build());
+        results.override_fs(
+            "licensed_gambling_for_you_filter_enabled".to_string(),
+            if enabled { "true" } else { "false" },
+        );
+        let ids_json = format!(
+            "[{}]",
+            blocked
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        results.override_fs("licensed_gambling_user_ids".to_string(), &ids_json);
+        ScoredPostsQuery {
+            params: results.into(),
+            disallowed_restricted_content_categories: vec![
+                RestrictedContentCategory::LicensedGambling,
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn drops_blocked_gambling_accounts_before_truncating_wtf() {
+        let source = WhoToFollowSource {
+            who_to_follow_client: Arc::new(StubWhoToFollowClient(vec![500, 10, 20, 600, 30])),
+        };
+        let query = query_with_gambling_opt_out(true, &[500, 600]);
+        let items = source.source(&query).await.unwrap();
+        assert_eq!(items.len(), 1);
+        let Some(feed_item::Item::WhoToFollow(module)) = &items[0].item else {
+            panic!("expected WhoToFollow module");
+        };
+        let ids: Vec<i64> = module
+            .who_to_follow_response
+            .as_ref()
+            .unwrap()
+            .user_recommendations
+            .iter()
+            .map(|r| r.user_id)
+            .collect();
+        assert_eq!(ids, vec![10, 20, 30]);
+    }
+
+    #[tokio::test]
+    async fn drops_entire_wtf_module_when_all_recommendations_are_blocked() {
+        let source = WhoToFollowSource {
+            who_to_follow_client: Arc::new(StubWhoToFollowClient(vec![500, 600])),
+        };
+        let query = query_with_gambling_opt_out(true, &[500, 600]);
+        let items = source.source(&query).await.unwrap();
+        assert!(items.is_empty());
+    }
 }

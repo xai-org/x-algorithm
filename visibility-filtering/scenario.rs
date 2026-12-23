@@ -7,8 +7,8 @@ use crate::hydration::{
 use crate::metrics::{Endpoint, Metrics, RequestLevel, RequestMetrics};
 use crate::models::{
     ClientCapability, Evaluation, PlacedCandidate, PostCandidate, RawCandidate, ReactionContext,
-    RequestFacts, RequestViewer, RetweetMerge, SafetyLabelType, TweetFeatures, TweetId,
-    ViewerFeatures,
+    RequestFacts, RequestViewer, RetweetMerge, SafetyLabelMap, SafetyLabelType, TweetFeatures,
+    TweetId, ViewerFeatures,
 };
 use crate::params::ClientSwitches;
 use crate::post_evaluator::{NoTrace, PostBatch, PostEvaluation, PostEvaluator, PostObserver};
@@ -81,7 +81,7 @@ pub(crate) struct Scenario<S> {
 pub(crate) struct InRequestOrder {
     pub(crate) viewer_features: ViewerFeatures,
     pub(crate) candidates: Vec<PostCandidate>,
-    pub(crate) safety_labels: HashMap<TweetId, Arc<sls_pb::SafetyLabelMap>>,
+    pub(crate) safety_labels: HashMap<TweetId, SafetyLabelMap>,
     pub(crate) failed_ids: HashSet<TweetId>,
     pub(crate) unresolved: HashMap<TweetId, Unresolved>,
     pub(crate) failed_nodes: Vec<Result<Hydrators, Unresolved>>,
@@ -319,7 +319,7 @@ impl InRequestOrder {
                 .filter_map(|(_, tweet)| tweet.candidate().cloned())
                 .collect(),
             safety_labels: tweets()
-                .filter_map(|(id, tweet)| Some((id, Arc::clone(tweet.safety_labels()?))))
+                .filter_map(|(id, tweet)| Some((id, tweet.safety_labels()?.clone())))
                 .collect(),
             failed_ids: tweets()
                 .filter(|(_, tweet)| {

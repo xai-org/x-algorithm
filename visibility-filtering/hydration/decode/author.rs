@@ -46,10 +46,10 @@ impl Column for AuthorSafetyColumn {
     const NAME: &'static str = "author";
     const EVICTS_ENTRY_ON_NOT_FOUND: bool = true;
 
-    fn store(value: &DecodedAuthor) -> AuthorFeatures {
+    fn store(_key: u64, value: &DecodedAuthor) -> AuthorFeatures {
         value.features
     }
-    fn read(entry: &CachedAuthor) -> Option<DecodedAuthor> {
+    fn read(_key: u64, entry: &CachedAuthor) -> Option<DecodedAuthor> {
         match *entry {
             CachedAuthor::Empty => None,
             CachedAuthor::Safety(features) | CachedAuthor::Full { features, .. } => {
@@ -60,14 +60,22 @@ impl Column for AuthorSafetyColumn {
             }
         }
     }
-    fn write(entry: &mut CachedAuthor, stored: AuthorFeatures) -> Option<AuthorFeatures> {
+    fn matches(_key: u64, entry: &CachedAuthor, value: &DecodedAuthor) -> bool {
+        match entry {
+            CachedAuthor::Empty => false,
+            CachedAuthor::Safety(features) | CachedAuthor::Full { features, .. } => {
+                *features == value.features
+            }
+        }
+    }
+    fn write(entry: &mut CachedAuthor, stored: AuthorFeatures) -> (bool, Option<AuthorFeatures>) {
         match entry {
             CachedAuthor::Empty => {
                 *entry = CachedAuthor::Safety(stored);
-                None
+                (false, None)
             }
             CachedAuthor::Safety(features) | CachedAuthor::Full { features, .. } => {
-                Some(std::mem::replace(features, stored))
+                (true, Some(std::mem::replace(features, stored)))
             }
         }
     }
@@ -91,25 +99,33 @@ impl Column for AuthorWithLabelsColumn {
     const NAME: &'static str = "author";
     const EVICTS_ENTRY_ON_NOT_FOUND: bool = true;
 
-    fn store(value: &DecodedAuthor) -> DecodedAuthor {
+    fn store(_key: u64, value: &DecodedAuthor) -> DecodedAuthor {
         *value
     }
-    fn read(entry: &CachedAuthor) -> Option<DecodedAuthor> {
+    fn read(_key: u64, entry: &CachedAuthor) -> Option<DecodedAuthor> {
         match *entry {
             CachedAuthor::Full { features, labels } => Some(DecodedAuthor { features, labels }),
             CachedAuthor::Empty | CachedAuthor::Safety(_) => None,
         }
     }
-    fn write(entry: &mut CachedAuthor, stored: DecodedAuthor) -> Option<DecodedAuthor> {
-        let previous = Self::read(entry);
+    fn matches(_key: u64, entry: &CachedAuthor, value: &DecodedAuthor) -> bool {
+        match entry {
+            CachedAuthor::Empty | CachedAuthor::Safety(_) => false,
+            CachedAuthor::Full { features, labels } => {
+                *features == value.features && *labels == value.labels
+            }
+        }
+    }
+    fn write(entry: &mut CachedAuthor, stored: DecodedAuthor) -> (bool, Option<DecodedAuthor>) {
+        let previous = Self::read(0, entry);
         *entry = CachedAuthor::Full {
             features: stored.features,
             labels: stored.labels,
         };
-        previous
+        (previous.is_some(), previous)
     }
     fn clear(entry: &mut CachedAuthor) -> Option<DecodedAuthor> {
-        let previous = Self::read(entry);
+        let previous = Self::read(0, entry);
         *entry = CachedAuthor::Empty;
         previous
     }
@@ -428,5 +444,106 @@ mod tests {
         let mut expected = AuthorLabelSet::default();
         expected.insert(AuthorLabel::SpamHighRecall);
         assert_eq!(labels, expected, "{unmodelled:?}");
+    }
+
+    #[test]
+    fn author_columns_match_and_preserve_full_entries() {
+        let mut labels = AuthorLabelSet::default();
+        labels.insert(AuthorLabel::SpamHighRecall);
+        let safety_only = DecodedAuthor {
+            features: AuthorFeatures {
+                is_protected: true,
+                ..Default::default()
+            },
+            labels: AuthorLabelSet::default(),
+        };
+        let full = DecodedAuthor {
+            features: safety_only.features,
+            labels,
+        };
+        let changed_features = DecodedAuthor {
+            features: AuthorFeatures {
+                is_suspended: true,
+                ..safety_only.features
+            },
+            labels: AuthorLabelSet::default(),
+        };
+
+        let empty = CachedAuthor::Empty;
+        assert!(!AuthorSafetyColumn::matches(1, &empty, &safety_only));
+        assert!(!AuthorWithLabelsColumn::matches(1, &empty, &full));
+
+        let safety_entry = CachedAuthor::Safety(safety_only.features);
+        assert!(AuthorSafetyColumn::matches(1, &safety_entry, &safety_only));
+        assert!(AuthorSafetyColumn::matches(1, &safety_entry, &full));
+        assert!(!AuthorSafetyColumn::matches(
+            1,
+            &safety_entry,
+            &changed_features
+        ));
+        assert!(!AuthorWithLabelsColumn::matches(1, &safety_entry, &full));
+
+        let full_entry = CachedAuthor::Full {
+            features: full.features,
+            labels: full.labels,
+        };
+        assert!(AuthorSafetyColumn::matches(1, &full_entry, &safety_only));
+        assert!(AuthorWithLabelsColumn::matches(1, &full_entry, &full));
+        assert!(!AuthorWithLabelsColumn::matches(
+            1,
+            &full_entry,
+            &safety_only
+        ));
+        assert!(!AuthorWithLabelsColumn::matches(
+            1,
+            &full_entry,
+            &changed_features
+        ));
+
+        let cache = fallback_cache(8);
+        assert_eq!(
+            cache
+                .record_put_residency::<AuthorSafetyColumn>(1, safety_only)
+                .as_deref(),
+            Some("absent")
+        );
+        assert_eq!(
+            cache
+                .record_put_residency::<AuthorSafetyColumn>(1, safety_only)
+                .as_deref(),
+            Some("resident")
+        );
+        assert_eq!(
+            cache
+                .record_put_residency::<AuthorWithLabelsColumn>(1, full)
+                .as_deref(),
+            Some("absent")
+        );
+        assert_eq!(
+            cache
+                .record_put_residency::<AuthorWithLabelsColumn>(1, full)
+                .as_deref(),
+            Some("resident")
+        );
+        assert_eq!(
+            cache
+                .record_put_residency::<AuthorSafetyColumn>(1, safety_only)
+                .as_deref(),
+            Some("resident")
+        );
+        assert_eq!(cache.get::<AuthorWithLabelsColumn>(1), Some(full));
+        assert_eq!(
+            cache
+                .record_put_residency::<AuthorSafetyColumn>(1, changed_features)
+                .as_deref(),
+            Some("resident")
+        );
+        assert_eq!(
+            cache.get::<AuthorWithLabelsColumn>(1),
+            Some(DecodedAuthor {
+                features: changed_features.features,
+                labels,
+            })
+        );
     }
 }

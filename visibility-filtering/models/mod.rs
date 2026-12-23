@@ -13,13 +13,14 @@ pub use tweet::{
 };
 pub(crate) use verdict::VerdictAction;
 pub use verdict::{
-    Decided, Deletion, DropReason, EmergencyCopy, Evaluation, FosnrReason, LabelInterstitial,
-    LimitedActionType, LimitedEngagement, LimitedEngagementReason, MediaInterstitial,
-    MediaRestriction, Notice, NsfwViewerDropReason, PublicInterest, TombstoneReason, Verdict,
-    Withholding,
+    AuthorMediaWarningReason, Decided, Deletion, DropReason, EmergencyCopy, Evaluation,
+    FosnrReason, LabelInterstitial, LimitedActionType, LimitedEngagement, LimitedEngagementReason,
+    MediaInterstitial, MediaRestriction, Notice, NsfwViewerDropReason, PublicInterest,
+    TombstoneReason, Verdict, Withholding,
 };
 pub use viewer::{
-    ClientCapability, ClientSwitch, NotificationFilters, NotificationMutedKeywords, RuleSwitch,
+    ClientCapability, ClientSwitch, HomeTimelineMutedKeywords, NotificationFilters,
+    NotificationMutedKeywords, ReplyMutedKeywords, RestrictedKeywords, RuleSwitch,
     VerifyBlurSupport, Viewer, ViewerAge, ViewerFeatures, ViewerProfile,
 };
 pub(crate) use viewer::{RequestFacts, RequestViewer, RuleSwitchSet};
@@ -46,11 +47,12 @@ impl AuthorId {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PureCore {
     pub author_id: AuthorId,
     pub source_tweet_id: Option<TweetId>,
     pub source_author_id: Option<AuthorId>,
+    pub is_reply: bool,
     pub reply_to: Option<ReplyTo>,
 }
 
@@ -201,6 +203,7 @@ impl EdgeSet {
 pub struct PostEntity {
     pub tweet_id: u64,
     pub source_tweet_id: Option<u64>,
+    pub is_reply: bool,
     pub tweet_features: TweetFeatures,
     pub safety_labels: SafetyLabelMap,
     pub conversation_control: Option<ConversationControlFeatures>,

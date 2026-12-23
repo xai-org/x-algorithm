@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 X.AI Corp.
+[package]
+name = "xai-recsys-grpc-middleware"
+version = "0.1.0"
+edition.workspace = true
+description = "Shared gRPC transport middleware (async zstd response compression, transport-boundary latency, deadline-aware admission control) for RecSys inference servers."
+
+[dependencies]
+axum = { workspace = true }
+bytes = { workspace = true }
+http-body = { workspace = true }
+http-body-util = { workspace = true }
+log = { workspace = true }
+prometheus = { workspace = true }
+tokio = { workspace = true }
+tonic = { workspace = true }
+tower = { workspace = true }
+zstd = { workspace = true }
+
+[lints]
+workspace = true

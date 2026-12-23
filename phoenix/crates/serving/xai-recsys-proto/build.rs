@@ -72,6 +72,10 @@ fn compile(
         .bytes(".")
         .boxed(".xai.recsys.v1.PredictNextActionsRequest.reply_ranking_context")
         .boxed(".xai.recsys.v1.TweetInfo.reply_candidate_features")
+        .extern_path(
+            ".xai.recsys.v1.RetrieveTopKCandidatesResponse",
+            "crate::retrieval_response::RetrieveTopKCandidatesResponse",
+        )
         .compile_with_config(config, protos, &["proto/"])?;
     Ok(())
 }

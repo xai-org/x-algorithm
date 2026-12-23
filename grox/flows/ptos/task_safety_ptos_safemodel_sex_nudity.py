@@ -1,11 +1,9 @@
 import asyncio
-import json
 import logging
+import random
 import time
-import traceback
-import urllib.error
-import urllib.request
-import uuid
+
+import httpx
 
 from grox.config.config import grox_config
 from grox.core.lib.utils import detect_image_content_type
@@ -25,7 +23,11 @@ _CHECKPOINT_GCS = "gs://safetool-classifier-assets-prod/classifiers/sex-and-nudi
 
 _TASK_TIMEOUT_S = 15.0
 _HTTP_TIMEOUT_S = 5.0
-_MAX_RETRIES = 3
+_HTTP_LIMITS = httpx.Limits(max_connections=100, max_keepalive_connections=20)
+_MAX_ATTEMPTS = 2
+_RETRYABLE_STATUS_CODES = {503}
+_RETRY_BACKOFF_MIN_S = 0.05
+_RETRY_BACKOFF_MAX_S = 0.25
 _MAX_FRAMES_PER_VIDEO = 8
 _MAX_PAYLOADS_PER_POST = 12
 _ADULT_POSITIVE_BUCKETS = {"R", "X"}
@@ -34,6 +36,17 @@ _METRIC_PREFIX = "task.safety_ptos_safemodel_sex_nudity"
 
 
 class TaskSafetyPtosSafemodelSexNudity(TaskWithPost):
+    _http_client: httpx.AsyncClient | None = None
+
+    @classmethod
+    def _get_http_client(cls) -> httpx.AsyncClient:
+        if cls._http_client is None or cls._http_client.is_closed:
+            cls._http_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(_HTTP_TIMEOUT_S),
+                limits=_HTTP_LIMITS,
+            )
+        return cls._http_client
+
     @classmethod
     async def _exec_with_post(cls, ctx: TaskContext, post: Post) -> None:
         verdict = "missing"
@@ -106,10 +119,7 @@ class TaskSafetyPtosSafemodelSexNudity(TaskWithPost):
 
         post_start = time.perf_counter()
         results = await asyncio.gather(
-            *[
-                asyncio.to_thread(cls._infer_one_sync, kind, payload_bytes)
-                for kind, payload_bytes in payloads
-            ],
+            *[cls._infer_one(kind, payload_bytes) for kind, payload_bytes in payloads],
         )
         post_latency_ms = (time.perf_counter() - post_start) * 1000.0
         Metrics.histogram(f"{_METRIC_PREFIX}.post_latency_ms").record(
@@ -203,69 +213,71 @@ class TaskSafetyPtosSafemodelSexNudity(TaskWithPost):
         step = n / k
         return [items[int(i * step)] for i in range(k)]
 
-    @staticmethod
-    def _infer_one_sync(kind: str, payload_bytes: bytes) -> tuple[str, float] | None:
+    @classmethod
+    async def _infer_one(
+        cls, kind: str, payload_bytes: bytes
+    ) -> tuple[str, float] | None:
         Metrics.counter(f"{_METRIC_PREFIX}.payload_call.count").add(
             1, attributes={"kind": kind}
         )
         start = time.perf_counter()
 
         content_type = detect_image_content_type(payload_bytes)
-        boundary = uuid.uuid4().hex
-        parts: list[bytes] = []
-        for name, value in [
-            ("classifier_slug", _SLUG),
-            ("version", "0"),
-            ("checkpoint_gcs", _CHECKPOINT_GCS),
-        ]:
-            parts.append(
-                f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}'.encode(
-                    "utf-8"
-                )
-            )
-        file_header = (
-            f'--{boundary}\r\nContent-Disposition: form-data; name="image"; filename="image"\r\nContent-Type: {content_type}\r\n\r\n'
-        ).encode("utf-8")
-        parts.append(file_header + payload_bytes)
-        closing = f"\r\n--{boundary}--\r\n".encode("utf-8")
-        body = b"\r\n".join(parts) + closing
-
         last_error_reason = "exception"
-        for attempt in range(_MAX_RETRIES):
+        for attempt in range(_MAX_ATTEMPTS):
+            retryable = False
             try:
-                req = urllib.request.Request(
+                resp = await cls._get_http_client().post(
                     _SAFEMODEL_URL,
-                    data=body,
-                    headers={
-                        "Content-Type": f"multipart/form-data; boundary={boundary}"
+                    data={
+                        "classifier_slug": _SLUG,
+                        "version": "0",
+                        "checkpoint_gcs": _CHECKPOINT_GCS,
                     },
-                    method="POST",
+                    files={"image": ("image", payload_bytes, content_type)},
                 )
-                with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT_S) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
+                resp.raise_for_status()
+                data = resp.json()
                 break
-            except urllib.error.HTTPError as e:
-                last_error_reason = f"http_{e.code}"
+            except httpx.HTTPStatusError as e:
+                last_error_reason = f"http_{e.response.status_code}"
+                retryable = e.response.status_code in _RETRYABLE_STATUS_CODES
                 logger.warning(
-                    f"safemodel request failed (attempt {attempt + 1}/{_MAX_RETRIES}, kind={kind}): HTTP {e.code} {e.reason}"
+                    f"safemodel request failed (attempt {attempt + 1}/{_MAX_ATTEMPTS}, kind={kind}): "
+                    f"HTTP {e.response.status_code} {e.response.reason_phrase}"
                 )
-            except Exception:
+            except httpx.TimeoutException:
+                last_error_reason = "timeout"
+                retryable = True
+                logger.warning(
+                    f"safemodel request timed out after {_HTTP_TIMEOUT_S}s (attempt {attempt + 1}/{_MAX_ATTEMPTS}, kind={kind})"
+                )
+            except httpx.TransportError as e:
+                last_error_reason = "exception"
+                retryable = True
+                logger.warning(
+                    f"safemodel request failed (attempt {attempt + 1}/{_MAX_ATTEMPTS}, kind={kind}): {type(e).__name__}: {e}"
+                )
+            except Exception as e:
                 last_error_reason = "exception"
                 logger.warning(
-                    f"safemodel request failed (attempt {attempt + 1}/{_MAX_RETRIES}, kind={kind}): {traceback.format_exc()}"
+                    f"safemodel request failed (attempt {attempt + 1}/{_MAX_ATTEMPTS}, kind={kind}): {type(e).__name__}: {e}"
                 )
-        else:
-            Metrics.counter(f"{_METRIC_PREFIX}.error.count").add(
-                1, attributes={"reason": last_error_reason}
+            if not retryable or attempt + 1 >= _MAX_ATTEMPTS:
+                Metrics.counter(f"{_METRIC_PREFIX}.error.count").add(
+                    1, attributes={"reason": last_error_reason}
+                )
+                return None
+            await asyncio.sleep(
+                random.uniform(_RETRY_BACKOFF_MIN_S, _RETRY_BACKOFF_MAX_S)
             )
-            return None
 
         latency_ms = (time.perf_counter() - start) * 1000.0
         Metrics.histogram(f"{_METRIC_PREFIX}.payload_latency_ms").record(
             latency_ms, attributes={"kind": kind}
         )
 
-        prediction = data.get("prediction")
+        prediction = data.get("prediction") if isinstance(data, dict) else None
         if not prediction:
             Metrics.counter(f"{_METRIC_PREFIX}.error.count").add(
                 1, attributes={"reason": "no_probabilities"}

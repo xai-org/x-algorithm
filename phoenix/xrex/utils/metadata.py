@@ -46,12 +46,126 @@ MetadataFromCheckpoint = namedtuple(
 
 O2_SCHEME = "o2://"
 
+DEFAULT_CHECKPOINT_BUCKET_ENV = "XREX_DEFAULT_CHECKPOINT_BUCKET"
+CHECKPOINT_STORAGE_ENV = "XREX_CHECKPOINT_STORAGE"
+
+O2_INVALID_KEY_CHARS = re.compile(r"[^-_= a-zA-Z0-9.@+()!/]")
+_O2_BUCKET_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_NFS_STORAGE_VALUES = frozenset({"nfs", "fs", "local"})
+_O2_STORAGE_VALUES = frozenset({"o2"})
+
 
 def is_o2_path(path: Optional[str]) -> bool:
     return bool(path) and str(path).startswith(O2_SCHEME)
 
 
+def check_o2_key(key: str) -> None:
+    bad = sorted(set(O2_INVALID_KEY_CHARS.findall(key)))
+    if bad:
+        raise ValueError(
+            f"{key!r} cannot be an O2 object key: it contains {''.join(bad)!r}; O2 allows only "
+            "letters, digits, space and -_=.@+()!/"
+        )
+
+
+def _validate_o2_segment(value: str, label: str) -> str:
+    if not value or "/" in value or value in (".", ".."):
+        raise ValueError(
+            f"{label}={value!r} must be a single path segment when constructing an O2 checkpoint URI"
+        )
+    check_o2_key(value)
+    return value
+
+
+def _default_o2_user() -> str:
+    for var in ("XAI_USER", "K8S_NAMESPACE"):
+        val = (os.environ.get(var) or "").strip()
+        if val:
+            return _validate_o2_segment(val, var)
+    return "unknown_user"
+
+
+def _default_o2_cluster() -> str:
+    for var in ("XAI_CLUSTER", "K8S_CLUSTER_NAME", "KUBE_CLUSTER_NAME"):
+        val = (os.environ.get(var) or "").strip()
+        if val:
+            return _validate_o2_segment(val, var)
+    return "local"
+
+
+def _default_o2_job_name() -> str:
+    for var in ("XAI_JOB_NAME", "XAI_EXPERIMENT"):
+        val = (os.environ.get(var) or "").strip()
+        if val:
+            return _validate_o2_segment(val, var)
+    return "local"
+
+
+def resolve_checkpoint_dir(checkpoint_dir: str | None) -> str | None:
+    if checkpoint_dir is not None:
+        return checkpoint_dir
+
+    raw_storage = os.environ.get(CHECKPOINT_STORAGE_ENV)
+    storage = (raw_storage or "").strip().lower()
+    if storage in _NFS_STORAGE_VALUES:
+        return None
+    if storage and storage not in _O2_STORAGE_VALUES:
+        raise ValueError(
+            f"{CHECKPOINT_STORAGE_ENV}={raw_storage!r} is not supported; "
+            "expected 'nfs' (or 'fs'/'local') or 'o2'"
+        )
+
+    raw_bucket = (os.environ.get(DEFAULT_CHECKPOINT_BUCKET_ENV) or "").strip()
+    if not raw_bucket:
+        if storage in _O2_STORAGE_VALUES:
+            raise ValueError(
+                f"{CHECKPOINT_STORAGE_ENV}={raw_storage!r} requires "
+                f"{DEFAULT_CHECKPOINT_BUCKET_ENV} to be set"
+            )
+        return None
+
+    if "://" in raw_bucket:
+        if not raw_bucket.startswith(O2_SCHEME):
+            raise ValueError(
+                f"{DEFAULT_CHECKPOINT_BUCKET_ENV}={raw_bucket!r}: "
+                f"expected an {O2_SCHEME} URL or bare bucket name"
+            )
+        key = raw_bucket.removeprefix(O2_SCHEME)
+    else:
+        key = raw_bucket
+
+    if not key or key.startswith("/"):
+        raise ValueError(
+            f"{DEFAULT_CHECKPOINT_BUCKET_ENV}={raw_bucket!r} is missing an O2 bucket name"
+        )
+    key = key.rstrip("/")
+
+    parts = key.split("/")
+    bucket = parts[0]
+    if not bucket or bucket in (".", "..") or not _O2_BUCKET_RE.fullmatch(bucket):
+        raise ValueError(
+            f"{DEFAULT_CHECKPOINT_BUCKET_ENV}={raw_bucket!r} has an invalid O2 bucket name {bucket!r}"
+        )
+    prefix_parts = parts[1:]
+    for seg in prefix_parts:
+        if not seg or not seg.strip() or seg in (".", ".."):
+            raise ValueError(
+                f"{DEFAULT_CHECKPOINT_BUCKET_ENV}={raw_bucket!r} contains an invalid path segment"
+            )
+    check_o2_key(key)
+
+    user = _default_o2_user()
+    if prefix_parts and prefix_parts[0] == user:
+        prefix_parts = prefix_parts[1:]
+    cluster = _default_o2_cluster()
+    job_name = _default_o2_job_name()
+    resolved_key = "/".join([bucket, user, *prefix_parts, cluster, job_name])
+    check_o2_key(resolved_key)
+    return f"{O2_SCHEME}{resolved_key}"
+
+
 def split_checkpoint_dir(checkpoint_dir: str | None) -> tuple[Optional[str], Optional[str]]:
+    checkpoint_dir = resolve_checkpoint_dir(checkpoint_dir)
     if checkpoint_dir is None:
         return None, None
     parts = [part.strip() for part in str(checkpoint_dir).split(",")]
@@ -353,23 +467,24 @@ def _search_for_latest_path_manual(search_dir: Path):
     if not search_dir.exists() or not search_dir.is_dir():
         return None
 
-    m1 = PATH1_RE.search(str(search_dir))
-    if not m1:
+    if m1 := PATH1_RE.fullmatch(search_dir.name):
+        candidates: list[tuple[int, str, Path]] = []
+        for candidate, m2 in _matching_subdirs(search_dir, PATH2_RE):
+            if _is_loadable_checkpoint(candidate):
+                candidates.append((int(m1["samples"]), m2["run_id"], candidate))
+        if candidates:
+            elapsed_samples, run_id, path = max(candidates)
+            return run_id, path, elapsed_samples
         return None
-    if m2 := PATH2_RE.search(str(search_dir)):
+
+    if (m1 := PATH1_RE.fullmatch(search_dir.parent.name)) and (
+        m2 := PATH2_RE.fullmatch(search_dir.name)
+    ):
         if _is_loadable_checkpoint(search_dir):
             return m2["run_id"], search_dir, int(m1["samples"])
         return None
 
-    candidates: list[tuple[int, str, Path]] = []
-    for candidate, m2 in _matching_subdirs(search_dir, PATH2_RE):
-        if _is_loadable_checkpoint(candidate):
-            candidates.append((int(m1["samples"]), m2["run_id"], candidate))
-
-    if candidates:
-        elapsed_samples, run_id, path = max(candidates)
-        return run_id, path, elapsed_samples
-    return None
+    return _search_for_latest_path(search_dir)
 
 
 def _search_for_latest_path(search_dir: Path) -> Optional[tuple[str, Path, int]]:
@@ -398,6 +513,41 @@ def _search_for_latest_path(search_dir: Path) -> Optional[tuple[str, Path, int]]
     return None
 
 
+def _filesystem_checkpoint_meta(
+    run_id: str, path: Path, elapsed_samples: int, load_type: LoadType
+) -> CheckpointMeta:
+    completion_data = read_metadata_file(path)
+    checkpoint_index = None
+    if completion_data is not None and completion_data[1] is not None:
+        checkpoint_index = completion_data[1]
+    elapsed_tokens = 0
+    if completion_data is not None:
+        elapsed_tokens = completion_data.elapsed_tokens or 0
+
+    return CheckpointMeta(
+        run_id=run_id,
+        elapsed_samples=elapsed_samples,
+        checkpoint_index=checkpoint_index,
+        path=str(path),
+        load_type=load_type,
+        source="filesystem",
+        format=guess_checkpoint_format(path),
+        elapsed_tokens=elapsed_tokens,
+    )
+
+
+def _read_filesystem_run_info(checkpoint: CheckpointMeta) -> Run:
+    meta_file = Path(checkpoint.path) / "run.json"
+    if not meta_file.exists():
+        raise FileNotFoundError(
+            f"A completed checkpoint was found at {checkpoint.path}, "
+            f"but is missing metadata {meta_file.name!r}"
+        )
+    with meta_file.open("r") as f:
+        data = f.read()
+    return from_json(Run, data)
+
+
 class FileSystemProvider(MetadataProvider):
     def __init__(self, checkpoint_dir: str | Path):
         self.checkpoint_dir = Path(checkpoint_dir)
@@ -415,7 +565,7 @@ class FileSystemProvider(MetadataProvider):
             run_dir = self.checkpoint_dir / run_name
             found = _search_for_latest_path(run_dir)
 
-        if found is None and load is not None:
+        if found is None and load is not None and not is_o2_path(load):
             load_type = LoadType.MANUAL_LOAD
             found = _search_for_latest_path_manual(Path(load))
 
@@ -423,36 +573,10 @@ class FileSystemProvider(MetadataProvider):
             return None
 
         run_id, path, elapsed_samples = found
-
-        completion_data = read_metadata_file(path)
-        checkpoint_index = None
-        if completion_data is not None and completion_data[1] is not None:
-            checkpoint_index = completion_data[1]
-        elapsed_tokens = 0
-        if completion_data is not None:
-            elapsed_tokens = completion_data.elapsed_tokens or 0
-
-        return CheckpointMeta(
-            run_id=run_id,
-            elapsed_samples=elapsed_samples,
-            checkpoint_index=checkpoint_index,
-            path=str(path),
-            load_type=load_type,
-            source="filesystem",
-            format=guess_checkpoint_format(path),
-            elapsed_tokens=elapsed_tokens,
-        )
+        return _filesystem_checkpoint_meta(run_id, path, elapsed_samples, load_type)
 
     def get_run_info(self, checkpoint: CheckpointMeta) -> Run:
-        meta_file = Path(checkpoint.path) / "run.json"
-        if not meta_file.exists():
-            raise FileNotFoundError(
-                f"A completed checkpoint was found at {checkpoint.path}, "
-                f"but is missing metadata {meta_file.name!r}"
-            )
-        with meta_file.open("r") as f:
-            data = f.read()
-        return from_json(Run, data)
+        return _read_filesystem_run_info(checkpoint)
 
     def record_run(self, run: Run, config: Jsonable):
         self.current_config = config
@@ -497,6 +621,38 @@ class FileSystemProvider(MetadataProvider):
             os.symlink(str(path.relative_to(rpath)), symlink)
         except FileExistsError:
             logger.warn("Did not symlink %s as %s because the latter exists", path, symlink)
+
+
+class _ReadOnlyFileSystemLoadProvider(MetadataProvider):
+    def discover_checkpoint(
+        self, run_name: Optional[str], load: Optional[str] = None
+    ) -> Optional[CheckpointMeta]:
+        del run_name
+        if load is None or is_o2_path(load):
+            return None
+        found = _search_for_latest_path_manual(Path(load))
+        if found is None:
+            return None
+        run_id, path, elapsed_samples = found
+        return _filesystem_checkpoint_meta(run_id, path, elapsed_samples, LoadType.MANUAL_LOAD)
+
+    def get_run_info(self, checkpoint: CheckpointMeta) -> Run:
+        return _read_filesystem_run_info(checkpoint)
+
+    def record_run(self, run: Run, config: Jsonable):
+        return
+
+    def record_checkpoint(
+        self,
+        run: Run,
+        base_dir: str | None,
+        elapsed_samples: int,
+        checkpoint_index: int,
+        checkpoint_ttl: int,
+        elapsed_tokens: int,
+        step: int,
+    ):
+        return
 
 
 @dataclass
@@ -648,6 +804,7 @@ def build_metadata_manager(
 ) -> MetadataManager:
     from xrex.utils import checkpoint_o2
 
+    checkpoint_dir = resolve_checkpoint_dir(checkpoint_dir)
     o2_only = checkpoint_o2.is_o2_only(checkpoint_dir)
     local_dir = checkpoint_dir_or_default(checkpoint_dir)
     if direct_o2 and o2_only:
@@ -659,6 +816,7 @@ def build_metadata_manager(
                     required=True,
                     direct=True,
                 ),
+                _ReadOnlyFileSystemLoadProvider(),
             ]
         )
     return MetadataManager(

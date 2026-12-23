@@ -19,6 +19,7 @@ from xrex.data.recsys.feature_config import (
 )
 from xrex.data.recsys.recsys_batch import EMBEDDING_CONFIG
 from xrex.data.recsys.sequence_packing import BetaLengthDistribution
+from xrex.models.entry_token import EntryTokenConfig, EntryWatchHeadConfig
 from xrex.models.fp8 import Fp8Gemms
 from xrex.models.page_critic_only import PAGE_CRITIC_ONLY_PARAM_REGEX, PageCriticOnlyConfig
 from xrex.models.page_rl import PAGE_PARAM_REGEX, PageRlConfig
@@ -623,6 +624,17 @@ def _immersive_page_rl_cread_critic_only() -> dict:
     }
 
 
+def _immersive_page_rl_cread_critic_only_entry() -> dict:
+    base = _immersive_page_rl_cread_critic_only()
+    return {
+        **base,
+        "entry_token": True,
+        "entry_token_initial_only": True,
+        "entry_token_dropout": 0.1,
+        "feature_prep": replace(base["feature_prep"], enable_entry_token=True),
+    }
+
+
 MODEL_CFGS = {
     "home_direct_packed": _make_cfg(
         {
@@ -710,6 +722,13 @@ MODEL_CFGS = {
     ),
     "immersive_page_rl_cread_critic_only": _make_cfg(
         _immersive_page_rl_cread_critic_only(),
+        user_vocab_size=100_000_000,
+        item_vocab_size=100_000_000,
+        author_vocab_size=30_000_000,
+        ip_vocab_size=10_000_000,
+    ),
+    "immersive_page_rl_cread_critic_only_entry": _make_cfg(
+        _immersive_page_rl_cread_critic_only_entry(),
         user_vocab_size=100_000_000,
         item_vocab_size=100_000_000,
         author_vocab_size=30_000_000,
@@ -984,6 +1003,10 @@ def make_trainer(config_name: str, mparams: dict, dataset_type: str) -> RecsysTr
             pad_token=PAD_TOKEN,
             act_l2_weight=5e-7,
             page_rl=mparams.get("page_rl", PageRlConfig()),
+            entry_token=EntryTokenConfig(
+                enabled=mparams.get("entry_token", False),
+                watch_head=mparams.get("entry_watch_head", EntryWatchHeadConfig()),
+            ),
             num_continuous_actions=mparams["num_continuous_actions"],
             continuous_action_losses=[
                 ContinuousActionLossConfig(

@@ -1,11 +1,12 @@
 use super::{Role, Row, Subject};
 use crate::models::{
-    ClientSwitch, CommunityModeration, LimitedEngagementReason, PostCandidate, TweetFeatures,
-    Verdict, ViewerFeatures,
+    ClientSwitch, CommunityModeration, LimitedEngagementReason, PostCandidate, TombstoneReason,
+    TweetFeatures, Verdict, ViewerFeatures,
 };
 use crate::rules::fixtures::{
-    allow, author_viewer, candidate, dropped, limited, on_client, viewer, VIEWER_ID,
+    allow, author_viewer, candidate, dropped, limited, on_client, tombstoned, viewer, VIEWER_ID,
 };
+use crate::rules::SafetyLevel::ConversationFocalTweet;
 use std::num::NonZeroU64;
 use xai_visibility_filtering::models::FilteredReason;
 
@@ -90,7 +91,17 @@ pub(super) fn rows() -> Vec<Row> {
                 ),
                 (Role::Author, allow()),
             ],
-            at: vec![],
+            at: vec![
+                (
+                    ConversationFocalTweet,
+                    Role::each([Role::NonFollower, Role::Follower, Role::LoggedOut]),
+                    tombstoned(
+                        TombstoneReason::CommunityTweetHidden,
+                        "hidden_community_tweet/tombstone/community_tweet_hidden",
+                    ),
+                ),
+                (ConversationFocalTweet, Role::Author, allow()),
+            ],
         },
         Row {
             name: "hidden_community_post_moderator",
@@ -120,7 +131,17 @@ pub(super) fn rows() -> Vec<Row> {
                 ),
                 (Role::Author, allow()),
             ],
-            at: vec![],
+            at: vec![
+                (
+                    ConversationFocalTweet,
+                    Role::each([Role::NonFollower, Role::Follower, Role::LoggedOut]),
+                    tombstoned(
+                        TombstoneReason::Unspecified,
+                        "author_removed_community_tweet/tombstone/unspecified",
+                    ),
+                ),
+                (ConversationFocalTweet, Role::Author, allow()),
+            ],
         },
         Row {
             name: "author_removed_community_post_moderator",

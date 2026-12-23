@@ -1,13 +1,18 @@
 use super::{Role, Row, Subject};
+use crate::hydration::Hydrator;
 use crate::models::{
-    AuthorFeatures, ClientCapability, ClientSwitch, LimitedEngagementReason, PostCandidate,
-    RequestFacts, TweetFeatures, ViewerFeatures,
+    AuthorFeatures, ClientCapability, ClientSwitch, HomeTimelineMutedKeywords,
+    LimitedEngagementReason, NotificationMutedKeywords, PostCandidate, PostText, RequestFacts,
+    TombstoneReason, TweetFeatures, Viewer, ViewerFeatures, ViewerProfile,
 };
 use crate::rules::fixtures::{
-    allow, candidate, dropped, limited, tweet_candidate, viewer, VIEWER_ID,
+    allow, candidate, dropped, limited, tombstoned, tweet_candidate, viewer, AUTHOR_ID, VIEWER_ID,
 };
-use crate::rules::SafetyLevel::{TimelineHome, TimelineHomeHydration};
+use crate::rules::SafetyLevel::{
+    ConversationFocalTweet, ExploreNsfwRecommendations, TimelineHome, TimelineHomeHydration,
+};
 use std::num::NonZeroU64;
+use xai_core_entities::entities::{GizmoduckMutedKeyword, MuteOption, MuteSurface};
 use xai_visibility_filtering::models::FilteredReason;
 
 pub(super) fn rows() -> Vec<Row> {
@@ -43,6 +48,77 @@ pub(super) fn rows() -> Vec<Row> {
                 t.community_id = NonZeroU64::new(500);
             })),
             expect: vec![(Role::NonFollower, allow())],
+            at: vec![
+                (
+                    ExploreNsfwRecommendations,
+                    Role::each([Role::NonFollower, Role::Author]),
+                    dropped(
+                        FilteredReason::UnspecifiedReason,
+                        "outer_community_tweet/drop/unspecified",
+                    ),
+                ),
+                (
+                    ExploreNsfwRecommendations,
+                    Role::InnerQuoted(Box::new(Role::NonFollower)),
+                    allow(),
+                ),
+            ],
+        },
+        Row {
+            name: "muted_keyword_home_timeline",
+            subject: Subject::Post(
+                candidate()
+                    .with_tweet_features(TweetFeatures {
+                        text: PostText::from("spoiler alert"),
+                        ..Default::default()
+                    })
+                    .with_edge(Hydrator::Follows)
+                    .build(),
+            ),
+            expect: vec![
+                (
+                    Role::As(
+                        "muting_follower",
+                        home_timeline_muting(VIEWER_ID, "spoiler"),
+                    ),
+                    dropped(
+                        FilteredReason::UnspecifiedReason,
+                        "muted_keyword_home_timeline/drop/unspecified",
+                    ),
+                ),
+                (
+                    Role::As("muting_author", home_timeline_muting(AUTHOR_ID, "spoiler")),
+                    allow(),
+                ),
+            ],
+            at: vec![],
+        },
+        Row {
+            name: "muted_keyword_notifications_on_post",
+            subject: Subject::Post(
+                candidate()
+                    .with_tweet_features(TweetFeatures {
+                        text: PostText::from("spoiler alert"),
+                        ..Default::default()
+                    })
+                    .build(),
+            ),
+            expect: vec![
+                (
+                    Role::As(
+                        "muting_non_follower",
+                        notifications_muting(VIEWER_ID, "spoiler"),
+                    ),
+                    dropped(
+                        FilteredReason::UnspecifiedReason,
+                        "muted_keyword/drop/unspecified",
+                    ),
+                ),
+                (
+                    Role::As("muting_author", notifications_muting(AUTHOR_ID, "spoiler")),
+                    allow(),
+                ),
+            ],
             at: vec![],
         },
         Row {
@@ -73,7 +149,25 @@ pub(super) fn rows() -> Vec<Row> {
                 ),
                 (Role::Author, allow()),
             ],
-            at: vec![],
+            at: vec![
+                (
+                    ConversationFocalTweet,
+                    Role::Follower,
+                    tombstoned(
+                        TombstoneReason::Unspecified,
+                        "protected_community_tweet/tombstone/unspecified",
+                    ),
+                ),
+                (
+                    ConversationFocalTweet,
+                    Role::NonFollower,
+                    tombstoned(
+                        TombstoneReason::ProtectedAuthor,
+                        "protected_author/tombstone",
+                    ),
+                ),
+                (ConversationFocalTweet, Role::Author, allow()),
+            ],
         },
         Row {
             name: "stale_edit",
@@ -158,4 +252,44 @@ pub(super) fn rows() -> Vec<Row> {
 
 fn stale_candidate() -> PostCandidate {
     tweet_candidate(|t| t.latest_edit_tweet_id = Some(2))
+}
+
+fn notifications_muting(viewer_id: u64, keyword: &str) -> ViewerFeatures {
+    let keywords = [GizmoduckMutedKeyword {
+        id: 1,
+        keyword: keyword.to_owned(),
+        mute_surfaces: vec![MuteSurface::Notifications],
+        mute_options: vec![MuteOption::ExcludeFollowingAccounts],
+    }];
+    ViewerFeatures {
+        viewer: Viewer::LoggedIn {
+            id: viewer_id,
+            profile: ViewerProfile {
+                notification_muted_keywords: NotificationMutedKeywords::of(&keywords, &[]),
+                ..ViewerProfile::default()
+            },
+            has_age_verified_18_label: false,
+        },
+        facts: RequestFacts::default(),
+    }
+}
+
+fn home_timeline_muting(viewer_id: u64, keyword: &str) -> ViewerFeatures {
+    let keywords = [GizmoduckMutedKeyword {
+        id: 1,
+        keyword: keyword.to_owned(),
+        mute_surfaces: vec![MuteSurface::HomeTimeline],
+        mute_options: vec![MuteOption::ExcludeFollowingAccounts],
+    }];
+    ViewerFeatures {
+        viewer: Viewer::LoggedIn {
+            id: viewer_id,
+            profile: ViewerProfile {
+                home_timeline_muted_keywords: HomeTimelineMutedKeywords::of(&keywords),
+                ..ViewerProfile::default()
+            },
+            has_age_verified_18_label: false,
+        },
+        facts: RequestFacts::default(),
+    }
 }

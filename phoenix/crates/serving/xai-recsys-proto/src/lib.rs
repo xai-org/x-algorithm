@@ -7,11 +7,14 @@ mod pb {
 }
 
 pub use pb::*;
+pub use retrieval_response::RetrieveTopKCandidatesResponse;
 
 pub mod brand_engagement;
 pub mod grok_topics;
 pub mod installed_apps;
 pub mod purchase_value;
+pub mod retrieval_response;
+pub mod served_post_head_outputs;
 pub mod starter_packs;
 
 pub const SAFETY_BIT_AUTHOR_NSFW: u64 = 1 << 2;
@@ -325,6 +328,7 @@ mod tests {
             favorite_weight: 0.5,
             share_via_copy_link_weight: 2.0,
             completion_weight: 3.0,
+            completion_min_duration_ms: 10_000.0,
             ..Default::default()
         };
         let old =
@@ -335,6 +339,7 @@ mod tests {
         let from_old = RankingScoreWeights::decode(old.encode_to_vec().as_slice()).unwrap();
         assert_eq!(from_old.favorite_weight, 0.5);
         assert_eq!(from_old.completion_weight, 0.0);
+        assert_eq!(from_old.completion_min_duration_ms, 0.0);
     }
 
     #[test]

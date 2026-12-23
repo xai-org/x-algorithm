@@ -201,6 +201,9 @@ pub struct ViewerProfile {
     pub has_blink_label: bool,
     pub notification_filters: NotificationFilters,
     pub notification_muted_keywords: NotificationMutedKeywords,
+    pub home_timeline_muted_keywords: HomeTimelineMutedKeywords,
+    pub reply_muted_keywords: ReplyMutedKeywords,
+    pub restricted_keywords: RestrictedKeywords,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -263,6 +266,179 @@ impl NotificationMutedKeywords {
             .as_ref()
             .is_some_and(|mutes| matches(&mutes.excluding_followed, text))
     }
+
+    pub fn has_from_anyone(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|mutes| !mutes.from_anyone.is_empty())
+    }
+
+    pub fn has_excluding_followed(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|mutes| !mutes.excluding_followed.is_empty())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.has_from_anyone() && !self.has_excluding_followed()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HomeTimelineMutedKeywords(Option<Box<UserMutes>>);
+
+impl HomeTimelineMutedKeywords {
+    pub fn of(keywords: &[GizmoduckMutedKeyword]) -> Self {
+        let mut home = keywords
+            .iter()
+            .filter(|keyword| keyword.mute_surfaces.contains(&MuteSurface::HomeTimeline))
+            .peekable();
+        if home.peek().is_none() {
+            return Self(None);
+        }
+        Self(Some(Box::new(tokenized(
+            home.map(|keyword| keyword.keyword.as_str()),
+        ))))
+    }
+
+    pub fn mutes(&self, text: &PostText) -> bool {
+        self.0.as_ref().is_some_and(|mutes| matches(mutes, text))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.as_ref().is_none_or(|mutes| mutes.is_empty())
+    }
+}
+
+impl PartialEq for HomeTimelineMutedKeywords {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_deref().map(UserMutes::phrases) == other.0.as_deref().map(UserMutes::phrases)
+    }
+}
+
+impl Eq for HomeTimelineMutedKeywords {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReplyMutedKeywords(Option<Box<NamedMutes>>);
+
+#[derive(Clone, Debug)]
+struct NamedMutes {
+    from_anyone: UserMutes,
+    from_anyone_keywords: Vec<String>,
+    excluding_followed: UserMutes,
+    excluding_followed_keywords: Vec<String>,
+}
+
+impl ReplyMutedKeywords {
+    pub fn of(keywords: &[GizmoduckMutedKeyword]) -> Self {
+        let (excluding_followed, from_anyone): (Vec<_>, Vec<_>) = keywords
+            .iter()
+            .filter(|keyword| keyword.mute_surfaces.contains(&MuteSurface::TweetReplies))
+            .partition(|keyword| {
+                keyword
+                    .mute_options
+                    .contains(&MuteOption::ExcludeFollowingAccounts)
+            });
+        if from_anyone.is_empty() && excluding_followed.is_empty() {
+            return Self(None);
+        }
+        Self(Some(Box::new(NamedMutes {
+            from_anyone: tokenized(from_anyone.iter().map(|keyword| keyword.keyword.as_str())),
+            from_anyone_keywords: from_anyone
+                .iter()
+                .map(|keyword| keyword.keyword.clone())
+                .collect(),
+            excluding_followed: tokenized(
+                excluding_followed
+                    .iter()
+                    .map(|keyword| keyword.keyword.as_str()),
+            ),
+            excluding_followed_keywords: excluding_followed
+                .iter()
+                .map(|keyword| keyword.keyword.clone())
+                .collect(),
+        })))
+    }
+
+    pub fn matched_from_anyone(&self, text: &PostText) -> Option<&str> {
+        let mutes = self.0.as_ref()?;
+        first_match(&mutes.from_anyone, &mutes.from_anyone_keywords, text)
+    }
+
+    pub fn matched_excluding_followed(&self, text: &PostText) -> Option<&str> {
+        let mutes = self.0.as_ref()?;
+        first_match(
+            &mutes.excluding_followed,
+            &mutes.excluding_followed_keywords,
+            text,
+        )
+    }
+
+    pub fn has_from_anyone(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|mutes| !mutes.from_anyone.is_empty())
+    }
+
+    pub fn has_excluding_followed(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|mutes| !mutes.excluding_followed.is_empty())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.has_from_anyone() && !self.has_excluding_followed()
+    }
+}
+
+impl PartialEq for NamedMutes {
+    fn eq(&self, other: &Self) -> bool {
+        self.from_anyone_keywords == other.from_anyone_keywords
+            && self.excluding_followed_keywords == other.excluding_followed_keywords
+    }
+}
+
+impl Eq for NamedMutes {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestrictedKeywords(Option<Box<RestrictedMutes>>);
+
+#[derive(Clone, Debug)]
+struct RestrictedMutes(UserMutes);
+
+impl RestrictedKeywords {
+    pub fn of(restricted_keywords: &[String]) -> Self {
+        if restricted_keywords.is_empty() {
+            return Self(None);
+        }
+        Self(Some(Box::new(RestrictedMutes(tokenized(
+            restricted_keywords.iter().map(String::as_str),
+        )))))
+    }
+
+    pub fn matches(&self, text: &PostText) -> bool {
+        self.0.as_ref().is_some_and(|mutes| matches(&mutes.0, text))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.as_ref().is_none_or(|mutes| mutes.0.is_empty())
+    }
+}
+
+impl PartialEq for RestrictedMutes {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.phrases() == other.0.phrases()
+    }
+}
+
+impl Eq for RestrictedMutes {}
+
+fn first_match<'a>(mutes: &UserMutes, keywords: &'a [String], text: &PostText) -> Option<&'a str> {
+    if mutes.is_empty() {
+        return None;
+    }
+    let index = *mutes.find(&TOKENIZER.tokenize(&text.lossy())).first()?;
+    keywords.get(index).map(String::as_str)
 }
 
 fn tokenized<'k>(keywords: impl Iterator<Item = &'k str>) -> UserMutes {

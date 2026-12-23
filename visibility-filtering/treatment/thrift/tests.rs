@@ -1,9 +1,10 @@
 use super::*;
 use crate::models::VerdictAction;
 use crate::rules::fixtures::{
-    allow, appealed, blurred, blurred_and_limited, dropped, fosnr, label_interstitial,
-    legacy_interstitial, limited, limited_for, local_laws_withheld, tombstoned,
-    trusted_friends_dropped, verify_blurred, with_label_interstitial,
+    allow, appealed, blurred, blurred_and_limited, dropped, fosnr, fosnr_abusive_quality,
+    fosnr_level, label_interstitial, legacy_interstitial, limited, limited_for,
+    local_laws_withheld, tombstoned, trusted_friends_dropped, verify_blurred,
+    with_label_interstitial,
 };
 use crate::rules::RuleId;
 use crate::treatment::proto_action;
@@ -101,7 +102,7 @@ struct Projected {
     rows: &'static [(&'static str, &'static str)],
 }
 
-fn verdict_cases() -> [(Verdict, Projected); 21] {
+fn verdict_cases() -> [(Verdict, Projected); 25] {
     let proto_drop = Kind::Drop(vf_pb::DropReason {});
     let tombstone = |reason, code| {
         (
@@ -194,6 +195,7 @@ fn verdict_cases() -> [(Verdict, Projected); 21] {
             },
         ),
         tombstone(TombstoneReason::Bounced, 2),
+        tombstone(TombstoneReason::NsfwLoggedOut, 10),
         tombstone(TombstoneReason::SensitiveViewerAgeVerification, 30),
         tombstone(TombstoneReason::UpdateAppIos, 31),
         tombstone(TombstoneReason::UpdateAppAndroid, 32),
@@ -311,6 +313,83 @@ fn verdict_cases() -> [(Verdict, Projected); 21] {
         ),
         appeal(AppealablePolicy::VIOLENT_SPEECH, 3),
         appeal(AppealablePolicy::ABUSE, 1),
+        (
+            fosnr_abusive_quality(true, false, "fosnr_abusive_quality_rule"),
+            Projected {
+                thrift: Some(Action::TweetInterstitial(TweetInterstitial {
+                    soft_intervention: Some(ThriftSoftIntervention {
+                        soft_intervention_reason: Some(SoftInterventionReason::Fosnr(Box::new(
+                            AppealableReason::new(
+                                1,
+                                Box::new(action::AppealablePolicy::ABUSE),
+                                true,
+                                false,
+                            ),
+                        ))),
+                        engagement_nudge: Some(false),
+                        suppress_autoplay: Some(true),
+                        warning: None,
+                        details_url: None,
+                        display_type: Some(SoftInterventionDisplayType::FOSNR),
+                    }),
+                    avoid: Some(Avoid::new(None, Some(BrandSafetyRiskLevel::NORMAL), None)),
+                    abusive_quality: Some(ConversationSectionAbusiveQuality::new()),
+                    ..TweetInterstitial::default()
+                })),
+                proto: Kind::Allow(true),
+                reason: None,
+                label: "soft_intervention",
+                rows: &[("fosnr_abusive_quality_rule", "soft_intervention")],
+            },
+        ),
+        (
+            label_interstitial(
+                LabelInterstitial::Fosnr(FosnrReason {
+                    policy: AppealablePolicy::HATEFUL_CONDUCT,
+                    level: 3,
+                    proactive: true,
+                    appeal_submitted: false,
+                }),
+                "fosnr_hateful_conduct/label_interstitial",
+                None,
+            ),
+            Projected {
+                thrift: Some(Action::TweetInterstitial(TweetInterstitial {
+                    interstitial: Some(AnyInterstitial::Interstitial(Interstitial::new(
+                        InterstitialReason::FosnrReason(Box::new(AppealableReason::new(
+                            3,
+                            Box::new(action::AppealablePolicy::HATEFUL_CONDUCT),
+                            true,
+                            false,
+                        ))),
+                        None,
+                    ))),
+                    avoid: Some(Avoid::new(None, Some(BrandSafetyRiskLevel::NORMAL), None)),
+                    ..TweetInterstitial::default()
+                })),
+                proto: Kind::Allow(true),
+                reason: None,
+                label: "tweet_interstitial",
+                rows: &[("fosnr_hateful_conduct/label_interstitial", "interstitial")],
+            },
+        ),
+        (
+            label_interstitial(
+                LabelInterstitial::AuthorMediaWarning(AuthorMediaWarningReason::Nudity),
+                "nsfw_high_precision/author_warning/nudity",
+                None,
+            ),
+            Projected {
+                thrift: Some(Action::Interstitial(Interstitial::new(
+                    InterstitialReason::Nudity(true),
+                    None,
+                ))),
+                proto: Kind::Allow(true),
+                reason: None,
+                label: "interstitial",
+                rows: &[("nsfw_high_precision/author_warning/nudity", "interstitial")],
+            },
+        ),
     ]
 }
 
@@ -848,60 +927,103 @@ fn a_learn_more_prompt_links_its_subtext_in_the_request_language() {
 
 #[test]
 fn each_quote_rerender_sends_tweetypies_filtered_reason() {
+    use crate::models::TombstoneReason as TR;
     use crate::rules::QuoteEntries;
-    use strum::VariantArray;
     use ThriftFilteredReason as T;
-    let sent: Vec<(SafetyLevel, RuleId, TweetFieldsResultState)> = SafetyLevel::VARIANTS
-        .iter()
-        .flat_map(|&level| {
-            let rerenders = match level.spec().quote_entries() {
-                QuoteEntries::JudgedWithQuotePass { rerenders } => rerenders,
-                QuoteEntries::NotJudged | QuoteEntries::Judged => &[],
-            };
-            rerenders
-                .iter()
-                .map(move |&(by, reason)| (level, by, rerendered_state(reason)))
-        })
-        .collect();
-    let expected: Vec<_> = [
-        (RuleId::DeactivatedAuthor, T::AuthorIsDeactivated(true)),
-        (RuleId::ErasedAuthor, T::AuthorIsDeactivated(true)),
-        (RuleId::OffboardedAuthor, T::AuthorAccountIsInactive(true)),
-        (RuleId::SuspendedAuthor, T::AuthorIsSuspended(true)),
-        (
-            RuleId::QuotedAuthorBlocksQuotingAuthor,
-            T::AuthorBlockViewer(true),
-        ),
-        (RuleId::ViewerBlocksAuthor, T::UnspecifiedReason(true)),
-        (
-            RuleId::QuotedViewerMutesAuthorNotFollowing,
-            T::UnspecifiedReason(true),
-        ),
-        (RuleId::ProtectedQuotedAuthor, T::AuthorIsProtected(true)),
-    ]
-    .into_iter()
-    .map(|(rule, reason)| {
-        (
-            rule,
-            TweetFieldsResultState::Filtered(TweetFieldsResultFiltered::new(reason)),
-        )
-    })
-    .collect();
-    let expected: Vec<_> = SafetyLevel::VARIANTS
-        .iter()
-        .filter(|level| {
-            matches!(
-                level.spec().quote_entries(),
-                QuoteEntries::JudgedWithQuotePass { .. }
-            )
-        })
-        .flat_map(|&level| {
-            expected
-                .iter()
-                .map(move |(rule, state)| (level, *rule, state.clone()))
-        })
-        .collect();
-    assert_eq!(sent, expected);
+
+    let rendered_for = |level: SafetyLevel| -> Vec<(RuleId, Option<TweetFieldsResultState>)> {
+        let QuoteEntries::JudgedWithQuotePass { rerenders } = level.spec().quote_entries() else {
+            return Vec::new();
+        };
+        rerenders
+            .iter()
+            .map(|&(by, reason)| (by, reason.map(rerendered_state)))
+            .collect()
+    };
+    let filtered = |reason| {
+        Some(TweetFieldsResultState::Filtered(
+            TweetFieldsResultFiltered::new(reason),
+        ))
+    };
+    let tombstoned = |reason| {
+        filtered(T::SafetyResult(ThriftSafetyResult::new(
+            None,
+            Action::Tombstone(Tombstone::new(Some(tombstone_reason(reason)), None)),
+        )))
+    };
+
+    assert_eq!(
+        rendered_for(SafetyLevel::TimelineHomeHydration),
+        vec![
+            (
+                RuleId::DeactivatedAuthor,
+                filtered(T::AuthorIsDeactivated(true))
+            ),
+            (RuleId::ErasedAuthor, filtered(T::AuthorIsDeactivated(true))),
+            (
+                RuleId::OffboardedAuthor,
+                filtered(T::AuthorAccountIsInactive(true))
+            ),
+            (
+                RuleId::SuspendedAuthor,
+                filtered(T::AuthorIsSuspended(true))
+            ),
+            (
+                RuleId::QuotedAuthorBlocksQuotingAuthor,
+                filtered(T::AuthorBlockViewer(true)),
+            ),
+            (
+                RuleId::ViewerBlocksAuthor,
+                filtered(T::UnspecifiedReason(true))
+            ),
+            (
+                RuleId::QuotedViewerMutesAuthorNotFollowing,
+                filtered(T::UnspecifiedReason(true)),
+            ),
+            (
+                RuleId::ProtectedQuotedAuthor,
+                filtered(T::AuthorIsProtected(true))
+            ),
+        ]
+    );
+    assert_eq!(
+        rendered_for(SafetyLevel::ConversationFocalTweet),
+        vec![
+            (RuleId::DeactivatedAuthor, tombstoned(TR::DeactivatedAuthor)),
+            (RuleId::ErasedAuthor, tombstoned(TR::DeactivatedAuthor)),
+            (RuleId::OffboardedAuthor, tombstoned(TR::Unspecified)),
+            (RuleId::SuspendedAuthor, tombstoned(TR::SuspendedAuthor)),
+            (
+                RuleId::QuotedAuthorBlocksQuotingAuthor,
+                filtered(T::AuthorBlockViewer(true)),
+            ),
+            (RuleId::ViewerBlocksAuthor, None),
+            (RuleId::QuotedViewerMutesAuthorNotFollowing, None),
+            (
+                RuleId::ProtectedQuotedAuthor,
+                tombstoned(TR::ProtectedAuthor)
+            ),
+        ]
+    );
+    assert_eq!(
+        rendered_for(SafetyLevel::ConversationReply),
+        [
+            (RuleId::DeactivatedAuthor, TR::DeactivatedAuthor),
+            (RuleId::ErasedAuthor, TR::Unspecified),
+            (RuleId::OffboardedAuthor, TR::Unspecified),
+            (RuleId::SuspendedAuthor, TR::SuspendedAuthor),
+            (
+                RuleId::QuotedAuthorBlocksQuotingAuthor,
+                TR::AuthorBlocksViewer,
+            ),
+            (RuleId::ViewerBlocksAuthor, TR::Unspecified),
+            (RuleId::QuotedViewerMutesAuthorNotFollowing, TR::Unspecified),
+            (RuleId::ProtectedQuotedAuthor, TR::ProtectedAuthor),
+        ]
+        .into_iter()
+        .map(|(rule, reason)| (rule, tombstoned(reason)))
+        .collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -996,6 +1118,24 @@ fn every_verdict_combination_obeys_non_composition_projection_and_reason_complet
     for verdict in [
         fosnr(true, false, "fosnr_si"),
         fosnr(false, true, "fosnr_si"),
+        fosnr_level(
+            AppealablePolicy::HATEFUL_CONDUCT,
+            3,
+            true,
+            false,
+            "fosnr_si",
+        ),
+        fosnr_abusive_quality(true, false, "fosnr_aq"),
+        Verdict::Fosnr(Decided {
+            value: Notice::Interstitial(FosnrReason {
+                policy: AppealablePolicy::HATEFUL_CONDUCT,
+                level: 3,
+                proactive: true,
+                appeal_submitted: false,
+            }),
+            id: RuleId::FosnrHatefulConduct,
+            by: "fosnr_int",
+        }),
         appealed(AppealablePolicy::ABUSE, 1, true, false, "fosnr_ap"),
         appealed(AppealablePolicy::VIOLENT_SPEECH, 3, false, true, "fosnr_ap"),
     ] {
@@ -1010,10 +1150,6 @@ fn every_verdict_combination_obeys_non_composition_projection_and_reason_complet
             panic!("FOSNR must project as TweetInterstitial: {verdict:?}");
         };
         assert!(
-            ti.interstitial.is_none(),
-            "FOSNR never composes with interstitial"
-        );
-        assert!(
             ti.media_action.is_none(),
             "FOSNR never composes with media_action"
         );
@@ -1027,19 +1163,47 @@ fn every_verdict_combination_obeys_non_composition_projection_and_reason_complet
                 value: Notice::SoftIntervention(_),
                 ..
             }) => {
+                assert!(ti.interstitial.is_none());
                 assert!(ti.soft_intervention.is_some());
+                assert!(ti.abusive_quality.is_none());
                 assert!(ti.appealable.is_none());
                 assert!(ti.limited_engagements.is_none());
                 assert_eq!(verdict_action(&verdict), VerdictAction::SoftIntervention);
             }
             Verdict::Fosnr(Decided {
+                value: Notice::SoftInterventionAbusiveQuality(_),
+                ..
+            }) => {
+                assert!(ti.interstitial.is_none());
+                assert!(ti.soft_intervention.is_some());
+                assert!(ti.abusive_quality.is_some());
+                assert!(ti.appealable.is_none());
+                assert!(ti.limited_engagements.is_none());
+                assert!(result.reason.is_some());
+                assert_eq!(verdict_action(&verdict), VerdictAction::SoftIntervention);
+            }
+            Verdict::Fosnr(Decided {
+                value: Notice::Interstitial(_),
+                ..
+            }) => {
+                assert!(ti.interstitial.is_some());
+                assert!(ti.soft_intervention.is_none());
+                assert!(ti.abusive_quality.is_none());
+                assert!(ti.appealable.is_none());
+                assert!(ti.limited_engagements.is_none());
+                assert!(result.reason.is_some());
+                assert_eq!(verdict_action(&verdict), VerdictAction::Interstitial);
+            }
+            Verdict::Fosnr(Decided {
                 value: Notice::Appealable(_),
                 ..
             }) => {
+                assert!(result.reason.is_some());
+                assert!(ti.interstitial.is_none());
                 assert!(ti.soft_intervention.is_none());
+                assert!(ti.abusive_quality.is_none());
                 assert!(ti.appealable.is_some());
                 assert!(ti.limited_engagements.is_none());
-                assert!(result.reason.is_some());
                 assert_eq!(verdict_action(&verdict), VerdictAction::Appealable);
             }
             Verdict::Withheld(_) | Verdict::Shown { .. } => unreachable!(),
@@ -1049,7 +1213,7 @@ fn every_verdict_combination_obeys_non_composition_projection_and_reason_complet
         assert!(reason.is_none());
     }
 
-    let label_interstitials: [Option<LabelInterstitial>; 3] = [
+    let label_interstitials: [Option<LabelInterstitial>; 8] = [
         None,
         Some(LabelInterstitial::PublicInterest(PublicInterest {
             reason: SafetyResultReason::ONE_OFF,
@@ -1061,6 +1225,18 @@ fn every_verdict_combination_obeys_non_composition_projection_and_reason_complet
                 link: Some("https://help.x.com/emergency".to_owned()),
             },
         ))),
+        Some(LabelInterstitial::Fosnr(FosnrReason {
+            policy: AppealablePolicy::ABUSE,
+            level: 3,
+            proactive: true,
+            appeal_submitted: false,
+        })),
+        Some(LabelInterstitial::AuthorMediaWarning(
+            AuthorMediaWarningReason::Violence,
+        )),
+        Some(LabelInterstitial::ViewerBlocksAuthor),
+        Some(LabelInterstitial::ViewerMutesAuthor),
+        Some(LabelInterstitial::MatchesMutedKeyword("spoiler".to_owned())),
     ];
     let medias: [Option<MediaRestriction>; 4] = [
         None,
@@ -1116,10 +1292,20 @@ fn every_verdict_combination_obeys_non_composition_projection_and_reason_complet
                     assert_eq!(proto.kind, Some(Kind::Allow(true)), "{verdict:?}");
                     assert!(reason.is_none());
                 }
-                let expected_action = match (li.is_some(), media.is_some(), engagement.is_some()) {
-                    (false, false, false) => VerdictAction::Allow,
-                    (false, true, false) => VerdictAction::Interstitial,
-                    (false, false, true) => VerdictAction::LimitedEngagement,
+                let expected_action = match (li, media.is_some(), engagement.is_some()) {
+                    (None, false, false) => VerdictAction::Allow,
+                    (None, true, false)
+                    | (
+                        Some(
+                            LabelInterstitial::AuthorMediaWarning(_)
+                            | LabelInterstitial::ViewerBlocksAuthor
+                            | LabelInterstitial::ViewerMutesAuthor
+                            | LabelInterstitial::MatchesMutedKeyword(_),
+                        ),
+                        false,
+                        false,
+                    ) => VerdictAction::Interstitial,
+                    (None, false, true) => VerdictAction::LimitedEngagement,
                     _ => VerdictAction::TweetInterstitial,
                 };
                 assert_eq!(verdict_action(&verdict), expected_action, "{verdict:?}");

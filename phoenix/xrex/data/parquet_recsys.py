@@ -53,6 +53,12 @@ from xrex.data.recsys import long_term_author_profile as author_profile
 from xrex.data.recsys import teacher_ad_table as teacher_ad
 from xrex.data.recsys.array_allocator import ArrayAllocator
 from xrex.data.recsys.constants import CONVERSION_DELAY_NONE, SEARCH_TEACHER_LOGIT_COLUMNS
+from xrex.data.recsys.entry_token import (
+    ENTRY_ROLE_KEY,
+    ENTRY_WATCH_LABEL_KEY,
+    ENTRY_WATCH_NO_LABEL,
+    empty_entry_arrays,
+)
 from xrex.data.recsys.ranker_group_features import KEY as RANKER_GROUP_FEATURES_KEY
 from xrex.data.recsys.ranker_group_features import NUM_FEATURES as NUM_RANKER_GROUP_FEATURES
 from xrex.data.recsys.ranker_group_features import RankerGroupFeatureReader
@@ -1892,6 +1898,14 @@ def pad_batch(batch_unpadded: RecsysFeaturesBatch, batch_size: int) -> RecsysFea
             padded["is_broadcast"] = pad_array(is_broadcast)
         if (rank := post_seq.get("feed_position_rank")) is not None:
             padded["feed_position_rank"] = pad_array(rank)
+        if (entry_role := post_seq.get(ENTRY_ROLE_KEY)) is not None:
+            padded[ENTRY_ROLE_KEY] = pad_array(entry_role)
+        if (watch_label := post_seq.get(ENTRY_WATCH_LABEL_KEY)) is not None:
+            padded[ENTRY_WATCH_LABEL_KEY] = np.pad(
+                watch_label,
+                ((0, batch_size - num_rows), (0, 0)),
+                constant_values=ENTRY_WATCH_NO_LABEL,
+            )
         return padded
 
     def _pad_post_seq_fields(post_seq: PostSeq) -> PostSeq:
@@ -2032,6 +2046,11 @@ class PhoenixDataset(Dataset):
     ads_late_window_heads: bool = False
     page_records: bool = False
     read_feed_position: bool = False
+    entry_token: bool = False
+    entry_token_initial_only: bool = True
+    entry_token_dropout: float = 0.0
+    batch_gather_mode: str | None = None
+    verify_batch_gather_batches: int = 0
     drop_unimpressed_candidates: bool = False
     unimpressed_drop_counts: CandidateDropCounts = dataclasses.field(
         init=False, default_factory=CandidateDropCounts, repr=False, compare=False
@@ -2757,6 +2776,9 @@ class PhoenixDataset(Dataset):
                         reply_parent_mode=self.reply_parent_mode,
                         page_records=self.page_records,
                         read_feed_position=self.read_feed_position,
+                        entry_token=self.entry_token,
+                        entry_token_initial_only=self.entry_token_initial_only,
+                        entry_token_dropout=self.entry_token_dropout,
                         id_list_specs=id_list_specs,
                         history_url_embedding_dim=self.history_url_embedding_dim,
                         history_url_page_slots=self.history_url_page_slots,
@@ -2784,6 +2806,8 @@ class PhoenixDataset(Dataset):
                         teacher_ad_emb_cand=self.teacher_ad_emb_cand,
                         teacher_ad_table=teacher_ad_table,
                         teacher_ad_table_lag_ms=self.teacher_ad_table_lag_ms,
+                        batch_gather_mode=self.batch_gather_mode,
+                        verify_batch_gather_batches=self.verify_batch_gather_batches,
                     )
 
                     if self.use_conversion_labels and self.emit_conversion_label_keys:
@@ -3031,6 +3055,7 @@ class PhoenixDataset(Dataset):
                 else None,
                 **empty_feature_arrays(batch_size, history_seq_len, post_int64_size),
                 **empty_history_app_values(batch_size, history_seq_len, self.aux_value_events),
+                **empty_entry_arrays(batch_size, history_seq_len, self.entry_token),
             ),
             candidate_seq=PostSeq(
                 impr_ts=np.zeros((batch_size, candidate_seq_len), dtype=np.int32),
@@ -3252,6 +3277,7 @@ class PhoenixToyDataset(PhoenixDataset):
                 post_creation_ts_sec=np.zeros((batch_size, self.history_seq_len), dtype=np.int32),
                 **empty_feature_arrays(batch_size, self.history_seq_len),
                 **empty_history_app_values(batch_size, self.history_seq_len, self.aux_value_events),
+                **empty_entry_arrays(batch_size, self.history_seq_len, self.entry_token),
             ),
             candidate_seq=PostSeq(
                 impr_ts=candidate_impression_timestamps,

@@ -7,11 +7,12 @@ use crate::models::{
     ViewerProfile,
 };
 use crate::rules::fixtures::{
-    allow, blurred, blurred_and_limited, candidate, controlled_root, conversation_control, limited,
-    limited_for, on_client, read_only_viewer, viewer, viewer_with_profile, VIEWER_ID,
+    allow, blurred, blurred_and_limited, candidate, controlled_root, conversation_control, dropped,
+    limited, limited_for, on_client, read_only_viewer, viewer, viewer_with_profile, VIEWER_ID,
 };
-use crate::rules::SafetyLevel::TimelineHomeHydration;
+use crate::rules::SafetyLevel::{ConversationFocalTweet, ConversationReply, TimelineHomeHydration};
 use xai_core_entities::entities::{ConversationControl, ConversationControlArm};
+use xai_visibility_filtering::models::FilteredReason;
 use xai_x_thrift::action::InterstitialReason;
 
 const REPLY_ROOT_AUTHOR_ID: u64 = 4242;
@@ -208,7 +209,24 @@ pub(super) fn rows() -> Vec<Row> {
                     "limit_replies_by_invitation/limited_engagement/conversation_control",
                 ),
             )],
-            at: vec![],
+            at: vec![
+                (
+                    ConversationFocalTweet,
+                    Role::NonFollower,
+                    dropped(
+                        FilteredReason::UnspecifiedReason,
+                        "dynamic_product_ad/drop/unspecified",
+                    ),
+                ),
+                (
+                    ConversationReply,
+                    Role::NonFollower,
+                    dropped(
+                        FilteredReason::UnspecifiedReason,
+                        "dynamic_product_ad/drop/unspecified",
+                    ),
+                ),
+            ],
         },
         Row {
             name: "by_invitation_reply",

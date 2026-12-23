@@ -10,9 +10,9 @@ use crate::params::LimitedActionsPolicies;
 use crate::post_evaluator::PostEvaluation;
 use crate::result_label::{
     Class, Failure, Label, NONE, evaluate_tweets_label, failed, label, quote_label, renders_alike,
-    state_label,
+    state_label, without_avoid_label,
 };
-use crate::rules::{QuoteEntries, SafetyLevel};
+use crate::rules::{SafetyLevel, TweetypieVisibilityPolicy};
 use crate::server_deps::{XdsStratoParams, build_xds_strato, init_client_with_retry};
 use crate::treatment;
 use serde_json::{Value, json};
@@ -56,10 +56,9 @@ struct TweetypieParams {
 fn tweetypie_request_params(safety_level: SafetyLevel) -> Option<TweetypieParams> {
     let spec = safety_level.spec();
     let thrift_level = spec.evaluate_tweets_thrift()?;
-    let visibility_policy = match spec.quote_entries() {
-        QuoteEntries::JudgedWithQuotePass { .. } => VISIBILITY_POLICY_USER_VISIBLE,
-        QuoteEntries::Judged => VISIBILITY_POLICY_NO_FILTERING,
-        QuoteEntries::NotJudged => return None,
+    let visibility_policy = match spec.tweetypie_visibility_policy()? {
+        TweetypieVisibilityPolicy::UserVisible => VISIBILITY_POLICY_USER_VISIBLE,
+        TweetypieVisibilityPolicy::NoFiltering => VISIBILITY_POLICY_NO_FILTERING,
     };
     Some(TweetypieParams {
         safety_level: thrift_level,
@@ -77,14 +76,29 @@ enum BatchOutcome {
 #[derive(Clone)]
 pub(crate) struct TpResult {
     pub(crate) label: Label,
+    renders_as: Label,
     result: Option<String>,
     strato_error: Option<String>,
     quoted: Option<Box<TpResult>>,
 }
 
+impl TpResult {
+    fn from_state(state: &xai_x_thrift::get_tweet_fields::TweetFieldsResultState) -> Self {
+        Self {
+            label: state_label(state),
+            renders_as: without_avoid_label(state),
+            result: Some(format!("{state:?}")),
+            strato_error: None,
+            quoted: None,
+        }
+    }
+}
+
 fn tp_failed(failure: Failure) -> TpResult {
+    let label = failed(failure);
     TpResult {
-        label: failed(failure),
+        renders_as: label.clone(),
+        label,
         result: None,
         strato_error: None,
         quoted: None,
@@ -334,7 +348,7 @@ struct Compared<'a> {
     country_code: Option<&'a str>,
     tp: &'a TpResult,
     vf: Option<&'a PostEvaluation>,
-    safety_labels: Option<&'a xai_safety_label_store_proto::SafetyLabelMap>,
+    safety_labels: Option<&'a crate::models::SafetyLabelMap>,
 }
 
 impl Compared<'_> {
@@ -359,10 +373,14 @@ impl Compared<'_> {
             (Lens::Standalone | Lens::Outer | Lens::InnerQuoted | Lens::QuotePass, _) => (vf, NONE),
         };
         let allow: &str = Class::Allow.into();
-        let (tp, vf) = if self.tp.label.0 == allow && vf.0 == allow {
-            (label(Class::Allow, NONE), label(Class::Allow, NONE))
+        let (tp, tp_renders_as, vf) = if self.tp.label.0 == allow && vf.0 == allow {
+            (
+                label(Class::Allow, NONE),
+                label(Class::Allow, NONE),
+                label(Class::Allow, NONE),
+            )
         } else {
-            (self.tp.label.clone(), vf)
+            (self.tp.label.clone(), self.tp.renders_as.clone(), vf)
         };
         let vf_rule = self
             .vf
@@ -372,7 +390,7 @@ impl Compared<'_> {
         Bucket {
             safety_level: self.safety_level,
             lens: self.lens,
-            renders_alike: renders_alike(&vf, &tp),
+            renders_alike: renders_alike(&vf, &tp_renders_as),
             tp,
             vf,
             vf_rule,
@@ -391,8 +409,8 @@ impl Compared<'_> {
         let labels: BTreeMap<i32, Option<i64>> = self
             .safety_labels
             .into_iter()
-            .flat_map(|map| &map.labels)
-            .map(|(&label_type, label)| (label_type, label.created_at_msec))
+            .flat_map(crate::models::SafetyLabelMap::label_types)
+            .map(|label_type| (label_type.0, None))
             .collect();
         let outer = self.vf.and_then(|outcome| match outcome.placement {
             Placement::InnerQuoted { outer } => Some(outer.0),
@@ -429,17 +447,11 @@ fn tp_result(result: StratoResult<GetTweetFieldsResult>) -> TpResult {
         StratoResult::Ok {
             value: Some(value), ..
         } => TpResult {
-            label: state_label(&value.tweet_result),
-            result: Some(format!("{:?}", value.tweet_result)),
-            strato_error: None,
-            quoted: value.quoted_tweet_result.map(|quoted| {
-                Box::new(TpResult {
-                    label: state_label(&quoted),
-                    result: Some(format!("{quoted:?}")),
-                    strato_error: None,
-                    quoted: None,
-                })
-            }),
+            quoted: value
+                .quoted_tweet_result
+                .as_ref()
+                .map(|quoted| Box::new(TpResult::from_state(quoted))),
+            ..TpResult::from_state(&value.tweet_result)
         },
         StratoResult::Err { code, message } => TpResult {
             strato_error: Some(format!("{code}: {message}")),
@@ -465,6 +477,7 @@ fn vf_label(outcome: &PostEvaluation, level: SafetyLevel) -> Label {
     evaluate_tweets_label(
         &outcome.evaluation,
         level,
+        outcome.placement,
         &LimitedActionsPolicies::default(),
     )
 }
@@ -472,19 +485,24 @@ fn vf_label(outcome: &PostEvaluation, level: SafetyLevel) -> Label {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hydration::{Hydrators, Lookup};
+    use crate::hydration::{Hydrator, Hydrators, Lookup};
     use crate::metrics::{Metrics, Recorded};
     use crate::models::viewer::Client;
-    use crate::models::{Decided, DropReason, RequestViewer, Verdict, Withholding};
+    use crate::models::{
+        Decided, DropReason, LimitedEngagement, LimitedEngagementReason as VfLimitedReason,
+        MediaInterstitial as VfMediaInterstitial, MediaRestriction, RequestViewer, Verdict,
+        Withholding,
+    };
     use crate::params::ClientSwitches;
     use crate::rules::RuleId;
     use crate::rules::fixtures::{CLIENT_CLASSES, allow};
     use strum::VariantArray;
     use xai_visibility_filtering::models::FilteredReason as VfFilteredReason;
     use xai_x_thrift::action::{
-        Action, AnyInterstitial, BlockedViewer, Drop as ThriftDrop, Interstitial,
-        InterstitialReason, LimitedEngagementReason, LimitedEngagements, LocalizedMessage,
-        TweetInterstitial,
+        Action, AnyInterstitial, Avoid, BlockedViewer, BlurredImageInterstitial,
+        BrandSafetyRiskLevel, ComposedMediaVisibilityActions, ConversationControl,
+        Drop as ThriftDrop, Interstitial, InterstitialReason, LimitedEngagementReason,
+        LimitedEngagements, LocalizedMessage, MediaInterstitial, StaleTweet, TweetInterstitial,
     };
     use xai_x_thrift::get_tweet_fields::{TweetFieldsResultFound, TweetFieldsResultState};
     use xai_x_thrift::safety_result::{FilteredReason, SafetyResult};
@@ -508,6 +526,17 @@ mod tests {
         (class.to_string(), reason.to_string())
     }
 
+    pub(super) fn tp(class: &str, reason: &str) -> TpResult {
+        let label = pair(class, reason);
+        TpResult {
+            renders_as: label.clone(),
+            label,
+            result: None,
+            strato_error: None,
+            quoted: None,
+        }
+    }
+
     pub(super) fn compared<'a>(tp: &'a TpResult, vf: Option<&'a PostEvaluation>) -> Compared<'a> {
         Compared {
             safety_level: SafetyLevel::TimelineHomeHydration,
@@ -523,13 +552,7 @@ mod tests {
 
     #[test]
     fn a_post_resting_on_best_effort_defaults_is_labelled_uncomparable() {
-        use crate::hydration::Hydrator;
-        let tp = TpResult {
-            label: pair("allow", NONE),
-            result: None,
-            strato_error: None,
-            quoted: None,
-        };
+        let tp = tp("allow", NONE);
         let vf = PostEvaluation {
             evaluation: Evaluation::Complete {
                 verdict: allow(),
@@ -537,10 +560,9 @@ mod tests {
             },
             ..outcome(allow())
         };
-        assert_eq!(
-            compared(&tp, Some(&vf)).bucket().vf,
-            pair("failed", "best_effort_defaults")
-        );
+        let bucket = compared(&tp, Some(&vf)).bucket();
+        assert_eq!(bucket.vf, pair("failed", "best_effort_defaults"));
+        assert!(!bucket.renders_alike);
     }
 
     #[test]
@@ -618,12 +640,7 @@ mod tests {
         assert_eq!(rate_limited.label, pair("failed", "rate_limited"));
 
         let shown = outcome(allow());
-        let allow = TpResult {
-            label: pair("allow", "safety_result_reason_14"),
-            result: None,
-            strato_error: None,
-            quoted: None,
-        };
+        let allow = tp("allow", "safety_result_reason_14");
         assert_eq!(
             compared(&allow, Some(&shown)).bucket(),
             Bucket {
@@ -647,12 +664,7 @@ mod tests {
             (bucket.vf, bucket.vf_rule),
             (pair("drop", "author_is_suspended"), "suspended_author/drop")
         );
-        let not_found = TpResult {
-            label: pair("not_found", NONE),
-            result: None,
-            strato_error: None,
-            quoted: None,
-        };
+        let not_found = tp("not_found", NONE);
         let deleted = PostEvaluation {
             evaluation: Evaluation::NotFound(Lookup::Tweet),
             ..shown
@@ -715,12 +727,7 @@ mod tests {
 
     #[test]
     fn each_lens_labels_its_counter_and_record() {
-        let tp = TpResult {
-            label: pair("tombstone", "bounced"),
-            result: None,
-            strato_error: None,
-            quoted: None,
-        };
+        let tp = tp("tombstone", "bounced");
         for (lens, placement, name, outer) in [
             (Lens::Standalone, Placement::Standalone, "standalone", None),
             (Lens::Outer, Placement::Standalone, "outer", None),
@@ -747,20 +754,25 @@ mod tests {
                 (Some(name), outer)
             );
         }
-        let des_vf = outcome(allow());
-        let des = Compared {
-            safety_level: SafetyLevel::DesTweetDetail,
-            ..compared(&tp, Some(&des_vf))
-        };
-        let des_bucket = des.bucket();
-        assert_eq!(
-            counted(&des_bucket).label("safety_level"),
-            Some("des_tweet_detail")
-        );
-        assert_eq!(
-            des.to_json(&des_bucket, "sha", None)["level"].as_str(),
-            Some("des_tweet_detail")
-        );
+        for (level, name) in [
+            (SafetyLevel::DesTweetDetail, "des_tweet_detail"),
+            (
+                SafetyLevel::ExploreNsfwRecommendations,
+                "explore_nsfw_recommendations",
+            ),
+        ] {
+            let level_vf = outcome(allow());
+            let level_compared = Compared {
+                safety_level: level,
+                ..compared(&tp, Some(&level_vf))
+            };
+            let level_bucket = level_compared.bucket();
+            assert_eq!(counted(&level_bucket).label("safety_level"), Some(name));
+            assert_eq!(
+                level_compared.to_json(&level_bucket, "sha", None)["level"].as_str(),
+                Some(name)
+            );
+        }
     }
 
     pub(super) fn counted(bucket: &Bucket) -> Recorded {
@@ -779,12 +791,7 @@ mod tests {
 
     #[test]
     fn record_and_counter_labels_match_the_golden_fixture() {
-        let tp = TpResult {
-            label: pair("drop", "author_is_suspended"),
-            result: None,
-            strato_error: None,
-            quoted: None,
-        };
+        let tp = tp("drop", "author_is_suspended");
         let vf = outcome(allow());
         let compared = compared(&tp, Some(&vf));
         let bucket = compared.bucket();
@@ -798,5 +805,147 @@ mod tests {
             GOLDEN_RECORD,
             &(serde_json::to_string_pretty(&emitted).unwrap() + "\n"),
         );
+    }
+
+    #[test]
+    fn avoid_wrapped_tweet_interstitial_renders_alike_while_preserving_wire_tp_label() {
+        let tp_ti = |ti| {
+            let state = TweetFieldsResultState::Found(TweetFieldsResultFound::new(Some(
+                FilteredReason::SafetyResult(SafetyResult::new(
+                    None,
+                    Action::TweetInterstitial(ti),
+                )),
+            )));
+            tp_result(StratoResult::Ok {
+                value: Some(GetTweetFieldsResult::new(1, state, None)),
+                ttl: -1,
+            })
+        };
+        let avoid = || Some(Avoid::new(None, BrandSafetyRiskLevel::NORMAL, None));
+        let shown = |media, engagement| {
+            outcome(Verdict::Shown {
+                label_interstitial: None,
+                media,
+                engagement,
+            })
+        };
+        let blur_ti = || TweetInterstitial {
+            all_media_visibility_results: Some(ComposedMediaVisibilityActions::new(Box::new(
+                MediaInterstitial::BlurredImageInterstitial(BlurredImageInterstitial::new(
+                    InterstitialReason::Nudity(true),
+                    None,
+                    None,
+                    None,
+                )),
+            ))),
+            avoid: avoid(),
+            ..TweetInterstitial::default()
+        };
+        let cases = [
+            (
+                SafetyLevel::DesTweetDetail,
+                tp_ti(TweetInterstitial {
+                    interstitial: Some(AnyInterstitial::Interstitial(Interstitial::new(
+                        InterstitialReason::ContainsNsfwMedia(true),
+                        None,
+                    ))),
+                    avoid: avoid(),
+                    ..TweetInterstitial::default()
+                }),
+                shown(
+                    Some(Decided {
+                        value: MediaRestriction::NsfwInterstitial,
+                        id: RuleId::NsfwHighPrecision,
+                        by: "nsfw_high_precision/legacy_interstitial",
+                    }),
+                    None,
+                ),
+                ("tweet_interstitial", "contains_nsfw_media"),
+                ("suppressed", "contain_nsfw_media"),
+                true,
+            ),
+            (
+                SafetyLevel::DesTweetDetail,
+                tp_ti(TweetInterstitial {
+                    limited_engagements: Some(LimitedEngagements::new(
+                        LimitedEngagementReason::StaleTweet(StaleTweet::new()),
+                        None,
+                        None,
+                    )),
+                    avoid: avoid(),
+                    ..TweetInterstitial::default()
+                }),
+                shown(
+                    None,
+                    Some(Decided {
+                        value: LimitedEngagement::new(VfLimitedReason::StaleTweet),
+                        id: RuleId::StaleTweet,
+                        by: "stale_tweet/limited_engagement",
+                    }),
+                ),
+                ("tweet_interstitial", "stale_tweet"),
+                ("limited_engagements", "stale_tweet"),
+                true,
+            ),
+            (
+                SafetyLevel::TimelineHomePromotedHydration,
+                tp_ti(TweetInterstitial {
+                    limited_engagements: Some(LimitedEngagements::new(
+                        LimitedEngagementReason::ConversationControl(ConversationControl::new()),
+                        None,
+                        None,
+                    )),
+                    avoid: avoid(),
+                    ..TweetInterstitial::default()
+                }),
+                shown(
+                    None,
+                    Some(Decided {
+                        value: LimitedEngagement::new(VfLimitedReason::ConversationControl),
+                        id: RuleId::LimitRepliesByInvitation,
+                        by: "limit_replies_by_invitation/limited_engagement",
+                    }),
+                ),
+                ("tweet_interstitial", "conversation_control"),
+                ("limited_engagements", "conversation_control"),
+                true,
+            ),
+            (
+                SafetyLevel::TimelineHomePromotedHydration,
+                tp_ti(blur_ti()),
+                shown(
+                    Some(Decided {
+                        value: MediaRestriction::MediaInterstitial(VfMediaInterstitial {
+                            reason: InterstitialReason::Nudity(true),
+                            prompt: None,
+                        }),
+                        id: RuleId::NsfwHighPrecision,
+                        by: "nsfw_high_precision/blur/nudity",
+                    }),
+                    None,
+                ),
+                ("tweet_interstitial", "nudity"),
+                ("composed_media_visibility_results", "nudity"),
+                true,
+            ),
+            (
+                SafetyLevel::TimelineHomePromotedHydration,
+                tp_ti(blur_ti()),
+                outcome(allow()),
+                ("tweet_interstitial", "nudity"),
+                ("allow", NONE),
+                false,
+            ),
+        ];
+        for (safety_level, tp, vf, (tp_class, tp_reason), (vf_class, vf_reason), alike) in cases {
+            let bucket = Compared {
+                safety_level,
+                ..compared(&tp, Some(&vf))
+            }
+            .bucket();
+            assert_eq!(bucket.tp, pair(tp_class, tp_reason));
+            assert_eq!(bucket.vf, pair(vf_class, vf_reason));
+            assert_eq!(bucket.renders_alike, alike, "{bucket:?}");
+        }
     }
 }

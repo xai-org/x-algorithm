@@ -1,4 +1,7 @@
-use crate::models::{NotificationFilters, NotificationMutedKeywords, ViewerAge, ViewerProfile};
+use crate::models::{
+    HomeTimelineMutedKeywords, NotificationFilters, NotificationMutedKeywords, ReplyMutedKeywords,
+    RestrictedKeywords, ViewerAge, ViewerProfile,
+};
 use std::time::Duration;
 use xai_core_entities::entities::{
     AccessPolicy, GizmoduckMuteSettings, GizmoduckUser, Labels, MentionFilter, Safety,
@@ -159,6 +162,8 @@ pub(crate) fn decode_viewer(user: Option<&GizmoduckUser>, fields: &[QueryFields]
     } else {
         AccessPolicy::Normal
     };
+    let muted_keywords =
+        mute_settings.map_or(&[][..], |settings| settings.muted_keywords.as_slice());
     DecodedViewer {
         profile: ViewerProfile {
             allows_sensitive_media: has_account && user.account.nsfw_view,
@@ -183,9 +188,12 @@ pub(crate) fn decode_viewer(user: Option<&GizmoduckUser>, fields: &[QueryFields]
             has_blink_label: has_labels && has_blink_label(&user.labels),
             notification_filters: mute_settings.map(notification_filters).unwrap_or_default(),
             notification_muted_keywords: NotificationMutedKeywords::of(
-                mute_settings.map_or(&[][..], |settings| settings.muted_keywords.as_slice()),
+                muted_keywords,
                 restricted_keywords,
             ),
+            home_timeline_muted_keywords: HomeTimelineMutedKeywords::of(muted_keywords),
+            reply_muted_keywords: ReplyMutedKeywords::of(muted_keywords),
+            restricted_keywords: RestrictedKeywords::of(restricted_keywords),
         },
         has_age_verified_18_label: has_labels && has_age_verified_18_label(&user.labels),
         found: true,

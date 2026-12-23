@@ -1,31 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 X.AI Corp.
+use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::LazyLock;
+use std::task::{Context, Poll};
+use std::time::Instant;
+
 use axum::http;
 use axum::response::IntoResponse;
 use bytes::{BufMut, Bytes, BytesMut};
 use http_body_util::{BodyExt, Full};
-use lazy_static::lazy_static;
 use prometheus::{HistogramVec, exponential_buckets, register_histogram_vec};
-use std::convert::Infallible;
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll};
-use std::time::Instant;
 use tonic::server::NamedService;
 use tower::Service;
 
 const GRPC_FRAME_HEADER_SIZE: usize = 5;
 
-lazy_static! {
-    static ref RESPONSE_COMPRESSED_BYTES: HistogramVec = register_histogram_vec!(
+static RESPONSE_COMPRESSED_BYTES: LazyLock<HistogramVec> = LazyLock::new(|| {
+    register_histogram_vec!(
         "recsys_engine_response_compressed_bytes",
         "On-wire gRPC response frame size in bytes after zstd compression, by RPC \
          method path. Recorded when GrpcCompressionService compresses the response.",
         &["method"],
         exponential_buckets(512.0, 2.0, 15).unwrap()
     )
-    .unwrap();
-    static ref RESPONSE_UNCOMPRESSED_BYTES: HistogramVec = register_histogram_vec!(
+    .unwrap()
+});
+
+static RESPONSE_UNCOMPRESSED_BYTES: LazyLock<HistogramVec> = LazyLock::new(|| {
+    register_histogram_vec!(
         "recsys_engine_response_uncompressed_bytes",
         "gRPC response frame size in bytes before zstd compression, by RPC \
          method. Recorded when GrpcCompressionService attempts to compress the \
@@ -33,15 +37,18 @@ lazy_static! {
         &["method"],
         exponential_buckets(512.0, 2.0, 15).unwrap()
     )
-    .unwrap();
-    static ref RESPONSE_COMPRESS_MS: HistogramVec = register_histogram_vec!(
+    .unwrap()
+});
+
+static RESPONSE_COMPRESS_MS: LazyLock<HistogramVec> = LazyLock::new(|| {
+    register_histogram_vec!(
         "recsys_engine_response_compress_ms",
         "Outbound zstd time in ms (spawn_blocking queue + encode), by method.",
         &["method"],
-        crate::request_metrics::latency_buckets_ms()
+        crate::latency_buckets_ms()
     )
-    .unwrap();
-}
+    .unwrap()
+});
 
 fn method_label(path: &str) -> &str {
     path.rsplit('/')
@@ -68,7 +75,7 @@ impl<S: NamedService> NamedService for GrpcCompressionService<S> {
 impl<S, ReqBody> Service<http::Request<ReqBody>> for GrpcCompressionService<S>
 where
     S: Service<http::Request<ReqBody>, Error = Infallible> + Clone + Send + 'static,
-    S::Response: axum::response::IntoResponse,
+    S::Response: IntoResponse,
     S::Future: Send + 'static,
     ReqBody: Send + 'static,
 {
@@ -90,8 +97,7 @@ where
 
         let mut inner = self.inner.clone();
         Box::pin(async move {
-            let response = inner.call(req).await?;
-            let response = response.into_response();
+            let response = inner.call(req).await?.into_response();
 
             if !client_accepts_zstd {
                 return Ok(response);

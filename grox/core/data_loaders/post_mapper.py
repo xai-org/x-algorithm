@@ -235,7 +235,9 @@ class PostMapper:
                 else None
             )
             return Video(
-                id=str(media_entity.mediaId),
+                id=str(media_entity.mediaId)
+                if media_entity.mediaId is not None
+                else None,
                 url=media_entity.url,
                 videoInfo=video_info,
                 animatedGifInfo=animated_gif_info,
@@ -258,7 +260,7 @@ class PostMapper:
             else None
         )
         return Image(
-            id=str(media_entity.mediaId),
+            id=str(media_entity.mediaId) if media_entity.mediaId is not None else None,
             url=media_entity.url,
             ownershipInfo=ownership_info,
             convo_image=None,

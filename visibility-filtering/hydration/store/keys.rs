@@ -58,7 +58,7 @@ impl Store<'_> {
                             SafetyLabelType::GORE_AND_VIOLENCE_HIGH_PRECISION,
                         ]
                         .iter()
-                        .any(|label| map.labels.contains_key(&label.0))
+                        .any(|&label| map.has_label(label))
                     }) =>
                 {
                     return true;

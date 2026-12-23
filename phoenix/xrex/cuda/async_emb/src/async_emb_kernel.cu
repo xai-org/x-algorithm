@@ -481,6 +481,10 @@ __global__ void rowwise_adagrad_apply(
   if (!apply) {
     return;
   }
+  const float bias_correction_factor =
+      (lazy && adagrad.accum_decay_rate > 0.f)
+          ? -expm1f(-adagrad.accum_decay_rate * (fmaxf(0.f, float(clock)) + 1.f))
+          : 1.f;
   const int64_t row_bound = scalars->row_bound;
   const int64_t grid_stride = gridDim.x * int64_t(blockDim.x);
   for (int64_t row = thread_id; row < row_bound; row += grid_stride) {
@@ -503,7 +507,7 @@ __global__ void rowwise_adagrad_apply(
     }
     const float accum =
         __fmaf_rn(row_state[token], accum_factor, __fmul_rn(row_sq_sum, adagrad.inv_emb_width));
-    const float step = (-adagrad.lr) * (1.f / (sqrtf(accum) + adagrad.eps));
+    const float step = (-adagrad.lr) * (1.f / (sqrtf(accum / bias_correction_factor) + adagrad.eps));
     __nv_bfloat16* table_row = table_shard + token * kShardWidth;
     const float* grad_row = grad_accum + row * kShardWidth;
     if constexpr (kShardWidth <= kCellsPerChunk) {

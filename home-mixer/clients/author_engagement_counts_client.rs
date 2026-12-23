@@ -80,7 +80,11 @@ fn classify(raw: MgetRaw) -> Vec<Result<Option<Vec<u8>>, String>> {
 
 #[async_trait]
 impl BytesCache for DragonflyCountsCache {
-    async fn mget(&self, keys: &[Vec<u8>]) -> Vec<Result<Option<Vec<u8>>, String>> {
+    async fn mget(
+        &self,
+        keys: &[Vec<u8>],
+        _shard_timeout: Duration,
+    ) -> Vec<Result<Option<Vec<u8>>, String>> {
         classify(self.xds.mget_raw_detailed(keys, MGET_NODE_TIMEOUT).await)
     }
 }

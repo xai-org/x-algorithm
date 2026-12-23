@@ -1,8 +1,7 @@
+use super::hedge_strato_batch;
 use crate::clients::strato::{self, decode_only, EncodeOnlyCodec, ThriftWriter, ToThrift};
 use crate::hydration::batch::{HydrationBatch, RawHydrationBatch};
-use crate::hydration::sources::{
-    all_map_expired, source, Backends, BatchAttempt, Expired, Input, SourceFetch,
-};
+use crate::hydration::sources::{all_map_expired, source, Backends, Expired, Input, SourceFetch};
 use crate::models::CommunityModeration;
 use crate::thrift_read::read_fields;
 use anyhow::{anyhow, Result};
@@ -35,21 +34,7 @@ impl SourceFetch for source::CommunityModeration {
     type Reply = RawHydrationBatch<CommunityModeration>;
 
     async fn fetch(backends: &Backends, input: &Input<'_>) -> Result<Self::Reply, Expired> {
-        let posts = input.community_posts;
-        let tweet_ids: Vec<u64> = posts.iter().map(|post| post.tweet_id).collect();
-        let moderations = backends
-            .stratoserver_hedge
-            .run_batch(input.label, &tweet_ids, || async {
-                let moderations = moderations(&backends.strato, posts).await;
-                let all_expired = all_map_expired(tweet_ids.iter().copied(), &moderations);
-                BatchAttempt {
-                    batch: moderations,
-                    all_expired,
-                }
-            })
-            .await
-            .into_result()?;
-        Ok(HydrationBatch::from_results(tweet_ids, moderations))
+        hedge_strato_batch(backends, input.label, input.community_posts, 2, moderations).await
     }
 
     #[cfg(test)]
@@ -105,22 +90,10 @@ impl SourceFetch for source::CommunityViewerRemoved {
         let Some(viewer_id) = input.viewer_id else {
             return Ok(HydrationBatch::default());
         };
-        let removals = backends
-            .stratoserver_hedge
-            .run_batch(input.label, input.keys, || async {
-                let removals = viewer_removals(&backends.strato, viewer_id, input.keys).await;
-                let all_expired = all_map_expired(input.keys.iter().copied(), &removals);
-                BatchAttempt {
-                    batch: removals,
-                    all_expired,
-                }
-            })
-            .await
-            .into_result()?;
-        Ok(HydrationBatch::from_results(
-            input.keys.iter().copied(),
-            removals,
-        ))
+        hedge_strato_batch(backends, input.label, input.keys, 1, move |grpc, chunk| {
+            viewer_removals(grpc, viewer_id, chunk)
+        })
+        .await
     }
 
     #[cfg(test)]

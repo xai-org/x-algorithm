@@ -19,7 +19,15 @@ from google.protobuf.message import DecodeError
 from numpy import typing as npt
 
 from xai_proto import recsys_pb2
-from xrex.data.recsys import ad_side_ids as ad_side
+from xrex.data.recsys import (
+    ad_side_ids as ad_side,
+)
+from xrex.data.recsys import (
+    batch_gather_ops as _bg,
+)
+from xrex.data.recsys import (
+    batch_gather_verify as _bg_verify,
+)
 from xrex.data.recsys import (
     history_id_lists,
     id_list_features,
@@ -47,17 +55,12 @@ from xrex.data.recsys.constants import (
     action_type_map,
     action_type_map_raw,
 )
+from xrex.data.recsys.entry_token import apply_entry_token
 from xrex.data.recsys.feature_config import (
     ADS_COUNT_BUCKETS,
     ADS_COUNT_FAMILIES,
     ADS_COUNT_WINDOWS,
     ADS_CTR_BUCKETS,
-    ADS_PRODUCT_KEY_HASH_BIAS,
-    ADS_PRODUCT_KEY_HASH_BIAS_2,
-    ADS_PRODUCT_KEY_HASH_MODULUS,
-    ADS_PRODUCT_KEY_HASH_SCALE,
-    ADS_PRODUCT_KEY_HASH_SCALE_2,
-    ADS_PRODUCT_KEY_TABLE_SIZE,
     AUTHOR_NSFW_BIT,
     BOOL_FEATURES,
     CATEGORICAL_FEATURES,
@@ -81,6 +84,24 @@ from xrex.data.recsys.feature_config import (
     UserCategoricalFeature,
     UserFloatFeature,
     UserInt64Feature,
+)
+from xrex.data.recsys.feature_config import (
+    ADS_PRODUCT_KEY_HASH_BIAS as ADS_PRODUCT_KEY_HASH_BIAS,
+)
+from xrex.data.recsys.feature_config import (
+    ADS_PRODUCT_KEY_HASH_BIAS_2 as ADS_PRODUCT_KEY_HASH_BIAS_2,
+)
+from xrex.data.recsys.feature_config import (
+    ADS_PRODUCT_KEY_HASH_MODULUS as ADS_PRODUCT_KEY_HASH_MODULUS,
+)
+from xrex.data.recsys.feature_config import (
+    ADS_PRODUCT_KEY_HASH_SCALE as ADS_PRODUCT_KEY_HASH_SCALE,
+)
+from xrex.data.recsys.feature_config import (
+    ADS_PRODUCT_KEY_HASH_SCALE_2 as ADS_PRODUCT_KEY_HASH_SCALE_2,
+)
+from xrex.data.recsys.feature_config import (
+    ADS_PRODUCT_KEY_TABLE_SIZE as ADS_PRODUCT_KEY_TABLE_SIZE,
 )
 from xrex.data.recsys.negative_word_match import (
     clear_author_match,
@@ -341,6 +362,22 @@ def _nested_list_values(col: pa.Array) -> pa.Array:
     return col
 
 
+def _col_view(
+    rb: pa.RecordBatch,
+    col: str,
+    batch_size: int,
+    t: type[_T],
+    fill: float = 0,
+) -> npt.NDArray[_T]:
+    values = _list_values(rb.column(col))
+    if values.null_count:
+        values = values.fill_null(False if pa.types.is_boolean(values.type) else fill)
+    arr = values.to_numpy(zero_copy_only=False).reshape(batch_size, -1)
+    if arr.dtype != t:
+        arr = arr.astype(t)
+    return typing.cast(npt.NDArray[_T], arr)
+
+
 def _col(
     rb: pa.RecordBatch,
     col: str,
@@ -463,6 +500,8 @@ class PostSeq(TypedDict):
     rl_decode_prob: NotRequired[npt.NDArray[np.float32]]
     rl_impressed: NotRequired[npt.NDArray[np.bool_]]
     feed_position_rank: NotRequired[npt.NDArray[np.int32]]
+    entry_role: NotRequired[npt.NDArray[np.int8]]
+    entry_watch_label: NotRequired[npt.NDArray[np.float32]]
 
 
 FEED_POSITION_COLUMN = "tweetPositionSeq"
@@ -1143,32 +1182,253 @@ def _attach_dpa_sid_levels(
             raw[name] = stored[:, :, level]
 
 
+_CATEGORICAL_FEATURE_ITEMS: tuple[tuple[str, int], ...] = tuple(
+    (f.name, int(f.value)) for f in CategoricalFeature
+)
+_BOOL_FEATURE_ITEMS: tuple[tuple[str, int], ...] = tuple(
+    (f.name, int(f.value)) for f in BoolFeature
+)
+_FLOAT_FEATURE_ITEMS: tuple[tuple[str, int], ...] = tuple(
+    (f.name, int(f.value)) for f in FloatFeature
+)
+_INT64_FEATURE_ITEMS: tuple[tuple[str, int], ...] = tuple(
+    (f.name, int(f.value)) for f in Int64Feature
+)
+
+
 def _extract_feature_columns(
     record_batch: pa.RecordBatch,
     feature_list: list[str],
     batch_size: int,
     dtype: type[np.generic],
     *,
-    alloc: ArrayAllocator,
+    alloc: ArrayAllocator | None = None,
 ) -> dict[str, npt.NDArray]:
+    del alloc
+    schema_names = set(record_batch.schema.names)
     out: dict[str, npt.NDArray] = {}
     for col_name in feature_list:
-        if col_name in record_batch.schema.names:
-            out[col_name] = _col(record_batch, col_name, batch_size, dtype, alloc=alloc)
+        if col_name in schema_names:
+            out[col_name] = _col_view(record_batch, col_name, batch_size, dtype)
     return out
 
 
-def _stack_features(
-    raw_cols: dict[str, npt.NDArray],
-    feature_enum: type[enum.IntEnum],
-    indices: npt.NDArray[np.intp],
-    user_idx: int,
-    dest: npt.NDArray,
-    dest_slice: tuple,
+BatchGatherMode = _bg_verify.BatchGatherMode
+VALID_BATCH_GATHER_MODES = _bg_verify.VALID_BATCH_GATHER_MODES
+take_batch_gather_verify_mismatches = _bg_verify.take_batch_gather_verify_mismatches
+
+
+def _validate_from_record_batch_args(
+    *,
+    num_negatives_per_example: int,
+    num_global_negatives_per_example: int,
+    candidate_negative_filter: CandidateNegativeFilter | None,
+    page_records: bool,
+    dump_keep_rate_per_10000: int | None,
+    read_ads_engagement_counts: bool,
+    read_ads_ctr_features: bool,
+    per_candidate_sample_weight: bool,
+    read_ad_side_ids: bool,
+    drop_unimpressed_candidates: bool,
+    teacher_ad_emb_dim: int,
+    teacher_ad_emb_hist: bool,
+    teacher_ad_emb_hist_exact: bool,
+    teacher_ad_emb_cand: bool,
+    ranker_group_reader: RankerGroupFeatureReader | None,
 ) -> None:
-    for feat in feature_enum:
-        if feat.name in raw_cols:
-            dest[dest_slice + (feat.value,)] = raw_cols[feat.name][user_idx, indices]
+    has_negatives = bool(num_negatives_per_example or num_global_negatives_per_example)
+    if teacher_ad_emb_dim and not (
+        teacher_ad_emb_hist or teacher_ad_emb_cand or teacher_ad_emb_hist_exact
+    ):
+        raise ValueError(
+            "teacher_ad_emb_dim needs teacher_ad_emb_hist or teacher_ad_emb_cand, or "
+            "teacher_ad_emb_hist_exact"
+        )
+    if teacher_ad_emb_dim and teacher_ad_emb_cand and has_negatives:
+        raise ValueError(
+            "teacher_ad_emb_cand fills real candidate slots only; negatives are unsupported"
+        )
+    if drop_unimpressed_candidates and page_records:
+        raise ValueError(
+            "drop_unimpressed_candidates removes the backfilled slots page RL reads; page_records "
+            "already keeps them out of the heads' losses"
+        )
+    if drop_unimpressed_candidates and (read_ads_engagement_counts or read_ads_ctr_features):
+        raise ValueError(
+            "drop_unimpressed_candidates shifts candidate slots; read_ads_engagement_counts and "
+            "read_ads_ctr_features fill slot j from raw candidate j"
+        )
+    if read_ads_engagement_counts and has_negatives:
+        raise ValueError(
+            "read_ads_engagement_counts aligns count slots with candidates; negatives are unsupported"
+        )
+    if read_ads_ctr_features and has_negatives:
+        raise ValueError(
+            "read_ads_ctr_features aligns CTR slots with candidates; negatives are unsupported"
+        )
+    if ranker_group_reader is not None and (
+        has_negatives
+        or (
+            candidate_negative_filter is not None
+            and candidate_negative_filter != CandidateNegativeFilter.NONE
+        )
+    ):
+        raise ValueError(
+            "ranker_group_reader fills the impressed candidate slots in record order; negatives "
+            "and candidate_negative_filter are unsupported"
+        )
+    if read_ad_side_ids and has_negatives:
+        raise ValueError(
+            "read_ad_side_ids fills real candidate slots only; negatives are unsupported"
+        )
+    if per_candidate_sample_weight and dump_keep_rate_per_10000 is not None:
+        raise ValueError(
+            "per_candidate_sample_weight does not combine with dump_keep_rate_per_10000"
+        )
+
+
+def _build_candidate_gather_plan(
+    raw_cand_mask: npt.NDArray[np.bool_],
+    impressed_candidates: npt.NDArray[np.bool_] | None,
+    max_candidate_post_action_pairs: int,
+    candidate_negative_filter: CandidateNegativeFilter | None,
+    candidate_negative_mode: CandidateNegativeMode,
+    action_reader: _bg.ActionBitmapReader,
+    continuous_actions: npt.NDArray[np.float32],
+) -> tuple[_bg.GatherPlan, npt.NDArray[np.intp], npt.NDArray[np.int32], int, int, bool]:
+    batch_size = raw_cand_mask.shape[0]
+    num_positive_per_user = np.full(batch_size, max_candidate_post_action_pairs, dtype=np.int32)
+    has_neg_filter = (
+        candidate_negative_filter is not None
+        and candidate_negative_filter != CandidateNegativeFilter.NONE
+    )
+    if not has_neg_filter:
+        effective_cand_mask = (
+            raw_cand_mask & impressed_candidates
+            if impressed_candidates is not None
+            else raw_cand_mask
+        )
+        cand_plan, truncated_rows, truncated_candidates = _bg.build_candidate_plan_simple(
+            effective_cand_mask, max_candidate_post_action_pairs
+        )
+        cand_offsets = (
+            np.argmax(raw_cand_mask, axis=1)
+            if raw_cand_mask.shape[1] > 0
+            else np.zeros(batch_size, dtype=np.intp)
+        )
+        return (
+            cand_plan,
+            cand_offsets,
+            num_positive_per_user,
+            truncated_rows,
+            truncated_candidates,
+            False,
+        )
+
+    assert candidate_negative_filter is not None
+    truncated_rows = 0
+    truncated_candidates = 0
+    cand_src_idx = np.zeros((batch_size, max_candidate_post_action_pairs), dtype=np.intp)
+    cand_valid = np.zeros((batch_size, max_candidate_post_action_pairs), dtype=np.bool_)
+    cand_offsets = np.zeros(batch_size, dtype=np.intp)
+    dense_actions = action_reader.dense()
+    for user_idx in range(batch_size):
+        all_candidate_indices = np.where(raw_cand_mask[user_idx])[0]
+        cand_offsets[user_idx] = all_candidate_indices[0] if len(all_candidate_indices) > 0 else 0
+        if impressed_candidates is not None:
+            all_candidate_indices = all_candidate_indices[
+                impressed_candidates[user_idx, all_candidate_indices]
+            ]
+        if len(all_candidate_indices) > 0:
+            is_positive = _apply_candidate_negative_filter(
+                candidate_negative_filter,
+                dense_actions[user_idx, all_candidate_indices, :],
+                continuous_actions[user_idx, all_candidate_indices, :],
+            )
+            pos_indices = all_candidate_indices[is_positive]
+            neg_indices = all_candidate_indices[~is_positive]
+            user_candidate_indices = (
+                pos_indices
+                if candidate_negative_mode == CandidateNegativeMode.FILTER
+                else np.concatenate([pos_indices, neg_indices])
+            )
+            num_positive_per_user[user_idx] = min(len(pos_indices), max_candidate_post_action_pairs)
+        else:
+            user_candidate_indices = all_candidate_indices
+        num_candidates = min(len(user_candidate_indices), max_candidate_post_action_pairs)
+        if len(user_candidate_indices) > num_candidates:
+            truncated_rows += 1
+            truncated_candidates += len(user_candidate_indices) - num_candidates
+        if num_candidates > 0:
+            cand_src_idx[user_idx, :num_candidates] = user_candidate_indices[:num_candidates]
+            cand_valid[user_idx, :num_candidates] = True
+    all_valid = bool(cand_valid.all())
+    cand_plan = _bg.GatherPlan(
+        None,
+        cand_src_idx,
+        cand_valid,
+        all_valid,
+        np.arange(batch_size, dtype=np.intp)[:, None],
+        _bg.compute_max_src_idx(None, cand_src_idx, cand_valid, all_valid),
+    )
+    return (
+        cand_plan,
+        cand_offsets,
+        num_positive_per_user,
+        truncated_rows,
+        truncated_candidates,
+        True,
+    )
+
+
+def _apply_stale_post_candidate_zeroing(
+    candidate_impr_ts: npt.NDArray[np.int32],
+    candidate_post_creation_ts_sec: npt.NDArray[np.int32],
+    cand_int64_features: npt.NDArray[np.int64],
+    cand_bool_features: npt.NDArray[np.bool_],
+    *,
+    stale_post_30d: bool,
+) -> None:
+    ttl_sec = np.int64(STALE_POST_30D_TTL_SEC if stale_post_30d else STALE_POST_14D_TTL_SEC)
+    original_age_sec = candidate_impr_ts.astype(np.int64) - candidate_post_creation_ts_sec.astype(
+        np.int64
+    )
+    stale_post_14d = (
+        (candidate_impr_ts > 0)
+        & (candidate_post_creation_ts_sec > 0)
+        & (original_age_sec > ttl_sec)
+    )
+    for ec_idx in _ENGAGEMENT_COUNT_INT64_INDICES:
+        cand_int64_features[:, :, ec_idx] = np.where(
+            stale_post_14d, 0, cand_int64_features[:, :, ec_idx]
+        )
+    if cand_bool_features.shape[2] > BoolFeature.isStalePost14d.value:
+        cand_bool_features[:, :, BoolFeature.isStalePost14d.value] = stale_post_14d
+
+
+def _extract_user_latest_ip_ids(
+    candidate_ip_ids: npt.NDArray[np.int64],
+    history_ip_ids: npt.NDArray[np.int64],
+    batch_size: int,
+) -> npt.NDArray[np.int64]:
+    row_arange = np.arange(batch_size, dtype=np.intp)
+    if candidate_ip_ids.shape[1] > 0:
+        cand_nz = candidate_ip_ids != 0
+        has_cand_ip = cand_nz.any(axis=1)
+        cand_last_col = candidate_ip_ids.shape[1] - 1 - np.argmax(cand_nz[:, ::-1], axis=1)
+        cand_ip = candidate_ip_ids[row_arange, cand_last_col]
+    else:
+        has_cand_ip = np.zeros(batch_size, dtype=np.bool_)
+        cand_ip = np.zeros(batch_size, dtype=np.int64)
+    if history_ip_ids.shape[1] > 0:
+        hist_nz = history_ip_ids != 0
+        has_hist_ip = hist_nz.any(axis=1)
+        hist_last_col = history_ip_ids.shape[1] - 1 - np.argmax(hist_nz[:, ::-1], axis=1)
+        hist_ip = history_ip_ids[row_arange, hist_last_col]
+    else:
+        has_hist_ip = np.zeros(batch_size, dtype=np.bool_)
+        hist_ip = np.zeros(batch_size, dtype=np.int64)
+    return np.where(has_cand_ip, cand_ip, np.where(has_hist_ip, hist_ip, 0))
 
 
 def _history_arrays(
@@ -1320,6 +1580,7 @@ def read_ads_count_buckets(
     return out
 
 
+@_bg_verify.with_batch_gather_mode
 def from_record_batch(
     record_batch: pa.RecordBatch,
     max_history_post_action_pairs: int,
@@ -1384,71 +1645,36 @@ def from_record_batch(
     teacher_ad_table_lag_ms: int = teacher_ad.DEFAULT_LAG_MS,
     ranker_group_reader: RankerGroupFeatureReader | None = None,
     read_feed_position: bool = False,
+    entry_token: bool = False,
+    entry_token_initial_only: bool = True,
+    entry_token_dropout: float = 0.0,
+    batch_gather_mode: BatchGatherMode | None = None,
+    verify_batch_gather_batches: int = 0,
 ) -> RecsysFeaturesBatch:
-    if teacher_ad_emb_dim and not (
-        teacher_ad_emb_hist or teacher_ad_emb_cand or teacher_ad_emb_hist_exact
-    ):
-        raise ValueError(
-            "teacher_ad_emb_dim needs teacher_ad_emb_hist or teacher_ad_emb_cand, or "
-            "teacher_ad_emb_hist_exact"
-        )
-    if (
-        teacher_ad_emb_dim
-        and teacher_ad_emb_cand
-        and (num_negatives_per_example or num_global_negatives_per_example)
-    ):
-        raise ValueError(
-            "teacher_ad_emb_cand fills real candidate slots only; negatives are unsupported"
-        )
-    if drop_unimpressed_candidates and page_records:
-        raise ValueError(
-            "drop_unimpressed_candidates removes the backfilled slots page RL reads; page_records "
-            "already keeps them out of the heads' losses"
-        )
-    if drop_unimpressed_candidates and (read_ads_engagement_counts or read_ads_ctr_features):
-        raise ValueError(
-            "drop_unimpressed_candidates shifts candidate slots; read_ads_engagement_counts and "
-            "read_ads_ctr_features fill slot j from raw candidate j"
-        )
-    if read_ads_engagement_counts and (
-        num_negatives_per_example or num_global_negatives_per_example
-    ):
-        raise ValueError(
-            "read_ads_engagement_counts aligns count slots with candidates; negatives are unsupported"
-        )
-    if read_ads_ctr_features and (num_negatives_per_example or num_global_negatives_per_example):
-        raise ValueError(
-            "read_ads_ctr_features aligns CTR slots with candidates; negatives are unsupported"
-        )
-    if ranker_group_reader is not None and (
-        num_negatives_per_example
-        or num_global_negatives_per_example
-        or (
-            candidate_negative_filter is not None
-            and candidate_negative_filter != CandidateNegativeFilter.NONE
-        )
-    ):
-        raise ValueError(
-            "ranker_group_reader fills the impressed candidate slots in record order; negatives "
-            "and candidate_negative_filter are unsupported"
-        )
-    if read_ad_side_ids and (num_negatives_per_example or num_global_negatives_per_example):
-        raise ValueError(
-            "read_ad_side_ids fills real candidate slots only; negatives are unsupported"
-        )
-    if per_candidate_sample_weight and dump_keep_rate_per_10000 is not None:
-        raise ValueError(
-            "per_candidate_sample_weight does not combine with dump_keep_rate_per_10000"
-        )
+    _validate_from_record_batch_args(
+        num_negatives_per_example=num_negatives_per_example,
+        num_global_negatives_per_example=num_global_negatives_per_example,
+        candidate_negative_filter=candidate_negative_filter,
+        page_records=page_records,
+        dump_keep_rate_per_10000=dump_keep_rate_per_10000,
+        read_ads_engagement_counts=read_ads_engagement_counts,
+        read_ads_ctr_features=read_ads_ctr_features,
+        per_candidate_sample_weight=per_candidate_sample_weight,
+        read_ad_side_ids=read_ad_side_ids,
+        drop_unimpressed_candidates=drop_unimpressed_candidates,
+        teacher_ad_emb_dim=teacher_ad_emb_dim,
+        teacher_ad_emb_hist=teacher_ad_emb_hist,
+        teacher_ad_emb_hist_exact=teacher_ad_emb_hist_exact,
+        teacher_ad_emb_cand=teacher_ad_emb_cand,
+        ranker_group_reader=ranker_group_reader,
+    )
     start = time.time()
     batch_size = record_batch.num_rows
 
     user_ids = record_batch.column("userId").to_numpy(zero_copy_only=False)
-    tweet_ids = _col(record_batch, "tweetIdSeq", batch_size, np.int64, alloc=alloc)
-    author_ids = _col(record_batch, "authorIdSeq", batch_size, np.int64, alloc=alloc)
-    impression_timestamps_ms = _col(
-        record_batch, "impressedTimeMsSeq", batch_size, np.int64, alloc=alloc
-    )
+    tweet_ids = _col_view(record_batch, "tweetIdSeq", batch_size, np.int64)
+    author_ids = _col_view(record_batch, "authorIdSeq", batch_size, np.int64)
+    impression_timestamps_ms = _col_view(record_batch, "impressedTimeMsSeq", batch_size, np.int64)
     page_record = np.zeros(batch_size, dtype=np.bool_)
     page_columns: dict[str, np.ndarray] = {}
     if page_records:
@@ -1459,16 +1685,16 @@ def from_record_batch(
             .astype(np.bool_)
         )
         page_columns = {
-            key: _col(record_batch, column, batch_size, dtype, fill, alloc=alloc)
+            key: _col_view(record_batch, column, batch_size, dtype, fill)
             for key, (column, dtype, fill) in PAGE_RECORD_COLUMNS.items()
         }
         page_columns["rl_served_slot"] = np.where(
             page_record[:, None], page_columns["rl_served_slot"], np.int32(-1)
         )
         page_columns["rl_impressed"] = impression_timestamps_ms > 0
-    product_surface = _col(record_batch, "productSurfaceSeq", batch_size, np.int32, alloc=alloc)
-    new_event_mask = _col(record_batch, "newEventMask", batch_size, np.bool_, alloc=alloc)
-    padding_mask = _col(record_batch, "paddingMask", batch_size, np.bool_, alloc=alloc)
+    product_surface = _col_view(record_batch, "productSurfaceSeq", batch_size, np.int32)
+    new_event_mask = _col_view(record_batch, "newEventMask", batch_size, np.bool_)
+    padding_mask = _col_view(record_batch, "paddingMask", batch_size, np.bool_)
     impressed_candidates: npt.NDArray[np.bool_] | None = None
     if drop_unimpressed_candidates:
         impressed_candidates = impression_timestamps_ms > 0
@@ -1477,7 +1703,7 @@ def from_record_batch(
             drop_counts.add(
                 int(candidate_rows.sum()), int((candidate_rows & ~impressed_candidates).sum())
             )
-    promoted_ids = _col(record_batch, "promotedIdSeq", batch_size, np.int64, alloc=alloc)
+    promoted_ids = _col_view(record_batch, "promotedIdSeq", batch_size, np.int64)
     if per_candidate_sample_weight and SAMPLE_WEIGHT_SEQ_COLUMN in record_batch.schema.names:
         sample_weight_seq = _col(
             record_batch, SAMPLE_WEIGHT_SEQ_COLUMN, batch_size, np.float32, alloc=alloc
@@ -1489,17 +1715,13 @@ def from_record_batch(
     else:
         sample_weight_seq = None
     if "lineItemObjectiveSeq" in record_batch.schema.names:
-        line_item_objective = _col(
-            record_batch, "lineItemObjectiveSeq", batch_size, np.int16, alloc=alloc
-        )
+        line_item_objective = _col_view(record_batch, "lineItemObjectiveSeq", batch_size, np.int16)
     else:
-        line_item_objective = alloc.zeros(promoted_ids.shape, dtype=np.int16)
+        line_item_objective = np.zeros(promoted_ids.shape, dtype=np.int16)
     if "safetyLabelMaskSeq" in record_batch.schema.names:
-        safety_label_mask = _col(
-            record_batch, "safetyLabelMaskSeq", batch_size, np.int64, alloc=alloc
-        )
+        safety_label_mask = _col_view(record_batch, "safetyLabelMaskSeq", batch_size, np.int64)
     else:
-        safety_label_mask = alloc.zeros(promoted_ids.shape, dtype=np.int64)
+        safety_label_mask = np.zeros(promoted_ids.shape, dtype=np.int64)
 
     reply_cand_int64_cols: dict[int, np.ndarray] = {}
     reply_cand_categorical_cols: dict[int, np.ndarray] = {}
@@ -1519,9 +1741,15 @@ def from_record_batch(
     assert action_col.type.value_type.list_size == output_vocab_size, (
         f"output_vocab_size ({output_vocab_size}) != record_batch action vocab size ({action_col.type.value_type.list_size})"
     )
-    flat_action = _nested_list_values(action_col).to_numpy(zero_copy_only=False)
-    actions = alloc.copy(flat_action.reshape(batch_size, -1, output_vocab_size), np.bool_)
-    actions = typing.cast(npt.NDArray[np.bool_], actions)
+    raw_seq_len = tweet_ids.shape[1]
+    action_reader = _bg.ActionBitmapReader(
+        _nested_list_values(action_col),
+        batch_size,
+        raw_seq_len,
+        output_vocab_size,
+        alloc,
+        _bg.get_rust_batch_gather(),
+    )
 
     if "continuousActionValuesSeqSeq" in record_batch.schema.names:
         continuous_values_col = record_batch.column("continuousActionValuesSeqSeq")
@@ -1529,20 +1757,26 @@ def from_record_batch(
         assert continuous_values_col.type.value_type.list_size == num_continuous_actions, (
             f"num_continuous_actions ({num_continuous_actions}) != record_batch continuous action size ({continuous_values_col.type.value_type.list_size})"
         )
-        continuous_actions = alloc.copy(
-            flat_values.reshape(batch_size, -1, num_continuous_actions), np.float32
-        )
+        cont_view = flat_values.reshape(batch_size, -1, num_continuous_actions)
+        if ld_label_exclude_clicks:
+            continuous_actions = alloc.copy(cont_view, np.float32)
+        elif cont_view.dtype == np.float32:
+            continuous_actions = cont_view
+        else:
+            continuous_actions = cont_view.astype(np.float32)
     else:
-        seq_len = actions.shape[1]
-        continuous_actions = alloc.zeros(
+        seq_len = raw_seq_len
+        continuous_actions = np.zeros(
             (batch_size, seq_len, num_continuous_actions), dtype=np.float32
         )
 
     if ld_label_exclude_clicks:
-        _drop_click_only_long_dwell(actions, continuous_actions, new_event_mask)
+        _drop_click_only_long_dwell(
+            action_reader.dense(mutate=True), continuous_actions, new_event_mask
+        )
 
     value_labels = _read_value_labels(
-        record_batch, (batch_size, actions.shape[1]), aux_value_events, promoted_ids=promoted_ids
+        record_batch, (batch_size, raw_seq_len), aux_value_events, promoted_ids=promoted_ids
     )
     history_app_values: dict[str, np.ndarray] = {}
     app_event_values: np.ndarray | None = None
@@ -1551,7 +1785,7 @@ def from_record_batch(
             (batch_size, max_history_post_action_pairs, APP_EVENT_SLOTS), dtype=np.float32
         )
         app_event_values = _read_app_event_slots(
-            record_batch, HISTORY_APP_VALUES_COLUMN, (batch_size, actions.shape[1])
+            record_batch, HISTORY_APP_VALUES_COLUMN, (batch_size, raw_seq_len)
         )
     ad_side_seq = (
         read_ad_side_seq(
@@ -1565,7 +1799,7 @@ def from_record_batch(
         if read_ad_side_ids
         else None
     )
-    conversion_delays = _read_conversion_delays(record_batch, (batch_size, actions.shape[1]))
+    conversion_delays = _read_conversion_delays(record_batch, (batch_size, raw_seq_len))
     lexical_strings = {
         column: slots
         for column in (
@@ -1591,23 +1825,25 @@ def from_record_batch(
     )
     unserved = _read_unserved(record_batch, new_event_mask & padding_mask, alloc=alloc)
     search_teacher_logits = (
-        _read_search_teacher_logits(record_batch, (batch_size, actions.shape[1]), alloc=alloc)
+        _read_search_teacher_logits(record_batch, (batch_size, raw_seq_len), alloc=alloc)
         if search_distill
         else None
     )
 
     if "clientAppIdSeq" in record_batch.schema.names:
-        client_app_id = _col(record_batch, "clientAppIdSeq", batch_size, np.int32, alloc=alloc)
+        client_app_id = _col_view(record_batch, "clientAppIdSeq", batch_size, np.int32)
     else:
-        seq_len = actions.shape[1]
-        client_app_id = alloc.zeros((batch_size, seq_len), dtype=np.int32)
+        seq_len = raw_seq_len
+        client_app_id = np.zeros((batch_size, seq_len), dtype=np.int32)
     feed_position = (
-        _read_feed_position(record_batch, actions.shape[:2], alloc) if read_feed_position else None
+        _read_feed_position(record_batch, (batch_size, raw_seq_len), alloc)
+        if read_feed_position
+        else None
     )
     if "isBroadcastSeq" in record_batch.schema.names:
-        is_broadcast = _col(record_batch, "isBroadcastSeq", batch_size, np.bool_, alloc=alloc)
+        is_broadcast = _col_view(record_batch, "isBroadcastSeq", batch_size, np.bool_)
     else:
-        is_broadcast = alloc.zeros(actions.shape[:2], dtype=np.bool_)
+        is_broadcast = np.zeros((batch_size, raw_seq_len), dtype=np.bool_)
     if "conversionKeepBits" in record_batch.schema.names:
         conversion_keep_bits = _col(
             record_batch, "conversionKeepBits", batch_size, np.uint8, alloc=alloc
@@ -1638,21 +1874,26 @@ def from_record_batch(
         else alloc.zeros((batch_size, 1), dtype=np.int8)
     )
     if ads_late_window_heads:
+        _late_actions = action_reader.dense(mutate=True)
         early_counterparts = None
         late_rows = np.asarray(sample_source).reshape(-1) == LATE_WINDOW_STREAM_ID
         if late_rows.any() and EARLY_ACTIONS_COLUMN in record_batch.schema.names:
             early_col = record_batch.column(EARLY_ACTIONS_COLUMN)
             take = late_rows & early_col.is_valid().to_numpy(zero_copy_only=False)
-            early_counterparts = actions[:, :, ADS_LATE_ENGAGEMENT_COUNTERPART_INDICES]
+            early_counterparts = _late_actions[:, :, ADS_LATE_ENGAGEMENT_COUNTERPART_INDICES]
             if take.any():
                 flat_early = _nested_list_values(early_col.filter(pa.array(take)))
                 early_counterparts[take] = (
                     flat_early.fill_null(False)
                     .to_numpy(zero_copy_only=False)
-                    .reshape(-1, *actions.shape[1:])[:, :, ADS_LATE_ENGAGEMENT_COUNTERPART_INDICES]
+                    .reshape(-1, *_late_actions.shape[1:])[
+                        :, :, ADS_LATE_ENGAGEMENT_COUNTERPART_INDICES
+                    ]
                     .astype(np.bool_)
                 )
-        apply_late_engagement_labels(actions, early_counterparts, sample_source, new_event_mask)
+        apply_late_engagement_labels(
+            _late_actions, early_counterparts, sample_source, new_event_mask
+        )
 
     post_creation_ts_sec = (((tweet_ids >> 22) + TWITTER_EPOCH_MS) // 1000).astype(np.int32)
     post_creation_ts_sec = np.where(tweet_ids == 0, 0, post_creation_ts_sec)
@@ -1681,8 +1922,9 @@ def from_record_batch(
                 record_batch, "inReplyToPostIdSeq", batch_size, np.int64
             ),
         )
-        actions[:, :, post_unexplored_idx] = np.where(
-            new_event_mask, post_unexplored, actions[:, :, post_unexplored_idx]
+        _unexplored_actions = action_reader.dense(mutate=True)
+        _unexplored_actions[:, :, post_unexplored_idx] = np.where(
+            new_event_mask, post_unexplored, _unexplored_actions[:, :, post_unexplored_idx]
         )
 
     embedding_raw: npt.NDArray[np.float32] | None = None
@@ -1742,41 +1984,33 @@ def from_record_batch(
         )
 
     hist_raw_categorical = _extract_feature_columns(
-        record_batch, POST_CATEGORICAL_FEATURE_LIST, batch_size, np.int16, alloc=alloc
+        record_batch, POST_CATEGORICAL_FEATURE_LIST, batch_size, np.int16
     )
     hist_raw_bool = _extract_feature_columns(
-        record_batch, POST_BOOL_FEATURE_LIST, batch_size, np.bool_, alloc=alloc
+        record_batch, POST_BOOL_FEATURE_LIST, batch_size, np.bool_
     )
     hist_raw_float = _extract_feature_columns(
-        record_batch, POST_FLOAT_FEATURE_LIST, batch_size, np.float32, alloc=alloc
+        record_batch, POST_FLOAT_FEATURE_LIST, batch_size, np.float32
     )
     hist_raw_int64 = _extract_feature_columns(
-        record_batch, POST_INT64_FEATURE_LIST, batch_size, np.int64, alloc=alloc
+        record_batch, POST_INT64_FEATURE_LIST, batch_size, np.int64
     )
 
-    cand_raw_categorical = _extract_feature_columns(
-        record_batch, POST_CATEGORICAL_FEATURE_LIST, batch_size, np.int16, alloc=alloc
-    )
-    cand_raw_bool = _extract_feature_columns(
-        record_batch, POST_BOOL_FEATURE_LIST, batch_size, np.bool_, alloc=alloc
-    )
-    cand_raw_float = _extract_feature_columns(
-        record_batch, POST_FLOAT_FEATURE_LIST, batch_size, np.float32, alloc=alloc
-    )
-    cand_raw_int64 = _extract_feature_columns(
-        record_batch, POST_INT64_FEATURE_LIST, batch_size, np.int64, alloc=alloc
-    )
     if not reply_parent_mode:
         _attach_dpa_sid_levels(
             record_batch,
             batch_size,
             impression_timestamps_ms.shape[1],
-            (hist_raw_int64, cand_raw_int64),
+            (hist_raw_int64,),
         )
     else:
-        for raw in (hist_raw_int64, cand_raw_int64):
-            for idx in _NOTIFICATION_COUNT_INT64_INDICES:
-                raw.pop(Int64Feature(idx).name, None)
+        for idx in _NOTIFICATION_COUNT_INT64_INDICES:
+            hist_raw_int64.pop(Int64Feature(idx).name, None)
+
+    cand_raw_categorical = dict(hist_raw_categorical)
+    cand_raw_bool = dict(hist_raw_bool)
+    cand_raw_float = dict(hist_raw_float)
+    cand_raw_int64 = dict(hist_raw_int64)
 
     _timezone_enum = hist_raw_categorical.get(
         "timezoneSeq",
@@ -1800,7 +2034,7 @@ def from_record_batch(
     hist_raw_categorical["authorIsNsfwSeq"] = _author_is_nsfw
     cand_raw_categorical["authorIsNsfwSeq"] = _author_is_nsfw
     cand_raw_categorical["postNsfwLabelsSeq"] = _post_nsfw_labels(safety_label_mask)
-    cand_raw_categorical["isReplySeq"] = _is_reply(record_batch, (batch_size, actions.shape[1]))
+    cand_raw_categorical["isReplySeq"] = _is_reply(record_batch, (batch_size, raw_seq_len))
 
     _exact_phrase_col = CategoricalFeature.exactPhraseSeq.name
     if _exact_phrase_col in record_batch.schema.names:
@@ -1853,7 +2087,7 @@ def from_record_batch(
                 else None
             )
             history_arrays = _history_arrays(
-                actions,
+                action_reader.dense(),
                 author_ids,
                 tweet_ids,
                 promoted_ids,
@@ -1882,28 +2116,28 @@ def from_record_batch(
     hist_shape_3d = (batch_size, max_history_post_action_pairs, output_vocab_size)
     hist_shape_3d_continuous = (batch_size, max_history_post_action_pairs, num_continuous_actions)
 
-    history_post_ids = alloc.zeros(hist_shape_2d, dtype=tweet_ids.dtype)
-    history_auth_ids = alloc.zeros(hist_shape_2d, dtype=author_ids.dtype)
-    history_impr_ts = alloc.zeros(hist_shape_2d, dtype=np.int32)
-    history_product_surface = alloc.zeros(hist_shape_2d, dtype=np.int32)
-    history_client_app_id = alloc.zeros(hist_shape_2d, dtype=np.int32)
-    history_post_creation_ts_sec = alloc.zeros(hist_shape_2d, dtype=np.int32)
-    history_safety_label_mask = alloc.zeros(hist_shape_2d, dtype=np.int64)
-    history_actions = alloc.zeros(hist_shape_3d, dtype=actions.dtype)
-    history_continuous_actions = alloc.zeros(hist_shape_3d_continuous, dtype=np.float32)
+    history_post_ids = alloc.empty(hist_shape_2d, dtype=tweet_ids.dtype)
+    history_auth_ids = alloc.empty(hist_shape_2d, dtype=author_ids.dtype)
+    history_impr_ts = alloc.empty(hist_shape_2d, dtype=np.int32)
+    history_product_surface = alloc.empty(hist_shape_2d, dtype=np.int32)
+    history_client_app_id = alloc.empty(hist_shape_2d, dtype=np.int32)
+    history_post_creation_ts_sec = alloc.empty(hist_shape_2d, dtype=np.int32)
+    history_safety_label_mask = alloc.empty(hist_shape_2d, dtype=np.int64)
+    history_actions = alloc.empty(hist_shape_3d, dtype=np.bool_)
+    history_continuous_actions = alloc.empty(hist_shape_3d_continuous, dtype=np.float32)
 
-    hist_categorical_features = alloc.zeros(
+    hist_categorical_features = alloc.empty(
         (batch_size, max_history_post_action_pairs, POST_CATEGORICAL_FEATURE_SIZE),
         dtype=np.int16,
     )
-    hist_bool_features = alloc.zeros(
+    hist_bool_features = alloc.empty(
         (batch_size, max_history_post_action_pairs, POST_BOOL_FEATURE_SIZE), dtype=np.bool_
     )
-    hist_float_features = alloc.zeros(
+    hist_float_features = alloc.empty(
         (batch_size, max_history_post_action_pairs, POST_FLOAT_FEATURE_SIZE),
         dtype=np.float32,
     )
-    hist_int64_features = alloc.zeros(
+    hist_int64_features = alloc.empty(
         (batch_size, max_history_post_action_pairs, post_int64_size), dtype=np.int64
     )
 
@@ -1956,7 +2190,7 @@ def from_record_batch(
             (*cand_shape_2d, search_teacher_logits.shape[-1]), np.nan, dtype=np.float32
         )
     candidate_post_creation_ts_sec = alloc.zeros(cand_shape_2d, dtype=np.int32)
-    candidate_actions = alloc.zeros(cand_shape_3d, dtype=actions.dtype)
+    candidate_actions = alloc.empty(cand_shape_3d, dtype=np.bool_)
     candidate_continuous_actions = alloc.zeros(
         cand_shape_3d_continuous, dtype=continuous_actions.dtype
     )
@@ -2040,238 +2274,223 @@ def from_record_batch(
 
     truncated_rows = 0
     truncated_candidates = 0
-    for user_idx in range(batch_size):
-        user_new_event_mask = new_event_mask[user_idx]
-        user_padding_mask = padding_mask[user_idx]
-        user_history_indices = np.where(~user_new_event_mask & user_padding_mask)[0]
-        num_history = min(len(user_history_indices), max_history_post_action_pairs)
 
-        if num_history > 0:
-            hslice = (user_idx, slice(0, num_history))
-            dslice = (user_idx, user_history_indices[-num_history:])
+    hist_mask = ~new_event_mask & padding_mask
+    hist_plan = _bg.build_history_plan(hist_mask, max_history_post_action_pairs)
 
-            history_post_ids[*hslice] = tweet_ids[*dslice]
-            history_auth_ids[*hslice] = author_ids[*dslice]
-            if history_url is not None:
-                for k, column in enumerate(url_columns):
-                    if column is not None:
-                        for dst, src in zip(history_url, column, strict=True):
-                            dst[*hslice, k] = src[*dslice]
-            if history_post_sids is not None and semantic_ids_full_raw is not None:
-                _src = semantic_ids_full_raw[*dslice]
-                _w = min(_src.shape[-1], history_post_sids.shape[-1])
-                history_post_sids[*hslice, :_w] = (_src[..., :_w] + 1).astype(np.uint16)
-            ts_values = impression_timestamps_ms[*dslice] / 1000
-            ts_values = np.nan_to_num(ts_values, nan=0.0, posinf=0.0, neginf=0.0)
-            ts_values = np.clip(ts_values, -2147483648, 2147483647)
-            history_impr_ts[*hslice] = ts_values.astype(np.int32)
-            history_product_surface[*hslice] = product_surface[*dslice]
-            history_client_app_id[*hslice] = client_app_id[*dslice]
-            history_post_creation_ts_sec[*hslice] = post_creation_ts_sec[*dslice]
-            history_safety_label_mask[*hslice] = safety_label_mask[*dslice]
-            history_actions[*hslice, :] = actions[*dslice, :]
-            history_continuous_actions[*hslice, :] = continuous_actions[*dslice, :]
-            if teacher_ad_hist_pos is not None:
-                teacher_ad_hist_pos[*hslice] = user_history_indices[-num_history:]
-            if app_event_values is not None:
-                history_app_values[HISTORY_APP_VALUES_KEY][*hslice, :] = app_event_values[
-                    *dslice, :
-                ]
-
-            src_indices = user_history_indices[-num_history:]
-            _stack_features(
-                hist_raw_categorical,
-                CategoricalFeature,
-                src_indices,
-                user_idx,
-                hist_categorical_features,
-                hslice,
-            )
-            _stack_features(
-                hist_raw_bool,
-                BoolFeature,
-                src_indices,
-                user_idx,
-                hist_bool_features,
-                hslice,
-            )
-            _stack_features(
-                hist_raw_float,
-                FloatFeature,
-                src_indices,
-                user_idx,
-                hist_float_features,
-                hslice,
-            )
-            _stack_features(
-                hist_raw_int64,
-                Int64Feature,
-                src_indices,
-                user_idx,
-                hist_int64_features,
-                hslice,
-            )
-
-    num_positive_per_user = np.full(batch_size, max_candidate_post_action_pairs, dtype=np.int32)
-
-    for user_idx in range(batch_size):
-        user_new_event_mask = new_event_mask[user_idx]
-        user_padding_mask = padding_mask[user_idx]
-        all_candidate_indices = np.where(user_new_event_mask & user_padding_mask)[0]
-        cand_offset = all_candidate_indices[0] if len(all_candidate_indices) > 0 else 0
-        if impressed_candidates is not None:
-            all_candidate_indices = all_candidate_indices[
-                impressed_candidates[user_idx, all_candidate_indices]
-            ]
-
-        if (
-            candidate_negative_filter is not None
-            and candidate_negative_filter != CandidateNegativeFilter.NONE
-            and len(all_candidate_indices) > 0
-        ):
-            is_positive = _apply_candidate_negative_filter(
-                candidate_negative_filter,
-                actions[user_idx, all_candidate_indices, :],
-                continuous_actions[user_idx, all_candidate_indices, :],
-            )
-            pos_indices = all_candidate_indices[is_positive]
-            neg_indices = all_candidate_indices[~is_positive]
-            if candidate_negative_mode == CandidateNegativeMode.FILTER:
-                user_candidate_indices = pos_indices
-            else:
-                user_candidate_indices = np.concatenate([pos_indices, neg_indices])
-            num_pos = min(len(pos_indices), max_candidate_post_action_pairs)
-            num_positive_per_user[user_idx] = num_pos
+    _bg.gather_2d(tweet_ids, history_post_ids, hist_plan)
+    _bg.gather_2d(author_ids, history_auth_ids, hist_plan)
+    if history_url is not None:
+        for k, column in enumerate(url_columns):
+            if column is not None:
+                for dst, src in zip(history_url, column, strict=True):
+                    _bg.gather_2d(src, dst[:, :, k], hist_plan)
+    if history_post_sids is not None and semantic_ids_full_raw is not None:
+        _bg.gather_post_sids(semantic_ids_full_raw, history_post_sids, hist_plan)
+    _bg.gather_timestamps_ms_to_sec(impression_timestamps_ms, history_impr_ts, hist_plan)
+    _bg.gather_2d(product_surface, history_product_surface, hist_plan)
+    _bg.gather_2d(client_app_id, history_client_app_id, hist_plan)
+    _bg.gather_2d(post_creation_ts_sec, history_post_creation_ts_sec, hist_plan)
+    _bg.gather_2d(safety_label_mask, history_safety_label_mask, hist_plan)
+    action_reader.gather(history_actions, hist_plan)
+    _bg.gather_3d(continuous_actions, history_continuous_actions, hist_plan)
+    if teacher_ad_hist_pos is not None and max_history_post_action_pairs > 0:
+        if hist_plan.slice_start is not None:
+            teacher_ad_hist_pos[...] = np.arange(
+                hist_plan.slice_start,
+                hist_plan.slice_start + max_history_post_action_pairs,
+                dtype=np.int32,
+            )[None, :]
         else:
-            user_candidate_indices = all_candidate_indices
+            assert hist_plan.src_idx is not None
+            np.copyto(teacher_ad_hist_pos, hist_plan.src_idx, casting="unsafe")
+        if not hist_plan.all_valid:
+            teacher_ad_hist_pos[~hist_plan.valid] = -1
+    if app_event_values is not None:
+        _bg.gather_3d(app_event_values, history_app_values[HISTORY_APP_VALUES_KEY], hist_plan)
 
-        num_candidates = min(len(user_candidate_indices), max_candidate_post_action_pairs)
-        if len(user_candidate_indices) > num_candidates:
-            truncated_rows += 1
-            truncated_candidates += len(user_candidate_indices) - num_candidates
+    _saturate_idx = _ENGAGEMENT_COUNT_INT64_INDICES + (
+        reply_features.REPLY_SATURATE_INT64_INDICES
+        if reply_parent_mode
+        else _NOTIFICATION_COUNT_INT64_INDICES
+    )
+    _bg.stack_features_vec(
+        hist_raw_categorical, _CATEGORICAL_FEATURE_ITEMS, hist_categorical_features, hist_plan
+    )
+    _bg.stack_features_vec(hist_raw_bool, _BOOL_FEATURE_ITEMS, hist_bool_features, hist_plan)
+    _bg.stack_features_vec(hist_raw_float, _FLOAT_FEATURE_ITEMS, hist_float_features, hist_plan)
+    _hist_i64_sat, _hist_i64_dpa = _bg.stack_features_vec(
+        hist_raw_int64,
+        _INT64_FEATURE_ITEMS,
+        hist_int64_features,
+        hist_plan,
+        saturate_slots=_saturate_idx,
+        dpa_slot1=Int64Feature.firstDpaProductKey.value,
+        dpa_slot2=Int64Feature.firstDpaProductKeyHash2.value,
+    )
 
-        if num_candidates > 0:
-            cslice = (user_idx, slice(0, num_candidates))
-            dslice = (user_idx, user_candidate_indices[:num_candidates])
+    (
+        cand_plan,
+        cand_offsets,
+        num_positive_per_user,
+        truncated_rows,
+        truncated_candidates,
+        has_neg_filter,
+    ) = _build_candidate_gather_plan(
+        new_event_mask & padding_mask,
+        impressed_candidates,
+        max_candidate_post_action_pairs,
+        candidate_negative_filter,
+        candidate_negative_mode,
+        action_reader,
+        continuous_actions,
+    )
 
-            candidate_post_ids[*cslice] = tweet_ids[*dslice]
-            candidate_auth_ids[*cslice] = author_ids[*dslice]
-            if candidate_post_sids is not None and semantic_ids_full_raw is not None:
-                _src = semantic_ids_full_raw[*dslice]
-                _w = min(_src.shape[-1], candidate_post_sids.shape[-1])
-                candidate_post_sids[*cslice, :_w] = (_src[..., :_w] + 1).astype(np.uint16)
-            ts_values = feature_timestamps_ms[*dslice] / 1000
-            ts_values = np.nan_to_num(ts_values, nan=0.0, posinf=0.0, neginf=0.0)
-            ts_values = np.clip(ts_values, -2147483648, 2147483647)
-            candidate_impr_ts[*cslice] = ts_values.astype(np.int32)
-            candidate_product_surface[*cslice] = product_surface[*dslice]
-            candidate_client_app_id[*cslice] = client_app_id[*dslice]
-            candidate_is_broadcast[*cslice] = is_broadcast[*dslice]
-            if candidate_feed_position is not None and feed_position is not None:
-                candidate_feed_position[*cslice] = feed_position[*dslice]
-            if conversion_keep_bits is not None:
-                candidate_trained_actions_bits[*cslice] = conversion_keep_bits[*dslice]
-            if conversion_eligible_types is not None:
-                candidate_eligible_types[*cslice] = conversion_eligible_types[*dslice]
-            for key, values in page_columns.items():
-                candidate_page[key][*cslice] = values[*dslice]
-            candidate_post_creation_ts_sec[*cslice] = post_creation_ts_sec[*dslice]
-            candidate_actions[*cslice] = actions[*dslice, :]
-            candidate_continuous_actions[*cslice] = continuous_actions[*dslice, :]
-            for key, values in value_labels.items():
-                candidate_value_labels[key][*cslice] = values[*dslice]
-            if candidate_ad_side is not None:
-                candidate_ad_side[*cslice] = ad_side_seq[*dslice]
-            candidate_conversion_delays[*cslice] = conversion_delays[*dslice, :]
-            for column, values in lexical_strings.items():
-                candidate_lexical_strings[column][*cslice] = values[*dslice]
-            if teacher_probs is not None:
-                candidate_teacher_probs["teacher_probs"][*cslice] = teacher_probs[*dslice, :]
-            candidate_unserved[*cslice] = unserved[*dslice]
-            if search_teacher_logits is not None:
-                candidate_search_teacher_logits["search_teacher_logits"][*cslice] = (
-                    search_teacher_logits[*dslice, :]
-                )
-            candidate_promoted_ids[*cslice] = promoted_ids[*dslice]
-            if teacher_ad_cand_pos is not None:
-                teacher_ad_cand_pos[*cslice] = user_candidate_indices[:num_candidates]
-            if candidate_sample_weight is not None and sample_weight_seq is not None:
-                candidate_sample_weight[*cslice] = sample_weight_seq[*dslice]
-            candidate_line_item_objective[*cslice] = line_item_objective[*dslice]
-            candidate_safety_label_mask[*cslice] = safety_label_mask[*dslice]
-            if candidate_positions is not None and cand_positions_aligned is not None:
-                cand_positions_aligned[*cslice] = candidate_positions[*dslice]
-            if (
-                candidate_search_query_embeddings is not None
-                and search_query_embeddings is not None
-            ):
-                candidate_search_query_embeddings[user_idx, :num_candidates, :] = (
-                    search_query_embeddings[user_idx, :num_candidates, :]
-                )
+    _bg.gather_2d(tweet_ids, candidate_post_ids, cand_plan)
+    _bg.gather_2d(author_ids, candidate_auth_ids, cand_plan)
+    if candidate_post_sids is not None and semantic_ids_full_raw is not None:
+        _bg.gather_post_sids(semantic_ids_full_raw, candidate_post_sids, cand_plan)
+    _bg.gather_timestamps_ms_to_sec(feature_timestamps_ms, candidate_impr_ts, cand_plan)
+    _bg.gather_2d(product_surface, candidate_product_surface, cand_plan)
+    _bg.gather_2d(client_app_id, candidate_client_app_id, cand_plan)
+    _bg.gather_2d(is_broadcast, candidate_is_broadcast, cand_plan, fill_value=False)
+    if candidate_feed_position is not None and feed_position is not None:
+        _bg.gather_2d(feed_position, candidate_feed_position, cand_plan, fill_value=-1)
+    if conversion_keep_bits is not None:
+        _bg.gather_2d(
+            conversion_keep_bits,
+            candidate_trained_actions_bits,
+            cand_plan,
+            fill_value=CONVERSION_KEEP_WEB | CONVERSION_KEEP_APP,
+        )
+    if conversion_eligible_types is not None:
+        _bg.gather_2d(conversion_eligible_types, candidate_eligible_types, cand_plan)
+    for key, values in page_columns.items():
+        _bg.gather_2d(
+            values,
+            candidate_page[key],
+            cand_plan,
+            fill_value=PAGE_RECORD_COLUMNS[key][2] if key in PAGE_RECORD_COLUMNS else False,
+        )
+    _bg.gather_2d(post_creation_ts_sec, candidate_post_creation_ts_sec, cand_plan)
+    action_reader.gather(candidate_actions, cand_plan)
+    _bg.gather_3d(continuous_actions, candidate_continuous_actions, cand_plan)
+    for key, values in value_labels.items():
+        _bg.gather_2d(values, candidate_value_labels[key], cand_plan)
+    if candidate_ad_side is not None:
+        _bg.gather_3d(ad_side_seq, candidate_ad_side, cand_plan)
+    _bg.gather_3d(
+        conversion_delays, candidate_conversion_delays, cand_plan, fill_value=CONVERSION_DELAY_NONE
+    )
+    for column, values in lexical_strings.items():
+        _bg.gather_2d(values, candidate_lexical_strings[column], cand_plan, fill_value=0)
+    if teacher_probs is not None:
+        _bg.gather_3d(
+            teacher_probs, candidate_teacher_probs["teacher_probs"], cand_plan, fill_value=np.nan
+        )
+    _bg.gather_2d(unserved, candidate_unserved, cand_plan, fill_value=False)
+    if search_teacher_logits is not None:
+        _bg.gather_3d(
+            search_teacher_logits,
+            candidate_search_teacher_logits["search_teacher_logits"],
+            cand_plan,
+            fill_value=np.nan,
+        )
+    _bg.gather_2d(promoted_ids, candidate_promoted_ids, cand_plan)
+    if teacher_ad_cand_pos is not None and max_candidate_post_action_pairs > 0:
+        if cand_plan.slice_start is not None:
+            teacher_ad_cand_pos[...] = np.arange(
+                cand_plan.slice_start,
+                cand_plan.slice_start + max_candidate_post_action_pairs,
+                dtype=np.int32,
+            )[None, :]
+        else:
+            assert cand_plan.src_idx is not None
+            np.copyto(teacher_ad_cand_pos, cand_plan.src_idx, casting="unsafe")
+        if not cand_plan.all_valid:
+            teacher_ad_cand_pos[~cand_plan.valid] = -1
+    if candidate_sample_weight is not None and sample_weight_seq is not None:
+        _bg.gather_2d(sample_weight_seq, candidate_sample_weight, cand_plan)
+    _bg.gather_2d(line_item_objective, candidate_line_item_objective, cand_plan)
+    _bg.gather_2d(safety_label_mask, candidate_safety_label_mask, cand_plan)
+    if candidate_positions is not None and cand_positions_aligned is not None:
+        _bg.gather_2d(candidate_positions, cand_positions_aligned, cand_plan)
 
-            if impressed_candidates is not None or (
-                candidate_negative_filter is not None
-                and candidate_negative_filter != CandidateNegativeFilter.NONE
-            ):
-                emb_indices = user_candidate_indices[:num_candidates] - cand_offset
-
-                if candidate_embedding is not None and embedding_raw is not None:
-                    candidate_embedding[user_idx, :num_candidates, :] = 0
-                    valid_emb = emb_indices < max_candidates_for_embeddings
-                    if valid_emb.any():
-                        candidate_embedding[user_idx, np.where(valid_emb)[0], :] = embedding_raw[
-                            user_idx, emb_indices[valid_emb], :
-                        ]
-
-                if (
-                    candidate_search_query_embeddings is not None
-                    and search_query_embeddings is not None
-                ):
-                    sqe_limit = search_query_embeddings.shape[1]
-                    valid_sqe = emb_indices < sqe_limit
-                    candidate_search_query_embeddings[user_idx, :num_candidates, :] = 0
-                    if valid_sqe.any():
-                        candidate_search_query_embeddings[user_idx, np.where(valid_sqe)[0], :] = (
-                            search_query_embeddings[user_idx, emb_indices[valid_sqe], :]
-                        )
-
-            src_indices = user_candidate_indices[:num_candidates]
-            _stack_features(
-                cand_raw_categorical,
-                CategoricalFeature,
-                src_indices,
-                user_idx,
-                cand_categorical_features,
-                cslice,
+    if candidate_search_query_embeddings is not None and search_query_embeddings is not None:
+        sqe_width = search_query_embeddings.shape[1]
+        max_cand_count = (
+            max_candidate_post_action_pairs
+            if cand_plan.all_valid
+            else int(cand_plan.valid.sum(axis=1).max(initial=0))
+        )
+        if sqe_width != 1 and max_cand_count > sqe_width:
+            raise ValueError(
+                f"searchQueryEmbeddingSeq has {sqe_width} candidate slots, "
+                f"but row has {max_cand_count} candidates"
             )
-            _stack_features(
-                cand_raw_bool,
-                BoolFeature,
-                src_indices,
-                user_idx,
-                cand_bool_features,
-                cslice,
+        if not (impressed_candidates is not None or has_neg_filter):
+            sqe_copy = (
+                max_candidate_post_action_pairs
+                if sqe_width == 1
+                else min(sqe_width, max_candidate_post_action_pairs)
             )
-            _stack_features(
-                cand_raw_float,
-                FloatFeature,
-                src_indices,
-                user_idx,
-                cand_float_features,
-                cslice,
+            candidate_search_query_embeddings[:, :sqe_copy, :] = search_query_embeddings[
+                :, : min(sqe_copy, sqe_width), :
+            ]
+            if not cand_plan.all_valid:
+                candidate_search_query_embeddings[~cand_plan.valid] = 0
+
+    if (impressed_candidates is not None or has_neg_filter) and max_candidate_post_action_pairs > 0:
+        if cand_plan.slice_start is not None:
+            cand_raw_pos = (
+                np.arange(
+                    cand_plan.slice_start,
+                    cand_plan.slice_start + max_candidate_post_action_pairs,
+                    dtype=np.intp,
+                )[None, :]
+                - cand_offsets[:, None]
             )
-            _stack_features(
-                cand_raw_int64,
-                Int64Feature,
-                src_indices,
-                user_idx,
-                cand_int64_features,
-                cslice,
+        else:
+            assert cand_plan.src_idx is not None
+            cand_raw_pos = cand_plan.src_idx - cand_offsets[:, None]
+
+        if candidate_embedding is not None and embedding_raw is not None:
+            _bg.regather_relative_3d(
+                embedding_raw,
+                candidate_embedding,
+                cand_plan,
+                cand_raw_pos,
+                min(max_candidates_for_embeddings, embedding_raw.shape[1]),
+                preserve_invalid=impressed_candidates is None,
             )
-            for _slot, _col_arr in reply_cand_int64_cols.items():
-                cand_int64_features[*cslice, _slot] = _col_arr[*dslice]
-            for _slot, _col_arr in reply_cand_categorical_cols.items():
-                cand_categorical_features[*cslice, _slot] = _col_arr[*dslice]
+        if candidate_search_query_embeddings is not None and search_query_embeddings is not None:
+            _bg.regather_relative_3d(
+                search_query_embeddings,
+                candidate_search_query_embeddings,
+                cand_plan,
+                cand_raw_pos,
+                search_query_embeddings.shape[1],
+            )
+
+    _bg.stack_features_vec(
+        cand_raw_categorical, _CATEGORICAL_FEATURE_ITEMS, cand_categorical_features, cand_plan
+    )
+    _bg.stack_features_vec(cand_raw_bool, _BOOL_FEATURE_ITEMS, cand_bool_features, cand_plan)
+    _bg.stack_features_vec(cand_raw_float, _FLOAT_FEATURE_ITEMS, cand_float_features, cand_plan)
+    _cand_i64_sat, _cand_i64_dpa = _bg.stack_features_vec(
+        cand_raw_int64,
+        _INT64_FEATURE_ITEMS,
+        cand_int64_features,
+        cand_plan,
+        saturate_slots=_saturate_idx if not reply_cand_int64_cols else None,
+        dpa_slot1=None if reply_cand_int64_cols else Int64Feature.firstDpaProductKey.value,
+        dpa_slot2=None if reply_cand_int64_cols else Int64Feature.firstDpaProductKeyHash2.value,
+    )
+
+    for _slot, _col_arr in reply_cand_int64_cols.items():
+        _bg.gather_2d(_col_arr, cand_int64_features[:, :, _slot], cand_plan)
+    for _slot, _col_arr in reply_cand_categorical_cols.items():
+        _bg.gather_2d(_col_arr, cand_categorical_features[:, :, _slot], cand_plan)
 
     if truncation_counts is not None:
         truncation_counts.add(truncated_rows, truncated_candidates, max_candidate_post_action_pairs)
@@ -2314,59 +2533,33 @@ def from_record_batch(
     history_ip_ids = hist_int64_features[:, :, _ip_idx]
     candidate_ip_ids = cand_int64_features[:, :, _ip_idx]
 
-    _saturate_idx = _ENGAGEMENT_COUNT_INT64_INDICES + (
-        reply_features.REPLY_SATURATE_INT64_INDICES
-        if reply_parent_mode
-        else _NOTIFICATION_COUNT_INT64_INDICES
-    )
-    for _ec_idx in _saturate_idx:
-        np.clip(
-            hist_int64_features[:, :, _ec_idx],
-            0,
-            _INT32_MAX,
-            out=hist_int64_features[:, :, _ec_idx],
-        )
-        np.clip(
-            cand_int64_features[:, :, _ec_idx],
-            0,
-            _INT32_MAX,
-            out=cand_int64_features[:, :, _ec_idx],
-        )
-
     _dpa_idx = Int64Feature.firstDpaProductKey.value
-
-    def _hash_dpa_keys(keys: npt.NDArray[np.int64], scale: int, bias: int) -> npt.NDArray:
-        hashed = (
-            (keys * scale + bias) % ADS_PRODUCT_KEY_HASH_MODULUS % (ADS_PRODUCT_KEY_TABLE_SIZE - 1)
-        ) + 1
-        return np.where(keys == 0, 0, hashed)
-
     _dpa_idx2 = Int64Feature.firstDpaProductKeyHash2.value
-    for _dpa_arr in (hist_int64_features, cand_int64_features):
-        _dpa_keys = _dpa_arr[:, :, _dpa_idx].copy()
-        _dpa_arr[:, :, _dpa_idx2] = _hash_dpa_keys(
-            _dpa_keys, ADS_PRODUCT_KEY_HASH_SCALE_2, ADS_PRODUCT_KEY_HASH_BIAS_2
-        )
-        _dpa_arr[:, :, _dpa_idx] = _hash_dpa_keys(
-            _dpa_keys, ADS_PRODUCT_KEY_HASH_SCALE, ADS_PRODUCT_KEY_HASH_BIAS
-        )
+    _bg.apply_ads_int64_postproc(
+        hist_int64_features,
+        _saturate_idx,
+        _dpa_idx,
+        _dpa_idx2,
+        did_saturate=_hist_i64_sat,
+        did_dpa_hash=_hist_i64_dpa,
+    )
+    _bg.apply_ads_int64_postproc(
+        cand_int64_features,
+        _saturate_idx,
+        _dpa_idx,
+        _dpa_idx2,
+        did_saturate=_cand_i64_sat,
+        did_dpa_hash=_cand_i64_dpa,
+    )
 
     if zero_stale_post_14d_candidate_counts:
-        ttl_sec = np.int64(STALE_POST_30D_TTL_SEC if stale_post_30d else STALE_POST_14D_TTL_SEC)
-        original_age_sec = candidate_impr_ts.astype(
-            np.int64
-        ) - candidate_post_creation_ts_sec.astype(np.int64)
-        stale_post_14d = (
-            (candidate_impr_ts > 0)
-            & (candidate_post_creation_ts_sec > 0)
-            & (original_age_sec > ttl_sec)
+        _apply_stale_post_candidate_zeroing(
+            candidate_impr_ts,
+            candidate_post_creation_ts_sec,
+            cand_int64_features,
+            cand_bool_features,
+            stale_post_30d=stale_post_30d,
         )
-        for _ec_idx in _ENGAGEMENT_COUNT_INT64_INDICES:
-            cand_int64_features[:, :, _ec_idx] = np.where(
-                stale_post_14d, 0, cand_int64_features[:, :, _ec_idx]
-            )
-        if cand_bool_features.shape[2] > BoolFeature.isStalePost14d.value:
-            cand_bool_features[:, :, BoolFeature.isStalePost14d.value] = stale_post_14d
 
     user_features = _extract_user_features(record_batch, batch_size)
     if reply_parent_mode:
@@ -2407,6 +2600,18 @@ def from_record_batch(
                 ),
             )
 
+    history_entry: dict[str, np.ndarray] = {}
+    if entry_token:
+        history_entry = apply_entry_token(
+            record_batch,
+            user_ids.astype(np.int64),
+            history_post_ids,
+            history_actions,
+            history_continuous_actions,
+            history_product_surface,
+            initial_request_only=entry_token_initial_only,
+            dropout=entry_token_dropout,
+        )
     history_seq = PostSeq(
         impr_ts=history_impr_ts,
         actions=history_actions,
@@ -2429,6 +2634,7 @@ def from_record_batch(
         post_creation_ts_sec=history_post_creation_ts_sec,
         post_sids=history_post_sids,
         **history_app_values,
+        **history_entry,
     )
     candidate_trained_mask = build_trained_candidate_mask(
         candidate_actions,
@@ -2526,14 +2732,7 @@ def from_record_batch(
         cand_int64[..., Int64Feature.requestTimeSecSeq] = cand_request_sec
         cand_int64[..., Int64Feature.latestHistoryImpressionTimeSecSeq] = cand_latest_history_sec
 
-    user_ip_ids = np.zeros(batch_size, dtype=np.int64)
-    for user_idx in range(batch_size):
-        for ip_arr in (candidate_ip_ids, history_ip_ids):
-            row = ip_arr[user_idx]
-            nonzero = np.nonzero(row)[0]
-            if len(nonzero) > 0:
-                user_ip_ids[user_idx] = row[nonzero[-1]]
-                break
+    user_ip_ids = _extract_user_latest_ip_ids(candidate_ip_ids, history_ip_ids, batch_size)
 
     rank_logger.debug(f"from_record_batch took: {time.time() - start}")
     if read_ads_engagement_counts:
@@ -2589,7 +2788,7 @@ def from_record_batch(
             impression_timestamps_ms=impression_timestamps_ms,
         )
     record_sample_weights = (
-        dump_keep_sample_weights(actions, new_event_mask, dump_keep_rate_per_10000)
+        dump_keep_sample_weights(action_reader.dense(), new_event_mask, dump_keep_rate_per_10000)
         if dump_keep_rate_per_10000 is not None
         else record_batch.column("sampleWeight")
         .to_numpy(zero_copy_only=False)
@@ -3326,24 +3525,43 @@ _TZ_ENUM_TO_UTC_OFFSET: np.ndarray = np.array(
 )
 
 
+_TZ_ENUM_TO_UTC_OFFSET_SEC: list[int] = [int(x * 3600) for x in _TZ_ENUM_TO_UTC_OFFSET]
+
+
 def compute_local_time_features(
     timestamp_ms: np.ndarray,
     timezone_enum: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
+    rs = _bg.get_rust_batch_gather()
+    if (
+        rs is not None
+        and timestamp_ms.dtype == np.int64
+        and timezone_enum.dtype == np.int16
+        and _bg.rust_can_read(timestamp_ms)
+        and _bg.rust_can_read(timezone_enum)
+        and timestamp_ms.shape == timezone_enum.shape
+    ):
+        out_hour = np.empty(timestamp_ms.shape, dtype=np.int16)
+        out_dow = np.empty(timestamp_ms.shape, dtype=np.int16)
+        rs.compute_local_time_features_rs(
+            timestamp_ms, timezone_enum, _TZ_ENUM_TO_UTC_OFFSET_SEC, out_hour, out_dow
+        )
+        return out_hour, out_dow
+
     tz_clipped = np.clip(timezone_enum, 0, len(_TZ_ENUM_TO_UTC_OFFSET) - 1)
-    offset_hours = _TZ_ENUM_TO_UTC_OFFSET[tz_clipped]
-    local_epoch_sec = (timestamp_ms / 1000.0) + (offset_hours * 3600.0)
+    offset_sec = (_TZ_ENUM_TO_UTC_OFFSET[tz_clipped] * 3600.0).astype(np.int64)
+    local_epoch_sec = (timestamp_ms // 1000) + offset_sec
 
-    local_sec_of_day = np.mod(local_epoch_sec, 86400.0)
-    hour = np.clip((local_sec_of_day / 3600.0).astype(np.int16), 0, 23)
+    local_sec_of_day = local_epoch_sec % 86400
+    hour = np.clip(local_sec_of_day // 3600, 0, 23).astype(np.int16)
 
-    local_days = np.floor(local_epoch_sec / 86400.0).astype(np.int64)
-    dow = np.mod(local_days + 3, 7).astype(np.int16)
+    local_days = local_epoch_sec // 86400
+    dow = ((local_days + 3) % 7).astype(np.int16)
 
     valid = timestamp_ms > 0
     return (
-        np.where(valid, hour + 1, 0).astype(np.int16),
-        np.where(valid, dow + 1, 0).astype(np.int16),
+        np.where(valid, hour + 1, np.int16(0)),
+        np.where(valid, dow + 1, np.int16(0)),
     )
 
 

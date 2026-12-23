@@ -1,21 +1,27 @@
 use super::interstitial::AT_CUTOFF;
-use super::{Role, Row, Subject};
+use super::{at_levels_wiring, PostLevel, Role, Row, Subject};
 use crate::hydration::Hydrator;
 use crate::models::VerifyBlurSupport::{
     AndroidNeedsUpdate, IosNeedsUpdate, Supported, Unsupported,
 };
 use crate::models::{
-    AuthorFeatures, ClientCapability, ClientSwitch, LimitedEngagementReason, NsfwFeature,
-    NsfwViewerDropReason, PostCandidate, RequestFacts, SafetyLabelType, TombstoneReason,
-    TweetFeatures, Verdict, VerifyBlurSupport, Viewer, ViewerFeatures, ViewerProfile,
+    AuthorFeatures, AuthorMediaWarningReason, ClientCapability, ClientSwitch, LabelInterstitial,
+    LimitedEngagementReason, NsfwFeature, NsfwViewerDropReason, PostCandidate, RequestFacts,
+    SafetyLabelType, TombstoneReason, TweetFeatures, Verdict, VerifyBlurSupport, Viewer,
+    ViewerFeatures, ViewerProfile,
 };
 use crate::rules::fixtures::{
     age_verified_viewer, allow, author_viewer, blurred, blurred_and_limited, candidate,
-    idv_premium_viewer, labeled, legacy_interstitial, limited, nsfw_high_precision_media,
-    nsfw_viewer_dropped, on_client, sensitive_opt_in_viewer, tombstoned, verify_blurred, viewer,
-    viewer_with_profile, AUTHOR_ID, CLIENT_CLASSES, VIEWER_ID,
+    idv_premium_viewer, label_interstitial, labeled, legacy_interstitial, limited,
+    nsfw_high_precision_media, nsfw_viewer_dropped, on_client, sensitive_opt_in_viewer, tombstoned,
+    verify_blurred, viewer, viewer_with_profile, AUTHOR_ID, CLIENT_CLASSES, VIEWER_ID,
 };
-use crate::rules::SafetyLevel::{DesTweetDetail, TimelineHome, TimelineHomeHydration};
+use crate::rules::tweet_rules::{
+    GORE_AND_VIOLENCE_HIGH_PRECISION_BLUR_ALL_USERS, NSFW_ADMIN_BLUR_SENSITIVE_ALL_USERS,
+    NSFW_CARD_IMAGE_BLUR_SENSITIVE_ALL_USERS, NSFW_HIGH_PRECISION_BLUR_NUDITY_ALL_USERS,
+    NSFW_HIGH_PRECISION_BLUR_SENSITIVE_ALL_USERS, NSFW_USER_BLUR_SENSITIVE_USER_ALL_USERS,
+};
+use crate::rules::SafetyLevel::{DesTweetDetail, TimelineHome, TimelineHomeHydration, TweetDetail};
 use xai_x_thrift::action::InterstitialReason;
 
 fn client_classes() -> impl Iterator<Item = (VerifyBlurSupport, Role)> {
@@ -99,7 +105,7 @@ fn nsfw_admin_flag_media() -> PostCandidate {
         .build()
 }
 
-pub(super) fn rows() -> Vec<Row> {
+pub(super) fn rows(post_levels: &[PostLevel]) -> Vec<Row> {
     let verify_high_precision = || {
         verify_blurred(
             InterstitialReason::Sensitive(true),
@@ -250,187 +256,245 @@ pub(super) fn rows() -> Vec<Row> {
             ),
         ),
     ]);
+    let gore_blur = blurred(
+        InterstitialReason::Violence(true),
+        "gore_and_violence_high_precision/blur",
+    );
     let mut gore_at: Vec<_> = gore_blur_classes
         .into_iter()
         .map(|(support, role)| (TimelineHomeHydration, role, gore(support)))
         .collect();
+    gore_at.extend(at_levels_wiring(
+        post_levels,
+        &GORE_AND_VIOLENCE_HIGH_PRECISION_BLUR_ALL_USERS,
+        &web_in_fr(),
+        &gore_blur,
+    ));
     gore_at.extend([
+        (TimelineHomeHydration, author_web_in_us(), gore_blur),
         (
-            TimelineHomeHydration,
-            author_web_in_us(),
-            blurred(
-                InterstitialReason::Violence(true),
-                "gore_and_violence_high_precision/blur",
-            ),
-        ),
-        (
-            DesTweetDetail,
-            web_in_fr(),
-            blurred(
-                InterstitialReason::Violence(true),
-                "gore_and_violence_high_precision/blur",
+            TweetDetail,
+            sensitive_opt_in_author("sensitive_opt_in_author_web_in_us", "us"),
+            label_interstitial(
+                LabelInterstitial::AuthorMediaWarning(AuthorMediaWarningReason::Violence),
+                "gore_and_violence_high_precision/author_warning",
+                None,
             ),
         ),
     ]);
+    let mut nsfw_high_precision_at = at_levels_wiring(
+        post_levels,
+        &NSFW_HIGH_PRECISION_BLUR_SENSITIVE_ALL_USERS,
+        &web_in_us(),
+        &plain_high_precision(),
+    );
+    nsfw_high_precision_at.extend([
+        (
+            TimelineHome,
+            Role::As(
+                "ios_outdated_in_fr",
+                on_client("ios_outdated", "fr", viewer(VIEWER_ID)),
+            ),
+            plain_high_precision(),
+        ),
+        (TimelineHome, web_in_fr(), plain_high_precision()),
+        (
+            TimelineHomeHydration,
+            Role::As(
+                "age_verified_18_ios_outdated_in_fr",
+                on_client("ios_outdated", "fr", age_verified_viewer()),
+            ),
+            plain_high_precision(),
+        ),
+        (
+            TimelineHomeHydration,
+            Role::As(
+                "author_ios_outdated_in_fr",
+                on_client("ios_outdated", "fr", author_viewer()),
+            ),
+            plain_high_precision(),
+        ),
+        (
+            TimelineHomeHydration,
+            Role::As(
+                "idv_premium_ios_outdated_in_fr",
+                on_client("ios_outdated", "fr", idv_premium_viewer()),
+            ),
+            plain_high_precision(),
+        ),
+        (
+            TimelineHomeHydration,
+            Role::As(
+                "ios_outdated_in_us",
+                on_client("ios_outdated", "us", viewer(VIEWER_ID)),
+            ),
+            plain_high_precision(),
+        ),
+        (
+            TimelineHomeHydration,
+            Role::As(
+                "age_verified_18_web_in_fr",
+                on_client("web", "fr", age_verified_viewer()),
+            ),
+            plain_high_precision(),
+        ),
+        (
+            TimelineHomeHydration,
+            author_web_in_fr(),
+            plain_high_precision(),
+        ),
+        (
+            TimelineHomeHydration,
+            Role::As(
+                "idv_premium_web_in_fr",
+                on_client("web", "fr", idv_premium_viewer()),
+            ),
+            plain_high_precision(),
+        ),
+        (
+            TimelineHomeHydration,
+            Role::As(
+                "account_fr_request_us",
+                on_client(
+                    "web",
+                    "us",
+                    viewer_with_profile(ViewerProfile {
+                        account_country_code: Some("fr".into()),
+                        ..ViewerProfile::default()
+                    }),
+                ),
+            ),
+            plain_high_precision(),
+        ),
+        (
+            DesTweetDetail,
+            Role::As(
+                "logged_out_web_in_fr",
+                ViewerFeatures {
+                    viewer: Viewer::LoggedOut,
+                    ..on_client("web", "fr", viewer(VIEWER_ID))
+                },
+            ),
+            verify_high_precision(),
+        ),
+        (
+            TweetDetail,
+            sensitive_opt_in_author("sensitive_opt_in_author_web_in_fr", "fr"),
+            label_interstitial(
+                LabelInterstitial::AuthorMediaWarning(AuthorMediaWarningReason::Nudity),
+                "nsfw_high_precision/author_warning/nudity",
+                None,
+            ),
+        ),
+        (
+            TweetDetail,
+            Role::As(
+                "logged_out_web_in_fr",
+                ViewerFeatures {
+                    viewer: Viewer::LoggedOut,
+                    ..on_client("web", "fr", viewer(VIEWER_ID))
+                },
+            ),
+            tombstoned(
+                TombstoneReason::NsfwLoggedOut,
+                "sensitive_viewer_logged_out/tombstone/nsfw_logged_out",
+            ),
+        ),
+    ]);
+    let nsfw_admin_blur = blurred(
+        InterstitialReason::Sensitive(true),
+        "nsfw_admin/blur/sensitive",
+    );
+    let mut nsfw_admin_at = at_levels_wiring(
+        post_levels,
+        &NSFW_ADMIN_BLUR_SENSITIVE_ALL_USERS,
+        &web_in_us(),
+        &nsfw_admin_blur,
+    );
+    nsfw_admin_at.extend([
+        (TimelineHomeHydration, author_web_in_fr(), nsfw_admin_blur),
+        (
+            TweetDetail,
+            Role::LoggedOut,
+            tombstoned(
+                TombstoneReason::NsfwLoggedOut,
+                "sensitive_viewer_logged_out/tombstone/nsfw_logged_out",
+            ),
+        ),
+    ]);
+    let nsfw_card_image_blur = blurred(
+        InterstitialReason::Sensitive(true),
+        "nsfw_card_image/blur/sensitive",
+    );
+    let mut nsfw_card_image_at = at_levels_wiring(
+        post_levels,
+        &NSFW_CARD_IMAGE_BLUR_SENSITIVE_ALL_USERS,
+        &web_in_us(),
+        &nsfw_card_image_blur,
+    );
+    nsfw_card_image_at.extend([
+        (
+            TimelineHomeHydration,
+            author_web_in_fr(),
+            nsfw_card_image_blur,
+        ),
+        (
+            TweetDetail,
+            sensitive_opt_in_author("sensitive_opt_in_author_web_in_us", "us"),
+            label_interstitial(
+                LabelInterstitial::AuthorMediaWarning(AuthorMediaWarningReason::Nudity),
+                "nsfw_card_image/author_warning/nudity",
+                None,
+            ),
+        ),
+    ]);
+    let nsfw_adult_blur = blurred(
+        InterstitialReason::Nudity(true),
+        "nsfw_high_precision/blur/nudity",
+    );
+    let mut nsfw_high_precision_adult_at = at_levels_wiring(
+        post_levels,
+        &NSFW_HIGH_PRECISION_BLUR_NUDITY_ALL_USERS,
+        &web_in_us(),
+        &nsfw_adult_blur,
+    );
+    nsfw_high_precision_adult_at.extend([
+        (
+            TimelineHomeHydration,
+            Role::InnerQuoted(Box::new(web_in_us())),
+            nsfw_adult_blur.clone(),
+        ),
+        (TimelineHomeHydration, author_web_in_fr(), nsfw_adult_blur),
+    ]);
+    let nsfw_user_blur = blurred(
+        InterstitialReason::SensitiveUser(true),
+        "nsfw_user/blur/sensitive_user",
+    );
+    let mut nsfw_user_flag_at = at_levels_wiring(
+        post_levels,
+        &NSFW_USER_BLUR_SENSITIVE_USER_ALL_USERS,
+        &web_in_us(),
+        &nsfw_user_blur,
+    );
+    nsfw_user_flag_at.push((TimelineHomeHydration, author_web_in_us(), nsfw_user_blur));
     vec![
         Row {
             name: "nsfw_high_precision_media",
             subject: Subject::Post(nsfw_high_precision_media()),
             expect: nsfw_high_precision_expect,
-            at: vec![
-                (
-                    TimelineHome,
-                    Role::As(
-                        "ios_outdated_in_fr",
-                        on_client("ios_outdated", "fr", viewer(VIEWER_ID)),
-                    ),
-                    plain_high_precision(),
-                ),
-                (TimelineHome, web_in_fr(), plain_high_precision()),
-                (
-                    TimelineHomeHydration,
-                    Role::As(
-                        "age_verified_18_ios_outdated_in_fr",
-                        on_client("ios_outdated", "fr", age_verified_viewer()),
-                    ),
-                    plain_high_precision(),
-                ),
-                (
-                    TimelineHomeHydration,
-                    Role::As(
-                        "author_ios_outdated_in_fr",
-                        on_client("ios_outdated", "fr", author_viewer()),
-                    ),
-                    plain_high_precision(),
-                ),
-                (
-                    TimelineHomeHydration,
-                    Role::As(
-                        "idv_premium_ios_outdated_in_fr",
-                        on_client("ios_outdated", "fr", idv_premium_viewer()),
-                    ),
-                    plain_high_precision(),
-                ),
-                (
-                    TimelineHomeHydration,
-                    Role::As(
-                        "ios_outdated_in_us",
-                        on_client("ios_outdated", "us", viewer(VIEWER_ID)),
-                    ),
-                    plain_high_precision(),
-                ),
-                (
-                    TimelineHomeHydration,
-                    Role::As(
-                        "age_verified_18_web_in_fr",
-                        on_client("web", "fr", age_verified_viewer()),
-                    ),
-                    plain_high_precision(),
-                ),
-                (
-                    TimelineHomeHydration,
-                    author_web_in_fr(),
-                    plain_high_precision(),
-                ),
-                (
-                    TimelineHomeHydration,
-                    Role::As(
-                        "idv_premium_web_in_fr",
-                        on_client("web", "fr", idv_premium_viewer()),
-                    ),
-                    plain_high_precision(),
-                ),
-                (TimelineHomeHydration, web_in_us(), plain_high_precision()),
-                (
-                    TimelineHomeHydration,
-                    Role::As(
-                        "account_fr_request_us",
-                        on_client(
-                            "web",
-                            "us",
-                            viewer_with_profile(ViewerProfile {
-                                account_country_code: Some("fr".into()),
-                                ..ViewerProfile::default()
-                            }),
-                        ),
-                    ),
-                    plain_high_precision(),
-                ),
-                (DesTweetDetail, web_in_us(), plain_high_precision()),
-                (
-                    DesTweetDetail,
-                    Role::As(
-                        "logged_out_web_in_fr",
-                        ViewerFeatures {
-                            viewer: Viewer::LoggedOut,
-                            ..on_client("web", "fr", viewer(VIEWER_ID))
-                        },
-                    ),
-                    verify_high_precision(),
-                ),
-            ],
+            at: nsfw_high_precision_at,
         },
         Row {
             name: "nsfw_admin_flag_media",
             subject: Subject::Post(nsfw_admin_flag_media()),
             expect: nsfw_admin_expect,
-            at: vec![
-                (
-                    TimelineHomeHydration,
-                    web_in_us(),
-                    blurred(
-                        InterstitialReason::Sensitive(true),
-                        "nsfw_admin/blur/sensitive",
-                    ),
-                ),
-                (
-                    TimelineHomeHydration,
-                    author_web_in_fr(),
-                    blurred(
-                        InterstitialReason::Sensitive(true),
-                        "nsfw_admin/blur/sensitive",
-                    ),
-                ),
-                (
-                    DesTweetDetail,
-                    web_in_us(),
-                    blurred(
-                        InterstitialReason::Sensitive(true),
-                        "nsfw_admin/blur/sensitive",
-                    ),
-                ),
-            ],
+            at: nsfw_admin_at,
         },
         Row {
             name: "nsfw_card_image_label",
             subject: Subject::Post(labeled(SafetyLabelType::NSFW_CARD_IMAGE)),
             expect: nsfw_card_image_expect,
-            at: vec![
-                (
-                    TimelineHomeHydration,
-                    web_in_us(),
-                    blurred(
-                        InterstitialReason::Sensitive(true),
-                        "nsfw_card_image/blur/sensitive",
-                    ),
-                ),
-                (
-                    TimelineHomeHydration,
-                    author_web_in_fr(),
-                    blurred(
-                        InterstitialReason::Sensitive(true),
-                        "nsfw_card_image/blur/sensitive",
-                    ),
-                ),
-                (
-                    DesTweetDetail,
-                    web_in_us(),
-                    blurred(
-                        InterstitialReason::Sensitive(true),
-                        "nsfw_card_image/blur/sensitive",
-                    ),
-                ),
-            ],
+            at: nsfw_card_image_at,
         },
         Row {
             name: "gore_and_violence_label",
@@ -478,40 +542,7 @@ pub(super) fn rows() -> Vec<Row> {
                 ),
                 (sensitive_opt_in_web_in_us(), allow()),
             ],
-            at: vec![
-                (
-                    TimelineHomeHydration,
-                    web_in_us(),
-                    blurred(
-                        InterstitialReason::Nudity(true),
-                        "nsfw_high_precision/blur/nudity",
-                    ),
-                ),
-                (
-                    TimelineHomeHydration,
-                    Role::InnerQuoted(Box::new(web_in_us())),
-                    blurred(
-                        InterstitialReason::Nudity(true),
-                        "nsfw_high_precision/blur/nudity",
-                    ),
-                ),
-                (
-                    TimelineHomeHydration,
-                    author_web_in_fr(),
-                    blurred(
-                        InterstitialReason::Nudity(true),
-                        "nsfw_high_precision/blur/nudity",
-                    ),
-                ),
-                (
-                    DesTweetDetail,
-                    web_in_us(),
-                    blurred(
-                        InterstitialReason::Nudity(true),
-                        "nsfw_high_precision/blur/nudity",
-                    ),
-                ),
-            ],
+            at: nsfw_high_precision_adult_at,
         },
         Row {
             name: "unflagged_media_from_an_nsfw_admin_and_user_author",
@@ -572,32 +603,7 @@ pub(super) fn rows() -> Vec<Row> {
                     "nsfw_user/blur/sensitive_user/age_prompt",
                 ),
             )],
-            at: vec![
-                (
-                    TimelineHomeHydration,
-                    web_in_us(),
-                    blurred(
-                        InterstitialReason::SensitiveUser(true),
-                        "nsfw_user/blur/sensitive_user",
-                    ),
-                ),
-                (
-                    TimelineHomeHydration,
-                    author_web_in_us(),
-                    blurred(
-                        InterstitialReason::SensitiveUser(true),
-                        "nsfw_user/blur/sensitive_user",
-                    ),
-                ),
-                (
-                    DesTweetDetail,
-                    web_in_us(),
-                    blurred(
-                        InterstitialReason::SensitiveUser(true),
-                        "nsfw_user/blur/sensitive_user",
-                    ),
-                ),
-            ],
+            at: nsfw_user_flag_at,
         },
         Row {
             name: "nsfw_admin_flag_gore_media_for_a_web_viewer",

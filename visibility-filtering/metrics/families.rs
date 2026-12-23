@@ -106,6 +106,12 @@ pub(crate) const PURE_CORE_CACHE_BATCHES: Counter<1, ByRequest> =
 pub(crate) const PURE_CORE_CACHE_KEYS: Counter<1, ByRequest> =
     ByRequest::counter("vf_pure_core_cache_keys", &["result"]);
 
+pub(crate) const SAFETY_LABELS_METADATA_FALLBACK_CALLS: Counter<1, ByRequest> =
+    ByRequest::counter("vf_safety_labels_metadata_fallback_calls", &["outcome"]);
+
+pub(crate) const SAFETY_LABELS_METADATA_FALLBACK_KEYS: Counter<1, ByRequest> =
+    ByRequest::counter("vf_safety_labels_metadata_fallback_keys", &["result"]);
+
 pub(crate) const REQUESTS_BY_VIEWER_STATE: Counter<1, ByRequest> =
     ByRequest::counter("vf_requests_by_viewer_state", &["state"]);
 
@@ -257,6 +263,8 @@ pub(crate) const FAMILIES: &[Family] = &[
     REQUESTS_BY_COUNTRY.family,
     REQUESTS_BY_DEADLINE.family,
     REQUESTS_BY_VIEWER_STATE.family,
+    SAFETY_LABELS_METADATA_FALLBACK_CALLS.family,
+    SAFETY_LABELS_METADATA_FALLBACK_KEYS.family,
     TWEET_STATE_KEYS.family,
     TWEETYPIE_REFERENCE_BATCHES.family,
     TWEETYPIE_REFERENCE_COMPARISONS.family,

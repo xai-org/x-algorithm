@@ -1729,6 +1729,220 @@ async fn an_unlisted_head_follows_its_record_and_factory_heads_are_unchanged() {
 }
 
 #[tokio::test]
+async fn classifier_scoped_recording_admits_unlisted_labels_under_rules_head() {
+    let _serial = overturn_hold::tests::METRICS_LOCK.lock().await;
+    let records = vec![
+        of_entity(
+            ControlEntity::Post,
+            record(REPLY_HEAD, None, None, ControlMode::Rules, vec![]),
+        ),
+        of_entity(
+            ControlEntity::Post,
+            record(
+                REPLY_HEAD,
+                Some("usc8b_rec_v1"),
+                None,
+                ControlMode::Recording,
+                vec![],
+            ),
+        ),
+        of_entity(
+            ControlEntity::Post,
+            record(
+                REPLY_HEAD,
+                Some("usc8b_rows_v1"),
+                None,
+                ControlMode::Rows,
+                vec![],
+            ),
+        ),
+        ActionControlRecord {
+            confidence: Some(LevelRow::Missing),
+            ..of_entity(
+                ControlEntity::Post,
+                record(
+                    REPLY_HEAD,
+                    Some("usc8b_rows_v1"),
+                    None,
+                    ControlMode::Recording,
+                    vec![],
+                ),
+            )
+        },
+        of_entity(
+            ControlEntity::User,
+            record(REPLY_HEAD, None, None, ControlMode::Rules, vec![]),
+        ),
+        of_entity(
+            ControlEntity::User,
+            record(
+                REPLY_HEAD,
+                Some("usc8b_user_rec_v1"),
+                None,
+                ControlMode::Recording,
+                vec![],
+            ),
+        ),
+        of_entity(
+            ControlEntity::User,
+            record(
+                REPLY_HEAD,
+                Some("usc8b_user_live_v1"),
+                None,
+                ControlMode::Live,
+                vec![SHR7],
+            ),
+        ),
+    ];
+    let b = bed(records, false).await;
+
+    let rec_post = message(
+        EntityType::Post,
+        REPLY_HEAD,
+        "usc8b_rec_v1",
+        &[REPLY_HEAD],
+        Account::Clean,
+    );
+    let t = b.run_admitted(&post_topic(&b), &rec_post).await;
+    assert_eq!(t.status, action_control::STATUS_NO_ACTIONS);
+    assert!(t.ais.is_empty() && t.tickets == 0);
+    assert_eq!(t.outcomes.len(), 1);
+    assert!(t.outcomes[0].dry_run);
+    assert_eq!(info(&t)["action_control_mode"], "recording");
+    assert_eq!(info(&t)["dry_run_source"], "page");
+
+    let rows_post = message(
+        EntityType::Post,
+        REPLY_HEAD,
+        "usc8b_rows_v1",
+        &[REPLY_HEAD],
+        Account::Clean,
+    );
+    let t = b.run_admitted(&post_topic(&b), &rows_post).await;
+    assert_logged_before_any_fetch(&t);
+    assert_eq!(info(&t)["action_control_mode"], "recording");
+
+    let negative = listing(&b, "abuse.embeddings.post_decisions", &[], &[REPLY_HEAD]);
+    let t = b.run_admitted(&negative, &rec_post).await;
+    assert_dropped(&t, "negative_label");
+
+    let legacy_post = message(
+        EntityType::Post,
+        REPLY_HEAD,
+        "legacy_v5_1",
+        &[REPLY_HEAD],
+        Account::Clean,
+    );
+    let t = b.run_admitted(&post_topic(&b), &legacy_post).await;
+    assert_dropped(&t, "no_match");
+
+    let rec_user = message(
+        EntityType::User,
+        REPLY_HEAD,
+        "usc8b_user_rec_v1",
+        &[REPLY_HEAD],
+        Account::Clean,
+    );
+    let t = b.run_admitted(&user_topic(&b), &rec_user).await;
+    assert_eq!(t.status, action_control::STATUS_NO_ACTIONS);
+    assert!(t.ais.is_empty() && t.outcomes.len() == 1 && t.outcomes[0].dry_run);
+
+    let live_user = message(
+        EntityType::User,
+        REPLY_HEAD,
+        "usc8b_user_live_v1",
+        &[REPLY_HEAD],
+        Account::Clean,
+    );
+    let t = b.run_admitted(&user_topic(&b), &live_user).await;
+    assert_dropped(&t, "no_match");
+    assert_eq!(b.fetches().await, 0);
+}
+
+#[tokio::test]
+async fn classifier_scoped_recording_preserves_opted_in_negative_labels_and_drops_when_not_opted_in()
+ {
+    let _serial = overturn_hold::tests::METRICS_LOCK.lock().await;
+
+    for head_mode in [ControlMode::Rows, ControlMode::Rules] {
+        let records = vec![
+            admitting(of_entity(
+                ControlEntity::Post,
+                record(REPLY_HEAD, None, None, head_mode, vec![]),
+            )),
+            of_entity(
+                ControlEntity::Post,
+                record(
+                    REPLY_HEAD,
+                    Some("usc8b_rec_v1"),
+                    None,
+                    ControlMode::Recording,
+                    vec![],
+                ),
+            ),
+        ];
+        let b = bed(records, false).await;
+        let rec_post = message(
+            EntityType::Post,
+            REPLY_HEAD,
+            "usc8b_rec_v1",
+            &[REPLY_HEAD],
+            Account::Clean,
+        );
+        let negative = listing(&b, "abuse.embeddings.post_decisions", &[], &[REPLY_HEAD]);
+        let t = b.run_admitted(&negative, &rec_post).await;
+        assert_eq!(
+            t.status,
+            action_control::STATUS_NO_ACTIONS,
+            "head_mode={head_mode:?} with admit_unlisted_labels=true must admit negative_label"
+        );
+        assert!(t.ais.is_empty() && t.tickets == 0);
+        assert_eq!(t.outcomes.len(), 1);
+        assert!(t.outcomes[0].dry_run);
+        assert_eq!(info(&t)["action_control_mode"], "recording");
+        assert_eq!(info(&t)["dry_run_source"], "page");
+        assert_eq!(b.fetches().await, 0);
+    }
+
+    let records = vec![
+        of_entity(
+            ControlEntity::Post,
+            record(REPLY_HEAD, None, None, ControlMode::Rules, vec![]),
+        ),
+        of_entity(
+            ControlEntity::Post,
+            record(
+                REPLY_HEAD,
+                Some("usc8b_rec_v1"),
+                None,
+                ControlMode::Recording,
+                vec![],
+            ),
+        ),
+    ];
+    let b = bed(records, false).await;
+    let rec_post = message(
+        EntityType::Post,
+        REPLY_HEAD,
+        "usc8b_rec_v1",
+        &[REPLY_HEAD],
+        Account::Clean,
+    );
+
+    let t_unlisted = b.run_admitted(&post_topic(&b), &rec_post).await;
+    assert_eq!(t_unlisted.status, action_control::STATUS_NO_ACTIONS);
+    assert!(t_unlisted.ais.is_empty() && t_unlisted.tickets == 0);
+    assert_eq!(t_unlisted.outcomes.len(), 1);
+    assert!(t_unlisted.outcomes[0].dry_run);
+    assert_eq!(info(&t_unlisted)["action_control_mode"], "recording");
+
+    let negative = listing(&b, "abuse.embeddings.post_decisions", &[], &[REPLY_HEAD]);
+    let t_neg = b.run_admitted(&negative, &rec_post).await;
+    assert_dropped(&t_neg, "negative_label");
+    assert_eq!(b.fetches().await, 0);
+}
+
+#[tokio::test]
 async fn a_listed_head_with_a_record_is_unchanged() {
     let _serial = overturn_hold::tests::METRICS_LOCK.lock().await;
     let label = suspend_label();

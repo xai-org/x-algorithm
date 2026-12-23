@@ -72,6 +72,18 @@ fn future_time_5m_term(weights: &ValueModelWeights, candidate: &CandidateScoring
     if term.is_finite() { term } else { 0.0 }
 }
 
+fn dormant_in_network_term(
+    candidate: &CandidateScoringInputs,
+    score: Option<f64>,
+    weight: f64,
+) -> f64 {
+    if candidate.in_network != Some(true) {
+        return 0.0;
+    }
+    let term = apply(score, weight);
+    if term.is_finite() { term } else { 0.0 }
+}
+
 pub fn fuse_heads(weights: &ValueModelWeights, candidate: &CandidateScoringInputs) -> f64 {
     if weights.multiplicative {
         multiplicative_score(weights, candidate)
@@ -130,8 +142,9 @@ pub fn compute_weighted_score(
 pub fn weighted_terms(
     weights: &ValueModelWeights,
     candidate: &CandidateScoringInputs,
-) -> [(&'static str, f64); 31] {
+) -> [(&'static str, f64); 37] {
     let scores = &candidate.phoenix_scores;
+    let dormant = |score, weight| dormant_in_network_term(candidate, score, weight);
 
     let completion = scores
         .completion_score
@@ -275,6 +288,48 @@ pub fn weighted_terms(
             apply(scores.grok_analyze_score, weights.grok_analyze),
         ),
         ("future_time_5m", future_time_5m_term(weights, candidate)),
+        (
+            "dormant_in_network_favorite",
+            dormant(
+                scores.dormant_in_network_favorite_score,
+                weights.dormant_in_network_favorite,
+            ),
+        ),
+        (
+            "dormant_in_network_dwell",
+            dormant(
+                scores.dormant_in_network_dwell_score,
+                weights.dormant_in_network_dwell,
+            ),
+        ),
+        (
+            "dormant_in_network_large_dwell",
+            dormant(
+                scores.dormant_in_network_large_dwell_score,
+                weights.dormant_in_network_large_dwell,
+            ),
+        ),
+        (
+            "dormant_in_network_large_favorite",
+            dormant(
+                scores.dormant_in_network_large_favorite_score,
+                weights.dormant_in_network_large_favorite,
+            ),
+        ),
+        (
+            "dormant_in_network_retweet",
+            dormant(
+                scores.dormant_in_network_retweet_score,
+                weights.dormant_in_network_retweet,
+            ),
+        ),
+        (
+            "dormant_in_network_favorite_or_retweet",
+            dormant(
+                scores.dormant_in_network_favorite_or_retweet_score,
+                weights.dormant_in_network_favorite_or_retweet,
+            ),
+        ),
     ]
 }
 
@@ -764,6 +819,160 @@ mod tests {
             );
             let total = compute_weighted_score(&weights, &c);
             assert!((total - (2.0 * 0.2 + want)).abs() < 1e-12);
+        }
+    }
+
+    type WeightField = fn(&mut ValueModelWeights) -> &mut f64;
+
+    const DORMANT_IN_NETWORK_HEADS: [(&str, WeightField, f64); 6] = [
+        (
+            "dormant_in_network_favorite",
+            |w| &mut w.dormant_in_network_favorite,
+            0.11,
+        ),
+        (
+            "dormant_in_network_dwell",
+            |w| &mut w.dormant_in_network_dwell,
+            0.12,
+        ),
+        (
+            "dormant_in_network_large_dwell",
+            |w| &mut w.dormant_in_network_large_dwell,
+            0.13,
+        ),
+        (
+            "dormant_in_network_large_favorite",
+            |w| &mut w.dormant_in_network_large_favorite,
+            0.14,
+        ),
+        (
+            "dormant_in_network_retweet",
+            |w| &mut w.dormant_in_network_retweet,
+            0.15,
+        ),
+        (
+            "dormant_in_network_favorite_or_retweet",
+            |w| &mut w.dormant_in_network_favorite_or_retweet,
+            0.16,
+        ),
+    ];
+
+    fn with_dormant_in_network_scores(scores: PhoenixScores) -> PhoenixScores {
+        PhoenixScores {
+            dormant_in_network_favorite_score: Some(0.11),
+            dormant_in_network_dwell_score: Some(0.12),
+            dormant_in_network_large_dwell_score: Some(0.13),
+            dormant_in_network_large_favorite_score: Some(0.14),
+            dormant_in_network_retweet_score: Some(0.15),
+            dormant_in_network_favorite_or_retweet_score: Some(0.16),
+            ..scores
+        }
+    }
+
+    #[test]
+    fn zero_dormant_in_network_weights_leave_scores_bit_for_bit_unchanged() {
+        let candidates = |in_network, dormant: fn(PhoenixScores) -> PhoenixScores| {
+            [(0.2, 0.0), (0.01, 0.05)].map(|(favorite, report)| CandidateScoringInputs {
+                phoenix_scores: dormant(PhoenixScores {
+                    favorite_score: Some(favorite),
+                    report_score: Some(report),
+                    dwell_time: Some(4.0),
+                    not_dwelled_score: Some(0.3),
+                    ..Default::default()
+                }),
+                in_network,
+                ..Default::default()
+            })
+        };
+        let bits = |s: ValueScores| {
+            [s.weighted, s.scores].map(|v| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>())
+        };
+        let ctx = QueryScoringContext {
+            effective_oon_weight: 0.75,
+            ..Default::default()
+        };
+        fn not_finite(scores: PhoenixScores) -> PhoenixScores {
+            PhoenixScores {
+                dormant_in_network_favorite_score: Some(f64::NAN),
+                dormant_in_network_dwell_score: Some(f64::INFINITY),
+                ..scores
+            }
+        }
+        for multiplicative in [false, true] {
+            let weights = ValueModelWeights {
+                multiplicative,
+                not_dwelled_power_exponent: -0.5,
+                not_dwelled_power_offset: 0.11,
+                ..class_factor_weights()
+            };
+            assert_eq!(weights.total_sum().to_bits(), 102.0_f64.to_bits());
+            for in_network in [Some(true), Some(false), None] {
+                let want = bits(compute_value_scores(
+                    &weights,
+                    &ctx,
+                    &candidates(in_network, |scores| scores),
+                ));
+                for dormant in [with_dormant_in_network_scores, not_finite] {
+                    let candidates = candidates(in_network, dormant);
+                    let got = compute_value_scores(&weights, &ctx, &candidates);
+                    assert_eq!(
+                        bits(got),
+                        want,
+                        "multiplicative={multiplicative} in_network={in_network:?}"
+                    );
+                    for c in &candidates {
+                        let existing: f64 = weighted_terms(&weights, c)
+                            .iter()
+                            .filter(|(name, _)| !name.starts_with("dormant_in_network_"))
+                            .map(|(_, term)| term)
+                            .sum();
+                        assert_eq!(
+                            compute_weighted_score(&weights, c).to_bits(),
+                            existing.to_bits()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dormant_in_network_term_is_score_times_weight_in_network_only() {
+        let candidate = |in_network, scores: PhoenixScores| CandidateScoringInputs {
+            phoenix_scores: PhoenixScores {
+                favorite_score: Some(0.2),
+                ..scores
+            },
+            in_network,
+            ..Default::default()
+        };
+        let with_scores = with_dormant_in_network_scores(PhoenixScores::default());
+        for (head, weight, probability) in DORMANT_IN_NETWORK_HEADS {
+            let mut weights = ValueModelWeights {
+                favorite: 2.0,
+                ..Default::default()
+            };
+            *weight(&mut weights) = 3.0;
+            for (in_network, scores, want) in [
+                (Some(true), with_scores.clone(), 3.0 * probability),
+                (Some(false), with_scores.clone(), 0.0),
+                (None, with_scores.clone(), 0.0),
+                (Some(true), PhoenixScores::default(), 0.0),
+            ] {
+                let c = candidate(in_network, scores);
+                for (name, term) in weighted_terms(&weights, &c) {
+                    if name == head {
+                        assert!(
+                            (term - want).abs() < 1e-12,
+                            "{head} in_network={in_network:?}: got {term} want {want}"
+                        );
+                    } else if name.starts_with("dormant_in_network_") {
+                        assert_eq!(term, 0.0, "{name} has no weight");
+                    }
+                }
+                let total = compute_weighted_score(&weights, &c);
+                assert!((total - (2.0 * 0.2 + want)).abs() < 1e-12);
+            }
         }
     }
 

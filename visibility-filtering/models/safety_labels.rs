@@ -2,7 +2,7 @@ pub use xai_x_thrift::tweet_safety_label::SafetyLabelType;
 
 use xai_safety_label_store_proto as sls_pb;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct LabelSet {
     words: [u64; 4],
     overflow: Vec<SafetyLabelType>,
@@ -22,8 +22,8 @@ impl LabelSet {
             if let Some(slot) = self.words.get_mut(word) {
                 *slot |= bit;
             }
-        } else if !self.overflow.contains(&label) {
-            self.overflow.push(label);
+        } else if let Err(pos) = self.overflow.binary_search_by_key(&label.0, |l| l.0) {
+            self.overflow.insert(pos, label);
         }
     }
 
@@ -41,9 +41,28 @@ impl LabelSet {
         (self.words[0] | self.words[1] | self.words[2] | self.words[3]) == 0
             && self.overflow.is_empty()
     }
+
+    fn iter(&self) -> impl Iterator<Item = SafetyLabelType> + '_ {
+        self.words
+            .iter()
+            .enumerate()
+            .flat_map(|(word_idx, &word)| {
+                let mut rem = word;
+                std::iter::from_fn(move || {
+                    if rem == 0 {
+                        return None;
+                    }
+                    let bit = rem.trailing_zeros();
+                    rem &= rem - 1;
+                    let raw = i32::try_from(word_idx).ok()? * 64 + i32::try_from(bit).ok()?;
+                    Some(SafetyLabelType(raw))
+                })
+            })
+            .chain(self.overflow.iter().copied())
+    }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SafetyLabelMap {
     types: LabelSet,
     by_agent: LabelSet,
@@ -87,6 +106,19 @@ impl SafetyLabelMap {
         self
     }
 
+        #[inline]
+    pub fn from_mask(mut mask: u64, label_types: &[i32]) -> Self {
+        let mut map = Self::default();
+        while mask != 0 {
+            let bit = usize::try_from(mask.trailing_zeros()).unwrap_or(usize::MAX);
+            if let Some(&wire_id) = label_types.get(bit) {
+                map.types.insert(SafetyLabelType(wire_id));
+            }
+            mask &= mask - 1;
+        }
+        map
+    }
+
     pub fn from_proto_label_types(proto: &sls_pb::SafetyLabelMap) -> Self {
         let mut map = Self::default();
         for (&label_type, label) in &proto.labels {
@@ -104,12 +136,19 @@ impl SafetyLabelMap {
                 map.sources.push((label_type, source.clone()));
             }
         }
+        if map.sources.len() > 1 {
+            map.sources.sort_unstable_by_key(|(lt, _)| lt.0);
+        }
         map
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.types.is_empty()
+    }
+
+    pub fn label_types(&self) -> impl Iterator<Item = SafetyLabelType> + '_ {
+        self.types.iter()
     }
 
     #[inline]

@@ -5,6 +5,7 @@ mod author_state;
 mod baseline;
 mod community;
 mod conversation_control;
+mod conversation_reply;
 mod exclusive_content;
 mod interstitial;
 mod label_interstitial;
@@ -29,17 +30,15 @@ use crate::hydration::{Hydrator, Hydrators};
 use crate::models::{
     EdgeSet, Evaluation, Placement, PostCandidate, TweetId, UserCandidate, Verdict, ViewerFeatures,
 };
-use crate::rules::engine::Policy;
 use crate::rules::fixtures::{builder_call, logged_out_viewer, viewer, VIEWER_ID};
-use crate::rules::levels::{LevelLists, LevelRules};
+use crate::rules::levels::{self, LevelRules, RuleRow};
 use crate::rules::rule_spec::laws::WIRED_DIFFERENTLY;
+use crate::rules::rule_spec::rule::Rule;
 use crate::rules::safety_level::Judging;
-use crate::rules::{placed_test_context, RuleEngine, SafetyLevel};
+use crate::rules::{RuleEngine, SafetyLevel};
 use crate::treatment::proto_action;
 use prost::Message;
-use rayon::prelude::*;
 use std::collections::BTreeSet;
-use std::iter::once;
 use strum::VariantArray;
 use SafetyLevel::{FilterAll, TimelineHomeRecommendations};
 
@@ -99,7 +98,30 @@ enum Provenance {
 struct PostLevel {
     level: SafetyLevel,
     wired: Vec<&'static str>,
+    rules: Vec<&'static Rule>,
     wider: Vec<SafetyLevel>,
+}
+
+fn at_levels_wiring(
+    post_levels: &[PostLevel],
+    rule: &Rule,
+    role: &Role,
+    verdict: &Verdict,
+) -> Vec<(SafetyLevel, Role, Verdict)> {
+    let name = rule.name();
+    let matching: Vec<&PostLevel> = post_levels
+        .iter()
+        .filter(|pl| pl.rules.iter().any(|wired| **wired == *rule) && !preempted(pl.level, &name))
+        .collect();
+    assert!(
+        !matching.is_empty(),
+        "no post level wires {name} unpreempted"
+    );
+    matching
+        .iter()
+        .filter(|pl| !matching.iter().any(|other| pl.wider.contains(&other.level)))
+        .map(|pl| (pl.level, role.clone(), verdict.clone()))
+        .collect()
 }
 
 type View = (String, ViewerFeatures, Placement, Subject);
@@ -327,10 +349,10 @@ impl Row {
 
 fn post_levels() -> Vec<PostLevel> {
     let rule_engine = RuleEngine::for_tests();
-    let lists: Vec<(SafetyLevel, LevelLists)> = SafetyLevel::VARIANTS
+    let lists: Vec<(SafetyLevel, Vec<RuleRow>)> = SafetyLevel::VARIANTS
         .iter()
         .filter_map(|&level| match level.spec().rules() {
-            LevelRules::UserThenPost(rules) => Some((level, rules.lists())),
+            LevelRules::Post(rules) => Some((level, levels::flatten(rules))),
             LevelRules::UserOnly(_) => None,
         })
         .collect();
@@ -339,13 +361,10 @@ fn post_levels() -> Vec<PostLevel> {
         .map(|(level, rules)| PostLevel {
             level: *level,
             wired: rule_engine.wired_rule_names(*level),
+            rules: rules.iter().map(|row| row.rule).collect(),
             wider: lists
                 .iter()
-                .filter(|(other, other_rules)| {
-                    other != level
-                        && is_subsequence(&rules.user, &other_rules.user)
-                        && is_subsequence(&rules.post, &other_rules.post)
-                })
+                .filter(|(other, other_rules)| other != level && is_subsequence(rules, other_rules))
                 .map(|(other, _)| *other)
                 .collect(),
         })
@@ -354,7 +373,7 @@ fn post_levels() -> Vec<PostLevel> {
 
 fn row_cases() -> Vec<RowCase> {
     let post_levels = post_levels();
-    rows()
+    rows(&post_levels)
         .into_iter()
         .flat_map(|row| row.cases(&post_levels))
         .collect()
@@ -373,7 +392,7 @@ fn no_at_entry_restates_what_its_row_derives_without_it() {
         cases
     };
     let mut redundant = Vec::new();
-    for row in rows() {
+    for row in rows(&post_levels) {
         let with = cases(row.clone());
         for index in 0..row.at.len() {
             let mut without = row.clone();
@@ -513,103 +532,6 @@ fn every_node_failing_changes_no_corpus_verdict_and_only_a_must_have_one_makes_i
     }
 }
 
-fn one_fold(LevelLists { user, post }: &LevelLists) -> Policy {
-    let rows = user
-        .iter()
-        .map(|&rule| (rule.clone(), None))
-        .chain(post.iter().map(|row| (row.rule.clone(), row.experiment)));
-    Policy::gated(
-        rows.map(|(rule, experiment)| (&*rule.name().leak(), rule, experiment))
-            .collect(),
-    )
-}
-
-fn outcome(evaluation: &Evaluation) -> (&'static str, Vec<&'static str>) {
-    let completeness = match evaluation {
-        Evaluation::Complete { .. } => "Complete",
-        Evaluation::Partial { .. } => "Partial",
-        Evaluation::NotFound(_) | Evaluation::Deleted(_) => "NotFound",
-        Evaluation::Failed(_) => "Failed",
-    };
-    let mut kinds: Vec<&'static str> = evaluation
-        .verdict()
-        .decided()
-        .map(|(kind, _)| kind.into())
-        .collect();
-    if kinds.is_empty() {
-        kinds.push("Allow");
-    }
-    (completeness, kinds)
-}
-
-#[test]
-fn the_user_gate_keeps_the_outcome_of_one_severity_sorted_fold() {
-    let rule_engine = RuleEngine::for_tests();
-    let cases = corpus();
-    let policies: Vec<_> = SafetyLevel::VARIANTS
-        .iter()
-        .flat_map(|&level| {
-            level
-                .judged_lists()
-                .map(move |(judging, rules)| (level, judging, rules))
-        })
-        .collect();
-    let diverged: Vec<String> = policies
-        .par_iter()
-        .flat_map_iter(|&(level, judging, ref rules)| {
-            let mut diverged = Vec::new();
-            let reference = one_fold(rules);
-            let used = rules
-                .user
-                .iter()
-                .map(|rule| rule.requirements())
-                .chain(rules.post_rules().map(|rule| rule.requirements()))
-                .fold(Hydrators::empty(), Hydrators::union);
-            let failures: Vec<Hydrators> = once(Hydrators::empty())
-                .chain(used.iter().map(Hydrators::of))
-                .chain(once(used))
-                .collect();
-            for case in &cases {
-                let Subject::Post(fetched) = &case.subject else {
-                    continue;
-                };
-                for &failed in &failures {
-                    let candidate = PostCandidate {
-                        failed,
-                        ..fetched.clone()
-                    };
-                    let gate = rule_engine.evaluate_judged(
-                        level,
-                        judging,
-                        &case.viewer,
-                        &candidate,
-                        case.placement,
-                    );
-                    let fold = reference.evaluate(&placed_test_context(
-                        &case.viewer,
-                        &candidate,
-                        case.placement,
-                    ));
-                    if outcome(&gate) != outcome(&fold) {
-                        diverged.push(format!(
-                            "{level:?} {judging:?} {} with {:?} failed:\n  gate {gate:?}\n  fold {fold:?}",
-                            case.name,
-                            failed.iter().collect::<Vec<Hydrator>>()
-                        ));
-                    }
-                }
-            }
-            diverged
-        })
-        .collect();
-    assert!(
-        diverged.is_empty(),
-        "{} evaluation(s) left the outcome of one severity-sorted fold:\n{}",
-        diverged.len(),
-        diverged.join("\n")
-    );
-}
-
 pub(in crate::rules) struct Preempted {
     pub(in crate::rules) level: SafetyLevel,
     pub(in crate::rules) rule: &'static str,
@@ -723,15 +645,16 @@ pub(super) fn corpus() -> Vec<CorpusCase> {
         .collect()
 }
 
-fn rows() -> Vec<Row> {
+fn rows(post_levels: &[PostLevel]) -> Vec<Row> {
     [
         age_gating::rows(),
-        age_verification::rows(),
+        age_verification::rows(post_levels),
         article::rows(),
         author_state::rows(),
         baseline::rows(),
         community::rows(),
         conversation_control::rows(),
+        conversation_reply::rows(),
         exclusive_content::rows(),
         interstitial::rows(),
         label_interstitial::rows(),

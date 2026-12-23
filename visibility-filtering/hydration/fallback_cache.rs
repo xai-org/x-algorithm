@@ -1,8 +1,10 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::hash::{BuildHasher, Hasher};
+use std::marker::PhantomData;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use quick_cache::sync::{Cache, EntryAction, EntryResult};
-use quick_cache::OptionsBuilder;
+use quick_cache::unsync::Cache as UnsyncCache;
+use quick_cache::{Lifecycle, OptionsBuilder, UnitWeighter};
 
 use crate::hydration::batch::{Hydrated, RawHydrationBatch};
 use crate::hydration::decode::author::AuthorFallbackCache;
@@ -13,24 +15,28 @@ use crate::metrics::Metrics;
 
 const TARGET_ENTRIES_PER_SHARD: usize = 8_192;
 const MAX_CACHE_SHARDS: usize = 8_192;
+const HOT_ALLOCATION: f64 = 0.90;
+const GHOST_ALLOCATION: f64 = 0.22;
 
 const _: () = {
     assert!(MAX_CACHE_SHARDS.is_power_of_two());
+    assert!(HOT_ALLOCATION > 0.0 && HOT_ALLOCATION < 1.0);
+    assert!(GHOST_ALLOCATION >= 0.0);
 };
 
 const OCCUPANCY_SAMPLE_INTERVAL: u64 = 1024;
-const NO_WAIT: Option<Duration> = Some(Duration::ZERO);
 
 pub(crate) trait Column {
-    type Entry: Clone + Default;
+    type Entry: Default;
     type Value: Clone;
     type Stored;
     const NAME: &'static str;
     const EVICTS_ENTRY_ON_NOT_FOUND: bool = false;
 
-    fn store(value: &Self::Value) -> Self::Stored;
-    fn read(entry: &Self::Entry) -> Option<Self::Value>;
-    fn write(entry: &mut Self::Entry, stored: Self::Stored) -> Option<Self::Stored>;
+    fn store(key: u64, value: &Self::Value) -> Self::Stored;
+    fn read(key: u64, entry: &Self::Entry) -> Option<Self::Value>;
+    fn matches(key: u64, entry: &Self::Entry, value: &Self::Value) -> bool;
+    fn write(entry: &mut Self::Entry, stored: Self::Stored) -> (bool, Option<Self::Stored>);
     fn clear(entry: &mut Self::Entry) -> Option<Self::Stored>;
     fn holds(entry: &Self::Entry) -> bool;
     fn others_hold(_entry: &Self::Entry) -> bool {
@@ -52,40 +58,192 @@ fn cache_shards(capacity: usize) -> usize {
         .next_power_of_two()
 }
 
+struct DeferredDrop<E> {
+    inline: [Option<E>; 2],
+    overflow: Vec<E>,
+}
+
+struct DeferredDropLifecycle<E>(PhantomData<fn(E)>);
+
+impl<E> Lifecycle<u64, E> for DeferredDropLifecycle<E> {
+    type RequestState = DeferredDrop<E>;
+
+    #[inline]
+    fn begin_request(&self) -> Self::RequestState {
+        DeferredDrop {
+            inline: [None, None],
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn on_evict(&self, state: &mut Self::RequestState, _key: u64, val: E) {
+        for slot in &mut state.inline {
+            if slot.is_none() {
+                *slot = Some(val);
+                return;
+            }
+        }
+        state.overflow.push(val);
+    }
+}
+
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[derive(Clone, Copy, Default)]
+struct U64MixHasher(u64);
+
+impl Hasher for U64MixHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = mix64(self.0 ^ u64::from(byte));
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = mix64(i);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct U64MixBuildHasher;
+
+impl BuildHasher for U64MixBuildHasher {
+    type Hasher = U64MixHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        U64MixHasher(0)
+    }
+}
+
+type ShardCache<E> = UnsyncCache<u64, E, UnitWeighter, U64MixBuildHasher, DeferredDropLifecycle<E>>;
+
+#[repr(align(64))]
+struct AlignedShard<E> {
+    cache: RwLock<ShardCache<E>>,
+    len: AtomicUsize,
+}
+
+impl<E> AlignedShard<E> {
+    #[inline]
+    fn read(&self) -> RwLockReadGuard<'_, ShardCache<E>> {
+        self.cache.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[inline]
+    fn write(&self) -> RwLockWriteGuard<'_, ShardCache<E>> {
+        self.cache.write().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 pub(crate) struct FallbackCache<E> {
     cache: &'static str,
-    entries: Cache<u64, E>,
+    shards: Box<[AlignedShard<E>]>,
+    shards_mask: u64,
     recorded_batches: AtomicU64,
 }
 
-impl<E: Clone + Default> FallbackCache<E> {
+impl<E: Default> FallbackCache<E> {
     #[expect(
         clippy::expect_used,
         reason = "both options `build` requires are set, so it cannot fail"
     )]
     pub(crate) fn new(cache: &'static str, capacity: usize) -> Self {
-        let options = OptionsBuilder::new()
-            .shards(cache_shards(capacity))
-            .estimated_items_capacity(capacity)
-            .weight_capacity(u64::try_from(capacity).unwrap_or(u64::MAX))
-            .build()
-            .expect("capacity options are set");
-        let entries = Cache::with_options(
-            options,
-            Default::default(),
-            Default::default(),
-            Default::default(),
-        );
-        entries.reserve(capacity);
+        let num_shards = cache_shards(capacity);
+        let per_shard = capacity.div_ceil(num_shards);
+        let shards = (0..num_shards)
+            .map(|_| {
+                let options = OptionsBuilder::new()
+                    .estimated_items_capacity(per_shard)
+                    .weight_capacity(u64::try_from(per_shard).unwrap_or(u64::MAX))
+                    .hot_allocation(HOT_ALLOCATION)
+                    .ghost_allocation(GHOST_ALLOCATION)
+                    .build()
+                    .expect("capacity options are set");
+                let mut shard = UnsyncCache::with_options(
+                    options,
+                    UnitWeighter,
+                    U64MixBuildHasher,
+                    DeferredDropLifecycle(PhantomData),
+                );
+                shard.reserve(per_shard);
+                AlignedShard {
+                    cache: RwLock::new(shard),
+                    len: AtomicUsize::new(0),
+                }
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
             cache,
-            entries,
+            shards,
+            shards_mask: u64::try_from(num_shards - 1).unwrap_or(0),
             recorded_batches: AtomicU64::new(0),
         }
     }
 
+    #[inline]
+    fn shard(&self, key: u64) -> Option<&AlignedShard<E>> {
+        let idx = usize::try_from((mix64(key) >> 32) & self.shards_mask).unwrap_or(0);
+        self.shards.get(idx)
+    }
+
+    fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| shard.len.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[cfg(test)]
+    fn num_shards(&self) -> usize {
+        self.shards.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_put_residency<C: Column<Entry = E>>(
+        &self,
+        key: u64,
+        value: C::Value,
+    ) -> Option<String> {
+        use crate::hydration::batch::HydrationBatch;
+        use crate::metrics::families::FALLBACK_CACHE_RESIDENT_KEYS;
+        use rustc_hash::FxHashMap;
+
+        let (metrics, recording) = Metrics::recording();
+        let batch =
+            HydrationBatch::from_hydrated(FxHashMap::from_iter([(key, Hydrated::Found(value))]));
+        self.resolve_hydration_batch::<C>(&metrics, batch);
+        recording
+            .take(&FALLBACK_CACHE_RESIDENT_KEYS.family)
+            .into_iter()
+            .next()
+            .and_then(|sample| sample.label("result").map(str::to_owned))
+    }
+
     pub(crate) fn get<C: Column<Entry = E>>(&self, key: u64) -> Option<C::Value> {
-        self.entries.get(&key).as_ref().and_then(C::read)
+        let guard = self.shard(key)?.read();
+        let value = guard.peek(&key).and_then(|entry| C::read(key, entry))?;
+        let _ = guard.get(&key);
+        Some(value)
     }
 
     pub(crate) fn resolve_hydration_batch<C: Column<Entry = E>>(
@@ -127,56 +285,82 @@ impl<E: Clone + Default> FallbackCache<E> {
                 .fetch_add(1, Ordering::Relaxed)
                 .is_multiple_of(OCCUPANCY_SAMPLE_INTERVAL)
         {
-            let entries = self.entries.len() as f64;
+            let entries = self.len() as f64;
             metrics.set(&FALLBACK_CACHE_ENTRIES, [self.cache], entries);
         }
         RawHydrationBatch::from_hydrated(resolved)
     }
 
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "a placeholder insert fails only when a concurrent write already replaced it, and that write stands"
-    )]
     fn set<C: Column<Entry = E>>(&self, key: u64, value: &C::Value) -> bool {
-        let mut stored = Some(C::store(value));
-        let written = self.entries.entry(&key, NO_WAIT, |_, entry| {
-            EntryAction::Retain(stored.take().and_then(|stored| C::write(entry, stored)))
-        });
-        match written {
-            EntryResult::Retained(previous) => previous.is_some(),
-            EntryResult::Vacant(guard) => {
-                if let Some(stored) = stored {
-                    let mut entry = E::default();
-                    let _ = C::write(&mut entry, stored);
-                    let _ = guard.insert(entry);
+        let Some(shard) = self.shard(key) else {
+            return false;
+        };
+        {
+            let guard = shard.read();
+            if guard
+                .peek(&key)
+                .is_some_and(|entry| C::matches(key, entry, value))
+            {
+                let _ = guard.get(&key);
+                return true;
+            }
+        }
+
+        let stored = C::store(key, value);
+        let mut previous = None;
+        let mut evicted = None;
+        let was_held = {
+            let mut guard = shard.write();
+            if let Some(mut entry) = guard.peek_mut(&key) {
+                let (was_held, replaced) = C::write(&mut entry, stored);
+                previous = replaced;
+                drop(entry);
+                if was_held {
+                    let _ = guard.get(&key);
                 }
+                was_held
+            } else {
+                let mut entry = E::default();
+                let _ = C::write(&mut entry, stored);
+                evicted = Some(guard.insert_with_lifecycle(key, entry));
+                shard.len.store(guard.len(), Ordering::Relaxed);
                 false
             }
-            EntryResult::Removed(..) | EntryResult::Replaced(..) | EntryResult::Timeout => false,
-        }
+        };
+        drop(previous);
+        drop(evicted);
+        was_held
     }
 
     fn clear<C: Column<Entry = E>>(&self, key: u64) -> bool {
-        let mut seen = None;
-        self.entries.remove_if(&key, |entry| {
-            let others_hold = C::others_hold(entry);
-            seen = Some((C::holds(entry), others_hold));
-            C::EVICTS_ENTRY_ON_NOT_FOUND || !others_hold
-        });
-        let Some((held, others_hold)) = seen else {
+        let Some(shard) = self.shard(key) else {
             return false;
         };
-        if !C::EVICTS_ENTRY_ON_NOT_FOUND && held && others_hold {
-            let mut cleared = None;
-            self.entries.entry(&key, NO_WAIT, |_, entry| {
-                cleared = C::clear(entry);
-                if C::others_hold(entry) {
-                    EntryAction::Retain(())
-                } else {
-                    EntryAction::Remove
-                }
-            });
+        if shard.read().peek(&key).is_none_or(|entry| {
+            !C::EVICTS_ENTRY_ON_NOT_FOUND && !C::holds(entry) && C::others_hold(entry)
+        }) {
+            return false;
         }
+
+        let mut removed = None;
+        let mut cleared = None;
+        let held = {
+            let mut guard = shard.write();
+            let Some(mut entry) = guard.peek_mut(&key) else {
+                return false;
+            };
+            let held = C::holds(&entry);
+            if C::EVICTS_ENTRY_ON_NOT_FOUND || !C::others_hold(&entry) {
+                drop(entry);
+                removed = guard.remove(&key);
+                shard.len.store(guard.len(), Ordering::Relaxed);
+            } else if held {
+                cleared = C::clear(&mut entry);
+            }
+            held
+        };
+        drop(removed);
+        drop(cleared);
         held
     }
 }
@@ -197,14 +381,18 @@ mod tests {
         type Stored = String;
         const NAME: &'static str = "left";
 
-        fn store(value: &String) -> String {
+        fn store(_key: u64, value: &String) -> String {
             value.clone()
         }
-        fn read(entry: &Pair) -> Option<String> {
+        fn read(_key: u64, entry: &Pair) -> Option<String> {
             entry.0.clone()
         }
-        fn write(entry: &mut Pair, stored: String) -> Option<String> {
-            entry.0.replace(stored)
+        fn matches(_key: u64, entry: &Pair, value: &String) -> bool {
+            entry.0.as_ref() == Some(value)
+        }
+        fn write(entry: &mut Pair, stored: String) -> (bool, Option<String>) {
+            let previous = entry.0.replace(stored);
+            (previous.is_some(), previous)
         }
         fn clear(entry: &mut Pair) -> Option<String> {
             entry.0.take()
@@ -223,14 +411,18 @@ mod tests {
         type Stored = String;
         const NAME: &'static str = "right";
 
-        fn store(value: &String) -> String {
+        fn store(_key: u64, value: &String) -> String {
             value.clone()
         }
-        fn read(entry: &Pair) -> Option<String> {
+        fn read(_key: u64, entry: &Pair) -> Option<String> {
             entry.1.clone()
         }
-        fn write(entry: &mut Pair, stored: String) -> Option<String> {
-            entry.1.replace(stored)
+        fn matches(_key: u64, entry: &Pair, value: &String) -> bool {
+            entry.1.as_ref() == Some(value)
+        }
+        fn write(entry: &mut Pair, stored: String) -> (bool, Option<String>) {
+            let previous = entry.1.replace(stored);
+            (previous.is_some(), previous)
         }
         fn clear(entry: &mut Pair) -> Option<String> {
             entry.1.take()
@@ -410,7 +602,7 @@ mod tests {
         assert_eq!(right.hydrated(&1), Some(&failed()));
 
         cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, Hydrated::NotFound)]));
-        assert!(cache.entries.is_empty());
+        assert!(cache.is_empty());
         let left = cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, failed())]));
         assert_eq!(left.hydrated(&1), Some(&failed()));
     }
@@ -424,14 +616,18 @@ mod tests {
         const NAME: &'static str = "evicting_right";
         const EVICTS_ENTRY_ON_NOT_FOUND: bool = true;
 
-        fn store(value: &String) -> String {
+        fn store(_key: u64, value: &String) -> String {
             value.clone()
         }
-        fn read(entry: &Pair) -> Option<String> {
+        fn read(_key: u64, entry: &Pair) -> Option<String> {
             entry.1.clone()
         }
-        fn write(entry: &mut Pair, stored: String) -> Option<String> {
-            entry.1.replace(stored)
+        fn matches(_key: u64, entry: &Pair, value: &String) -> bool {
+            entry.1.as_ref() == Some(value)
+        }
+        fn write(entry: &mut Pair, stored: String) -> (bool, Option<String>) {
+            let previous = entry.1.replace(stored);
+            (previous.is_some(), previous)
         }
         fn clear(entry: &mut Pair) -> Option<String> {
             entry.1.take()
@@ -458,7 +654,7 @@ mod tests {
             batch([(1, Hydrated::NotFound)]),
         );
 
-        assert!(cache.entries.is_empty());
+        assert!(cache.is_empty());
         assert_eq!(cache.get::<Left>(1), None);
     }
 
@@ -473,9 +669,86 @@ mod tests {
         assert_eq!(cache_shards(usize::MAX), MAX_CACHE_SHARDS);
 
         let cache: FallbackCache<Pair> = FallbackCache::new("test", 32_768);
-        assert_eq!(cache.entries.num_shards(), 4);
+        assert_eq!(cache.num_shards(), 4);
         cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, found("hit"))]));
         let stale = cache.resolve_hydration_batch::<Left>(&Metrics::none(), batch([(1, failed())]));
         assert_eq!(stale.hydrated(&1), Some(&found("hit")));
+    }
+
+    #[test]
+    fn one_hit_dual_column_flood_does_not_evict_hot_entries() {
+        let cache: FallbackCache<Pair> = FallbackCache::new("test", 100);
+        assert_eq!(cache.num_shards(), 1);
+
+        let hot_keys = 1u64..=60;
+        for key in hot_keys.clone() {
+            assert!(!cache.set::<Left>(key, &"hot".to_owned()));
+            assert!(cache.set::<Left>(key, &"hot".to_owned()));
+        }
+
+        let flood_keys = 1_000u64..1_200;
+        for key in flood_keys.clone() {
+            assert!(!cache.set::<Left>(key, &"cold_left".to_owned()));
+            assert!(!cache.set::<Right>(key, &"cold_right".to_owned()));
+        }
+
+        for key in hot_keys {
+            assert_eq!(
+                cache.get::<Left>(key),
+                Some("hot".to_owned()),
+                "hot key {key} was evicted by one-hit dual-column flood"
+            );
+        }
+        assert_eq!(cache.len(), 100);
+        let surviving_flood = flood_keys
+            .filter(|&key| cache.get::<Left>(key).is_some())
+            .count();
+        assert_eq!(surviving_flood, 40);
+    }
+
+    #[test]
+    fn shifted_snowflake_keys_spread_uniformly_across_shards() {
+        let cache: FallbackCache<Pair> = FallbackCache::new("test", 65_536);
+        assert_eq!(cache.num_shards(), 8);
+
+        for ts in 0u64..16_384 {
+            assert!(!cache.set::<Left>(ts << 22, &"v".to_owned()));
+        }
+
+        assert_eq!(cache.len(), 16_384);
+        let expected = 16_384 / 8;
+        for (idx, shard) in cache.shards.iter().enumerate() {
+            let count = shard.len.load(Ordering::Relaxed);
+            assert!(
+                count >= expected / 2 && count <= expected * 2,
+                "shard {idx} skewed: {count} vs expected ~{expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn get_miss_on_absent_column_does_not_promote_cold_entry() {
+        let cache: FallbackCache<Pair> = FallbackCache::new("test", 100);
+        assert_eq!(cache.num_shards(), 1);
+
+        let hot_keys = 1u64..=60;
+        for key in hot_keys.clone() {
+            assert!(!cache.set::<Left>(key, &"hot".to_owned()));
+            assert!(cache.set::<Left>(key, &"hot".to_owned()));
+        }
+
+        let probed_cold_keys = 1_000u64..1_200;
+        for key in probed_cold_keys {
+            assert!(!cache.set::<Left>(key, &"cold".to_owned()));
+            assert_eq!(cache.get::<Right>(key), None);
+        }
+
+        for key in hot_keys {
+            assert_eq!(
+                cache.get::<Left>(key),
+                Some("hot".to_owned()),
+                "hot key {key} was evicted after absent-column get probes"
+            );
+        }
     }
 }

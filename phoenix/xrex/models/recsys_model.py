@@ -38,6 +38,7 @@ from xrex.data.recsys.ads_late_window import (
     ADS_LATE_WINDOW_VT_TWIN_HEAD_INDICES,
 )
 from xrex.data.recsys.constants import (
+    APP_PURCHASE_EVENT_SLOT,
     CLICK_ACTION_INDEX,
     CLICK_CONDITIONED_ACTION_INDICES,
     CONVERSION_DELAY_HEAD_COLUMNS,
@@ -54,6 +55,7 @@ from xrex.data.recsys.constants import (
     action_type_map_raw,
     engagement_to_ids,
 )
+from xrex.data.recsys.entry_token import ENTRY_ROLE_KEY, ENTRY_ROLE_NONE, ENTRY_WATCH_LABEL_KEY
 from xrex.data.recsys.feature_config import (
     ADS_COUNT_BUCKETS,
     ADS_CTR_BUCKETS,
@@ -71,8 +73,12 @@ from xrex.data.recsys.feature_config import (
 )
 from xrex.data.recsys.history_id_lists import NEGATIVE_ACTIONS
 from xrex.data.recsys.recsys_batch import (
+    APP_PURCHASE_VALUE_KEYS,
+    APP_PURCHASE_VALUE_OPERAND,
     AUX_VALUE_EVENTS,
     EMBEDDING_CONFIG,
+    HISTORY_APP_VALUES_KEY,
+    HISTORY_APP_VALUES_OPERAND,
     VALUE_LINE_ITEM_KEY,
     VALUE_LINE_ITEM_OPERAND,
     EmbeddingType,
@@ -83,6 +89,13 @@ from xrex.data.recsys.recsys_batch import (
 from xrex.data.recsys.safety_filter import apply_safety_filter, safety_filter_stats
 from xrex.data.recsys.sequence_packing import SequencePackedLayout, packed_prefix_positions
 from xrex.models.candidate_set_block import CandidateSetBlock, page_key_mask
+from xrex.models.entry_token import (
+    EntryRows,
+    EntryTokenConfig,
+    EntryWatchHead,
+    entry_rows,
+    entry_watch_loss,
+)
 from xrex.models.layers import Linear, get_parameter
 from xrex.models.loss_recsys import (
     EgmnMixture,
@@ -171,22 +184,29 @@ from xrex.models.value_bin_tables import (
     VALUE_BIN_SMOOTHING,
 )
 from xrex.models.value_heads import (
+    OFFSET_POISSON_EMA_STATE_SIZE,
+    OFFSET_POISSON_RATIO_CAP,
     PURCHASE_VALUE_EMA_KEY,
     PURCHASE_VALUE_METRIC_PREFIX,
     PURCHASE_VALUE_VT_METRIC_PREFIX,
     VALUE_EMA_STATE_SIZE,
-    WITHIN_LI_SLICES,
     WITHIN_LI_STATE_COLS,
     ValueBinTable,
     value_binned_sums_key,
     value_head_loss_compute,
     value_head_stats,
+    value_offset_poisson_loss_compute,
+    value_offset_poisson_readout,
+    value_offset_poisson_smoothed_stats,
+    value_offset_poisson_stats,
+    value_offset_poisson_sums_key,
     value_smoothed_stats,
     value_sums_key,
     value_valid_mask,
     value_valid_weights,
     value_within_li_smoothed_stats,
     within_li_ema_key,
+    within_li_slices,
 )
 from xrex.utils.sharding import with_sharding_constraint_unless_manual
 from xrex.utils.utils import Summary, dump_to_file
@@ -651,13 +671,20 @@ def packed_per_user_history_event_count(
     history_slot_len: jax.Array,
 ) -> jax.Array:
     has_event = jnp.any(history_actions, axis=-1) | (history_post_hashes[:, :, 0] != 0)
-    has_event = has_event.astype(jnp.int32)
+    return packed_per_user_history_sum(has_event, history_slot_len)
+
+
+def packed_per_user_history_sum(
+    history_values: jax.Array,
+    history_slot_len: jax.Array,
+) -> jax.Array:
+    values = history_values.astype(jnp.int32)
     slot_starts = jnp.cumsum(history_slot_len, axis=1) - history_slot_len
-    pos = jnp.arange(history_post_hashes.shape[1], dtype=jnp.int32)[None, :, None]
+    pos = jnp.arange(values.shape[1], dtype=jnp.int32)[None, :, None]
     starts = slot_starts[:, None, :]
     ends = starts + history_slot_len[:, None, :]
     in_slot = (pos >= starts) & (pos < ends)
-    return jnp.sum(has_event[:, :, None] * in_slot, axis=1)
+    return jnp.sum(values[:, :, None] * in_slot, axis=1)
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(0,))
@@ -978,6 +1005,9 @@ def relative_label(
     return request_relative(label, labelled, users)
 
 
+APP_PURCHASE_VALUE_EMA_KEY = "app_purchase_value"
+
+
 @configclass
 class AuxValueHeadConfig(Config):
 
@@ -1094,6 +1124,8 @@ class ValueHead:
     slot: int | None = None
     event: str | None = None
     ratio_key: str | None = None
+    click_slices: bool = True
+    """Score the within-line-item correlation on clicked (ct) and unclicked (vt) rows too."""
 
 
 def _get_surface_mask(
@@ -1653,6 +1685,11 @@ class RecsysAggregatedModelConfig(Config):
     aux_value_head_weights: str = ""
     aux_value_head_type: str = "binned"
     aux_value_include_view_through: bool = False
+    app_purchase_value_loss_weight: float = 0.0
+    app_purchase_value_ratio_cap: float = OFFSET_POISSON_RATIO_CAP
+    app_purchase_value_offset_poisson_prior_weight: float = 0.0
+    app_purchase_value_smoothing_windows: tuple[int, ...] = (1 << 20, 1 << 22)
+    add_app_purchase_value_mean_features: bool = False
     value_loss_normalization: Literal["valid_rows", "positions"] = "valid_rows"
 
     @property
@@ -1692,28 +1729,52 @@ class RecsysAggregatedModelConfig(Config):
     @property
     def aux_value_events(self) -> tuple[str, ...]:
         events = tuple(head.event for head in self.active_aux_value_heads)
-        if self.purchase_value_enabled and self.purchase_value_within_li_metric:
+        if self.within_li_head is not None:
             events = (*events, VALUE_LINE_ITEM_OPERAND)
+        if self.app_purchase_value_loss_weight > 0:
+            events = (*events, APP_PURCHASE_VALUE_OPERAND)
+        if self.add_history_app_conv_value or self.add_app_purchase_value_mean_features:
+            events = (*events, HISTORY_APP_VALUES_OPERAND)
         return events
 
     @property
+    def app_purchase_value_served(self) -> bool:
+        return self.app_purchase_value_loss_weight > 0 and not self.purchase_value_enabled
+
+    @property
+    def within_li_head(self) -> "ValueHead | None":
+        heads = {head.ema_key: head for head in self.value_heads()}
+        if self.purchase_value_within_li_metric and PURCHASE_VALUE_EMA_KEY in heads:
+            return heads[PURCHASE_VALUE_EMA_KEY]
+        return None if self.use_seqpack else heads.get(APP_PURCHASE_VALUE_EMA_KEY)
+
+    @property
     def within_li_windows(self) -> tuple[int, ...]:
-        return self.purchase_value_within_li_windows or self.purchase_value_smoothing_windows
+        head = self.within_li_head
+        return self.purchase_value_within_li_windows or (head.smoothing_windows if head else ())
 
     def value_head_ema_keys(self) -> dict[str, jax.Array]:
-        keys = {
-            f"{head.ema_key}/{ws}": jnp.zeros((VALUE_EMA_STATE_SIZE,), dtype=jnp.float32)
-            for head in self.value_heads()
-            for ws in head.smoothing_windows
-        }
-        if self.purchase_value_enabled and self.purchase_value_within_li_metric:
+        keys: dict[str, jax.Array] = {}
+        for head in self.value_heads():
+            if head.ema_key == APP_PURCHASE_VALUE_EMA_KEY:
+                for ws in head.smoothing_windows:
+                    keys[f"{head.ema_key}_ev/{ws}"] = jnp.zeros(
+                        (OFFSET_POISSON_EMA_STATE_SIZE,), dtype=jnp.float32
+                    )
+            else:
+                for ws in head.smoothing_windows:
+                    keys[f"{head.ema_key}/{ws}"] = jnp.zeros(
+                        (VALUE_EMA_STATE_SIZE,), dtype=jnp.float32
+                    )
+        within_li_head = self.within_li_head
+        if within_li_head is not None:
             shape = (self.purchase_value_within_li_buckets, WITHIN_LI_STATE_COLS)
             keys.update(
                 {
-                    within_li_ema_key(PURCHASE_VALUE_EMA_KEY, name, ws): jnp.zeros(
+                    within_li_ema_key(within_li_head.ema_key, name, ws): jnp.zeros(
                         shape, dtype=jnp.float32
                     )
-                    for name in WITHIN_LI_SLICES
+                    for name in within_li_slices(within_li_head.click_slices)
                     for ws in self.within_li_windows
                 }
             )
@@ -1758,6 +1819,24 @@ class RecsysAggregatedModelConfig(Config):
                     ratio_key=ratio_key,
                 )
             )
+        if self.app_purchase_value_loss_weight > 0:
+            ratio_key, valid_key, baseline_key = APP_PURCHASE_VALUE_KEYS
+            heads.append(
+                ValueHead(
+                    metric_prefix="AppPurchaseValue_delayed_app",
+                    ema_key=APP_PURCHASE_VALUE_EMA_KEY,
+                    loss_weight=self.app_purchase_value_loss_weight,
+                    smoothing_windows=self.app_purchase_value_smoothing_windows,
+                    valid_key=valid_key,
+                    baseline_key=baseline_key,
+                    lanes=(EARLY_RELABEL_STREAM_ID,),
+                    include_view_through=True,
+                    bins=None,
+                    event=APP_PURCHASE_VALUE_OPERAND,
+                    ratio_key=ratio_key,
+                    click_slices=False,
+                )
+            )
         return tuple(heads)
 
     def validate_aux_value_heads(self) -> None:
@@ -1785,6 +1864,43 @@ class RecsysAggregatedModelConfig(Config):
                 f"value_loss_normalization must be valid_rows or positions, "
                 f"got {self.value_loss_normalization!r}"
             )
+        if (
+            not math.isfinite(self.app_purchase_value_ratio_cap)
+            or self.app_purchase_value_ratio_cap <= 1.0
+        ):
+            raise ValueError("app_purchase_value_ratio_cap must be finite and > 1")
+        if not math.isfinite(self.app_conv_value_usd_cap) or self.app_conv_value_usd_cap <= 1.0:
+            raise ValueError("app_conv_value_usd_cap must be finite and > 1")
+        if self.app_purchase_value_loss_weight > 0 and not self.ads_head_masking:
+            raise ValueError("app purchase value head requires ads_head_masking=True")
+        if self.app_purchase_value_loss_weight > 0 and self.value_loss_normalization != "positions":
+            raise ValueError(
+                'app purchase value head requires value_loss_normalization="positions"'
+            )
+        if self.app_purchase_value_loss_weight > 0 and (
+            self.model_config.output_vocab_size or 0
+        ) <= max(
+            MMP_CLICK_ACTION_INDEX,
+            recsys_pb2.ActionName.ADS_ATTRIBUTED_MACT_PURCHASE,
+            recsys_pb2.ActionName.ADS_ATTRIBUTED_MACT_VIEW_PURCHASE,
+        ):
+            raise ValueError("app purchase value head requires app purchase heads")
+        if self.add_app_purchase_value_mean_features and self.app_purchase_value_loss_weight <= 0:
+            raise ValueError(
+                "add_app_purchase_value_mean_features needs app_purchase_value_loss_weight > 0"
+            )
+        if self.app_purchase_value_loss_weight > 0 and (
+            not self.app_purchase_value_smoothing_windows
+            or any(w <= 0 for w in self.app_purchase_value_smoothing_windows)
+        ):
+            raise ValueError("app_purchase_value_smoothing_windows must be positive sample counts")
+        if not (
+            math.isfinite(self.app_purchase_value_offset_poisson_prior_weight)
+            and self.app_purchase_value_offset_poisson_prior_weight >= 0.0
+        ):
+            raise ValueError(
+                "app_purchase_value_offset_poisson_prior_weight must be finite and non-negative"
+            )
         if self.purchase_value_history_tower:
             if not (self.purchase_value_enabled and self.purchase_value_binned):
                 raise ValueError(
@@ -1808,11 +1924,12 @@ class RecsysAggregatedModelConfig(Config):
                 raise ValueError(
                     "purchase_value_within_li_metric is not supported with use_seqpack"
                 )
+        if self.within_li_head is not None:
             buckets = self.purchase_value_within_li_buckets
             if buckets < 2 or buckets & (buckets - 1):
                 raise ValueError("purchase_value_within_li_buckets must be a power of two >= 2")
-            if any(w <= 0 for w in self.purchase_value_within_li_windows):
-                raise ValueError("purchase_value_within_li_windows must be positive sample counts")
+            if any(w <= 0 for w in self.within_li_windows):
+                raise ValueError("within-LI smoothing windows must be positive sample counts")
         if not self.purchase_value_enabled:
             return
         if self.num_continuous_actions <= PURCHASE_VALUE_ACTION_INDEX:
@@ -2066,6 +2183,8 @@ class RecsysAggregatedModelConfig(Config):
     add_history_web_conv_value: bool = False
     web_conv_value_usd_cap: float = 10_000.0
     web_conv_value_ratio_cap: float = 50.0
+    add_history_app_conv_value: bool = False
+    app_conv_value_usd_cap: float = 100_000.0
 
     mask_neg_feedback_on_negatives: bool = True
 
@@ -2113,6 +2232,8 @@ class RecsysAggregatedModelConfig(Config):
     safety_filter_apply_to_history: bool = False
 
     page_rl: PageRlConfig = PageRlConfig()
+
+    entry_token: EntryTokenConfig = EntryTokenConfig()
 
     @property
     def multimodal_embedding_dim(self) -> int:
@@ -2245,6 +2366,14 @@ class RecsysAggregatedModelConfig(Config):
                     "candidate_only_layers_update_user_token=True to update it in candidate-only "
                     "layers."
                 )
+
+        if self.entry_token.enabled != (
+            self.feature_prep_enabled and self.feature_prep.enable_entry_token
+        ):
+            raise ValueError(
+                "entry_token.enabled needs feature_prep_enabled and feature_prep.enable_entry_token, "
+                "and feature_prep.enable_entry_token needs entry_token.enabled"
+            )
 
         debias = self.page_rl.user_debias
         if debias.enabled and not self.page_rl.enabled:
@@ -2814,6 +2943,114 @@ def normalize_web_conv_value(values: jax.Array, usd_cap: float, ratio_cap: float
     return jnp.log1p(x) / jnp.log1p(caps)
 
 
+def normalize_app_conv_value(usd: jax.Array, usd_cap: float) -> jax.Array:
+    x = usd.astype(jnp.float32)
+    has_value = jnp.isfinite(x) & (x > 0)
+    amount = jnp.log1p(jnp.clip(jnp.where(has_value, x, 0.0), 0.0, usd_cap)) / math.log1p(usd_cap)
+    return jnp.concatenate([has_value.astype(jnp.float32), amount], axis=-1)
+
+
+APP_PURCHASE_VALUE_MEAN_FEATURES = 6
+APP_PURCHASE_VALUE_MIN_USD = 0.10
+
+
+def app_purchase_value_mean_features(
+    candidate_mean_usd: jax.Array,
+    candidate_auth_hashes: jax.Array,
+    history_app_values_usd: jax.Array,
+    history_auth_hashes: jax.Array,
+    *,
+    usd_cap: float,
+    ratio_cap: float,
+    seqpack_layout: SequencePackedLayout | None = None,
+) -> jax.Array:
+    if history_app_values_usd.shape[-1] <= APP_PURCHASE_EVENT_SLOT:
+        raise ValueError(
+            f"history_app_values_usd must have width > {APP_PURCHASE_EVENT_SLOT}, "
+            f"got shape {history_app_values_usd.shape}"
+        )
+    mean_usd = candidate_mean_usd.astype(jnp.float32)
+    has_mean = jnp.isfinite(mean_usd) & (mean_usd > 0)
+    log_usd_scale = math.log(usd_cap)
+    safe_mean = jnp.where(has_mean, jnp.clip(mean_usd, APP_PURCHASE_VALUE_MIN_USD, usd_cap), 1.0)
+    log_mean = jnp.where(has_mean, jnp.log(safe_mean) / log_usd_scale, 0.0)
+    zeros = jnp.zeros_like(mean_usd)
+
+    if history_app_values_usd.shape[1] == 0:
+        return jnp.stack(
+            [has_mean.astype(jnp.float32), log_mean, zeros, zeros, zeros, zeros], axis=-1
+        )
+
+    hist_usd = history_app_values_usd[..., APP_PURCHASE_EVENT_SLOT].astype(jnp.float32)
+    hist_valid = jnp.isfinite(hist_usd) & (hist_usd > 0)
+    h_auth = history_auth_hashes.astype(jnp.int32)
+    c_auth = candidate_auth_hashes.astype(jnp.int32)
+
+    if seqpack_layout is not None:
+        hist_users, num_users = packed_history_users(seqpack_layout)
+        cand_users = packed_candidate_users(seqpack_layout)
+        hist_valid = hist_valid & (cast_jax(seqpack_layout.history_positions) != 0)
+        hist_usd_capped = jnp.where(
+            hist_valid, jnp.clip(hist_usd, APP_PURCHASE_VALUE_MIN_USD, usd_cap), 0.0
+        )
+        user_sum = jax.vmap(lambda u, x: jax.ops.segment_sum(x, u, num_segments=num_users))(
+            hist_users, hist_usd_capped
+        )
+        user_cnt = jax.vmap(lambda u, x: jax.ops.segment_sum(x, u, num_segments=num_users))(
+            hist_users, hist_valid.astype(jnp.float32)
+        )
+        any_sum = jnp.take_along_axis(user_sum, cand_users, axis=-1)
+        any_cnt = jnp.take_along_axis(user_cnt, cand_users, axis=-1)
+        same_user = hist_users[:, None, :] == cand_users[:, :, None]
+    else:
+        hist_usd_capped = jnp.where(
+            hist_valid, jnp.clip(hist_usd, APP_PURCHASE_VALUE_MIN_USD, usd_cap), 0.0
+        )
+        any_sum = jnp.broadcast_to(hist_usd_capped.sum(axis=-1, keepdims=True), mean_usd.shape)
+        any_cnt = jnp.broadcast_to(
+            hist_valid.astype(jnp.float32).sum(axis=-1, keepdims=True), mean_usd.shape
+        )
+        same_user = True
+
+    same = (
+        jnp.all(h_auth[:, None, :, :] == c_auth[:, :, None, :], axis=-1)
+        & (hist_valid & (h_auth[..., 0] != 0))[:, None, :]
+        & same_user
+    )
+    same_f = same.astype(jnp.float32)
+    same_sum = jnp.einsum("bcs,bs->bc", same_f, hist_usd_capped)
+    same_cnt = same_f.sum(axis=-1)
+
+    log_ratio_scale = math.log(ratio_cap)
+    has_same = has_mean & (same_cnt > 0) & (c_auth[..., 0] != 0)
+    u_same = jnp.maximum(same_sum / jnp.maximum(same_cnt, 1.0), APP_PURCHASE_VALUE_MIN_USD)
+    same_log_ratio = jnp.where(
+        has_same,
+        jnp.log(jnp.clip(u_same / safe_mean, 1.0 / ratio_cap, ratio_cap)) / log_ratio_scale,
+        0.0,
+    )
+
+    has_any = has_mean & (any_cnt > 0)
+    u_any = jnp.maximum(any_sum / jnp.maximum(any_cnt, 1.0), APP_PURCHASE_VALUE_MIN_USD)
+    any_log_ratio = jnp.where(
+        has_any,
+        jnp.log(jnp.clip(u_any / safe_mean, 1.0 / ratio_cap, ratio_cap)) / log_ratio_scale,
+        0.0,
+    )
+
+    return jnp.stack(
+        [
+            has_mean.astype(jnp.float32),
+            log_mean,
+            has_same.astype(jnp.float32),
+            same_log_ratio,
+            has_any.astype(jnp.float32),
+            any_log_ratio,
+        ],
+        axis=-1,
+    )
+
+
 PURCHASE_VALUE_HISTORY_FEATURES = 9
 PURCHASE_VALUE_HISTORY_RATIO_FEATURES = 7
 
@@ -2928,6 +3165,7 @@ def block_history_reduce(
     history_web_conv_time_on_site: jnp.ndarray | None = None,
     history_url_embeddings: jnp.ndarray | None = None,
     history_web_conv_value: jnp.ndarray | None = None,
+    history_app_conv_value: jnp.ndarray | None = None,
     history_row_codes: Sequence[HistoryRowCodes] = (),
     history_url_page_slots: int = 1,
 ) -> tuple[jax.Array, jax.Array]:
@@ -3012,6 +3250,19 @@ def block_history_reduce(
         )
         history_post_author_embedding = history_post_author_embedding + jnp.dot(
             history_web_conv_value.astype(value_dirs.dtype), value_dirs
+        ).astype(history_post_author_embedding.dtype)
+    if history_app_conv_value is not None:
+        app_value_dirs = get_parameter(
+            "hist_app_conv_value_dirs",
+            [history_app_conv_value.shape[-1], D],
+            dtype=jnp.float32,
+            init=hk.initializers.Constant(0.0),
+            pspec=P(None, None),
+            lr_multiplier=lr_multiplier_func(history_app_conv_value.shape[-1]),
+            dtype_unwrap=jnp.float32,
+        )
+        history_post_author_embedding = history_post_author_embedding + jnp.dot(
+            history_app_conv_value.astype(app_value_dirs.dtype), app_value_dirs
         ).astype(history_post_author_embedding.dtype)
 
     post_action_embedding_seq = history_post_author_embedding.reshape(B, -1, D)
@@ -3319,11 +3570,13 @@ def build_metric_masks(
     sample_source: jax.Array | None = None,
     trained_candidate_mask: jax.Array | None = None,
     is_broadcast: jax.Array | None = None,
+    entry_user_mask: jax.Array | None = None,
     *,
     ads_head_masking: bool = False,
     condition_search_relevance_on_prompt: bool = False,
     enable_platform_metrics: bool = False,
     enable_broadcast_metrics: bool = False,
+    enable_entry_metrics: bool = False,
     metric_mask_keys: list[str] | None = None,
 ) -> dict[str, jax.Array]:
     promoted_mask = mask * (promoted_ids != 0) if promoted_ids is not None else jnp.zeros_like(mask)
@@ -3407,6 +3660,13 @@ def build_metric_masks(
     )
     masks["dpa"] = mask * dpa_mask
     masks["non_negative_dpa"] = non_negative_mask * dpa_mask
+
+    if enable_entry_metrics:
+        entry_metric_mask = (
+            jnp.zeros_like(mask[:, :1]) if entry_user_mask is None else entry_user_mask
+        )
+        masks["entry"] = mask * entry_metric_mask
+        masks["non_negative_entry"] = non_negative_mask * entry_metric_mask
 
     if ads_head_masking:
         web_click_mask = raw_targets[:, :, CLICK_ACTION_INDEX].astype(mask.dtype)
@@ -3726,6 +3986,7 @@ class RecsysAggregatedModel(hk.Module):
         sample_source: jax.Array | None = None,
         trained_candidate_mask: jax.Array | None = None,
         is_broadcast: jax.Array | None = None,
+        entry_user_mask: jax.Array | None = None,
     ) -> dict[str, jax.Array]:
         return build_metric_masks(
             mask,
@@ -3741,10 +4002,12 @@ class RecsysAggregatedModel(hk.Module):
             sample_source,
             trained_candidate_mask,
             is_broadcast,
+            entry_user_mask,
             ads_head_masking=self.config.ads_head_masking,
             condition_search_relevance_on_prompt=self.config.condition_search_relevance_on_prompt,
             enable_platform_metrics=self.config.enable_platform_metrics,
             enable_broadcast_metrics=self.config.enable_broadcast_metrics,
+            enable_entry_metrics=self.config.entry_token.enabled,
             metric_mask_keys=self.config.metric_mask_keys,
         )
 
@@ -3772,6 +4035,7 @@ class RecsysAggregatedModel(hk.Module):
         conversion_delay_ms: jax.Array | None = None,
         head_eligible_mask: jax.Array | None = None,
         is_broadcast: jax.Array | None = None,
+        entry_user_mask: jax.Array | None = None,
     ) -> dict:
         if stats is None:
             stats = {}
@@ -3790,6 +4054,7 @@ class RecsysAggregatedModel(hk.Module):
             sample_source,
             trained_candidate_mask,
             is_broadcast,
+            entry_user_mask,
         )
         conversion_delay_base = (
             conversion_delay_base_mask(mask, trained_candidate_mask)
@@ -4706,12 +4971,94 @@ class RecsysAggregatedModel(hk.Module):
         x = jnp.concatenate([feats, state], axis=-1)
         return jnp.dot(jax.nn.gelu(jnp.dot(x, w_in) + b_in), w_out) + b_out
 
+    def _app_purchase_value_mean_features(
+        self,
+        batch: RecsysFeaturesBatch,
+        seqpack_layout: SequencePackedLayout | None = None,
+    ) -> jax.Array | None:
+        if not self.config.add_app_purchase_value_mean_features:
+            return None
+        cand_auth = cast_jax(batch["candidate_seq"]["auth_hashes"])
+        raw_mean = batch["candidate_seq"].get(APP_PURCHASE_VALUE_KEYS[2])
+        if raw_mean is None:
+            raise KeyError(
+                f"add_app_purchase_value_mean_features=True requires "
+                f"candidate_seq[{APP_PURCHASE_VALUE_KEYS[2]!r}]"
+            )
+        raw_hist_usd = batch["history_seq"].get(HISTORY_APP_VALUES_KEY)
+        if raw_hist_usd is None:
+            raise KeyError(
+                f"add_app_purchase_value_mean_features=True requires "
+                f"history_seq[{HISTORY_APP_VALUES_KEY!r}]"
+            )
+        return app_purchase_value_mean_features(
+            cast_jax(raw_mean),
+            cand_auth,
+            cast_jax(raw_hist_usd),
+            cast_jax(batch["history_seq"]["auth_hashes"]),
+            usd_cap=self.config.app_conv_value_usd_cap,
+            ratio_cap=self.config.app_purchase_value_ratio_cap,
+            seqpack_layout=seqpack_layout,
+        )
+
     @hk.transparent
-    def decode_aux_value_heads(self, inputs: jax.Array) -> dict[str, jax.Array]:
-        return {
+    def decode_aux_value_heads(
+        self, inputs: jax.Array, app_purchase_value_features: jax.Array | None = None
+    ) -> dict[str, jax.Array]:
+        heads = {
             head.event: self._value_bin_logits(inputs, head.param_prefix, head.bins)
             for head in self.config.active_aux_value_heads
         }
+        if self.config.app_purchase_value_loss_weight > 0:
+            heads[APP_PURCHASE_VALUE_OPERAND] = self._app_purchase_value_logit(
+                inputs, app_purchase_value_features
+            )
+        return heads
+
+    @hk.transparent
+    def _app_purchase_value_logit(
+        self, inputs: jax.Array, app_purchase_value_features: jax.Array | None = None
+    ) -> jax.Array:
+        emb_size = self.readout_width
+        w = get_parameter(
+            f"{APP_PURCHASE_VALUE_EMA_KEY}_unembeddings",
+            [emb_size, 1],
+            dtype=jnp.float32,
+            init=hk.initializers.Constant(0.0),
+            pspec=P(None, None),
+            lr_multiplier=self.config.model_config.scale_config.emb_lr_multiplier(emb_size),
+            rms_clip_axes=(-1, -2),
+            dtype_unwrap=jnp.float32,
+        )
+        b = get_parameter(
+            f"{APP_PURCHASE_VALUE_EMA_KEY}_b",
+            [1],
+            dtype=jnp.float32,
+            init=hk.initializers.Constant(0.0),
+            pspec=P(None),
+            lr_multiplier=1.0,
+            rms_clip_axes=(),
+            dtype_unwrap=jnp.float32,
+        )
+        logits = jnp.dot(jax.lax.stop_gradient(inputs).astype(jnp.float32), w) + b
+        if self.config.add_app_purchase_value_mean_features:
+            assert app_purchase_value_features is not None
+            feat_weights = get_parameter(
+                "app_purchase_value_mean_feature_weights",
+                [app_purchase_value_features.shape[-1]],
+                dtype=jnp.float32,
+                init=hk.initializers.Constant(0.0),
+                pspec=P(None),
+                lr_multiplier=1.0,
+                rms_clip_axes=(),
+                dtype_unwrap=jnp.float32,
+            )
+            feats = app_purchase_value_features.astype(jnp.float32)
+            pad = inputs.shape[1] - feats.shape[1]
+            if pad > 0:
+                feats = jnp.pad(feats, ((0, 0), (0, pad), (0, 0)))
+            logits = logits + jnp.einsum("...f,f->...", feats, feat_weights)[..., None]
+        return logits
 
     def _request_cread_decode(
         self, batch: RecsysFeaturesBatch, layout: SequencePackedLayout
@@ -4889,6 +5236,7 @@ class RecsysAggregatedModel(hk.Module):
         purchase_value_features: jax.Array | None = None,
         cread_decode: dict[str, tuple[jax.Array, jax.Array]] | None = None,
         ft_position_shifts: dict[int, jax.Array] | None = None,
+        app_purchase_value_features: jax.Array | None = None,
     ) -> tuple[jax.Array, dict[int, jax.Array]]:
         self.cread_logits: dict[str, jax.Array] = {}
         self.egmn_mixtures: dict[str, EgmnMixture] = {}
@@ -4960,6 +5308,14 @@ class RecsysAggregatedModel(hk.Module):
                     head_out = self.config.purchase_value_bins.readout(bin_logits)[..., None]
                 else:
                     head_out = jax.nn.softplus(head_logits.astype(jnp.float32))
+                activated_slices.append(head_out.astype(head_logits.dtype))
+                continue
+
+            if i == PURCHASE_VALUE_ACTION_INDEX and self.config.app_purchase_value_served:
+                head_out = value_offset_poisson_readout(
+                    self._app_purchase_value_logit(inputs, app_purchase_value_features),
+                    ratio_cap=self.config.app_purchase_value_ratio_cap,
+                )[..., None]
                 activated_slices.append(head_out.astype(head_logits.dtype))
                 continue
 
@@ -5551,6 +5907,17 @@ class RecsysAggregatedModel(hk.Module):
                     _config.web_conv_value_usd_cap,
                     _config.web_conv_value_ratio_cap,
                 )
+        history_app_conv_value: jax.Array | None = None
+        if _config.add_history_app_conv_value:
+            history_app_usd = recsys_features_batch["history_seq"].get(HISTORY_APP_VALUES_KEY)
+            if history_app_usd is None:
+                raise KeyError(
+                    f"add_history_app_conv_value=True requires "
+                    f"history_seq[{HISTORY_APP_VALUES_KEY!r}]"
+                )
+            history_app_conv_value = normalize_app_conv_value(
+                cast_jax(history_app_usd), _config.app_conv_value_usd_cap
+            )
         if (
             _config.concat_history_web_conv_time_on_site
             or _config.history_web_conv_time_on_site_buckets > 0
@@ -5807,6 +6174,13 @@ class RecsysAggregatedModel(hk.Module):
                     if history_web_conv_value is None
                     else history_web_conv_value.reshape(num_devices, -1, 2)
                 ),
+                history_app_conv_value=(
+                    None
+                    if history_app_conv_value is None
+                    else history_app_conv_value.reshape(
+                        num_devices, -1, history_app_conv_value.shape[-1]
+                    )
+                ),
                 history_row_codes=[
                     row_codes._replace(codes=row_codes.codes.reshape(num_devices, -1))
                     for row_codes in history_row_codes
@@ -5938,6 +6312,7 @@ class RecsysAggregatedModel(hk.Module):
                 history_web_conv_time_on_site=history_web_conv_time_on_site,
                 history_url_embeddings=history_url_embeddings,
                 history_web_conv_value=history_web_conv_value,
+                history_app_conv_value=history_app_conv_value,
                 history_row_codes=history_row_codes,
                 history_url_page_slots=_config.history_url_page_slots,
             )
@@ -6044,6 +6419,8 @@ class RecsysAggregatedModel(hk.Module):
         cread_decode: dict[str, tuple[jax.Array, jax.Array]] | None = None,
         candidate_set_key: jax.Array | None = None,
         ft_position_shifts: dict[int, jax.Array] | None = None,
+        app_purchase_value_features: jax.Array | None = None,
+        entry_token_rows: EntryRows | None = None,
     ) -> tuple[jax.Array, ...]:
         _debug_dir = self.config.model_config.debug_tensor_dump_output_folder
         dump_to_file(_debug_dir, "input_embeddings", input_embeddings)
@@ -6103,6 +6480,15 @@ class RecsysAggregatedModel(hk.Module):
         assert candidate_start_offset is None or seqpack_layout is None
 
         self.sequence_outputs_hook(out_embeddings, padding_mask, candidate_start_offset)
+
+        if entry_token_rows is not None:
+            head_config = config.entry_token.watch_head
+            entry_states = jnp.take_along_axis(
+                out_embeddings, entry_token_rows.positions[:, :, None], axis=1
+            )
+            if head_config.stop_backbone_gradient:
+                entry_states = jax.lax.stop_gradient(entry_states)
+            self.entry_watch_outputs = EntryWatchHead(head_config)(entry_states)
 
         if return_candidate_embeddings:
             if seqpack_layout is not None:
@@ -6166,8 +6552,15 @@ class RecsysAggregatedModel(hk.Module):
             purchase_value_features,
             cread_decode=cread_decode,
             ft_position_shifts=ft_position_shifts,
+            app_purchase_value_features=app_purchase_value_features,
         )
-        aux_value_logits = self.decode_aux_value_heads(readout) if with_aux_value_heads else {}
+        aux_value_logits = (
+            self.decode_aux_value_heads(
+                readout, app_purchase_value_features=app_purchase_value_features
+            )
+            if with_aux_value_heads
+            else {}
+        )
         if config.serve_teacheremb_export_dim and not is_training:
             aux_value_logits = {
                 **aux_value_logits,
@@ -6536,8 +6929,11 @@ class RecsysAggregatedModel(hk.Module):
                     value_ratio = value_operand(head.ratio_key, jnp.float32)
                 baseline = value_operand(head.baseline_key, jnp.float32)
                 value_heads[head.ema_key] = (value_ratio, baseline, value_mask)
-                _, weights = value_valid_weights(value_ratio, baseline, value_mask, loss_weights)
-                total[f"value/{head.ema_key}"] = jnp.sum(weights)
+                if head.ema_key != APP_PURCHASE_VALUE_EMA_KEY:
+                    _, weights = value_valid_weights(
+                        value_ratio, baseline, value_mask, loss_weights
+                    )
+                    total[f"value/{head.ema_key}"] = jnp.sum(weights)
 
             search_distill = None
             if self.config.search_distill:
@@ -6595,6 +6991,8 @@ class RecsysAggregatedModel(hk.Module):
         if c is None:
             c = jax.tree.map(lambda x: x[0], self.loss_inputs_and_normalizers([batch])[0])
         purchase_value_features = None
+        entry_token_rows = self._entry_token_rows(batch)
+        entry_user_mask = None
 
         if self.config.use_seqpack:
             layout = batch.get("packing_layout")
@@ -6638,6 +7036,15 @@ class RecsysAggregatedModel(hk.Module):
                 packed_candidate_seq_len,
                 axis=1,
             )
+            if entry_token_rows is not None:
+                eligible = cast_jax(batch["history_seq"][ENTRY_ROLE_KEY]) != ENTRY_ROLE_NONE
+                entry_user_mask = jnp.repeat(
+                    (packed_per_user_history_sum(eligible, history_len) > 0).astype(
+                        c.target_padding_mask.dtype
+                    ),
+                    packed_candidate_seq_len,
+                    axis=1,
+                )
 
             act_l2_mask = (
                 untrained_candidates_excluded(
@@ -6649,6 +7056,7 @@ class RecsysAggregatedModel(hk.Module):
                 else None
             )
             layout = self._with_recent_positive_value_scale(batch, layout, is_training)
+            app_purchase_value_features = self._app_purchase_value_mean_features(batch, layout)
             with Summary() as summarizer:
                 outputs = self(
                     input_embeddings,
@@ -6665,6 +7073,8 @@ class RecsysAggregatedModel(hk.Module):
                     ft_position_shifts=self._training_position_shifts(
                         c, is_training, bs_per_device
                     ),
+                    app_purchase_value_features=app_purchase_value_features,
+                    entry_token_rows=entry_token_rows,
                 )
         else:
             assert candidate_start_offset is not None
@@ -6773,6 +7183,7 @@ class RecsysAggregatedModel(hk.Module):
                 else None
             )
             purchase_value_features = self._purchase_value_features(batch)
+            app_purchase_value_features = self._app_purchase_value_mean_features(batch)
             with Summary() as summarizer:
                 outputs = self(
                     input_embeddings,
@@ -6790,6 +7201,8 @@ class RecsysAggregatedModel(hk.Module):
                         batch, padding_mask.shape[1] - candidate_start_offset
                     ),
                     ft_position_shifts=self._training_position_shifts(c, is_training, 1),
+                    app_purchase_value_features=app_purchase_value_features,
+                    entry_token_rows=entry_token_rows,
                 )
 
             history_padding = padding_mask[
@@ -6801,6 +7214,11 @@ class RecsysAggregatedModel(hk.Module):
             no_history_mask = (num_history_actions == 0).astype(c.target_padding_mask.dtype)[
                 :, None
             ]
+            if entry_token_rows is not None:
+                eligible = cast_jax(batch["history_seq"][ENTRY_ROLE_KEY]) != ENTRY_ROLE_NONE
+                entry_user_mask = eligible.any(axis=1, keepdims=True).astype(
+                    c.target_padding_mask.dtype
+                )
 
         candidate_logits, candidate_continuous_preds, head_logits_by_index, aux_logits = outputs[:4]
         targets, negative_sample_mask, trained_heads, eligible_heads = (
@@ -7114,29 +7532,97 @@ class RecsysAggregatedModel(hk.Module):
                 value_preds[head.ema_key] = pred_ratio
                 bin_logits = head_logits_by_index.get(head.slot) if head.bins else None
             else:
-                assert head.event is not None and head.bins is not None
+                assert head.event is not None
                 bin_logits = aux_logits[head.event]
-                pred_ratio = head.bins.readout(bin_logits)
-            value_loss, value_stats = value_head_loss_compute(
-                value_ratio,
-                baseline,
-                value_mask,
-                head.metric_prefix,
-                pred_ratio=pred_ratio,
-                bin_logits=bin_logits,
-                bins=head.bins,
-                huber_delta=head.huber_delta,
-                raw_weights=loss_weights,
-                normalizer=normalizer(f"value/{head.ema_key}"),
-                loss_denominator=value_loss_denominator,
-            )
+                if head.bins:
+                    pred_ratio = head.bins.readout(bin_logits)
+                else:
+                    pred_ratio = value_offset_poisson_readout(
+                        bin_logits, ratio_cap=self.config.app_purchase_value_ratio_cap
+                    )
+                if head.ema_key == APP_PURCHASE_VALUE_EMA_KEY:
+                    value_preds[head.ema_key] = pred_ratio
+            if head.ema_key == APP_PURCHASE_VALUE_EMA_KEY:
+                assert bin_logits is not None
+                assert c.trained_heads is not None, (
+                    "app purchase value head requires ads_head_masking"
+                )
+                assert c.line_item_objective is not None, (
+                    "app purchase value head requires candidate_seq.line_item_objective"
+                )
+                ct_idx = recsys_pb2.ActionName.ADS_ATTRIBUTED_MACT_PURCHASE
+                vt_idx = recsys_pb2.ActionName.ADS_ATTRIBUTED_MACT_VIEW_PURCHASE
+                valid_cand = (
+                    loss_padding_mask.astype(jnp.bool_)
+                    & (~c.negative_sample_mask)
+                    & (c.line_item_objective == LineItemObjective.APP_INSTALLS)
+                )
+                ct_mask = c.trained_heads[..., ct_idx].astype(jnp.bool_)
+                vt_mask = c.trained_heads[..., vt_idx].astype(jnp.bool_)
+                if c.eligible_heads is not None:
+                    ct_mask = ct_mask & c.eligible_heads[..., ct_idx].astype(jnp.bool_)
+                    vt_mask = vt_mask & c.eligible_heads[..., vt_idx].astype(jnp.bool_)
+                ct_mask = valid_cand & ct_mask
+                vt_mask = valid_cand & vt_mask & (~ct_mask)
+
+                logits_sg = jax.lax.stop_gradient(candidate_logits.astype(jnp.float32))
+                p_ct = jax.nn.sigmoid(logits_sg[..., ct_idx])
+                p_vt = jax.nn.sigmoid(logits_sg[..., vt_idx])
+                offset_prob = jnp.where(ct_mask, p_ct, p_vt)
+                is_purchase = (c.targets[..., ct_idx] > 0) | (c.targets[..., vt_idx] > 0)
+
+                fresh_weights = None
+                fresh_mask = None
+                if c.source_id is not None:
+                    p_mmp_click = jax.nn.sigmoid(logits_sg[..., MMP_CLICK_ACTION_INDEX])
+                    p_fresh = p_mmp_click * p_ct + (1.0 - p_mmp_click) * p_vt
+                    fresh_mask = valid_cand & (c.source_id == FRESH_STREAM_ID)
+                    fresh_weights = fresh_mask.astype(jnp.float32) * p_fresh
+                    if loss_weights is not None:
+                        fresh_weights = fresh_weights * loss_weights.astype(jnp.float32)
+
+                prior_mask = (
+                    (ct_mask | vt_mask) if fresh_mask is None else (ct_mask | vt_mask | fresh_mask)
+                )
+                value_loss, ev_stats = value_offset_poisson_loss_compute(
+                    bin_logits,
+                    value_ratio,
+                    baseline,
+                    value_mask,
+                    ct_mask | vt_mask,
+                    is_purchase,
+                    offset_prob,
+                    head.metric_prefix,
+                    ratio_cap=self.config.app_purchase_value_ratio_cap,
+                    prior_weight=self.config.app_purchase_value_offset_poisson_prior_weight,
+                    prior_mask=prior_mask,
+                    raw_weights=loss_weights,
+                    fresh_weights=fresh_weights,
+                    loss_denominator=value_loss_denominator,
+                )
+                ev_sums_key = value_offset_poisson_sums_key(head.metric_prefix)
+                stats[ev_sums_key] = ev_stats[ev_sums_key]
+            else:
+                value_loss, value_stats = value_head_loss_compute(
+                    value_ratio,
+                    baseline,
+                    value_mask,
+                    head.metric_prefix,
+                    pred_ratio=pred_ratio,
+                    bin_logits=bin_logits,
+                    bins=head.bins,
+                    huber_delta=head.huber_delta,
+                    raw_weights=loss_weights,
+                    normalizer=normalizer(f"value/{head.ema_key}"),
+                    loss_denominator=value_loss_denominator,
+                )
+                for key in (
+                    value_sums_key(head.metric_prefix),
+                    value_binned_sums_key(head.metric_prefix),
+                ):
+                    if key in value_stats:
+                        stats[key] = value_stats[key]
             continuous_action_loss_total += head.loss_weight * value_loss
-            for key in (
-                value_sums_key(head.metric_prefix),
-                value_binned_sums_key(head.metric_prefix),
-            ):
-                if key in value_stats:
-                    stats[key] = value_stats[key]
 
         regularization_loss = loss + self.config.act_l2_weight * stats["act-l2-loss"]
         if self.config.per_layer_l2_weight != 0:
@@ -7170,6 +7656,19 @@ class RecsysAggregatedModel(hk.Module):
             stats.update(page_stats)
             stats["page_rl/total_loss"] = page_loss
 
+        if entry_token_rows is not None:
+            head_config = self.config.entry_token.watch_head
+            entry_loss, entry_stats = entry_watch_loss(
+                head_config, *self.entry_watch_outputs, entry_token_rows
+            )
+            if loss_normalizers is not None:
+                entry_loss = entry_loss / loss_normalizers["num_partials"]
+                entry_stats = {
+                    k: v / loss_normalizers["num_partials"] for k, v in entry_stats.items()
+                }
+            regularization_loss += head_config.loss_weight * entry_loss
+            stats.update(entry_stats)
+
         def _positive_candidate_norms(emb: jax.Array) -> tuple[jax.Array, jax.Array]:
             pos_len = self.config.candidate_seq_len
             if self.config.use_seqpack:
@@ -7201,7 +7700,7 @@ class RecsysAggregatedModel(hk.Module):
                 )
 
         line_item_id = batch["candidate_seq"].get(VALUE_LINE_ITEM_KEY)
-        if line_item_id is not None and self.config.purchase_value_within_li_metric:
+        if line_item_id is not None and self.config.within_li_head is not None:
             line_item_id = cast_jax(line_item_id).astype(jnp.int32)
             line_item_id = jnp.pad(
                 line_item_id, ((0, 0), (0, c.loss_padding_mask.shape[1] - line_item_id.shape[1]))
@@ -7213,6 +7712,7 @@ class RecsysAggregatedModel(hk.Module):
             "logits": candidate_logits,
             "new_user_mask": new_user_mask,
             "no_history_mask": no_history_mask,
+            "entry_user_mask": entry_user_mask,
             "history_len": history_len,
             "continuous": continuous_metric_inputs,
             "embedding_norms": embedding_norms,
@@ -7233,6 +7733,28 @@ class RecsysAggregatedModel(hk.Module):
     ) -> tuple[jax.Array, jax.Array, dict[str, jax.Array]]:
         del batch, c, candidate_logits, aux_logits, normalizer
         return loss_mask, jnp.array(0.0), {}
+
+    def _entry_token_rows(self, batch: RecsysFeaturesBatch) -> EntryRows | None:
+        if not self.config.entry_token.enabled:
+            return None
+        history = batch["history_seq"]
+        role, label = history.get(ENTRY_ROLE_KEY), history.get(ENTRY_WATCH_LABEL_KEY)
+        if role is None or label is None:
+            return None
+        history_positions = None
+        max_entries = 1
+        if self.config.use_seqpack:
+            layout = batch.get("packing_layout")
+            assert layout is not None
+            history_positions = cast_jax(layout.history_positions)
+            max_entries = batch["user_hashes"].shape[1]
+        return entry_rows(
+            cast_jax(role),
+            cast_jax(label),
+            max_entries,
+            history_positions,
+            self.config.num_user_prefix_tokens,
+        )
 
     @hk.transparent
     def page_rl_loss(
@@ -7296,6 +7818,7 @@ class RecsysAggregatedModel(hk.Module):
             not_dwelled=rows(label("ClientTweetRecapNotDwelled").astype(jnp.bool_)),
             vqv_observed=rows(label("ClientTweetVideoQualityView").astype(jnp.bool_)),
             engagement_count=rows(labels(REALIZED_POSITIVE_ACTIONS).astype(jnp.float32).sum(-1)),
+            favorited=rows(label("ServerTweetFav").astype(jnp.bool_)),
             negative_any=rows(labels(REALIZED_NEGATIVE_ACTIONS).any(-1)),
             valid_mask=rows(valid, False),
             post_sids=rows(cand["post_sids"]),
@@ -7325,6 +7848,7 @@ class RecsysAggregatedModel(hk.Module):
             for key in (
                 value_sums_key(head.metric_prefix),
                 value_binned_sums_key(head.metric_prefix),
+                value_offset_poisson_sums_key(head.metric_prefix),
             )
             if key in stats
         }
@@ -7382,6 +7906,7 @@ class RecsysAggregatedModel(hk.Module):
             conversion_delay_ms=conversion_delay_ms,
             head_eligible_mask=c.eligible_heads,
             is_broadcast=c.is_broadcast,
+            entry_user_mask=metric_inputs.get("entry_user_mask"),
         )
         stats = self.compute_timestamp_metrics(batch=batch, stats=stats)
         stats = self.compute_sid_metrics(batch=batch, stats=stats)
@@ -7427,6 +7952,7 @@ class RecsysAggregatedModel(hk.Module):
             sample_source=c.source_id,
             trained_candidate_mask=c.trained_heads,
             is_broadcast=c.is_broadcast,
+            entry_user_mask=metric_inputs.get("entry_user_mask"),
         )
         if self.config.metrics_per_user_ndcg:
             stats.update(
@@ -7554,6 +8080,22 @@ class RecsysAggregatedModel(hk.Module):
                 else None
             )
             for head in value_heads:
+                ev_sums = value_sums.get(value_offset_poisson_sums_key(head.metric_prefix))
+                if ev_sums is not None:
+                    stats.update(value_offset_poisson_stats(ev_sums, head.metric_prefix))
+                    if smoothing_batch_size is not None:
+                        assert rce_ema is not None
+                        ev_smoothed, ev_ema = value_offset_poisson_smoothed_stats(
+                            sums=ev_sums,
+                            rce_ema=rce_ema,
+                            batch_size=smoothing_batch_size,
+                            smoothing_windows=head.smoothing_windows,
+                            ema_key=f"{head.ema_key}_ev",
+                            metric_prefix=head.metric_prefix,
+                        )
+                        stats.update(ev_smoothed)
+                        stats["_rce_ema"] = {**stats.get("_rce_ema", {}), **ev_ema}
+                    continue
                 value_stats = value_head_stats(value_sums, head.metric_prefix)
                 stats.update(value_stats)
                 slice_count = delayed_all if head.include_view_through else delayed_clicked
@@ -7574,28 +8116,32 @@ class RecsysAggregatedModel(hk.Module):
                     stats.update(smoothed_stats)
                     stats["_rce_ema"] = {**stats.get("_rce_ema", {}), **value_ema}
             line_item_id = metric_inputs.get("value_line_item_id")
-            purchase_pred = metric_inputs.get("value_preds", {}).get(PURCHASE_VALUE_EMA_KEY)
+            li_head = self.config.within_li_head
+            li_key = li_head.ema_key if li_head is not None else None
+            purchase_pred = metric_inputs.get("value_preds", {}).get(li_key)
             if (
-                self.config.purchase_value_within_li_metric
+                li_head is not None
                 and smoothing_batch_size is not None
                 and line_item_id is not None
                 and purchase_pred is not None
             ):
                 assert rce_ema is not None
-                ratio, baseline, value_mask = c.value_heads[PURCHASE_VALUE_EMA_KEY]
+                ratio, baseline, value_mask = c.value_heads[li_key]
                 li_stats, li_ema = value_within_li_smoothed_stats(
                     raw_ratio=ratio,
                     baseline_mean_usd=baseline,
                     valid_mask=value_mask,
                     pred_ratio=purchase_pred,
                     line_item_id=line_item_id,
-                    clicked=c.targets[..., CLICK_ACTION_INDEX] > 0,
+                    clicked=(
+                        c.targets[..., CLICK_ACTION_INDEX] > 0 if li_head.click_slices else None
+                    ),
                     rce_ema=rce_ema,
                     batch_size=smoothing_batch_size,
                     windows=self.config.within_li_windows,
                     num_buckets=self.config.purchase_value_within_li_buckets,
-                    ema_key=PURCHASE_VALUE_EMA_KEY,
-                    metric_prefix=value_heads[0].metric_prefix,
+                    ema_key=li_key,
+                    metric_prefix=li_head.metric_prefix,
                 )
                 stats.update(li_stats)
                 stats["_rce_ema"] = {**stats.get("_rce_ema", {}), **li_ema}
@@ -7664,6 +8210,7 @@ class RecsysAggregatedModel(hk.Module):
                     if self.config.candidate_set_attention
                     else None
                 ),
+                app_purchase_value_features=self._app_purchase_value_mean_features(batch, layout),
             )
         else:
             assert candidate_start_offset is not None
@@ -7723,6 +8270,7 @@ class RecsysAggregatedModel(hk.Module):
                 product_surface=product_surface,
                 return_candidate_embeddings=decode or serve_debias,
                 purchase_value_features=self._purchase_value_features(batch),
+                app_purchase_value_features=self._app_purchase_value_mean_features(batch),
             )
 
         candidate_logits = outputs[0]

@@ -303,6 +303,9 @@ class Trainer(Config):
 
         pin_process_to_local_numa(jax.process_index() % NUM_PHYSICAL_DEVICES_PER_NODE)
 
+        if not self.use_mock_gpu_client:
+            self._maybe_cleanup_local_o2_scratch(ctx)
+
         if not self.enable_aot:
             jax.config.update(
                 "jax_compilation_cache_dir", "/tmp/jax-cache/" + str(jax.process_index())
@@ -930,8 +933,9 @@ class Trainer(Config):
         loaded, self.elapsed_samples, self.elapsed_tokens = self.maybe_load_checkpoint(ctx)
         self._discard_o2_checkpoint_download(ctx)
 
+        loaded_ckpt = getattr(self, "_loaded_checkpoint", None) or ctx.checkpoint
         if loaded:
-            if self.reinit_on_load and ctx.checkpoint.is_manual_load():
+            if self.reinit_on_load and loaded_ckpt is not None and loaded_ckpt.is_manual_load():
                 start_step = self.step_count_start if self.step_count_start is not None else 0
                 rank_logger.info(
                     f"Resetting step and elapsed_samples to {start_step} because reinit_on_load={self.reinit_on_load}"
@@ -942,7 +946,7 @@ class Trainer(Config):
         else:
             rank_logger.info("Starting from scratch")
 
-        self.initialize_checkpoint_index(ctx.checkpoint)
+        self.initialize_checkpoint_index(loaded_ckpt)
 
         if self.state.opt_state:
             hyperparam_dtype = jnp.bfloat16 if self.precision_level < 2 else jnp.float32
@@ -1193,9 +1197,11 @@ class Trainer(Config):
     def maybe_load_checkpoint(
         self, ctx: TrainerContext, tag: str | None = None
     ) -> tuple[bool, int, int]:
+        self._loaded_checkpoint = None
         if not self.checkpoint_config.from_checkpoint or not ctx.checkpoint:
             rank_logger.info("Not loading checkpoint; starting from scratch")
             return False, 0, 0
+        self._loaded_checkpoint = ctx.checkpoint
 
         from xai_checkpointing import o2_kvstore
 
@@ -1207,6 +1213,7 @@ class Trainer(Config):
             or checkpoint_o2.direct_o2_restore_enabled(self.checkpoint_config.checkpoint_dir)
         )
         self._downloaded_o2_restore = False
+        o2_encrypted = False
         if use_direct_o2:
             o2_loc = (
                 ctx.checkpoint.source
@@ -1252,15 +1259,8 @@ class Trainer(Config):
                 self._downloaded_o2_restore = True
             checkpoint_loc = ctx.checkpoint.path
 
-        if o2_kvstore.is_object_store_uri(checkpoint_loc):
-            o2_candidates = (
-                checkpoint_loc,
-                o2_kvstore.join_uri(checkpoint_loc, tag or "orbax-ckpt"),
-            )
-            self._restored_encrypted = any(
-                o2_kvstore.kv_exists(p, "_DEK") or checkpointing_load._is_encrypted_tree(p)
-                for p in o2_candidates
-            )
+        if use_direct_o2:
+            self._restored_encrypted = o2_encrypted
         else:
             _src = Path(checkpoint_loc)
             self._restored_encrypted = any(

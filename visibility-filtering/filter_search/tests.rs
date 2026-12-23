@@ -229,10 +229,89 @@ async fn search_context_retweet_merge_country_and_follows_demand() {
         .into_inner();
     assert_eq!(
         seen(from_author_resp.results),
-        vec![Seen::Allowed, Seen::Allowed, Seen::Allowed]
+        vec![
+            Seen::Dropped(DropReason::SafeSearch),
+            Seen::Allowed,
+            Seen::Allowed
+        ]
     );
     assert!(
         !asked_follows(&relaxed),
         "FromAuthor relaxes Follows-reading rules so Follows is pruned"
+    );
+}
+
+#[tokio::test]
+async fn hrcj_and_fosnr_abuse_insults_and_proactive_tos_drop_on_search() {
+    use xai_core_entities::entities::{GizmoduckAccount, Label, Labels};
+    use xai_x_thrift::user_labels::LabelValue;
+
+    let sources = InMemorySources::default()
+        .tweet(1, 10)
+        .tweet(2, 20)
+        .tweet(3, 10)
+        .tweet(4, 10)
+        .authors(&[10])
+        .user(
+            20,
+            xai_core_entities::entities::GizmoduckUserResult {
+                user: Some(GizmoduckUser {
+                    user_id: 20,
+                    labels: Labels {
+                        labels: vec![Label {
+                            label_value: LabelValue::NSFW_HIGH_RECALL.0,
+                            created_at_msec: 0,
+                        }],
+                    },
+                    ..Default::default()
+                }),
+                response_state: Some(xai_core_entities::entities::UserResponseState::Found),
+            },
+        )
+        .viewer(
+            VIEWER,
+            GizmoduckUser {
+                user_id: VIEWER,
+                account: GizmoduckAccount {
+                    country_code: Some("SA".to_owned()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .labels(1, label_map(SafetyLabelType::NSFW_HIGH_PRECISION))
+        .labels(3, label_map(SafetyLabelType::FOSNR_ABUSE_INSULTS))
+        .labels(4, label_map(SafetyLabelType::HIGH_PROACTIVE_TOS_SCORE));
+    let ep = endpoint(sources);
+
+    let mut req = Request::new(vf_pb::FilterSearchRequest {
+        safety_level: SEARCH_TOP,
+        viewer_id: Some(VIEWER),
+        post_ids: vec![1, 2, 3, 4],
+        search_context: Some(vf_pb::SearchContext {
+            preferences: Some(vf_pb::SearchPreferences {
+                safe_search: Some(false),
+                hide_blocked_and_muted: Some(true),
+            }),
+            query_scope: vf_pb::SearchQueryScope::Unspecified.into(),
+        }),
+    });
+    req.metadata_mut().insert(
+        "twittercontext",
+        xai_twittercontext::hydrate_twitter_context(&TwitterContextViewer {
+            request_country_code: "sa".to_owned(),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let resp = ep.handle(req).await.unwrap().into_inner();
+    assert_eq!(
+        seen(resp.results),
+        vec![
+            Seen::Dropped(DropReason::Unspecified),
+            Seen::Dropped(DropReason::Unspecified),
+            Seen::Dropped(DropReason::Unspecified),
+            Seen::Dropped(DropReason::Unspecified),
+        ]
     );
 }

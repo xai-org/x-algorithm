@@ -11,7 +11,7 @@ use std::ptr;
 #[cfg(test)]
 use std::slice;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Rule {
     pub(in crate::rules) id: RuleId,
     pub(in crate::rules) audience: Audience,
@@ -63,8 +63,6 @@ macro_rules! conds {
 
 pub(in crate::rules) use {all, any, conds};
 
-pub(in crate::rules) type UserRule = Rule;
-
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::rules) struct NamedCond {
     pub(in crate::rules) name: &'static str,
@@ -94,6 +92,18 @@ impl Audience {
 }
 
 impl Rule {
+    pub(in crate::rules) const fn with_id(self, id: RuleId) -> Self {
+        Self { id, ..self }
+    }
+
+    pub(in crate::rules) const fn with_audience(self, audience: Audience) -> Self {
+        Self { audience, ..self }
+    }
+
+    pub(in crate::rules) const fn with_action(self, action: RuleAction) -> Self {
+        Self { action, ..self }
+    }
+
     pub(in crate::rules) fn requirements(&self) -> Hydrators {
         let mut leaves = Vec::new();
         self.leaves(&mut leaves);

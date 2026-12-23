@@ -47,9 +47,7 @@ pub(super) fn catalog() -> String {
     for &level in SafetyLevel::VARIANTS {
         let level_name: &'static str = level.into();
         for (_, listed) in level.judged_lists() {
-            for entry in
-                catalog_rules(listed.user.iter().copied()).chain(catalog_rules(listed.post_rules()))
-            {
+            for entry in catalog_rules(listed.iter().map(|row| row.rule)) {
                 match rules.iter_mut().find(|(other, _)| *other == entry) {
                     Some((_, levels)) if levels.last() == Some(&level_name) => {}
                     Some((_, levels)) => levels.push(level_name),
@@ -74,10 +72,9 @@ pub(super) fn catalog() -> String {
          `rules::catalog::tests::the_policy_catalog_is_printed_from_the_rules` checks. Edit the\n\
          rules, not this file.\n\n\
          ## Precedence\n\n\
-         A level folds its user list, then its post list. Each list folds in this order of\n\
-         action and keeps its listed order within one action, so every user rule comes before\n\
-         every post rule. The first withholding or FOSNR notice that applies decides; the slots\n\
-         fill as `GLOSSARY.md` (Slot) says.\n\n\
+         Each level folds its rules in this order of action and keeps its listed order within\n\
+         one action. The first withholding or FOSNR notice that applies decides; each slot holds\n\
+         at most one retained action, kept in fold order.\n\n\
          | Action | Slot |\n|---|---|\n",
     );
     let mut kinds: Vec<(&str, &str)> = rules.iter().map(|(entry, _)| entry.kind_and_slot).collect();
@@ -105,10 +102,9 @@ pub(super) fn catalog() -> String {
     }
     doc.push_str(
         "\n## Levels\n\n\
-         Each level's rules in fold order: the user list, then the post list, each under its\n\
-         actions in precedence order. A notification level's post kinds follow it, each as\n\
-         `<level>_<kind>`, then the rules on its recipient's retweet sources as\n\
-         `<level>_retweet_source`.\n",
+         Each level's rules in fold order, under their actions in precedence order. A\n\
+         notification level's post kinds follow it, each as `<level>_<kind>`, then the rules on\n\
+         its recipient's retweet sources as `<level>_retweet_source`.\n",
     );
     let rule_engine = RuleEngine::for_tests();
     for &level in SafetyLevel::VARIANTS {
@@ -119,24 +115,23 @@ pub(super) fn catalog() -> String {
                 Judging::PostKind(kind) => format!("{level_name}_{}", <&str>::from(kind)),
                 Judging::RetweetSource => format!("{level_name}_retweet_source"),
             };
-            let (user, post) = rule_engine.judged_fold_order(level, judging);
+            let rules = rule_engine.judged_fold_order(level, judging);
             writeln!(doc, "\n### {heading}\n").unwrap();
-            write_wired(&mut doc, "user", &user);
-            write_wired(&mut doc, "post", &post);
+            write_wired(&mut doc, &rules);
         }
     }
     doc
 }
 
-fn write_wired(doc: &mut String, list: &str, rules: &[WiredRule<'_>]) {
+fn write_wired(doc: &mut String, rules: &[WiredRule<'_>]) {
     let mut band = None;
     for rule in rules {
         let (kind, slot) = rule.action.kind().catalog();
         if band != Some(kind) {
             band = Some(kind);
             match slot {
-                "withholding" | "fosnr" => writeln!(doc, "- {list}, {kind}, {slot}:"),
-                _ => writeln!(doc, "- {list}, {kind}, {slot} slot:"),
+                "withholding" | "fosnr" => writeln!(doc, "- {kind}, {slot}:"),
+                _ => writeln!(doc, "- {kind}, {slot} slot:"),
             }
             .unwrap();
         }
@@ -187,10 +182,8 @@ mod tests {
         let gated: BTreeSet<String> = SafetyLevel::VARIANTS
             .iter()
             .flat_map(|level| {
-                let listed = level.spec().rules().lists();
-                viewer_gated_drop_rules(listed.user.iter().copied())
-                    .chain(viewer_gated_drop_rules(listed.post_rules()))
-                    .collect::<Vec<_>>()
+                let listed = level.spec().rules().rows();
+                viewer_gated_drop_rules(listed.iter().map(|row| row.rule)).collect::<Vec<_>>()
             })
             .collect();
         let dashboard = crate::pinned::dashboard_tuple("VIEWER_GATED_DROP_RULES");

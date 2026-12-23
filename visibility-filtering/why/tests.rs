@@ -6,7 +6,7 @@ use crate::filter_tweets::FilterTweetsEndpoint;
 use crate::hydration::sources::{suspended, InMemorySources, Source};
 use crate::post_evaluator::NoTrace;
 use crate::proptest::world::{
-    post_levels, proto_level_for, search_level_for, thrift_level_for, SwappableSources, WorldSpec,
+    post_levels, proto_level_for, thrift_level_for, SwappableSources, WorldSpec,
 };
 use crate::proptest::{check_async_prop, Rng, Shrink};
 use crate::scenario::tweet_data;
@@ -436,7 +436,7 @@ async fn vf_why_agrees_with_serving_evaluator_and_wire_endpoints() {
                                 .viewer
                                 .client
                                 .context(case.world.viewer.id, Some(country.as_str()));
-                            let batch = ingress::post_batch(
+                            let mut batch = ingress::post_batch(
                                 Rpc::EvaluateTweets,
                                 evaluator.rule_engine(),
                                 &switches,
@@ -450,6 +450,8 @@ async fn vf_why_agrees_with_serving_evaluator_and_wire_endpoints() {
                                     search: None,
                                 },
                             );
+                            batch.facts =
+                                batch.facts.with_experiments(RequestExperiments::default());
                             let metrics = Metrics::none()
                                 .request(Endpoint::EvaluateTweets, RequestLevel::Named(level));
                             let (_, outcomes) =
@@ -545,7 +547,7 @@ async fn vf_why_agrees_with_serving_evaluator_and_wire_endpoints() {
 
                             sources.set(case.world.build_sources());
                             let mut req = Request::new(vf_pb::FilterSearchRequest {
-                                safety_level: search_level_for(level).unwrap(),
+                                safety_level: level.spec().filter_search_thrift().unwrap().0,
                                 viewer_id: case.world.viewer.id,
                                 post_ids: vec![case.post],
                                 search_context: None,

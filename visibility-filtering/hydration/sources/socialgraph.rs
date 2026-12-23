@@ -178,8 +178,8 @@ mod tests {
         use crate::clients::socialgraph_client::SocialgraphClient;
         use crate::hydration::fetcher::FetcherId;
         use crate::hydration::sources::{Fetches, SOCIALGRAPH_HEDGE_DELAY, Source};
-        use crate::metrics::Metrics;
         use crate::metrics::families::HEDGE_ATTEMPTS;
+        use crate::metrics::{Metrics, RequestMetrics};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
@@ -221,7 +221,9 @@ mod tests {
             fields: &[],
             queries: &queries,
             community_posts: &[],
+            safety_labels: crate::hydration::plan::SafetyLabelQuery::empty(),
             label: ("socialgraph", "blocks"),
+            metrics: RequestMetrics::none(),
             fetcher: FetcherId::from(Source::Flock),
         };
         let found = || Ok(vec![Some(FxHashSet::from_iter([10]))]);

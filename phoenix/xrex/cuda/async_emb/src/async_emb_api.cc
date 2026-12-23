@@ -462,8 +462,10 @@ ffi::Error RowwiseAdagradLazyUpdateStart(
     const float wd_rate_f = float(*weight_decay_rate);
     const float wd_window_f = float(*weight_decay_exempt_window);
     if (!std::isfinite(lr_f) || !std::isfinite(eps_f) || eps_f <= 0.f ||
-        !std::isfinite(accum_rate_f) || accum_rate_f < 0.f || !std::isfinite(wd_rate_f) ||
-        wd_rate_f < 0.f || !std::isfinite(wd_window_f) || wd_window_f < 0.f) {
+        !std::isfinite(accum_rate_f) || accum_rate_f < 0.f ||
+        (accum_rate_f > 0.f && accum_rate_f < std::numeric_limits<float>::min()) ||
+        !std::isfinite(wd_rate_f) || wd_rate_f < 0.f || !std::isfinite(wd_window_f) ||
+        wd_window_f < 0.f) {
       return invalid("rowwise_adagrad_lazy_update_start: invalid optimizer parameters");
     }
     ffi::Error buffers_error = validateRowwiseAdagradBuffers(ctx->spec(), table, row_state);

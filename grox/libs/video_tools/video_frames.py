@@ -153,6 +153,17 @@ class VideoFramesExtractor:
                         exc_info=True,
                     )
 
+            general_overlay_frames: list[bytes] = []
+            general_overlay_labels: list[str] = []
+            if enable_general_overlay:
+                general_overlay_frames, general_overlay_labels = (
+                    build_general_overlay_exhibits(
+                        [frame.frame for frame in reveal_input],
+                        container=container,
+                        total_duration=total_duration,
+                    )
+                )
+
         motion_reveal_frames: list[bytes] = []
         if enable_motion_reveal:
             try:
@@ -164,13 +175,6 @@ class VideoFramesExtractor:
                     "Failed to build motion-reveal stills; continuing with RGB frames only",
                     exc_info=True,
                 )
-
-        general_overlay_frames: list[bytes] = []
-        general_overlay_labels: list[str] = []
-        if enable_general_overlay:
-            general_overlay_frames, general_overlay_labels = (
-                build_general_overlay_exhibits([frame.frame for frame in reveal_input])
-            )
 
         for frame in frames:
             frame.frame = cls._process_frame(frame.frame, tile_size, enable_clahe)

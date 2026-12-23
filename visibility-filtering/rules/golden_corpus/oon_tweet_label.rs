@@ -4,11 +4,12 @@ use crate::models::{
     ClientCapability, ClientSwitch, RequestFacts, SafetyLabelType, ViewerFeatures, ViewerProfile,
 };
 use crate::rules::fixtures::{
-    allow, appealed, blurred, candidate, controlled_root, dropped, fosnr, labeled, on_client,
-    viewer, viewer_in_country, viewer_with_profile, AUTHOR_ID, VIEWER_ID,
+    allow, appealed, blurred, candidate, controlled_root, dropped, fosnr, fosnr_abusive_quality,
+    labeled, on_client, viewer, viewer_in_country, viewer_with_profile, AUTHOR_ID, VIEWER_ID,
 };
 use crate::rules::SafetyLevel::{
-    DesTweetDetail, TimelineHome, TimelineHomeHydration, TimelineHomeRecommendations,
+    ConversationReply, DesTweetDetail, ExploreNsfwRecommendations, SearchHydration, SearchLatest,
+    SearchTop, TimelineHome, TimelineHomeHydration, TimelineHomeRecommendations, TweetDetail,
 };
 use xai_core_entities::entities::ConversationControlArm;
 use xai_visibility_filtering::models::FilteredReason;
@@ -199,6 +200,51 @@ pub(super) fn rows() -> Vec<Row> {
                     Role::each([Role::NonFollower, Role::Follower, Role::LoggedOut]),
                     fosnr(true, false, "fosnr_abuse_insults/soft_intervention/abuse"),
                 ),
+                (
+                    ExploreNsfwRecommendations,
+                    Role::each([Role::NonFollower, Role::Follower, Role::LoggedOut]),
+                    fosnr(true, false, "fosnr_abuse_insults/soft_intervention/abuse"),
+                ),
+                (
+                    TweetDetail,
+                    Role::each([Role::NonFollower, Role::Follower, Role::LoggedOut]),
+                    fosnr(true, false, "fosnr_abuse_insults/soft_intervention/abuse"),
+                ),
+                (
+                    SearchHydration,
+                    Role::each([Role::NonFollower, Role::Follower, Role::LoggedOut]),
+                    dropped(
+                        FilteredReason::PossiblyUndesirable,
+                        "fosnr_abuse_insults_non_author/drop/undesirable",
+                    ),
+                ),
+                (
+                    ConversationReply,
+                    Role::each([Role::NonFollower, Role::LoggedOut]),
+                    fosnr_abusive_quality(
+                        true,
+                        false,
+                        "fosnr_abuse_insults_non_follower/soft_intervention_abusive_quality",
+                    ),
+                ),
+                (SearchTop, Role::Author, allow()),
+                (
+                    SearchTop,
+                    Role::each([Role::NonFollower, Role::Follower, Role::LoggedOut]),
+                    dropped(
+                        FilteredReason::PossiblyUndesirable,
+                        "fosnr_abuse_insults/drop/undesirable",
+                    ),
+                ),
+                (SearchLatest, Role::Author, allow()),
+                (
+                    SearchLatest,
+                    Role::each([Role::NonFollower, Role::Follower, Role::LoggedOut]),
+                    dropped(
+                        FilteredReason::PossiblyUndesirable,
+                        "fosnr_abuse_insults/drop/undesirable",
+                    ),
+                ),
             ],
         },
         Row {
@@ -272,6 +318,73 @@ pub(super) fn rows() -> Vec<Row> {
                     "fosnr_abuse_insults_follower/soft_intervention/abuse",
                 ),
             )],
+            at: vec![],
+        },
+        Row {
+            name: "abusive_label",
+            subject: Subject::Post(labeled(SafetyLabelType::ABUSIVE)),
+            expect: vec![
+                (
+                    Role::each([Role::NonFollower, Role::Follower]),
+                    dropped(
+                        FilteredReason::UnspecifiedReason,
+                        "abusive/drop/unspecified",
+                    ),
+                ),
+                (Role::Author, allow()),
+            ],
+            at: vec![],
+        },
+        Row {
+            name: "gore_and_violence_label_before_cutoff",
+            subject: Subject::Post(
+                candidate()
+                    .tweet_id(1)
+                    .with_label(SafetyLabelType::GORE_AND_VIOLENCE)
+                    .build(),
+            ),
+            expect: vec![
+                (
+                    Role::each([Role::NonFollower, Role::Follower]),
+                    dropped(
+                        FilteredReason::UnspecifiedReason,
+                        "gore_and_violence/drop/unspecified",
+                    ),
+                ),
+                (Role::Author, allow()),
+            ],
+            at: vec![],
+        },
+        Row {
+            name: "gore_and_violence_topic_high_recall_label",
+            subject: Subject::Post(labeled(
+                SafetyLabelType::GORE_AND_VIOLENCE_TOPIC_HIGH_RECALL,
+            )),
+            expect: vec![
+                (
+                    Role::each([Role::NonFollower, Role::Follower]),
+                    dropped(
+                        FilteredReason::UnspecifiedReason,
+                        "gore_and_violence_topic_high_recall/drop/unspecified",
+                    ),
+                ),
+                (Role::Author, allow()),
+            ],
+            at: vec![],
+        },
+        Row {
+            name: "bystander_abusive_label",
+            subject: Subject::Post(labeled(SafetyLabelType::BYSTANDER_ABUSIVE)),
+            expect: vec![
+                (
+                    Role::each([Role::NonFollower, Role::Follower]),
+                    dropped(
+                        FilteredReason::UnspecifiedReason,
+                        "bystander_abusive/drop/unspecified",
+                    ),
+                ),
+                (Role::Author, allow()),
+            ],
             at: vec![],
         },
     ]

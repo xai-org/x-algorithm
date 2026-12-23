@@ -72,6 +72,15 @@ fn added_to_list(actor_id: u64) -> vf_pb::Notification {
     }
 }
 
+fn list_subscription(actor_id: u64) -> vf_pb::Notification {
+    vf_pb::Notification {
+        actor_id,
+        kind: Some(vf_pb::notification::Kind::ListSubscription(
+            vf_pb::ListSubscription {},
+        )),
+    }
+}
+
 fn like(actor_id: u64, post_id: u64) -> vf_pb::Notification {
     vf_pb::Notification {
         actor_id,
@@ -522,6 +531,7 @@ async fn each_level_72_user_kind_judges_its_actor_as_an_accepted_follow_request(
         ("accepted", accepted as fn(u64) -> vf_pb::Notification),
         ("contact_joined", contact_joined),
         ("added_to_list", added_to_list),
+        ("list_subscription", list_subscription),
         ("like", |actor| like(actor, RECIPIENT_POST)),
         ("repost", |actor| repost(actor, RECIPIENT_POST)),
     ] {

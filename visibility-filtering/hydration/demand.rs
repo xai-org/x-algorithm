@@ -2,12 +2,13 @@ use crate::hydration::inventory::{classify, Answer, Effect, Stake};
 use crate::hydration::sources::source;
 use crate::hydration::store::{RequestRow, Store};
 use crate::hydration::{Hydrator, Hydrators};
-use crate::models::{AuthorLabel, ClientSwitch, SafetyLabelType, SearchQueryScope};
+use crate::models::{AuthorLabel, ClientSwitch, SafetyLabelType, SearchQueryScope, ViewerProfile};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DemandLeaf {
     ViewerLoggedOut,
+    IsQuotedInnerTweet,
     ClientHas(ClientSwitch),
     ViewerOptInSafeSearch,
     ViewerOptInHideBlockedAndMuted,
@@ -17,6 +18,10 @@ pub(crate) enum DemandLeaf {
     AuthorHasLabel(AuthorLabel),
     ViewerHasUqfEnabled,
     ViewerMentionFilterIsFollowing,
+    TweetMayMatchNotificationMutedKeywordsFromAnyone,
+    TweetMayMatchNotificationMutedKeywordsExcludingFollowed,
+    TweetMayMatchReplyMutedKeywordsFromAnyone,
+    TweetMayMatchReplyMutedKeywordsExcludingFollowed,
     ViewerBlocksAuthor,
     ViewerMutesAuthor,
     TweetHasLabel(SafetyLabelType),
@@ -26,6 +31,7 @@ impl DemandLeaf {
     pub(crate) const fn requirements(self) -> Hydrators {
         match self {
             Self::ViewerLoggedOut
+            | Self::IsQuotedInnerTweet
             | Self::ClientHas(_)
             | Self::ViewerOptInSafeSearch
             | Self::ViewerOptInHideBlockedAndMuted
@@ -35,6 +41,12 @@ impl DemandLeaf {
             Self::AuthorHasLabel(_) => Hydrators::of(Hydrator::AuthorLabels),
             Self::ViewerHasUqfEnabled => Hydrators::of(Hydrator::ViewerSafety),
             Self::ViewerMentionFilterIsFollowing => Hydrators::of(Hydrator::ViewerAccount),
+            Self::TweetMayMatchNotificationMutedKeywordsFromAnyone
+            | Self::TweetMayMatchNotificationMutedKeywordsExcludingFollowed
+            | Self::TweetMayMatchReplyMutedKeywordsFromAnyone
+            | Self::TweetMayMatchReplyMutedKeywordsExcludingFollowed => {
+                Hydrators::of(Hydrator::ViewerMutedKeywords)
+            }
             Self::ViewerBlocksAuthor => Hydrators::of(Hydrator::Blocks),
             Self::ViewerMutesAuthor => Hydrators::of(Hydrator::Mutes),
             Self::TweetHasLabel(_) => Hydrators::of(Hydrator::TweetSafetyLabels),
@@ -52,11 +64,23 @@ pub(crate) enum Expr {
     Any(Box<[Expr]>),
 }
 
+impl Expr {
+    pub(crate) fn has_always_unknown(&self) -> bool {
+        match self {
+            Self::Const(_) | Self::Leaf(_) => false,
+            Self::AlwaysUnknown => true,
+            Self::Not(inner) => inner.has_always_unknown(),
+            Self::All(children) | Self::Any(children) => {
+                children.iter().any(Self::has_always_unknown)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DemandClause {
     pub(crate) quote_inner_only: bool,
-    pub(crate) when_true: Expr,
-    pub(crate) when_false: Expr,
+    pub(crate) relevant: Expr,
     pub(crate) reads: Hydrators,
 }
 
@@ -145,6 +169,12 @@ impl EdgeDemand {
         self.reads
     }
 
+    pub(crate) fn has_always_unknown(&self) -> bool {
+        self.clauses
+            .iter()
+            .any(|clause| clause.relevant.has_always_unknown())
+    }
+
     pub(in crate::hydration) fn needed(
         &self,
         store: &Store<'_>,
@@ -156,11 +186,9 @@ impl EdgeDemand {
             {
                 continue;
             }
-            let if_true = eval_expr(&clause.when_true, store, row, author_id, self.reads);
-            let if_false = eval_expr(&clause.when_false, store, row, author_id, self.reads);
-            if !matches!(
-                (if_true, if_false),
-                (Val::True, Val::True) | (Val::False, Val::False) | (Val::Wait, _) | (_, Val::Wait)
+            if matches!(
+                eval_expr(&clause.relevant, store, row, author_id, self.reads),
+                Val::True | Val::Unknown
             ) {
                 return true;
             }
@@ -177,6 +205,12 @@ impl fmt::Display for EdgeDemand {
                 f.write_str("|")?;
             }
             f.write_str(node.into())?;
+        }
+        if self.has_always_unknown() {
+            if !self.condition_reads.is_empty() {
+                f.write_str("|")?;
+            }
+            f.write_str("always_unknown")?;
         }
         f.write_str(")")
     }
@@ -253,6 +287,27 @@ fn eval_edge(store: &Store<'_>, node: Hydrator, author_id: u64, allowed: Hydrato
     )
 }
 
+fn eval_viewer_muted_keywords(
+    store: &Store<'_>,
+    allowed: Hydrators,
+    present: impl FnOnce(&ViewerProfile) -> bool,
+) -> Val {
+    debug_assert!(allowed.contains(Hydrator::ViewerMutedKeywords));
+    let Some(viewer_id) = store.facts().viewer_id() else {
+        return Val::False;
+    };
+    let fetcher = store.request_fetcher::<source::GizmoduckViewer>();
+    match answer_val(
+        store.stake(Hydrator::ViewerMutedKeywords),
+        fetcher.answer(viewer_id),
+        fetcher.get(viewer_id),
+        |viewer| present(&viewer.profile),
+    ) {
+        Val::True => Val::Unknown,
+        other @ (Val::False | Val::Unknown | Val::Wait) => other,
+    }
+}
+
 fn eval_leaf(
     leaf: DemandLeaf,
     store: &Store<'_>,
@@ -263,6 +318,9 @@ fn eval_leaf(
     let facts = store.facts();
     match leaf {
         DemandLeaf::ViewerLoggedOut => Val::from(facts.viewer_id().is_none()),
+        DemandLeaf::IsQuotedInnerTweet => {
+            Val::from(row.tweet_id().is_some_and(|id| store.is_quote_inner(id)))
+        }
         DemandLeaf::ClientHas(switch) => Val::from(facts.client_capability().has(switch)),
         DemandLeaf::ViewerOptInSafeSearch => Val::from(facts.search().preferences.safe_search),
         DemandLeaf::ViewerOptInHideBlockedAndMuted => {
@@ -316,6 +374,26 @@ fn eval_leaf(
                 },
             )
         }
+        DemandLeaf::TweetMayMatchNotificationMutedKeywordsFromAnyone => {
+            eval_viewer_muted_keywords(store, allowed, |profile| {
+                profile.notification_muted_keywords.has_from_anyone()
+            })
+        }
+        DemandLeaf::TweetMayMatchNotificationMutedKeywordsExcludingFollowed => {
+            eval_viewer_muted_keywords(store, allowed, |profile| {
+                profile.notification_muted_keywords.has_excluding_followed()
+            })
+        }
+        DemandLeaf::TweetMayMatchReplyMutedKeywordsFromAnyone => {
+            eval_viewer_muted_keywords(store, allowed, |profile| {
+                profile.reply_muted_keywords.has_from_anyone()
+            })
+        }
+        DemandLeaf::TweetMayMatchReplyMutedKeywordsExcludingFollowed => {
+            eval_viewer_muted_keywords(store, allowed, |profile| {
+                profile.reply_muted_keywords.has_excluding_followed()
+            })
+        }
         DemandLeaf::ViewerBlocksAuthor => eval_edge(store, Hydrator::Blocks, author_id, allowed),
         DemandLeaf::ViewerMutesAuthor => eval_edge(store, Hydrator::Mutes, author_id, allowed),
         DemandLeaf::TweetHasLabel(label) => {
@@ -328,7 +406,7 @@ fn eval_leaf(
                 store.stake(Hydrator::TweetSafetyLabels),
                 fetcher.answer(tweet_id.0),
                 fetcher.get(tweet_id.0),
-                |map| map.labels.contains_key(&label.0),
+                |map| map.has_label(label),
             )
         }
     }

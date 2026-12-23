@@ -1,5 +1,6 @@
 use crate::hydration::{
-    Hydration, HydrationPlan, Hydrator, Hydrators, QuoteEntry, RequestRows, Unresolved,
+    Hydration, HydrationPlan, Hydrator, Hydrators, QuoteEntry, RequestRows, SafetyLabelQuery,
+    Unresolved,
 };
 use crate::models::{
     AuthorId, Decided, Evaluation, LabelInterstitial, LimitedEngagement, MediaRestriction,
@@ -11,10 +12,12 @@ use crate::rules::action_kind::{ActionKind, Defaults, Filled};
 use crate::rules::context::viewer_countries;
 use crate::rules::demand::compile_follows_demand;
 use crate::rules::experiment::{Experiment, ExperimentSet};
-use crate::rules::levels::{LevelLists, PostRow, PostRules};
+#[cfg(test)]
+use crate::rules::levels::{Gated, Listed};
+use crate::rules::levels::{LevelRules, RuleGroups, RuleRow};
 #[cfg(test)]
 use crate::rules::rule_spec::ActionSpec;
-use crate::rules::rule_spec::compiled::{self, RuleGuard};
+use crate::rules::rule_spec::compiled::{self, FactMask, RuleGuard};
 use crate::rules::rule_spec::observed;
 use crate::rules::rule_spec::rule::{self, Rule};
 use crate::rules::rule_spec::{Contribution, RuleAction, RuleId, Truth, rule_name};
@@ -22,6 +25,8 @@ use crate::rules::rule_spec::{PostLeaf, UserLeaf};
 #[cfg(test)]
 use crate::rules::safety_level::Judging;
 use crate::rules::safety_level::QuoteEntries;
+#[cfg(test)]
+use crate::rules::tweet_rules::SPAM_DROP_UNDESIRABLE;
 use crate::rules::{Predicate, RuleContext, SafetyLevel};
 use std::cmp::Reverse;
 use std::sync::Arc;
@@ -30,15 +35,68 @@ use tracing::warn;
 
 type Wired = (&'static str, Rule, Option<Experiment>);
 
+const ACTIVE_WORDS: usize = 4;
+const MAX_POLICY_RULES: usize = ACTIVE_WORDS * u64::BITS as usize;
+
+#[derive(Clone, Copy, Default)]
+struct ActiveRules([u64; ACTIVE_WORDS]);
+
+impl ActiveRules {
+    #[inline]
+    fn set(&mut self, index: usize) {
+        if let Some(slot) = self.0.get_mut(index / 64) {
+            *slot |= 1u64 << (index % 64);
+        }
+    }
+
+    #[inline]
+    fn contains(self, index: usize) -> bool {
+        self.0
+            .get(index / 64)
+            .is_some_and(|&word| (word & (1u64 << (index % 64))) != 0)
+    }
+
+    #[inline]
+    fn is_empty(self) -> bool {
+        self.0 == [0; ACTIVE_WORDS]
+    }
+
+    #[inline]
+    fn iter_set(self, len: usize) -> impl Iterator<Item = usize> {
+        let word_count = len.div_ceil(64).min(ACTIVE_WORDS);
+        let mut next_word = 0usize;
+        let mut base = 0usize;
+        let mut bits = 0u64;
+        std::iter::from_fn(move || {
+            while bits == 0 {
+                if next_word >= word_count {
+                    return None;
+                }
+                base = next_word * 64;
+                bits = self.0.get(next_word).copied().unwrap_or(0);
+                next_word += 1;
+            }
+            let bit = usize::try_from(bits.trailing_zeros()).ok()?;
+            bits &= bits - 1;
+            let index = base + bit;
+            (index < len).then_some(index)
+        })
+    }
+}
+
 pub(super) struct Policy {
     rules: Vec<(Wired, RuleGuard)>,
-    hot_masks: Vec<(u64, u64)>,
-    used_facts: u64,
+    request_masks: Vec<FactMask>,
+    candidate_masks: Vec<FactMask>,
+    used_request_facts: u64,
+    used_candidate_facts: u64,
     has_experiments: bool,
+    user_only: bool,
     hydrators: Hydrators,
 }
 
 impl Policy {
+    #[cfg(test)]
     pub(super) fn new(rules: Vec<(&'static str, Rule)>) -> Self {
         Self::gated(
             rules
@@ -48,18 +106,19 @@ impl Policy {
         )
     }
 
-                fn user(rules: Vec<(&'static str, Rule)>) -> Self {
-        let policy = Self::new(rules);
+                fn user(rules: Vec<Wired>) -> Self {
+        let mut policy = Self::gated(rules);
         for ((name, rule, _), _) in &policy.rules {
             assert!(
                 rule.is_user_only(),
                 "{name} is wired in a user list but reads a post leaf or post-only action"
             );
         }
+        policy.user_only = true;
         policy
     }
 
-                    #[expect(
+    #[expect(
         clippy::panic,
         reason = "invalid authored rules fail startup, before the service takes traffic"
     )]
@@ -79,28 +138,51 @@ impl Policy {
             assert!(!run.contains(&rule), "{name} is wired twice");
             run.push(rule);
         }
-        let mut hot_masks = Vec::with_capacity(rules.len());
-        let mut used_facts = 0u64;
+        assert!(
+            rules.len() <= MAX_POLICY_RULES,
+            "policy has {} rules, exceeding ActiveRules capacity {MAX_POLICY_RULES}",
+            rules.len()
+        );
+        let mut request_masks = Vec::with_capacity(rules.len());
+        let mut candidate_masks = Vec::with_capacity(rules.len());
+        let mut used_request_facts = 0u64;
+        let mut used_candidate_facts = 0u64;
         let mut has_experiments = false;
         let mut hydrators = Hydrators::empty();
         let rules: Vec<(Wired, RuleGuard)> = rules
             .into_iter()
             .map(|wired| {
-                let (hot_mask, guard) = RuleGuard::compile(&wired.1);
-                used_facts |= hot_mask.0;
+                let (req_mask, cand_mask, guard) = RuleGuard::compile(&wired.1);
+                used_request_facts |= req_mask.mask;
+                used_candidate_facts |= cand_mask.mask;
                 has_experiments |= wired.2.is_some();
                 hydrators = hydrators.union(guard.requirements);
-                hot_masks.push(hot_mask);
+                request_masks.push(req_mask);
+                candidate_masks.push(cand_mask);
                 (wired, guard)
             })
             .collect();
         Self {
             rules,
-            hot_masks,
-            used_facts,
+            request_masks,
+            candidate_masks,
+            used_request_facts,
+            used_candidate_facts,
             has_experiments,
+            user_only: false,
             hydrators,
         }
+    }
+
+    #[inline]
+    fn active_rules(&self, request_facts: u64) -> ActiveRules {
+        let mut active = ActiveRules::default();
+        for (index, &req_mask) in self.request_masks.iter().enumerate() {
+            if req_mask.matches(request_facts) {
+                active.set(index);
+            }
+        }
+        active
     }
 
     fn experiments(&self) -> ExperimentSet {
@@ -110,7 +192,7 @@ impl Policy {
             .collect()
     }
 
-    fn viewer_labels_only_age_gate(&self) -> bool {
+    fn reads_no_other_viewer_labels(&self) -> bool {
         let mut read = Vec::new();
         for ((_, rule, _), _) in &self.rules {
             if rule.action.requirements().contains(Hydrator::ViewerLabels) {
@@ -121,6 +203,51 @@ impl Policy {
         read.into_iter()
             .filter(|leaf| leaf.requirements().contains(Hydrator::ViewerLabels))
             .all(|leaf| leaf == Predicate::Post(PostLeaf::ViewerAgeVerified))
+    }
+
+    fn viewer_labels_only_age_gate(&self) -> bool {
+        self.hydrators.contains(Hydrator::ViewerLabels) && self.reads_no_other_viewer_labels()
+    }
+
+    fn reads_tweet_media_restrictions(&self) -> bool {
+        let mut read = Vec::new();
+        for rule in self.rules() {
+            rule.leaves(&mut read);
+        }
+        read.into_iter()
+            .any(|leaf| matches!(leaf, Predicate::Post(post) if post.reads_media_restrictions()))
+    }
+
+    pub(super) fn rules(&self) -> impl Iterator<Item = &Rule> {
+        self.rules.iter().map(|((_, rule, _), _)| rule)
+    }
+
+    #[inline]
+    fn fold_post(
+        &self,
+        viewer: &ViewerFeatures,
+        candidate: &PostCandidate,
+        placement: Placement,
+        countries: ViewerCountryMatch,
+        active: ActiveRules,
+    ) -> Evaluation {
+        let context = RuleContext::for_post(viewer, candidate, placement, countries);
+        #[cfg(test)]
+        let context = context.hydrated_by(self.hydrators);
+        self.evaluate_with_active(&context, active)
+    }
+
+    #[cfg(test)]
+    fn fold_post_uncompiled(
+        &self,
+        viewer: &ViewerFeatures,
+        candidate: &PostCandidate,
+        placement: Placement,
+        countries: ViewerCountryMatch,
+    ) -> Evaluation {
+        let context = RuleContext::for_post(viewer, candidate, placement, countries)
+            .hydrated_by(self.hydrators);
+        self.evaluate_uncompiled(&context)
     }
 
     fn rule_switches(&self) -> RuleSwitchSet {
@@ -164,27 +291,31 @@ impl Policy {
 
     #[cfg(test)]
     pub(super) fn evaluate(&self, context: &RuleContext<'_>) -> Evaluation {
-        let req_facts =
-            compiled::request_facts(context.viewer_raw(), context.countries(), self.used_facts);
-        self.evaluate_with_request_facts(context, req_facts)
+        let req_facts = compiled::request_facts(
+            context.viewer_raw(),
+            context.countries(),
+            self.used_request_facts,
+        );
+        let active = self.active_rules(req_facts);
+        self.evaluate_with_active(context, active)
     }
 
     #[inline]
-    fn evaluate_with_request_facts(
-        &self,
-        context: &RuleContext<'_>,
-        request_facts: u64,
-    ) -> Evaluation {
-        let facts = request_facts
-            | compiled::candidate_facts(
+    fn evaluate_with_active(&self, context: &RuleContext<'_>, active: ActiveRules) -> Evaluation {
+        let candidate_facts = if active.is_empty() && context.failed().is_empty() {
+            0
+        } else {
+            compiled::candidate_facts(
                 context.viewer_id(),
                 context.author_raw(),
                 context.edges_raw(),
+                context.quote(),
                 context.post_raw(),
                 context.placement(),
-                self.used_facts,
-            );
-        let folded = fold_from(self, context, facts, Folded::default());
+                self.used_candidate_facts,
+            )
+        };
+        let folded = fold_from(self, context, active, candidate_facts, Folded::default());
         finish(folded, context.failed())
     }
 
@@ -202,6 +333,35 @@ pub(super) struct Folded {
 }
 
 impl Folded {
+    #[inline(always)]
+    fn apply(
+        &mut self,
+        context: &RuleContext<'_>,
+        wired: &Wired,
+        kind: ActionKind,
+        truth: Truth,
+        no_experiments: bool,
+    ) {
+        if truth == Truth::False {
+            return;
+        }
+        let (by, rule, _) = wired;
+        let contribution = (truth.resolves_true() && !kind.suppressed_by(self.decision.filled()))
+            .then(|| rule.action.complete(context))
+            .flatten();
+        if no_experiments {
+            if let Some(verdict) = self
+                .decision
+                .step(rule.id, by, kind, truth, contribution)
+                .terminal
+            {
+                self.terminal = Some(verdict);
+            }
+        } else {
+            self.step_gated(context, wired, kind, truth, contribution);
+        }
+    }
+
     #[inline]
     fn step_gated(
         &mut self,
@@ -233,58 +393,67 @@ impl Folded {
 }
 
 #[inline]
-fn fold_from(policy: &Policy, context: &RuleContext<'_>, facts: u64, mut folded: Folded) -> Folded {
+fn fold_from(
+    policy: &Policy,
+    context: &RuleContext<'_>,
+    active: ActiveRules,
+    candidate_facts: u64,
+    mut folded: Folded,
+) -> Folded {
     let failed = context.failed();
-    let no_failures = failed.is_empty();
     let no_experiments = !policy.has_experiments;
     let author = context.author_raw();
     let post = context.post_raw();
-    for (index, &(mask, expected)) in policy.hot_masks.iter().enumerate() {
-        if folded.terminal.is_some() {
-            break;
-        }
-        if no_failures && ((facts ^ expected) & mask) != 0 {
-            continue;
-        }
-        let Some((wired, guard)) = policy.rules.get(index) else {
-            break;
-        };
-        let (by, rule, _) = wired;
-        let inputs_ok = no_failures || failed.intersection(guard.requirements).is_empty();
-        if no_failures {
+    if failed.is_empty() {
+        for index in active.iter_set(policy.rules.len()) {
+            if folded.terminal.is_some() {
+                return folded;
+            }
+            let Some(&cand_mask) = policy.candidate_masks.get(index) else {
+                break;
+            };
+            if !cand_mask.matches(candidate_facts) {
+                continue;
+            }
+            let Some((wired, guard)) = policy.rules.get(index) else {
+                break;
+            };
             if guard.kind.suppressed_by(folded.decision.filled())
                 || guard.rejects_labels(author, post)
             {
                 continue;
             }
-        } else if inputs_ok
-            && (((facts ^ expected) & mask) != 0 || guard.rejects_labels(author, post))
+            let truth = if guard.exact {
+                Truth::True
+            } else {
+                observed::evaluate_rule(&wired.1, context)
+            };
+            folded.apply(context, wired, guard.kind, truth, no_experiments);
+        }
+        return folded;
+    }
+
+    for (index, &cand_mask) in policy.candidate_masks.iter().enumerate() {
+        if folded.terminal.is_some() {
+            break;
+        }
+        let Some((wired, guard)) = policy.rules.get(index) else {
+            break;
+        };
+        let inputs_ok = failed.intersection(guard.requirements).is_empty();
+        if inputs_ok
+            && (!active.contains(index)
+                || !cand_mask.matches(candidate_facts)
+                || guard.rejects_labels(author, post))
         {
             continue;
         }
         let truth = if guard.exact && inputs_ok {
             Truth::True
         } else {
-            observed::evaluate_rule(rule, context)
+            observed::evaluate_rule(&wired.1, context)
         };
-        if truth == Truth::False {
-            continue;
-        }
-        let contribution = (truth.resolves_true()
-            && !guard.kind.suppressed_by(folded.decision.filled()))
-        .then(|| rule.action.complete(context))
-        .flatten();
-        if no_experiments {
-            if let Some(verdict) = folded
-                .decision
-                .step(rule.id, by, guard.kind, truth, contribution)
-                .terminal
-            {
-                folded.terminal = Some(verdict);
-            }
-        } else {
-            folded.step_gated(context, wired, guard.kind, truth, contribution);
-        }
+        folded.apply(context, wired, guard.kind, truth, no_experiments);
     }
     folded
 }
@@ -429,168 +598,8 @@ impl Decision {
     }
 }
 
-pub(super) struct PostPolicy {
-    user: Policy,
-    post: Policy,
-    used_facts: u64,
-    hydrators: Hydrators,
-}
-
-impl PostPolicy {
-    #[cfg(test)]
-    fn new(user: Vec<(&'static str, Rule)>, post: Vec<(&'static str, Rule)>) -> Self {
-        Self::gated(
-            user,
-            post.into_iter()
-                .map(|(name, rule)| (name, rule, None))
-                .collect(),
-        )
-    }
-
-                    #[expect(
-        clippy::panic,
-        reason = "invalid authored rules fail startup, before the service takes traffic"
-    )]
-    fn gated(user: Vec<(&'static str, Rule)>, post: Vec<Wired>) -> Self {
-        if let Some((name, _)) = user
-            .iter()
-            .find(|(name, _)| post.iter().any(|(other, ..)| other == name))
-        {
-            panic!("{name} is wired in both the user and the post list");
-        }
-        if let Err(error) = rule::validate(
-            user.iter()
-                .map(|(_, rule)| rule)
-                .chain(post.iter().map(|(_, rule, _)| rule)),
-        ) {
-            panic!("invalid rules: {error:?}");
-        }
-        let (user, post) = (Policy::user(user), Policy::gated(post));
-        let used_facts = user.used_facts | post.used_facts;
-        let hydrators = user.hydrators.union(post.hydrators);
-        Self {
-            user,
-            post,
-            used_facts,
-            hydrators,
-        }
-    }
-
-    fn viewer_labels_only_age_gate(&self) -> bool {
-        self.hydrators.contains(Hydrator::ViewerLabels)
-            && self.user.viewer_labels_only_age_gate()
-            && self.post.viewer_labels_only_age_gate()
-    }
-
-    fn reads_tweet_media_restrictions(&self) -> bool {
-        let mut read = Vec::new();
-        for rule in self.post_rules() {
-            rule.leaves(&mut read);
-        }
-        read.into_iter()
-            .any(|leaf| matches!(leaf, Predicate::Post(post) if post.reads_media_restrictions()))
-    }
-
-    fn rule_switches(&self) -> RuleSwitchSet {
-        self.user.rule_switches().union(self.post.rule_switches())
-    }
-
-    fn reads_client_capability(&self) -> bool {
-        self.user.reads_client_capability() || self.post.reads_client_capability()
-    }
-
-    pub(super) fn user_rules(&self) -> impl Iterator<Item = &Rule> {
-        self.user.rules.iter().map(|((_, rule, _), _)| rule)
-    }
-
-    pub(super) fn post_rules(&self) -> impl Iterator<Item = &Rule> {
-        self.post.rules.iter().map(|((_, rule, _), _)| rule)
-    }
-    #[inline]
-    fn fold_post(
-        &self,
-        viewer: &ViewerFeatures,
-        candidate: &PostCandidate,
-        placement: Placement,
-        countries: ViewerCountryMatch,
-        request_facts: u64,
-    ) -> Evaluation {
-        let user = if self.user.rules.is_empty() {
-            Folded::default()
-        } else {
-            let user_facts = request_facts
-                | compiled::candidate_facts(
-                    viewer.viewer.user_id(),
-                    &candidate.author,
-                    candidate.edges,
-                    None,
-                    placement,
-                    self.user.used_facts,
-                );
-            let user_ctx = RuleContext::for_post_author(
-                viewer,
-                candidate,
-                self.user.hydrators,
-                placement,
-                countries,
-            );
-            #[cfg(test)]
-            let user_ctx = user_ctx.hydrated_by(self.user.hydrators);
-            fold_from(&self.user, &user_ctx, user_facts, Folded::default())
-        };
-        let post_ctx = RuleContext::for_post(viewer, candidate, placement, countries);
-        #[cfg(test)]
-        let post_ctx = post_ctx.hydrated_by(self.post.hydrators);
-        let folded = if user.terminal.is_some() {
-            user
-        } else {
-            let post_facts = request_facts
-                | compiled::candidate_facts(
-                    viewer.viewer.user_id(),
-                    &candidate.author,
-                    candidate.edges,
-                    Some(&candidate.post),
-                    placement,
-                    self.post.used_facts,
-                );
-            fold_from(&self.post, &post_ctx, post_facts, user)
-        };
-        finish(folded, post_ctx.failed())
-    }
-
-    #[cfg(test)]
-    fn fold_post_uncompiled(
-        &self,
-        viewer: &ViewerFeatures,
-        candidate: &PostCandidate,
-        placement: Placement,
-        countries: ViewerCountryMatch,
-    ) -> Evaluation {
-        let user_ctx = RuleContext::for_post_author(
-            viewer,
-            candidate,
-            self.user.hydrators,
-            placement,
-            countries,
-        )
-        .hydrated_by(self.user.hydrators);
-        let user = fold_uncompiled(&self.user, &user_ctx, Folded::default());
-        let post_ctx = RuleContext::for_post(viewer, candidate, placement, countries)
-            .hydrated_by(self.post.hydrators);
-        let folded = fold_uncompiled(&self.post, &post_ctx, user);
-        finish(folded, post_ctx.failed())
-    }
-
-    #[cfg(test)]
-    fn rule_names(&self) -> Vec<&'static str> {
-        let mut names = self.user.rule_names();
-        names.extend(self.post.rule_names());
-        names
-    }
-}
-
 struct Level {
-    policy: PostPolicy,
+    policy: Policy,
     plan: HydrationPlan,
     reads_client_capability: bool,
     rule_switches: RuleSwitchSet,
@@ -600,25 +609,61 @@ struct Level {
 }
 
 struct PostKinds {
-    policies: Vec<(NotificationKind, PostPolicy)>,
+    policies: Vec<(NotificationKind, Policy)>,
     plan: HydrationPlan,
 }
 
 pub(crate) struct RecipientPosts {
     pub(crate) plan: HydrationPlan,
-    retweet_source: PostPolicy,
+    retweet_source: Policy,
     pub(crate) retweet_sources_plan: HydrationPlan,
 }
 
+pub(crate) fn compile_safety_label_queries<'a>(
+    rules: impl IntoIterator<Item = &'a Rule>,
+) -> (SafetyLabelQuery, SafetyLabelQuery) {
+    let mut tweet_labels = Vec::new();
+    let mut tweet_metadata_labels = Vec::new();
+    let mut reacted_labels = Vec::new();
+    let mut leaves = Vec::new();
+    for rule in rules {
+        leaves.clear();
+        rule.leaves(&mut leaves);
+        for leaf in &leaves {
+            match *leaf {
+                Predicate::Post(PostLeaf::TweetHasLabel(label)) => tweet_labels.push(label),
+                Predicate::Post(PostLeaf::ReactedToPostHasLabel(label)) => {
+                    reacted_labels.push(label);
+                }
+                Predicate::User(_) | Predicate::Post(_) => {}
+            }
+        }
+        rule.action
+            .safety_label_reads(&mut tweet_labels, &mut tweet_metadata_labels);
+    }
+    (
+        SafetyLabelQuery::compile(tweet_labels, tweet_metadata_labels),
+        SafetyLabelQuery::compile(reacted_labels, []),
+    )
+}
+
+fn compile_policy_safety_label_queries<'a>(
+    policies: impl IntoIterator<Item = &'a Policy>,
+) -> (SafetyLabelQuery, SafetyLabelQuery) {
+    compile_safety_label_queries(policies.into_iter().flat_map(Policy::rules))
+}
+
 impl Level {
-    fn new(level: SafetyLevel, policy: PostPolicy) -> Self {
+    fn new(level: SafetyLevel, policy: Policy) -> Self {
         let demand = compile_follows_demand(level.spec().rows(), &policy, None);
+        let (tweet_labels, reacted_labels) = compile_policy_safety_label_queries([&policy]);
         let plan = HydrationPlan::new_with_demand(level, policy.hydrators, demand)
-            .with_viewer_labels_only_age_gate(policy.viewer_labels_only_age_gate());
+            .with_viewer_labels_only_age_gate(policy.viewer_labels_only_age_gate())
+            .with_safety_labels(tweet_labels, reacted_labels);
         Self {
             reads_client_capability: policy.reads_client_capability(),
             rule_switches: policy.rule_switches(),
-            experiments: policy.post.experiments(),
+            experiments: policy.experiments(),
             policy,
             plan,
             post_kinds: None,
@@ -628,8 +673,9 @@ impl Level {
 }
 
 impl RecipientPosts {
-    fn new(level: SafetyLevel, retweet_source: PostPolicy) -> Self {
+    fn new(level: SafetyLevel, retweet_source: Policy) -> Self {
         let demand = compile_follows_demand(RequestRows::Posts, &retweet_source, None);
+        let (tweet_labels, reacted_labels) = compile_policy_safety_label_queries([&retweet_source]);
         Self {
             plan: HydrationPlan::with_rows(
                 level,
@@ -641,7 +687,8 @@ impl RecipientPosts {
                 RequestRows::Posts,
                 retweet_source.hydrators,
                 demand,
-            ),
+            )
+            .with_safety_labels(tweet_labels, reacted_labels),
             retweet_source,
         }
     }
@@ -650,19 +697,22 @@ impl RecipientPosts {
 impl PostKinds {
     fn new(
         level: SafetyLevel,
-        kinds: impl Iterator<Item = (NotificationKind, PostRules)>,
+        kinds: impl Iterator<Item = (NotificationKind, RuleGroups)>,
         names: &mut Vec<(RuleId, RuleAction, &'static str)>,
     ) -> Self {
-        let policies: Vec<(NotificationKind, PostPolicy)> = kinds
-            .map(|(kind, rules)| (kind, named_policy(names, &rules.lists())))
+        let policies: Vec<(NotificationKind, Policy)> = kinds
+            .map(|(kind, rules)| (kind, named_policy(names, LevelRules::Post(rules))))
             .collect();
         let hydrators = policies
             .iter()
             .fold(Hydrators::empty(), |hydrators, (_, policy)| {
                 hydrators.union(policy.hydrators)
             });
+        let (tweet_labels, reacted_labels) =
+            compile_policy_safety_label_queries(policies.iter().map(|(_, policy)| policy));
         Self {
-            plan: HydrationPlan::with_rows(level, RequestRows::ActorPosts, hydrators),
+            plan: HydrationPlan::with_rows(level, RequestRows::ActorPosts, hydrators)
+                .with_safety_labels(tweet_labels, reacted_labels),
             policies,
         }
     }
@@ -692,7 +742,7 @@ fn interned_name(
     if let Some((other_id, other_action, _)) = names.iter().find(|&&(_, _, other)| other == name) {
         panic!("{other_id:?} {other_action:?} and {id:?} {action:?} derive {name}");
     }
-    names.push((id, action.clone(), name));
+    names.push((id, *action, name));
     name
 }
 
@@ -703,28 +753,19 @@ fn plans_from_its_rows(plan: &HydrationPlan) -> bool {
     }
 }
 
-fn named_policy(
-    names: &mut Vec<(RuleId, RuleAction, &'static str)>,
-    rules: &LevelLists,
-) -> PostPolicy {
-    PostPolicy::gated(named(names, &rules.user), named_rows(names, &rules.post))
+fn named_policy(names: &mut Vec<(RuleId, RuleAction, &'static str)>, rules: LevelRules) -> Policy {
+    let rows = named_rows(names, &rules.rows());
+    match rules {
+        LevelRules::UserOnly(_) => Policy::user(rows),
+        LevelRules::Post(_) => Policy::gated(rows),
+    }
 }
 
-fn named(
-    names: &mut Vec<(RuleId, RuleAction, &'static str)>,
-    rules: &[&Rule],
-) -> Vec<(&'static str, Rule)> {
-    rules
-        .iter()
-        .map(|&rule| (interned_name(names, rule.id, &rule.action), rule.clone()))
-        .collect()
-}
-
-fn named_rows(names: &mut Vec<(RuleId, RuleAction, &'static str)>, rows: &[PostRow]) -> Vec<Wired> {
+fn named_rows(names: &mut Vec<(RuleId, RuleAction, &'static str)>, rows: &[RuleRow]) -> Vec<Wired> {
     rows.iter()
         .map(|row| {
             let name = interned_name(names, row.rule.id, &row.rule.action);
-            (name, row.rule.clone(), row.experiment)
+            (name, *row.rule, row.experiment)
         })
         .collect()
 }
@@ -736,10 +777,10 @@ pub(crate) struct Admitted<'a> {
 
 #[derive(Clone, Copy)]
 struct AdmittedLevel<'a> {
-    policy: &'a PostPolicy,
+    policy: &'a Policy,
     viewer: &'a ViewerFeatures,
     countries: ViewerCountryMatch,
-    request_facts: u64,
+    active: ActiveRules,
 }
 
 impl<'a> Admitted<'a> {
@@ -759,7 +800,7 @@ impl<'a> Admitted<'a> {
         let placement = Placement::InnerQuoted { outer: entry.outer };
         Some(
             self.hydration
-                .quoted_author(entry, self.level.policy.user.hydrators)?
+                .quoted_author(entry, self.level.policy.hydrators)?
                 .map(|author| self.level.admit_user(author, placement)),
         )
     }
@@ -767,13 +808,27 @@ impl<'a> Admitted<'a> {
     pub(crate) fn user(&self, id: AuthorId) -> Option<AdmittedUser<'a>> {
         let user = self
             .hydration
-            .user_candidate(id, self.level.policy.user.hydrators)?;
+            .user_candidate(id, self.level.policy.hydrators)?;
         Some(self.level.admit_user(user, Placement::Standalone))
     }
 }
 
 impl<'a> AdmittedLevel<'a> {
+    fn new(policy: &'a Policy, viewer: &'a ViewerFeatures, countries: ViewerCountryMatch) -> Self {
+        let req_facts = compiled::request_facts(viewer, countries, policy.used_request_facts);
+        Self {
+            policy,
+            viewer,
+            countries,
+            active: policy.active_rules(req_facts),
+        }
+    }
+
     fn admit_user(self, user: UserCandidate, placement: Placement) -> AdmittedUser<'a> {
+        debug_assert!(
+            self.policy.user_only,
+            "user evaluation requires a user-only policy"
+        );
         AdmittedUser {
             level: self,
             user,
@@ -795,7 +850,7 @@ impl AdmittedPost<'_> {
             self.candidate,
             self.placement,
             self.level.countries,
-            self.level.request_facts,
+            self.level.active,
         )
     }
 }
@@ -814,16 +869,12 @@ impl AdmittedUser<'_> {
     pub(crate) fn evaluate(&self) -> Evaluation {
         self.level
             .policy
-            .user
-            .evaluate_with_request_facts(&self.user_context(), self.level.request_facts)
+            .evaluate_with_active(&self.user_context(), self.level.active)
     }
 
     #[cfg(test)]
     pub(crate) fn evaluate_uncompiled(&self) -> Evaluation {
-        self.level
-            .policy
-            .user
-            .evaluate_uncompiled(&self.user_context())
+        self.level.policy.evaluate_uncompiled(&self.user_context())
     }
 
     fn user_context(&self) -> RuleContext<'_> {
@@ -832,7 +883,7 @@ impl AdmittedUser<'_> {
         } = self.level;
         let context = RuleContext::for_user(viewer, &self.user, self.placement, countries);
         #[cfg(test)]
-        let context = context.hydrated_by(self.level.policy.user.hydrators);
+        let context = context.hydrated_by(self.level.policy.hydrators);
         context
     }
 }
@@ -853,7 +904,7 @@ impl RuleEngine {
         let mut levels: Vec<Level> = SafetyLevel::VARIANTS
             .iter()
             .map(|&level| {
-                let policy = named_policy(&mut names, &level.spec().rules().lists());
+                let policy = named_policy(&mut names, level.spec().rules());
                 let mut entry = Level::new(level, policy);
                 assert!(
                     plans_from_its_rows(&entry.plan),
@@ -880,15 +931,15 @@ impl RuleEngine {
                         .policies
                         .iter()
                         .fold(entry.experiments, |experiments, (_, policy)| {
-                            experiments.union(policy.post.experiments())
+                            experiments.union(policy.experiments())
                         });
                     entry.post_kinds = Some(post_kinds);
                 }
                 if let Some(rules) = level.retweet_source_rules() {
-                    let policy = named_policy(&mut names, &rules.lists());
+                    let policy = named_policy(&mut names, LevelRules::Post(rules));
                     entry.reads_client_capability |= policy.reads_client_capability();
                     entry.rule_switches = entry.rule_switches.union(policy.rule_switches());
-                    entry.experiments = entry.experiments.union(policy.post.experiments());
+                    entry.experiments = entry.experiments.union(policy.experiments());
                     let recipient_posts = RecipientPosts::new(level, policy);
                     assert!(
                         plans_from_its_rows(&recipient_posts.retweet_sources_plan),
@@ -902,8 +953,7 @@ impl RuleEngine {
         let quote_updates: Vec<(usize, bool, RuleSwitchSet, HydrationPlan)> = levels
             .get(SafetyLevel::QuotedTweetRules as usize)
             .map(|quoted| {
-                let quoted_only_age_gate = quoted.policy.user.viewer_labels_only_age_gate()
-                    && quoted.policy.post.viewer_labels_only_age_gate();
+                let quoted_only_age_gate = quoted.policy.reads_no_other_viewer_labels();
                 SafetyLevel::VARIANTS
                     .iter()
                     .zip(&levels)
@@ -920,21 +970,23 @@ impl RuleEngine {
                             .hydrators
                             .union(quoted.policy.hydrators)
                             .contains(Hydrator::ViewerLabels)
-                            && entry.policy.user.viewer_labels_only_age_gate()
-                            && entry.policy.post.viewer_labels_only_age_gate()
+                            && entry.policy.reads_no_other_viewer_labels()
                             && quoted_only_age_gate;
                         let demand = compile_follows_demand(
                             level.spec().rows(),
                             &entry.policy,
                             Some(&quoted.policy),
                         );
+                        let (tweet_labels, reacted_labels) =
+                            compile_policy_safety_label_queries([&entry.policy, &quoted.policy]);
                         let plan = HydrationPlan::with_quote_pass(
                             level,
                             entry.policy.hydrators,
                             quoted.policy.hydrators,
                             demand,
                         )
-                        .with_viewer_labels_only_age_gate(only_age_gate);
+                        .with_viewer_labels_only_age_gate(only_age_gate)
+                        .with_safety_labels(tweet_labels, reacted_labels);
                         assert!(
                             plans_from_its_rows(&plan),
                             "{level:?} plans keys its request rows cannot give"
@@ -1013,7 +1065,7 @@ impl RuleEngine {
         self.admit_under(self.post_kind(level, kind)?, level, hydration)
     }
 
-    fn post_kind(&self, level: SafetyLevel, kind: NotificationKind) -> Option<&PostPolicy> {
+    fn post_kind(&self, level: SafetyLevel, kind: NotificationKind) -> Option<&Policy> {
         let post_kinds = self.level(level).post_kinds.as_ref()?;
         post_kinds
             .policies
@@ -1023,7 +1075,7 @@ impl RuleEngine {
 
     fn admit_under<'a>(
         &'a self,
-        policy: &'a PostPolicy,
+        policy: &'a Policy,
         level: SafetyLevel,
         hydration: &'a Hydration,
     ) -> Option<Admitted<'a>> {
@@ -1039,17 +1091,12 @@ impl RuleEngine {
         let viewer = hydration.viewer();
         let countries = viewer_countries(viewer, &self.country_lists);
         Some(Admitted {
-            level: AdmittedLevel {
-                policy,
-                viewer,
-                countries,
-                request_facts: compiled::request_facts(viewer, countries, policy.used_facts),
-            },
+            level: AdmittedLevel::new(policy, viewer, countries),
             hydration,
         })
     }
 
-    fn unplanned_inputs(policy: &PostPolicy, hydration: &Hydration) -> Hydrators {
+    fn unplanned_inputs(policy: &Policy, hydration: &Hydration) -> Hydrators {
         let required = match hydration.viewer().viewer.user_id() {
             Some(_) => policy.hydrators,
             None => policy.hydrators.without_viewer(),
@@ -1060,19 +1107,13 @@ impl RuleEngine {
     #[cfg(test)]
     fn admit_user<'a>(
         &'a self,
-        policy: &'a PostPolicy,
+        policy: &'a Policy,
         viewer: &'a ViewerFeatures,
         user: UserCandidate,
         placement: Placement,
     ) -> AdmittedUser<'a> {
         let countries = viewer_countries(viewer, &self.country_lists);
-        AdmittedLevel {
-            policy,
-            viewer,
-            countries,
-            request_facts: compiled::request_facts(viewer, countries, policy.used_facts),
-        }
-        .admit_user(user, placement)
+        AdmittedLevel::new(policy, viewer, countries).admit_user(user, placement)
     }
 
     #[cfg(test)]
@@ -1139,7 +1180,7 @@ impl RuleEngine {
     }
 
     #[cfg(test)]
-    fn judged_policy(&self, level: SafetyLevel, judging: Judging) -> &PostPolicy {
+    fn judged_policy(&self, level: SafetyLevel, judging: Judging) -> &Policy {
         match judging {
             Judging::Level => Some(self.policy(level)),
             Judging::PostKind(kind) => self.post_kind(level, kind),
@@ -1153,14 +1194,15 @@ impl RuleEngine {
     #[cfg(test)]
     fn fold(
         &self,
-        policy: &PostPolicy,
+        policy: &Policy,
         viewer: &ViewerFeatures,
         candidate: &PostCandidate,
         placement: Placement,
     ) -> Evaluation {
         let countries = viewer_countries(viewer, &self.country_lists);
-        let request_facts = compiled::request_facts(viewer, countries, policy.used_facts);
-        policy.fold_post(viewer, candidate, placement, countries, request_facts)
+        let req_facts = compiled::request_facts(viewer, countries, policy.used_request_facts);
+        let active = policy.active_rules(req_facts);
+        policy.fold_post(viewer, candidate, placement, countries, active)
     }
 
     #[cfg(test)]
@@ -1185,7 +1227,7 @@ impl RuleEngine {
         entry
     }
 
-    fn policy(&self, level: SafetyLevel) -> &PostPolicy {
+    fn policy(&self, level: SafetyLevel) -> &Policy {
         &self.level(level).policy
     }
 
@@ -1249,22 +1291,20 @@ pub(super) struct WiredRule<'a> {
 }
 
 #[cfg(test)]
-pub(super) type FoldOrder<'a> = (Vec<WiredRule<'a>>, Vec<WiredRule<'a>>);
+pub(super) type FoldOrder<'a> = Vec<WiredRule<'a>>;
 
 #[cfg(test)]
-fn fold_order(policy: &PostPolicy) -> FoldOrder<'_> {
-    fn wired(rules: &[(Wired, RuleGuard)]) -> Vec<WiredRule<'_>> {
-        rules
-            .iter()
-            .map(|&((name, ref rule, experiment), _)| WiredRule {
-                name,
-                action: &rule.action,
-                when: rule.when,
-                experiment,
-            })
-            .collect()
-    }
-    (wired(&policy.user.rules), wired(&policy.post.rules))
+fn fold_order(policy: &Policy) -> FoldOrder<'_> {
+    policy
+        .rules
+        .iter()
+        .map(|&((name, ref rule, experiment), _)| WiredRule {
+            name,
+            action: &rule.action,
+            when: rule.when,
+            experiment,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1275,11 +1315,23 @@ impl RuleEngine {
 
     pub(super) fn with_level_for_tests(
         level: SafetyLevel,
-        user: Vec<(&'static str, Rule)>,
-        post: Vec<(&'static str, Rule)>,
+        rules: Vec<(&'static str, Rule)>,
     ) -> Self {
         let mut engine = Self::for_tests();
-        engine.levels[level as usize] = Level::new(level, PostPolicy::new(user, post));
+        engine.levels[level as usize] = Level::new(level, Policy::new(rules));
+        engine
+    }
+
+    pub(crate) fn with_test_launch_spam_for_tests(level: SafetyLevel) -> Self {
+        static TEST_LAUNCH_SPAM: Gated = Gated {
+            experiment: Experiment::TestLaunch,
+            rule: &SPAM_DROP_UNDESIRABLE,
+        };
+        let mut names = Vec::new();
+        let rows = [TEST_LAUNCH_SPAM.row()];
+        let mut engine = Self::for_tests();
+        engine.levels[level as usize] =
+            Level::new(level, Policy::gated(named_rows(&mut names, &rows)));
         engine
     }
 }
@@ -1471,20 +1523,21 @@ country_specific_nsfw_content_gating:
         use crate::hydration::Hydrator;
         use crate::models::Withholding;
         use crate::models::{
-            DropReason, EdgeSet, LimitedEngagementReason, MediaInterstitial, MediaRestriction,
-            PostCandidate, RequestFacts, SafetyLabelType, TombstoneReason, ViewerFeatures,
+            DropReason, EdgeSet, LimitedEngagementReason, PostCandidate, RequestFacts,
+            SafetyLabelType, TombstoneReason, ViewerFeatures,
         };
         use crate::rules::RequestExperiments;
         use crate::rules::fixtures::{VIEWER_ID, candidate, viewer};
         use crate::rules::rule_spec::leaves::*;
         use crate::rules::rule_spec::rule::Audience::Everyone;
-        use crate::rules::rule_spec::rule::{NamedCond, RuleCond, UserRule, all};
+        use crate::rules::rule_spec::rule::{NamedCond, RuleCond, all};
         use crate::rules::rule_spec::{
-            ActionSpec, DropAs, blur, drop_post, limit, soft_intervention,
+            ActionSpec, BlurReason, DropAs, ViewerInterstitialReason, blur, drop_post, limit,
+            soft_intervention, viewer_interstitial,
         };
         use crate::rules::test_context;
         use xai_visibility_filtering::models::FilteredReason;
-        use xai_x_thrift::action::{AppealablePolicy, InterstitialReason};
+        use xai_x_thrift::action::AppealablePolicy;
 
         fn rule(when: RuleCond, action: ActionSpec) -> Rule {
             Rule {
@@ -1503,16 +1556,8 @@ country_specific_nsfw_content_gating:
 
         const DROP_SUSPENDED: ActionSpec = ActionSpec::Drop(DropAs::AuthorIsSuspended);
         const TOMBSTONE: ActionSpec = ActionSpec::Tombstone(TombstoneReason::LocalRegulations);
-        const INTERSTITIAL_NSFW: ActionSpec =
-            ActionSpec::MediaRestriction(MediaRestriction::MediaInterstitial(MediaInterstitial {
-                reason: InterstitialReason::Sensitive(true),
-                prompt: None,
-            }));
-        const INTERSTITIAL_NUDITY: ActionSpec =
-            ActionSpec::MediaRestriction(MediaRestriction::MediaInterstitial(MediaInterstitial {
-                reason: InterstitialReason::Nudity(true),
-                prompt: None,
-            }));
+        const INTERSTITIAL_NSFW: ActionSpec = blur(BlurReason::Sensitive);
+        const INTERSTITIAL_NUDITY: ActionSpec = blur(BlurReason::Nudity);
 
         fn context_inputs() -> (ViewerFeatures, PostCandidate) {
             (ViewerFeatures::default(), PostCandidate::default())
@@ -1564,19 +1609,14 @@ country_specific_nsfw_content_gating:
         }
 
         #[test]
-        #[should_panic(expected = "derive filter_all/blur/sensitive")]
+        #[should_panic(expected = "derive filter_all/interstitial")]
         fn two_identities_deriving_one_name_fail_construction() {
-            let blur = |sensitive| {
-                ActionSpec::MediaRestriction(MediaRestriction::MediaInterstitial(
-                    MediaInterstitial {
-                        reason: InterstitialReason::Sensitive(sensitive),
-                        prompt: None,
-                    },
-                ))
-            };
             let mut names = Vec::new();
-            for sensitive in [true, false] {
-                let rule = rule(all![], blur(sensitive));
+            for reason in [
+                ViewerInterstitialReason::ViewerBlocksAuthor,
+                ViewerInterstitialReason::ViewerMutesAuthor,
+            ] {
+                let rule = rule(all![], viewer_interstitial(reason));
                 interned_name(&mut names, rule.id, &rule.action);
             }
         }
@@ -1701,7 +1741,7 @@ country_specific_nsfw_content_gating:
                 for (experiment, on, _) in ARMS {
                     let policy = Policy::gated(vec![
                         ("blur", rule(all![], INTERSTITIAL_NSFW), None),
-                        ("gated", rule(when, action.clone()), Some(experiment)),
+                        ("gated", rule(when, action), Some(experiment)),
                     ]);
                     let case = format!("row {index}, {experiment:?} on={on}");
                     let served = in_arm(experiment, on);
@@ -1735,15 +1775,12 @@ country_specific_nsfw_content_gating:
                 ViewerBlocksAuthor.leaf(),
                 drop_post(DropAs::ViewerBlocksAuthor),
             );
-            let gated_blur = rule(
-                ViewerMutesAuthor.leaf(),
-                blur(InterstitialReason::Sensitive(true)),
-            );
+            let gated_blur = rule(ViewerMutesAuthor.leaf(), blur(BlurReason::Sensitive));
             for experiment in [Experiment::TestLaunch, Experiment::TestHoldback] {
                 let policy = Policy::gated(vec![
-                    ("earlier_drop", earlier_drop.clone(), None),
-                    ("gated_drop", gated_drop.clone(), Some(experiment)),
-                    ("gated_blur", gated_blur.clone(), Some(experiment)),
+                    ("earlier_drop", earlier_drop, None),
+                    ("gated_drop", gated_drop, Some(experiment)),
+                    ("gated_blur", gated_blur, Some(experiment)),
                 ]);
                 for on in [ExperimentSet::NONE, ExperimentSet::NONE.with(experiment)] {
                     for suspended in [false, true] {
@@ -1796,40 +1833,31 @@ country_specific_nsfw_content_gating:
             }
         }
 
-        fn user_rule(when: RuleCond, action: RuleAction) -> UserRule {
-            UserRule {
-                id: RuleId::FilterAll,
-                audience: Everyone,
-                when,
-                action,
-            }
-        }
-
         #[test]
-        fn a_post_notice_relies_on_no_default_of_the_user_limit_it_discards() {
+        fn a_notice_relies_on_no_default_of_a_less_severe_limit() {
             let level = SafetyLevel::FilterAll;
             let rule_engine = RuleEngine::with_level_for_tests(
                 level,
-                vec![(
-                    "user_limit",
-                    user_rule(
-                        ViewerFollowsAuthor.leaf(),
-                        limit(LimitedEngagementReason::ConversationControl),
-                    ),
-                )],
-                vec![(
-                    "notice",
-                    Rule {
-                        id: RuleId::FilterAll,
-                        audience: Everyone,
-                        when: all![],
-                        action: soft_intervention(
-                            SafetyLabelType::FOSNR_ABUSE,
-                            AppealablePolicy::ABUSE,
-                            1,
+                vec![
+                    (
+                        "user_limit",
+                        rule(
+                            ViewerFollowsAuthor.leaf(),
+                            limit(LimitedEngagementReason::ConversationControl),
                         ),
-                    },
-                )],
+                    ),
+                    (
+                        "notice",
+                        rule(
+                            all![],
+                            soft_intervention(
+                                SafetyLabelType::FOSNR_ABUSE,
+                                AppealablePolicy::ABUSE,
+                                1,
+                            ),
+                        ),
+                    ),
+                ],
             );
             let follows = Hydrators::of(Hydrator::Follows);
             let mut candidate = candidate().build();
@@ -1852,46 +1880,34 @@ country_specific_nsfw_content_gating:
         }
 
         #[test]
-        #[should_panic(expected = "rule is wired in both the user and the post list")]
-        fn a_name_in_both_lists_fails_construction() {
-            PostPolicy::new(
-                vec![(
-                    "rule",
-                    user_rule(all![], drop_post(DropAs::AuthorIsSuspended)),
-                )],
-                vec![("rule", rule(all![], DROP_SUSPENDED))],
-            );
-        }
-
-        #[test]
         #[should_panic(expected = "invalid rules: ConflictingName(\"shared\")")]
-        fn one_condition_name_defined_two_ways_across_the_lists_fails_construction() {
-            static USER_FOLLOWED: NamedCond = NamedCond {
+        fn one_condition_name_defined_two_ways_fails_construction() {
+            static FIRST_FOLLOWED: NamedCond = NamedCond {
                 name: "shared",
                 condition: ViewerFollowsAuthor.leaf(),
             };
-            static POST_FOLLOWED: NamedCond = NamedCond {
+            static SECOND_FOLLOWED: NamedCond = NamedCond {
                 name: "shared",
                 condition: ViewerFollowsAuthor.leaf(),
             };
-            static POST_BLOCKED: NamedCond = NamedCond {
+            static SECOND_BLOCKED: NamedCond = NamedCond {
                 name: "shared",
                 condition: ViewerBlocksAuthor.leaf(),
             };
-            let lists = |post: &'static NamedCond| {
-                PostPolicy::new(
-                    vec![(
-                        "user",
-                        user_rule(
-                            RuleCond::Named(&USER_FOLLOWED),
+            let policy = |second: &'static NamedCond| {
+                Policy::new(vec![
+                    (
+                        "first",
+                        rule(
+                            RuleCond::Named(&FIRST_FOLLOWED),
                             drop_post(DropAs::AuthorIsSuspended),
                         ),
-                    )],
-                    vec![("post", rule(RuleCond::Named(post), TOMBSTONE))],
-                )
+                    ),
+                    ("second", rule(RuleCond::Named(second), TOMBSTONE)),
+                ])
             };
-            lists(&POST_FOLLOWED);
-            lists(&POST_BLOCKED);
+            policy(&SECOND_FOLLOWED);
+            policy(&SECOND_BLOCKED);
         }
     }
 
@@ -1911,14 +1927,14 @@ country_specific_nsfw_content_gating:
         use crate::rules::rule_spec::leaves::*;
         use crate::rules::rule_spec::rule::{Audience, NamedCond, RuleCond, all, any};
         use crate::rules::rule_spec::{
-            DropAs, appealable, blur, drop_post, limit, soft_intervention,
+            BlurReason, DropAs, appealable, blur, drop_post, limit, soft_intervention,
         };
         use crate::rules::test_context;
         use crate::rules::tweet_rules;
         use crate::scenario::{Scenario, raw};
         use Audience::{Everyone, NonAuthors};
         use xai_visibility_filtering::models::FilteredReason;
-        use xai_x_thrift::action::{AppealablePolicy, InterstitialReason};
+        use xai_x_thrift::action::AppealablePolicy;
 
         fn rule(audience: Audience, when: RuleCond, action: RuleAction) -> Rule {
             Rule {
@@ -2003,7 +2019,6 @@ country_specific_nsfw_content_gating:
                 let scenario = Scenario::new(sources, SafetyLevel::FilterAll).viewer(Some(50));
                 let engine = RuleEngine::with_level_for_tests(
                     SafetyLevel::FilterAll,
-                    Vec::new(),
                     vec![("rule", rule(Everyone, when, action))],
                 );
                 scenario.evaluate_with(engine, &[raw(1, None)]).await;
@@ -2116,8 +2131,7 @@ country_specific_nsfw_content_gating:
                     ),
                 ),
             ];
-            let rule_engine =
-                RuleEngine::with_level_for_tests(SafetyLevel::FilterAll, Vec::new(), rules);
+            let rule_engine = RuleEngine::with_level_for_tests(SafetyLevel::FilterAll, rules);
             let unplanned = hydrate(&HydrationPlan::new(
                 SafetyLevel::FilterAll,
                 Hydrators::empty(),
@@ -2146,11 +2160,11 @@ country_specific_nsfw_content_gating:
         #[test]
         fn serving_keeps_earlier_media_and_combines_distinct_engagement_reasons() {
             let always = |name, action| (name, rule(Everyone, all![], action));
-            let nudity = blur(InterstitialReason::Nudity(true));
+            let nudity = blur(BlurReason::Nudity);
             let notice =
                 soft_intervention(SafetyLabelType::FOSNR_ABUSE, AppealablePolicy::ABUSE, 1);
             let policy = Policy::new(vec![
-                always("first", blur(InterstitialReason::Sensitive(true))),
+                always("first", blur(BlurReason::Sensitive)),
                 always("suppressed", nudity),
                 always("notice", notice),
                 always(
@@ -2196,7 +2210,7 @@ country_specific_nsfw_content_gating:
             let always = |name, action| (name, rule(Everyone, all![], action));
             let when_followed =
                 |name, action| (name, rule(Everyone, ViewerFollowsAuthor.leaf(), action));
-            let sensitive = || blur(InterstitialReason::Sensitive(true));
+            let sensitive = || blur(BlurReason::Sensitive);
             let conversation = || limit(LimitedEngagementReason::ConversationControl);
             let notice =
                 || soft_intervention(SafetyLabelType::FOSNR_ABUSE, AppealablePolicy::ABUSE, 1);
@@ -2250,41 +2264,20 @@ country_specific_nsfw_content_gating:
                     ]),
                     none,
                 ),
+                (
+                    "an empty slot listed ahead of a withholding",
+                    Policy::new(vec![
+                        when_followed("unknown", sensitive()),
+                        always("decides", drop()),
+                    ]),
+                    none,
+                ),
             ] {
                 let context = test_context(&viewer, &unknown).hydrated_by(policy.hydrators);
                 let served = policy.evaluate(&context);
                 assert_eq!(served, policy.evaluate_uncompiled(&context), "{case}");
                 assert_eq!(served.fail_open_defaults(), retained, "{case}");
             }
-
-            let post_policy = PostPolicy::new(
-                vec![when_followed("unknown", sensitive())],
-                vec![always("decides", drop())],
-            );
-            let countries = viewer_countries(&viewer, &CountryLists::starting_at_default());
-            let request_facts = compiled::request_facts(&viewer, countries, post_policy.used_facts);
-            let served = post_policy.fold_post(
-                &viewer,
-                &unknown,
-                Placement::Standalone,
-                countries,
-                request_facts,
-            );
-            assert_eq!(
-                served,
-                post_policy.fold_post_uncompiled(
-                    &viewer,
-                    &unknown,
-                    Placement::Standalone,
-                    countries,
-                ),
-                "an empty slot ahead of a withholding"
-            );
-            assert_eq!(
-                served.fail_open_defaults(),
-                none,
-                "an empty slot ahead of a withholding"
-            );
         }
 
         #[test]
@@ -2306,7 +2299,7 @@ country_specific_nsfw_content_gating:
                     rule(
                         Everyone,
                         const { any![all![], ViewerFollowsAuthor] },
-                        blur(InterstitialReason::Sensitive(true)),
+                        blur(BlurReason::Sensitive),
                     ),
                 ),
             ]);
@@ -2377,6 +2370,7 @@ country_specific_nsfw_content_gating:
             Policy::user(vec![(
                 "bad_user_rule",
                 rule(Everyone, WHEN, drop_post(DropAs::UnspecifiedReason)),
+                None,
             )]);
         }
 
@@ -2391,6 +2385,7 @@ country_specific_nsfw_content_gating:
                     all![],
                     label_interstitial(LabelInterstitialSpec::EmergencyDynamic),
                 ),
+                None,
             )]);
         }
 

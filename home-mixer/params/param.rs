@@ -1,4 +1,4 @@
-// mirrored from config feature-switch defaults; last sync 2026-12-17T16:00:32Z
+// mirrored from config feature-switch defaults; last sync 2026-12-22T16:00:30Z
 use xai_feature_switches::param;
 
 param!(
@@ -101,7 +101,7 @@ param!(
     vec![
         "Experiment12Fou:0.3".to_string(),
         "Experiment18Fou:0.3".to_string(),
-        "Experiment19Fou:0".to_string(),
+        "Experiment19Fou:0.3".to_string(),
         "Experiment9Fou:0".to_string(),
         "Experiment22Fou:0.3".to_string(),
         "Experiment23Fou:0.3".to_string(),
@@ -122,7 +122,12 @@ param!(
     ShadowTrafficPhoenixClusterAggregationTypes,
     Vec<String>,
     "rust_home_mixer_shadow_traffic_phoenix_cluster_aggregation_types",
-    vec!["Experiment16Fou:DENSE_WITH_LONG_DWELL_HOME_EXCURSION".to_string()]
+    vec![
+        "Experiment16Fou:DENSE_WITH_LONG_DWELL_HOME_EXCURSION".to_string(),
+        "Experiment5Fou:DENSE_WITH_LONG_DWELL_HOME_EXCURSION_ALL_COVERED_FT_HISTORY".to_string(),
+        "Experiment23Fou:DENSE_WITH_LONG_DWELL_HOME_EXCURSION_ALL_COVERED_FT_HISTORY".to_string(),
+        "Experiment28Fou:DENSE_WITH_LONG_DWELL_HOME_EXCURSION_ALL_COVERED_FT_HISTORY".to_string()
+    ]
 );
 param!(
     ShadowTrafficPhoenixClusterFollowedUsersSizes,
@@ -722,6 +727,12 @@ param!(
     true
 );
 param!(
+    VMRankerPropagateQuotedPromotesShares,
+    bool,
+    "rust_home_mixer_vm_ranker_propagate_quoted_promotes_shares",
+    false
+);
+param!(
     VMRankerNegativityDemotionEnabled,
     bool,
     "rust_home_mixer_vm_ranker_negativity_demotion_enabled",
@@ -1124,6 +1135,12 @@ param!(
     1800
 );
 param!(
+    NewUserMinEngagementFilterMaxScoringSeqLength,
+    u64,
+    "rust_home_mixer_new_user_min_engagement_filter_max_scoring_seq_length",
+    0
+);
+param!(
     EnableNewUserSoftNsfwFilter,
     bool,
     "rust_home_mixer_enable_new_user_soft_nsfw_filter",
@@ -1146,12 +1163,6 @@ param!(
     bool,
     "rust_home_mixer_enable_non_nsfw_consumer_soft_nsfw_filter",
     false
-);
-param!(
-    NewUserMinEngagementFilterMaxResurrectionAgeSecs,
-    u64,
-    "rust_home_mixer_new_user_min_engagement_filter_max_resurrection_age_secs",
-    1800
 );
 param!(
     EnableEngagementCountsHydration,
@@ -1296,19 +1307,19 @@ param!(
     AdsUserStateKeepPct,
     Vec<u64>,
     "rust_home_mixer_ads_user_state_keep_pct",
-    vec![]
+    vec![100, 100, 100, 100, 100, 100, 86, 86]
 );
 param!(
     AdsUserStateSpacing,
     Vec<u64>,
     "rust_home_mixer_ads_user_state_spacing",
-    vec![]
+    vec![0, 0, 0, 0, 0, 0, 3, 3]
 );
 param!(
     AdsUserStateFirstAdAfterPosts,
     Vec<u64>,
     "rust_home_mixer_ads_user_state_first_ad_after_posts",
-    vec![]
+    vec![0, 5, 5, 5, 5, 5, 0, 0]
 );
 param!(
     AdsPageScoreKeepPct,
@@ -1496,6 +1507,24 @@ param!(
     u64,
     "rust_home_mixer_teacher_ttl_seconds",
     10800
+);
+param!(
+    ServedPostHeadOutputsSlots,
+    Vec<String>,
+    "rust_home_mixer_served_post_head_outputs_slots",
+    vec![]
+);
+param!(
+    ServedPostHeadOutputsWindowSeconds,
+    u64,
+    "rust_home_mixer_served_post_head_outputs_window_seconds",
+    86400
+);
+param!(
+    ServedPostHeadOutputsMaxPages,
+    u64,
+    "rust_home_mixer_served_post_head_outputs_max_pages",
+    300
 );
 
 param!(
@@ -1715,7 +1744,7 @@ param!(
     VideoCarouselSemanticIdDedupeLevels,
     u32,
     "rust_home_mixer_video_carousel_semantic_id_dedupe_levels",
-    3
+    1
 );
 param!(
     EnableVideoCarouselEmbeddingDedupe,
@@ -1940,4 +1969,73 @@ param!(
     bool,
     "rust_home_mixer_enable_fair_share_ranking",
     true
+);
+// feature-switch rules: on for viewers in AU, GB
+param!(
+    LicensedGamblingForYouFilterEnabled,
+    bool,
+    "licensed_gambling_for_you_filter_enabled",
+    false
+);
+param!(
+    LicensedGamblingUserIds,
+    Vec<u64>,
+    "licensed_gambling_user_ids",
+    vec![
+        22443063,            // @betright
+        23545675,            // @Betfair_Aus
+        26218981,            // @UNIBETAustralia
+        29610999,            // @sportsbetcomau
+        56934476,            // @tabcomau
+        133160634,           // @PlayUp_AU
+        921960170,           // @PalmerbetAU
+        1024420969,          // @bet365_aus
+        1069697016,          // @TAB_touch
+        1634885394,          // @ladbrokescomau
+        3091405494,          // @CrownBet
+        3354476293,          // @betr_au
+        4302844282,          // @Mintbet
+        4795741999,          // @DraftstarsAU
+        746248533699788800,  // @pointsbetcomau
+        845785598619107328,  // @picklebet
+        877656023636389893,  // @NedsAus
+        1067999707262119936, // @JimmyBetAU
+        1143808072344723456, // @betdogsau
+        1178836750648500224, // @BetDeluxeAU
+        1263674495484583936, // @realbookieau
+        1362260597228773377, // @BetNationau
+        1400408724821315589, // @dabblecomau
+        1430160865110732805, // @punt123bet
+        1456393890286632960, // @BossBetau
+        1514037840937906176, // @colossalbet
+        1519536049038721024, // @swiftbetcomau
+        1528646507087691776, // @BaggyBetAU
+        1549565064382152704, // @ReadyBetAus
+        1607953780485808128, // @LIGHTNINGBETAU
+        1622830510061031426, // @OKEBET_AU
+        1626408874625622016, // @WellBet_AU
+        1626429310151327744, // @QuestBet_AU
+        1628248153320476672, // @SurgeAus
+        1628249357442228224, // @NoisyBet
+        1635428225680818178, // @BetGalaxy_AU
+        1689802597551792129, // @Alpha_BetAU
+        1701791305519804416, // @DabbleFantasy
+        1756135036561371136, // @Betfocusau
+        1788056620200767488, // @StarSportsau
+        1871348450983550976, // @next2go_au
+        1909079567341588480, // @betbuzzau
+        1922466586230980609, // @BETMAX_AU
+        1927636637539860480, // @dabblecouk
+        1964848758178676736, // @RipperBetAU
+        1972456867336237056, // @BetDragonAU
+        1977610827512557568, // @getponybet
+        1980179737525071873, // @PuntX_au
+        1987502493589524480, // @betitsocial
+        1990639095392186369, // @gotheearlycrow
+        2013531795372023808, // @knucklebet
+        2070013545748865026, // @InfomarketAU
+        2101938165091377152, // @ClubBetau
+        2112500680670040064, // @gamblr_au
+        2112502689573838848, // @upyago_au
+    ]
 );

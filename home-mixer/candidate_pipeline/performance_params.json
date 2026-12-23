@@ -128,7 +128,7 @@
   "rust_home_mixer_min_video_duration_ms": 0,
   "rust_home_mixer_mute_author_weight": 0,
   "rust_home_mixer_new_user_min_engagement_filter_max_account_age_secs": 0,
-  "rust_home_mixer_new_user_min_engagement_filter_max_resurrection_age_secs": 0,
+  "rust_home_mixer_new_user_min_engagement_filter_max_scoring_seq_length": 0,
   "rust_home_mixer_new_user_min_engagement_filter_metric": "",
   "rust_home_mixer_new_user_min_engagement_filter_use_ratio": false,
   "rust_home_mixer_new_user_min_engagement_threshold": 0,

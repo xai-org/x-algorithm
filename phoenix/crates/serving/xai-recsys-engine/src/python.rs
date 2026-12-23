@@ -2918,8 +2918,10 @@ impl RecsysRetrievalPredictorImpl {
         REQUEST_LATENCY.observe(start.elapsed().as_secs_f64() * 1000.0);
         cancel_guard.disarm();
         let _ = complete_tx.send(());
-        let retrieve_top_k_candidates_response =
-            pb::RetrieveTopKCandidatesResponse { top_k_candidates };
+        let retrieve_top_k_candidates_response = pb::RetrieveTopKCandidatesResponse {
+            top_k_candidates,
+            encoded: None,
+        };
         Ok(Response::new(retrieve_top_k_candidates_response))
     }
 }
@@ -3125,7 +3127,7 @@ macro_rules! server_impl {
             batch_size: usize,
             model_config: ModelConfig,
             request_queue: RequestQueue<$item_type>,
-                                    sender: mpsc::Sender<$item_type>,
+            sender: mpsc::Sender<$item_type>,
             reload_request: Arc<AtomicBool>,
             checkpoint_loading: Arc<AtomicBool>,
             current_checkpoint_timestamp: Arc<AtomicU64>,
@@ -3495,7 +3497,7 @@ macro_rules! server_impl {
                         })
                     }
 
-                                                fn record_service_time_ms(&self, ms: f64) {
+            fn record_service_time_ms(&self, ms: f64) {
                 if ms > 0.0 {
                     request_metrics::record_admission_service_sample(
                         &self.admission,
@@ -3504,7 +3506,7 @@ macro_rules! server_impl {
                 }
             }
 
-                        fn set_deadline_admission_enabled(&self, enabled: bool) {
+            fn set_deadline_admission_enabled(&self, enabled: bool) {
                 self.admission.set_enabled(enabled);
             }
 
@@ -3559,20 +3561,20 @@ macro_rules! server_impl {
                 self.reload_request.store(false, Ordering::SeqCst);
             }
 
-                                                fn take_reload_directive(&self) -> Option<(Vec<String>, String)> {
+            fn take_reload_directive(&self) -> Option<(Vec<String>, String)> {
                 self.reload_directive.lock().unwrap().take()
             }
 
-                                                                        fn set_checkpoint_timestamp(&self, timestamp: f64) {
+            fn set_checkpoint_timestamp(&self, timestamp: f64) {
                 self.current_checkpoint_timestamp
                     .store(timestamp.to_bits(), Ordering::SeqCst);
             }
 
-                                    fn set_serving_prefix(&self, prefix: &str) {
+            fn set_serving_prefix(&self, prefix: &str) {
                 *self.serving_prefix.lock().unwrap() = prefix.to_string();
             }
 
-                                    #[cfg(target_os = "linux")]
+            #[cfg(target_os = "linux")]
             fn forget_copy_prefix(&self, prefix: &str) {
                 let _guard = self.runtime.enter();
                 self.copy_sender.forget(prefix);
@@ -3581,7 +3583,7 @@ macro_rules! server_impl {
             #[cfg(not(target_os = "linux"))]
             fn forget_copy_prefix(&self, _prefix: &str) {}
 
-                                                                                    #[cfg(target_os = "linux")]
+            #[cfg(target_os = "linux")]
             fn publish_peer_manifest(
                 slf: PyRef<'_, Self>,
                 prefix: &str,
@@ -3615,7 +3617,7 @@ macro_rules! server_impl {
                 Ok(true)
             }
 
-                        #[cfg(not(target_os = "linux"))]
+            #[cfg(not(target_os = "linux"))]
             fn publish_peer_manifest(
                 &self,
                 _py: Python,
@@ -3630,7 +3632,7 @@ macro_rules! server_impl {
                 Ok(false)
             }
 
-                                                #[cfg(target_os = "linux")]
+            #[cfg(target_os = "linux")]
             #[pyo3(signature = (drain_timeout_secs = 10.0))]
             fn revoke_peer_manifest(slf: PyRef<'_, Self>, drain_timeout_secs: f64) -> bool {
                 slf.peer_ready.store(false, Ordering::SeqCst);
@@ -3651,7 +3653,7 @@ macro_rules! server_impl {
                 true
             }
 
-                                                                        fn set_checkpoint_loading(&self) {
+            fn set_checkpoint_loading(&self) {
                 self.checkpoint_loading.store(true, Ordering::SeqCst);
                 arm_not_ready_probe();
                 self.runtime.block_on(
@@ -3662,7 +3664,7 @@ macro_rules! server_impl {
                 );
             }
 
-                                                            fn clear_checkpoint_loading(&self) {
+            fn clear_checkpoint_loading(&self) {
                 self.checkpoint_loading.store(false, Ordering::SeqCst);
                 disarm_not_ready_probe();
                 self.runtime.block_on(
@@ -3673,7 +3675,7 @@ macro_rules! server_impl {
                 );
             }
 
-                                                            fn reset_dequeue_timer(&mut self) {
+            fn reset_dequeue_timer(&mut self) {
                 self.request_queue.reset_dequeue_timer();
             }
 
@@ -3714,7 +3716,7 @@ macro_rules! server_impl {
                 self.model_config.hash_table.hash_author_ids(&author_ids)
             }
 
-                                                                                                #[pyo3(signature = (request, request_in_flight_id, input, batch_size=None))]
+            #[pyo3(signature = (request, request_in_flight_id, input, batch_size=None))]
             pub fn compute_batch_inputs_rust_quick<'py>(
                 &self,
                 py: Python<'py>,

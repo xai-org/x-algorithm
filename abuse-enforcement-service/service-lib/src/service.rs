@@ -3501,7 +3501,7 @@ mod tests {
     use axum::http::HeaderMap;
 
     thread_local! {
-                pub(super) static PUBLISHED: std::cell::RefCell<Vec<AdminActionEvent>> =
+        pub(super) static PUBLISHED: std::cell::RefCell<Vec<AdminActionEvent>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }
 

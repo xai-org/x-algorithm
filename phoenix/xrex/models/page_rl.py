@@ -101,6 +101,7 @@ class PageRewardConfig(Config):
     engagement_count_cap: float = 3.0
     engagement_offset: float = 1.0
     engagement_beta: float = 1.0
+    fav_exponent: float | None = None
     completion_bonus: float = 1.0
     gamma: float = 0.8
     negative_zero_value: bool = False
@@ -124,6 +125,7 @@ class PageServeScoreConfig(Config):
     report_weight: float = -1000.0
     not_dwelled_weight: float = -1.2
     min_video_duration_ms: float = 10_000.0
+    completion_min_duration_ms: float = 30_000.0
     negative_offset: float = 0.001
 
 
@@ -144,9 +146,8 @@ RANKING_SCORE_WEIGHT_FIELDS: tuple[str, ...] = (
     "share_via_dm_weight",
     "share_via_copy_link_weight",
     "completion_weight",
+    "completion_min_duration_ms",
 )
-
-COMPLETION_MIN_VIDEO_DURATION_MS = 30_000.0
 
 PAGE_SERVE_DECODE_MODES = ("actor", "critic")
 
@@ -159,6 +160,8 @@ class PageServeDecodeConfig(Config):
     nu_sid: float = 0.0
     prior_tau: float = 0.2
     max_pool: int = 0
+    normalize_q: bool = False
+    q_norm_eps: float = 0.001
 
 
 @configclass
@@ -202,6 +205,7 @@ def compute_page_rl_fields(
     not_dwelled: jax.Array,
     vqv_observed: jax.Array,
     engagement_count: jax.Array,
+    favorited: jax.Array,
     negative_any: jax.Array,
     dwell_weight: float,
     config: PageRewardConfig,
@@ -211,9 +215,17 @@ def compute_page_rl_fields(
     impressed_mask = slate_mask & impressed
 
     dwell = jnp.clip(dwell_s.astype(jnp.float32), 0.0, config.dwell_cap_s)
-    engagement = jnp.minimum(engagement_count.astype(jnp.float32), config.engagement_count_cap)
+    engagement = engagement_count.astype(jnp.float32)
+    fav_mult = jnp.ones_like(engagement)
+    if config.fav_exponent is not None:
+        fav = favorited.astype(jnp.float32)
+        engagement = engagement - fav
+        fav_mult = jnp.power(1.0 + fav, config.fav_exponent)
+    engagement = jnp.minimum(engagement, config.engagement_count_cap)
     mult = jnp.where(
-        negative_any, 0.0, config.engagement_offset + config.engagement_beta * engagement
+        negative_any,
+        0.0,
+        (config.engagement_offset + config.engagement_beta * engagement) * fav_mult,
     )
     rewarded = impressed_mask & (dwell >= config.min_dwell_s)
     reward = jnp.where(rewarded, dwell_weight * dwell * mult, 0.0).astype(jnp.float32)
@@ -274,6 +286,7 @@ def page_rl_loss_and_stats(
     not_dwelled: jax.Array,
     vqv_observed: jax.Array,
     engagement_count: jax.Array,
+    favorited: jax.Array,
     negative_any: jax.Array,
     valid_mask: jax.Array,
     post_sids: jax.Array,
@@ -287,6 +300,7 @@ def page_rl_loss_and_stats(
         not_dwelled=not_dwelled,
         vqv_observed=vqv_observed,
         engagement_count=engagement_count,
+        favorited=favorited,
         negative_any=negative_any,
         dwell_weight=config.serve_score.cont_dwell_time_weight,
         config=config.reward,
@@ -507,7 +521,9 @@ def page_serve_weighted_score(
     )
     vqv_term = vqv_w * head(an.CLIENT_TWEET_VIDEO_QUALITY_VIEW)
     completion_w = jnp.where(
-        video_duration_ms.astype(jnp.float32) > COMPLETION_MIN_VIDEO_DURATION_MS, completion, 0.0
+        video_duration_ms.astype(jnp.float32) > weight("completion_min_duration_ms"),
+        completion,
+        0.0,
     )
     completion_term = completion_w * head(VIDEO_COMPLETED_ACTION)
     engage = (
@@ -627,6 +643,13 @@ def run_page_decode(
     serve = config.serve_decode
     if serve.mode not in PAGE_SERVE_DECODE_MODES:
         raise ValueError(f"serve_decode.mode={serve.mode!r} not in {PAGE_SERVE_DECODE_MODES}")
+    if serve.normalize_q and serve.mode != "critic":
+        raise ValueError(
+            "serve_decode.normalize_q standardizes the critic's value: it needs "
+            f"serve_decode.mode='critic', not {serve.mode!r}"
+        )
+    if serve.normalize_q and serve.q_norm_eps <= 0.0:
+        raise ValueError(f"serve_decode.q_norm_eps={serve.q_norm_eps} must be > 0")
     if serve.mode != "critic" and serve.max_pool > decoder.max_steps:
         raise ValueError(
             f"serve_decode.max_pool={serve.max_pool} exceeds decoder.max_steps="
@@ -669,6 +692,7 @@ def run_page_decode(
             nu_author=row_param(request.nu_author, serve.nu_author, positive=False),
             nu_sid=row_param(request.nu_sid, serve.nu_sid, positive=False),
             prior_tau=row_param(request.prior_tau, serve.prior_tau, positive=True),
+            q_norm_eps=serve.q_norm_eps if serve.normalize_q else None,
         )
     else:
         slot_values = None

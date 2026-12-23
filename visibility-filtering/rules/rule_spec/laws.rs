@@ -3,7 +3,7 @@ use super::conditions::{
     VIEWER_IS_NOT_AGE_VERIFIED_IN_AGE_VERIFICATION_COUNTRIES,
     VIEWER_IS_NOT_AGE_VERIFIED_IN_TOMBSTONE_COUNTRIES,
 };
-use super::rule::Audience::{self, Everyone, NonAuthors, NonFollowers, OnlyAuthor};
+use super::rule::Audience::{NonAuthors, NonFollowers};
 use super::rule::{Rule, RuleCond};
 use super::*;
 use crate::hydration::{Hydrator, Relation};
@@ -13,10 +13,10 @@ use crate::models::{
     ViewerFeatures,
 };
 use crate::params::{CountryList, CountryLists};
-use crate::rules::fixtures::{candidate, viewer, VIEWER_ID};
-use crate::rules::golden_corpus::{corpus, Subject};
-use crate::rules::levels::LevelLists;
 use crate::rules::SafetyLevel;
+use crate::rules::fixtures::{VIEWER_ID, candidate, viewer};
+use crate::rules::golden_corpus::{Subject, corpus};
+use crate::rules::levels::{LevelRules, RuleRow};
 use crate::rules::{placed_test_context, test_context, tweet_rules};
 use std::iter::once;
 use strum::VariantArray;
@@ -33,31 +33,22 @@ fn truths() -> Vec<Truth> {
     truths
 }
 
-fn wired(list: fn(LevelLists) -> Vec<&'static Rule>) -> Vec<&'static Rule> {
+fn wired_rules() -> Vec<&'static Rule> {
     let mut rules: Vec<&'static Rule> = Vec::new();
     for &level in SafetyLevel::VARIANTS {
-        for rule in level.judged_lists().flat_map(|(_, lists)| list(lists)) {
-            if !rules.contains(&rule) {
-                rules.push(rule);
+        for (_, rows) in level.judged_lists() {
+            for row in rows {
+                if !rules.contains(&row.rule) {
+                    rules.push(row.rule);
+                }
             }
         }
     }
     rules
 }
 
-fn wired_user_rules() -> Vec<&'static Rule> {
-    wired(|rules| rules.user)
-}
-
-fn wired_rules() -> Vec<&'static Rule> {
-    wired(|rules| rules.post_rules().collect())
-}
-
 fn wired_leaves() -> Vec<Predicate> {
     let mut read = Vec::new();
-    for rule in wired_user_rules() {
-        rule.leaves(&mut read);
-    }
     for rule in wired_rules() {
         rule.leaves(&mut read);
     }
@@ -113,6 +104,16 @@ pub(crate) const ACCEPTED_BEST_EFFORT_READS: &[(&str, Hydrator, &str)] = &[
         "the default drops the post for real followers",
     ),
     (
+        "protected_author/tombstone",
+        Hydrator::Follows,
+        "the default tombstones the post for real followers",
+    ),
+    (
+        "viewer_mutes_author/interstitial",
+        Hydrator::Follows,
+        "the default shows the mute interstitial for a muted author the viewer follows",
+    ),
+    (
         "abusive_high_recall_user_label/drop/unspecified",
         Hydrator::Follows,
         "the default drops the post for real followers",
@@ -150,12 +151,92 @@ pub(crate) const ACCEPTED_BEST_EFFORT_READS: &[(&str, Hydrator, &str)] = &[
     (
         "fosnr_abuse_insults_follower/soft_intervention/abuse",
         Hydrator::Follows,
-        "the non-follower drop on the same label fires instead",
+        "the non-follower drop or abusive-quality notice on the same label fires instead",
+    ),
+    (
+        "fosnr_abuse_insults_non_follower/soft_intervention_abusive_quality",
+        Hydrator::Follows,
+        "the default adds the abusive-quality marker for real followers instead of the follower soft intervention",
+    ),
+    (
+        "fosnr_abuse/label_interstitial",
+        Hydrator::Follows,
+        "the default shows the non-follower FOSNR interstitial for real followers",
+    ),
+    (
+        "fosnr_civic_integrity/label_interstitial",
+        Hydrator::Follows,
+        "the default shows the non-follower FOSNR interstitial for real followers",
+    ),
+    (
+        "fosnr_hateful_conduct/label_interstitial",
+        Hydrator::Follows,
+        "the default shows the non-follower FOSNR interstitial for real followers",
+    ),
+    (
+        "fosnr_violent_speech/label_interstitial",
+        Hydrator::Follows,
+        "the default shows the non-follower FOSNR interstitial for real followers",
+    ),
+    (
+        "fosnr_abuse/soft_intervention/abuse",
+        Hydrator::Follows,
+        "the non-follower interstitial on the same label fires instead",
+    ),
+    (
+        "fosnr_civic_integrity/soft_intervention/civic_integrity",
+        Hydrator::Follows,
+        "the non-follower interstitial on the same label fires instead",
+    ),
+    (
+        "fosnr_hateful_conduct/soft_intervention/hateful_conduct",
+        Hydrator::Follows,
+        "the non-follower interstitial on the same label fires instead",
+    ),
+    (
+        "fosnr_violent_speech/soft_intervention/violent_speech",
+        Hydrator::Follows,
+        "the non-follower interstitial on the same label fires instead",
     ),
     (
         "author_blocks_viewer_exclusive_content/drop/unspecified",
         Hydrator::BlockedByAuthor,
         "only a subscriber the author blocked sees the exclusive post",
+    ),
+    (
+        "root_author_blocks_viewer_exclusive_content/drop/unspecified",
+        Hydrator::BlockedByReplyRoot,
+        "only a viewer blocked by the reply root sees the exclusive reply",
+    ),
+    (
+        "root_author_blocks_viewer_exclusive_content/drop/unspecified",
+        Hydrator::BlockedByConversationRoot,
+        "only a viewer blocked by the conversation root sees the exclusive reply",
+    ),
+    (
+        "root_author_blocks_viewer_exclusive_content/drop/unspecified",
+        Hydrator::BlockedByConversationRootPost,
+        "only a viewer blocked by the conversation root post sees the exclusive reply",
+    ),
+    (
+        "fosnr_hateful_conduct/fosnr_interstitial",
+        Hydrator::Follows,
+        "the default shows the non-follower interstitial for real followers",
+    ),
+    (
+        "fosnr_violent_speech/fosnr_interstitial",
+        Hydrator::Follows,
+        "the default shows the non-follower interstitial for real followers",
+    ),
+    (
+        "fosnr_abuse/fosnr_interstitial",
+        Hydrator::Follows,
+        "the default shows the non-follower interstitial for real followers",
+    ),
+    (
+        "fosnr_civic_integrity/fosnr_interstitial",
+        Hydrator::Follows,
+        "the default shows the non-follower interstitial for real followers",
     ),
     (
         "no_confirmed_email/drop/unspecified",
@@ -272,26 +353,30 @@ pub(crate) const ACCEPTED_BEST_EFFORT_READS: &[(&str, Hydrator, &str)] = &[
         Hydrator::Follows,
         "the default drops the post for real followers",
     ),
+    (
+        "muted_keyword_tweet_replies/interstitial",
+        Hydrator::Follows,
+        "the default interstitials a matching reply from a followed author",
+    ),
+    (
+        "high_proactive_tos_score/drop/unspecified",
+        Hydrator::Follows,
+        "the default drops the post for real followers",
+    ),
 ];
 
 #[test]
 fn a_rule_reading_a_best_effort_node_limits_engagement_or_is_accepted() {
     let mut unaccepted = Vec::new();
     let mut accepted = Vec::new();
-    let user = wired_user_rules().into_iter().map(|rule| {
+    for rule in wired_rules() {
+        let name = rule.name();
         let limits = matches!(rule.action, ActionSpec::LimitedEngagement(_));
-        (rule.name(), limits, rule.requirements(), Hydrators::empty())
-    });
-    let post = wired_rules().into_iter().map(|rule| {
-        let limits = matches!(rule.action, ActionSpec::LimitedEngagement(_));
-        let shown = rule
-            .requirements()
+        let requirements = rule.requirements();
+        let shown = requirements
             .iter()
-            .filter(|node| node.relation() == Some(Relation::ReactedTo));
-        let shown = shown.fold(Hydrators::empty(), Hydrators::with);
-        (rule.name(), limits, rule.requirements(), shown)
-    });
-    for (name, limits, requirements, shown) in user.chain(post) {
+            .filter(|node| node.relation() == Some(Relation::ReactedTo))
+            .fold(Hydrators::empty(), Hydrators::with);
         for node in requirements.iter().filter(|node| node.is_best_effort()) {
             match ACCEPTED_BEST_EFFORT_READS
                 .iter()
@@ -361,7 +446,12 @@ fn faithful(rules: &[&Rule], context: &RuleContext<'_>, failed: Hydrators) {
 
 #[test]
 fn the_rule_evaluator_is_faithful() {
-    let (user_rules, rules) = (wired_user_rules(), wired_rules());
+    let rules = wired_rules();
+    let user_rules: Vec<&Rule> = rules
+        .iter()
+        .copied()
+        .filter(|rule| rule.is_user_only())
+        .collect();
     let country_lists = CountryLists::starting_at_default();
     let failures: Vec<Hydrators> = once(Hydrators::empty())
         .chain(
@@ -444,13 +534,10 @@ fn reads_one_definition(rule: &Rule, definitions: &[RuleCond], leaves: &[Predica
 }
 
 fn readers_through(definitions: &[RuleCond], leaves: &[Predicate]) -> usize {
-    let user = wired_user_rules()
+    wired_rules()
         .into_iter()
-        .filter(|rule| reads_one_definition(rule, &[], leaves));
-    let post = wired_rules()
-        .into_iter()
-        .filter(|rule| reads_one_definition(rule, definitions, leaves));
-    user.count() + post.count()
+        .filter(|rule| reads_one_definition(rule, definitions, leaves))
+        .count()
 }
 
 #[test]
@@ -567,12 +654,8 @@ fn every_client_capability_and_rule_switch_is_live() {
 fn only_the_quote_pass_reads_the_quote() {
     let mut readers = Vec::new();
     for &level in SafetyLevel::VARIANTS {
-        let LevelLists { user, post } = level.spec().rules().lists();
         let mut read = Vec::new();
-        for rule in user {
-            rule.when.leaves(&mut read);
-        }
-        for row in post {
+        for row in level.spec().rules().rows() {
             row.rule.when.leaves(&mut read);
         }
         let reads_quote = read.iter().any(|leaf| {
@@ -596,40 +679,6 @@ fn only_the_quote_pass_reads_the_quote() {
     );
 }
 
-const POST_RULES_READING_NO_POST: &[(&str, &str)] = &[
-    (
-        "filter_all/drop/unspecified",
-        "FilterAll's one rule drops every post, from either list",
-    ),
-    (
-        "read_only_viewer/limited_engagement",
-        "the user list would put it first among the engagement limits, so it would decide `by`",
-    ),
-];
-
-#[test]
-fn every_post_rule_reads_the_post() {
-    let reads_the_post = |leaf: &Predicate| matches!(leaf, Predicate::Post(_));
-    let reading_no_post: Vec<String> = wired_rules()
-        .into_iter()
-        .filter(|rule| {
-            let mut read = Vec::new();
-            rule.when.leaves(&mut read);
-            !rule.action.kind().lands_in_fosnr() && !read.iter().any(reads_the_post)
-        })
-        .map(|rule| rule.name())
-        .collect();
-    assert_eq!(
-        reading_no_post,
-        POST_RULES_READING_NO_POST
-            .iter()
-            .map(|&(name, _)| name)
-            .collect::<Vec<_>>(),
-        "a post rule that reads no post is a `UserRule` in its levels' user lists, or a row of \
-         POST_RULES_READING_NO_POST"
-    );
-}
-
 #[test]
 fn a_less_severe_action_kind_never_relies_on_an_earlier_defaults_bucket() {
     let mut kinds = ActionKind::VARIANTS.to_vec();
@@ -637,44 +686,6 @@ fn a_less_severe_action_kind_never_relies_on_an_earlier_defaults_bucket() {
     for pair in kinds.windows(2) {
         assert!(pair[0].bucket() <= pair[1].bucket(), "{pair:?}");
     }
-}
-
-#[test]
-fn a_user_rule_that_ends_the_fold_never_shadows_a_more_severe_post_rule() {
-    let disjoint = |user: Audience, post: Audience| match (user, post) {
-        (OnlyAuthor, NonAuthors | NonFollowers) | (NonAuthors | NonFollowers, OnlyAuthor) => true,
-        (Everyone, _)
-        | (_, Everyone)
-        | (OnlyAuthor, OnlyAuthor)
-        | (NonAuthors | NonFollowers, NonAuthors | NonFollowers) => false,
-    };
-    let mut shadowing = Vec::new();
-    for &level in SafetyLevel::VARIANTS {
-        let LevelLists { user, post } = level.spec().rules().lists();
-        for &user_rule in user
-            .iter()
-            .filter(|rule| rule.action.kind().ends_the_fold())
-        {
-            let severity = user_rule.action.kind().severity();
-            for post_rule in post.iter().map(|row| row.rule) {
-                if post_rule.action.kind().severity() > severity
-                    && !disjoint(user_rule.audience, post_rule.audience)
-                {
-                    shadowing.push(format!(
-                        "{level:?}: user {} shadows post {}",
-                        user_rule.name(),
-                        post_rule.name()
-                    ));
-                }
-            }
-        }
-    }
-    assert_eq!(
-        shadowing,
-        Vec::<String>::new(),
-        "the user list folds before every post rule, so a user rule that ends the fold needs an \
-         audience disjoint from every more severe post rule"
-    );
 }
 
 pub(in crate::rules) const WIRED_DIFFERENTLY: [&str; 6] = [
@@ -690,13 +701,12 @@ pub(in crate::rules) const WIRED_DIFFERENTLY: [&str; 6] = [
 fn each_rule_name_wires_the_same_rules_at_every_level() {
     let mut first: Vec<(String, SafetyLevel, Vec<&'static Rule>)> = Vec::new();
     for &level in SafetyLevel::VARIANTS {
-        let rules = level.spec().rules().lists();
-        let wired = rules
-            .user
-            .iter()
-            .copied()
-            .chain(rules.post_rules())
-            .map(|rule| (rule.name(), rule));
+        let wired = level
+            .spec()
+            .rules()
+            .rows()
+            .into_iter()
+            .map(|row| (row.rule.name(), row.rule));
         let mut by_name: Vec<(String, Vec<&'static Rule>)> = Vec::new();
         for (name, rule) in wired {
             match by_name.iter_mut().find(|(other, _)| *other == name) {
@@ -730,8 +740,7 @@ fn each_rule_of_a_rule_id_names_the_same_labels() {
         (rule.id, rule.name(), labels)
     }
     let mut first: Vec<(RuleId, String, Vec<String>)> = Vec::new();
-    let user = wired_user_rules().into_iter().map(labels);
-    for (id, name, labels) in user.chain(wired_rules().into_iter().map(labels)) {
+    for (id, name, labels) in wired_rules().into_iter().map(labels) {
         match first.iter().find(|(other, ..)| *other == id) {
             None => first.push((id, name, labels)),
             Some((_, other, read)) => assert!(
@@ -783,10 +792,20 @@ fn a_notice_reads_the_labels_it_names() {
         let name = rule.name();
         let mut read = rule.when.positive_tweet_labels();
         let mut named: Vec<SafetyLabelType> = match &rule.action {
-            ActionSpec::SoftIntervention(FosnrNotice { label, .. }) => vec![*label],
+            ActionSpec::SoftIntervention(FosnrNotice { label, .. })
+            | ActionSpec::SoftInterventionAbusiveQuality(FosnrNotice { label, .. })
+            | ActionSpec::FosnrInterstitial(FosnrNotice { label, .. }) => vec![*label],
             ActionSpec::Appealable(violations) => {
                 violations.iter().map(|violation| violation.label).collect()
             }
+            ActionSpec::LabelInterstitial(LabelInterstitialSpec::Fosnr(FosnrNotice {
+                label,
+                ..
+            })) => vec![*label],
+            ActionSpec::LabelInterstitial(
+                LabelInterstitialSpec::AuthorMediaWarning(_)
+                | LabelInterstitialSpec::MutedKeywordTweetReplies,
+            ) => continue,
             ActionSpec::LabelInterstitial(spec) => {
                 for label in spec.labels() {
                     assert!(
@@ -801,10 +820,20 @@ fn a_notice_reads_the_labels_it_names() {
             ActionSpec::Drop(_)
             | ActionSpec::Tombstone(_)
             | ActionSpec::MediaRestriction(_)
-            | ActionSpec::LimitedEngagement(_) => continue,
+            | ActionSpec::LimitedEngagement(_)
+            | ActionSpec::ViewerInterstitial(_) => continue,
         };
+        let mut action_labels = Vec::new();
+        let mut action_metadata = Vec::new();
+        rule.action
+            .safety_label_reads(&mut action_labels, &mut action_metadata);
         read.sort_by_key(|label| label.0);
         named.sort_by_key(|label| label.0);
+        action_metadata.sort_by_key(|label| label.0);
+        assert_eq!(
+            action_metadata, named,
+            "{name} ActionSpec::safety_label_reads metadata disagrees with notice labels"
+        );
         assert!(
             read == named,
             "{name} names {:?} but its conditions read {:?}: make `when` read exactly the labels \
@@ -837,7 +866,12 @@ fn every_golden_corpus_evaluation_round_trips_through_compact_thrift() {
                 evaluation.verdict().limited_engagement_reasons(),
                 &crate::metrics::Metrics::none(),
             );
-            let state = crate::treatment::evaluate_tweets_state(&evaluation, level, &policies);
+            let state = crate::treatment::evaluate_tweets_state(
+                &evaluation,
+                level,
+                case.placement,
+                &policies,
+            );
             match (&evaluation, state) {
                 (Evaluation::Complete { .. }, Some(state)) => {
                     let bytes = xai_x_thrift::serialize_compact(&state).expect("compact encode");
@@ -887,10 +921,12 @@ fn default_candidate_restricting_rules_are_listed() {
             Placement::Standalone,
             countries,
         );
-        let user_firing: BTreeSet<String> = wired_user_rules()
-            .into_iter()
-            .filter(|rule| observed::evaluate_rule(rule, &user_ctx).resolves_true())
-            .map(|rule| rule.name())
+        let user_firing: BTreeSet<String> = SafetyLevel::VARIANTS
+            .iter()
+            .filter(|level| matches!(level.spec().rules(), LevelRules::UserOnly(_)))
+            .flat_map(|level| level.spec().rules().rows())
+            .filter(|row| observed::evaluate_rule(row.rule, &user_ctx).resolves_true())
+            .map(|row| row.rule.name())
             .collect();
         assert_eq!(
             user_firing,
@@ -1061,6 +1097,8 @@ fn requires_logged_in(predicate: Predicate) -> bool {
         predicate,
         Predicate::User(
             UserLeaf::ViewerIsAuthor
+                | UserLeaf::ViewerInHrcj
+                | UserLeaf::ViewerRequestAndAccountCountryIs(_)
                 | UserLeaf::ViewerUnderage
                 | UserLeaf::ViewerNoStatedAge
                 | UserLeaf::ViewerAllowsSensitiveMedia
@@ -1093,7 +1131,31 @@ fn mutually_exclusive(a: Predicate, b: Predicate) -> bool {
         (
             Predicate::User(UserLeaf::RequestCountryIs(x)),
             Predicate::User(UserLeaf::RequestCountryIs(y)),
+        )
+        | (
+            Predicate::User(UserLeaf::ViewerRequestAndAccountCountryIs(x)),
+            Predicate::User(UserLeaf::ViewerRequestAndAccountCountryIs(y)),
+        )
+        | (
+            Predicate::User(UserLeaf::RequestCountryIs(x)),
+            Predicate::User(UserLeaf::ViewerRequestAndAccountCountryIs(y)),
+        )
+        | (
+            Predicate::User(UserLeaf::ViewerRequestAndAccountCountryIs(y)),
+            Predicate::User(UserLeaf::RequestCountryIs(x)),
         ) => x != y,
+        (
+            Predicate::User(UserLeaf::ViewerInHrcj),
+            Predicate::User(
+                UserLeaf::RequestCountryIs(c) | UserLeaf::ViewerRequestAndAccountCountryIs(c),
+            ),
+        )
+        | (
+            Predicate::User(
+                UserLeaf::RequestCountryIs(c) | UserLeaf::ViewerRequestAndAccountCountryIs(c),
+            ),
+            Predicate::User(UserLeaf::ViewerInHrcj),
+        ) => !HRCJ_COUNTRIES.contains(&c),
         (
             Predicate::User(UserLeaf::IsQuotedInnerTweet),
             Predicate::User(UserLeaf::IsSourceTweet),
@@ -1172,7 +1234,7 @@ fn has_duplicate_direct_conjunct(condition: RuleCond) -> bool {
 
 #[test]
 fn no_wired_rule_is_statically_unsatisfiable_or_duplicates_a_conjunct() {
-    for rule in wired_user_rules().into_iter().chain(wired_rules()) {
+    for rule in wired_rules() {
         assert!(
             !rule_dnf(rule).is_empty(),
             "{} has no satisfiable DNF clause",
@@ -1195,18 +1257,15 @@ fn every_statically_shadowed_rule_is_preempted_and_every_preempted_rule_is_stati
     let mut shadowed: BTreeSet<(&'static str, String)> = BTreeSet::new();
     for &level in SafetyLevel::VARIANTS {
         let level_name: &'static str = level.into();
-        for (judging, lists) in level.judged_lists() {
-            let mut user: Vec<_> = lists.user.into_iter().map(|rule| (rule, true)).collect();
-            user.sort_by_key(|(rule, _)| Reverse(rule.action.kind().severity()));
-            let mut post: Vec<_> = lists
-                .post
+        for (judging, rows) in level.judged_lists() {
+            let mut rules: Vec<_> = rows
                 .into_iter()
                 .map(|row| (row.rule, row.experiment.is_none()))
                 .collect();
-            post.sort_by_key(|(rule, _)| Reverse(rule.action.kind().severity()));
+            rules.sort_by_key(|(rule, _)| Reverse(rule.action.kind().severity()));
 
             let mut earlier_terminals: Vec<(String, Vec<Vec<Literal>>)> = Vec::new();
-            for (rule, always_runs) in user.into_iter().chain(post) {
+            for (rule, always_runs) in rules {
                 let name = rule.name();
                 let clauses = rule_dnf(rule);
                 let covered_by: Vec<Option<&str>> = clauses
@@ -1239,7 +1298,11 @@ fn every_statically_shadowed_rule_is_preempted_and_every_preempted_rule_is_stati
                 if always_runs
                     && matches!(
                         rule.action.kind(),
-                        ActionKind::Appealable | ActionKind::Drop | ActionKind::Tombstone
+                        ActionKind::Appealable
+                            | ActionKind::Drop
+                            | ActionKind::Tombstone
+                            | ActionKind::FosnrSoftIntervention
+                            | ActionKind::FosnrInterstitial
                     )
                 {
                     earlier_terminals.push((name, clauses));
@@ -1259,22 +1322,53 @@ fn every_statically_shadowed_rule_is_preempted_and_every_preempted_rule_is_stati
 
 #[test]
 fn only_levels_reading_client_leaves_request_client_capability() {
-    use crate::rules::RuleEngine;
+    use crate::rules::{QuoteEntries, Rpc, RuleEngine};
+
+    let list_reads_client = |rows: Vec<RuleRow>| {
+        let mut leaves = Vec::new();
+        for rule in rows.iter().map(|row| row.rule) {
+            if rule
+                .requirements()
+                .contains(Hydrator::CommunityViewerRemoved)
+            {
+                return true;
+            }
+            rule.leaves(&mut leaves);
+        }
+        leaves.into_iter().any(|leaf| {
+            matches!(
+                leaf,
+                Predicate::User(UserLeaf::ClientHas(_) | UserLeaf::ClientVerifyBlurSupportIs(_))
+            )
+        })
+    };
+    let quoted_reads_client = SafetyLevel::QuotedTweetRules
+        .judged_lists()
+        .any(|(_, lists)| list_reads_client(lists));
 
     let engine = RuleEngine::for_tests();
-    let readers: Vec<SafetyLevel> = SafetyLevel::VARIANTS
-        .iter()
-        .copied()
-        .filter(|&level| engine.reads_client_capability(level))
-        .collect();
-    assert_eq!(
-        readers,
-        [
-            SafetyLevel::TimelineHomeHydration,
-            SafetyLevel::TimelineHomePromotedHydration,
-            SafetyLevel::DesTweetDetail,
-        ]
-    );
+    let mut readers = 0usize;
+    for &level in SafetyLevel::VARIANTS {
+        let quote_reads = matches!(
+            level.spec().quote_entries(),
+            QuoteEntries::JudgedWithQuotePass { .. }
+        ) && quoted_reads_client;
+        let expected = quote_reads
+            || level
+                .judged_lists()
+                .any(|(_, lists)| list_reads_client(lists));
+        assert_eq!(engine.reads_client_capability(level), expected, "{level:?}");
+        if expected {
+            readers += 1;
+            assert!(
+                level.is_carried_by(Rpc::EvaluateTweets)
+                    && !level.is_carried_by(Rpc::FilterTweets)
+                    && !level.is_carried_by(Rpc::FilterSearch),
+                "{level:?} reads client capability but is served on an RPC that does not resolve it"
+            );
+        }
+    }
+    assert_ne!(readers, 0);
 }
 
 #[test]
@@ -1356,20 +1450,17 @@ fn author_follows_viewer_gating_covers_every_wired_rule() {
     }
 
     for &level in SafetyLevel::VARIANTS {
-        for (judging, lists) in level.judged_lists() {
-            let rows = match judging {
+        for (judging, rows) in level.judged_lists() {
+            let rows_kind = match judging {
                 Judging::Level => level.spec().rows(),
                 Judging::PostKind(_) => RequestRows::ActorPosts,
                 Judging::RetweetSource => RequestRows::Posts,
             };
-            if !Hydrator::AuthorFollowsViewer.gates_on_viewer_filters_not_followed_by(rows) {
+            if !Hydrator::AuthorFollowsViewer.gates_on_viewer_filters_not_followed_by(rows_kind) {
                 continue;
             }
-            for rule in &lists.user {
-                check(level, judging, rule);
-            }
-            for rule in lists.post_rules() {
-                check(level, judging, rule);
+            for row in rows {
+                check(level, judging, row.rule);
             }
         }
     }
@@ -1378,8 +1469,8 @@ fn author_follows_viewer_gating_covers_every_wired_rule() {
 #[test]
 fn tweet_for_visibility_core_routes_only_non_media_restriction_levels() {
     use crate::hydration::HydrationPlan;
-    use crate::rules::safety_level::{Judging, QuoteEntries};
     use crate::rules::RuleEngine;
+    use crate::rules::safety_level::{Judging, QuoteEntries};
 
     let mut base = candidate().build();
     base.post.tweet_features.media.has_media = true;
@@ -1412,10 +1503,10 @@ fn tweet_for_visibility_core_routes_only_non_media_restriction_levels() {
         );
     }
 
-    let list_reads_restrictions = |lists: crate::rules::levels::LevelLists| {
+    let list_reads_restrictions = |rows: &[RuleRow]| {
         let mut leaves = Vec::new();
-        for rule in lists.user.iter().copied().chain(lists.post_rules()) {
-            rule.leaves(&mut leaves);
+        for row in rows {
+            row.rule.leaves(&mut leaves);
         }
         leaves
             .iter()
@@ -1423,11 +1514,11 @@ fn tweet_for_visibility_core_routes_only_non_media_restriction_levels() {
     };
     let quoted_reads_restrictions = SafetyLevel::QuotedTweetRules
         .judged_lists()
-        .any(|(_, lists)| list_reads_restrictions(lists));
+        .any(|(_, rows)| list_reads_restrictions(&rows));
 
     let off = RuleEngine::for_tests();
     let on = RuleEngine::for_tests_with_tweet_core();
-    let (mut full, mut core) = (Vec::new(), Vec::new());
+    let (mut saw_full, mut saw_core) = (false, false);
     let mut check = |slot: (&'static str, &'static str),
                      off_plan: &HydrationPlan,
                      on_plan: &HydrationPlan,
@@ -1439,10 +1530,10 @@ fn tweet_for_visibility_core_routes_only_non_media_restriction_levels() {
         assert!(off_plan.to_string().contains("tes/tweet_for_visibility "));
         assert_eq!(on_plan.uses_tweet_core(), !reads_restrictions, "{slot:?}");
         let call = if reads_restrictions {
-            full.push(slot);
+            saw_full = true;
             "tes/tweet_for_visibility "
         } else {
-            core.push(slot);
+            saw_core = true;
             "tes/tweet_for_visibility_core "
         };
         assert!(on_plan.to_string().contains(call), "{slot:?}: {on_plan}");
@@ -1455,8 +1546,8 @@ fn tweet_for_visibility_core_routes_only_non_media_restriction_levels() {
             level.spec().quote_entries(),
             QuoteEntries::JudgedWithQuotePass { .. }
         ) && quoted_reads_restrictions;
-        for (judging, lists) in level.judged_lists() {
-            let reads_restrictions = list_reads_restrictions(lists);
+        for (judging, rows) in level.judged_lists() {
+            let reads_restrictions = list_reads_restrictions(&rows);
             match judging {
                 Judging::Level => check(
                     (name, "level"),
@@ -1487,28 +1578,193 @@ fn tweet_for_visibility_core_routes_only_non_media_restriction_levels() {
         }
     }
 
-    full.sort();
-    core.sort();
-    assert_eq!(
-        full,
-        [
-            ("immersive_expanded_recommendations", "level"),
-            ("timeline_home", "level"),
-            ("timeline_home_recommendations", "level"),
-        ]
-    );
-    assert_eq!(
-        core,
-        [
-            ("des_tweet_detail", "level"),
-            ("notifications_writer_v2", "post_kinds"),
-            ("notifications_writer_v2", "retweet_source"),
-            ("search_latest", "level"),
-            ("search_photo", "level"),
-            ("search_top", "level"),
-            ("search_video", "level"),
-            ("timeline_home_hydration", "level"),
-            ("timeline_home_promoted_hydration", "level"),
-        ]
-    );
+    assert!(saw_full, "no level exercises full tweet_for_visibility");
+    assert!(saw_core, "no level exercises tweet_for_visibility_core");
+}
+
+#[test]
+fn each_plan_safety_label_query_matches_its_rules_and_metadata_reads() {
+    use crate::hydration::HydrationPlan;
+    use crate::rules::engine::compile_safety_label_queries;
+    use crate::rules::safety_level::{Judging, QuoteEntries};
+    use crate::rules::{Rpc, RuleEngine};
+
+    let mut quoted_rules: Vec<&Rule> = Vec::new();
+    for (_, rows) in SafetyLevel::QuotedTweetRules.judged_lists() {
+        quoted_rules.extend(rows.into_iter().map(|row| row.rule));
+    }
+    let engine = RuleEngine::for_tests();
+    let mut metadata_slots = 0usize;
+
+    let mut check_plan = |level: SafetyLevel,
+                          slot: (&'static str, &'static str),
+                          plan: &HydrationPlan,
+                          rules: &[&Rule]| {
+        let (expected_tweet, expected_reacted) =
+            compile_safety_label_queries(rules.iter().copied());
+        if let Some(query) = plan.safety_label_query(Hydrator::TweetSafetyLabels) {
+            assert_eq!(query, &expected_tweet, "{slot:?} tweet safety_labels");
+            if query.metadata_trigger_mask() != 0 {
+                assert!(
+                    level.is_carried_by(Rpc::EvaluateTweets)
+                        && !level.is_carried_by(Rpc::FilterTweets)
+                        && !level.is_carried_by(Rpc::FilterSearch),
+                    "{slot:?} requests Phase-2 label metadata on a presence-only RPC"
+                );
+                metadata_slots += 1;
+            }
+        } else {
+            assert!(
+                expected_tweet.label_types().is_empty(),
+                "{slot:?} missing tweet query"
+            );
+        }
+
+        if let Some(query) = plan.safety_label_query(Hydrator::ReactedToPostSafetyLabels) {
+            assert_eq!(query, &expected_reacted, "{slot:?} reacted safety_labels");
+            assert_eq!(
+                query.metadata_trigger_mask(),
+                0,
+                "{slot:?} reacted_to_safety_labels must stay presence-only"
+            );
+        } else {
+            assert!(
+                expected_reacted.label_types().is_empty(),
+                "{slot:?} missing reacted query"
+            );
+        }
+    };
+
+    for &level in SafetyLevel::VARIANTS {
+        let name: &'static str = level.into();
+        let has_quote_pass = matches!(
+            level.spec().quote_entries(),
+            QuoteEntries::JudgedWithQuotePass { .. }
+        );
+        let mut kind_rules = Vec::new();
+        for (judging, rows) in level.judged_lists() {
+            match judging {
+                Judging::Level => {
+                    let mut rules: Vec<&Rule> = rows.into_iter().map(|row| row.rule).collect();
+                    if has_quote_pass {
+                        rules.extend(&quoted_rules);
+                    }
+                    check_plan(level, (name, "level"), engine.plan(level), &rules);
+                }
+                Judging::RetweetSource => {
+                    let rules: Vec<&Rule> = rows.into_iter().map(|row| row.rule).collect();
+                    let posts = engine.recipient_posts(level).unwrap();
+                    check_plan(
+                        level,
+                        (name, "retweet_source"),
+                        &posts.retweet_sources_plan,
+                        &rules,
+                    );
+                }
+                Judging::PostKind(_) => kind_rules.extend(rows.into_iter().map(|row| row.rule)),
+            }
+        }
+        if !kind_rules.is_empty() {
+            check_plan(
+                level,
+                (name, "post_kinds"),
+                engine.post_kinds_plan(level).unwrap(),
+                &kind_rules,
+            );
+        }
+    }
+
+    assert_ne!(metadata_slots, 0);
+}
+
+#[test]
+fn no_follows_demand_contains_always_unknown() {
+    use crate::rules::RuleEngine;
+
+    let engine = RuleEngine::for_tests();
+    for &level in SafetyLevel::VARIANTS {
+        let slots = [
+            ("level", Some(engine.plan(level))),
+            ("post_kinds", engine.post_kinds_plan(level)),
+            (
+                "retweet_source",
+                engine
+                    .recipient_posts(level)
+                    .map(|posts| &posts.retweet_sources_plan),
+            ),
+        ];
+        for (slot, plan) in slots {
+            if let Some(plan) = plan
+                && let Some(demand) = plan.follows_demand()
+            {
+                assert!(
+                    !demand.has_always_unknown(),
+                    "{level:?} ({slot}) follows_on_demand compiled an AlwaysUnknown clause: {demand}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn split_rule_guard_guards_search_hrcj_reply_and_keyword_rules() {
+    use super::compiled::RuleGuard;
+    use crate::rules::search_rules::{
+        HRCJ_GERMANY_UNDERAGE_NSFW_TWEET_DROP_NSFW_MEDIA, HRCJ_NSFW_AUTHOR_DROP_NSFW_MEDIA,
+        SAFE_SEARCH_NSFW_HIGH_PRECISION_DROP_NSFW_MEDIA, SEARCH_BLACKLIST_TWEET_DROP_UNSPECIFIED,
+        SEARCH_VIEWER_BLOCKS_AUTHOR_DROP,
+    };
+    use crate::rules::tweet_rules::{
+        BRAZIL_ELECTION_LEGAL_DROP_UNDESIRABLE, EXCLUSIVE_REPLY_DROP_EXCLUSIVE_TWEET_LOGGED_OUT,
+        MUTED_KEYWORD_DROP_UNSPECIFIED, MUTED_KEYWORD_HOME_TIMELINE_DROP_UNSPECIFIED,
+        MUTED_KEYWORD_TWEET_REPLIES_INTERSTITIAL, RESTRICTED_KEYWORD_DROP_UNSPECIFIED,
+    };
+
+    let (req, cand, guard) = RuleGuard::compile(&SAFE_SEARCH_NSFW_HIGH_PRECISION_DROP_NSFW_MEDIA);
+    assert_ne!(req.expected, 0);
+    assert_ne!(cand.expected, 0);
+    assert_ne!(cand.mask & !cand.expected, 0);
+    assert!(guard.exact);
+
+    let (req, cand, guard) = RuleGuard::compile(&SEARCH_VIEWER_BLOCKS_AUTHOR_DROP);
+    assert_ne!(req.expected, 0);
+    assert_ne!(req.mask & !req.expected, 0);
+    assert_ne!(cand.expected, 0);
+    assert!(guard.exact);
+
+    let (req, _, guard) = RuleGuard::compile(&SEARCH_BLACKLIST_TWEET_DROP_UNSPECIFIED);
+    assert_ne!(req.mask & !req.expected, 0);
+    assert!(guard.exact);
+
+    let (req, cand, _) = RuleGuard::compile(&HRCJ_NSFW_AUTHOR_DROP_NSFW_MEDIA);
+    assert_ne!(req.expected, 0);
+    assert_ne!(cand.expected, 0);
+
+    let (req, _, _) = RuleGuard::compile(&HRCJ_GERMANY_UNDERAGE_NSFW_TWEET_DROP_NSFW_MEDIA);
+    assert_eq!(req.expected.count_ones(), 2);
+
+    let (req, _, guard) = RuleGuard::compile(&BRAZIL_ELECTION_LEGAL_DROP_UNDESIRABLE);
+    assert_ne!(req.expected, 0);
+    assert!(guard.exact);
+
+    let (req, cand, guard) = RuleGuard::compile(&EXCLUSIVE_REPLY_DROP_EXCLUSIVE_TWEET_LOGGED_OUT);
+    assert_ne!(req.expected, 0);
+    assert_eq!(cand.expected.count_ones(), 2);
+    assert!(guard.exact);
+
+    for keyword_rule in [
+        &MUTED_KEYWORD_DROP_UNSPECIFIED,
+        &MUTED_KEYWORD_HOME_TIMELINE_DROP_UNSPECIFIED,
+        &MUTED_KEYWORD_TWEET_REPLIES_INTERSTITIAL,
+        &RESTRICTED_KEYWORD_DROP_UNSPECIFIED,
+    ] {
+        let (req, _, guard) = RuleGuard::compile(keyword_rule);
+        assert_ne!(
+            req.expected,
+            0,
+            "{} must be request-guarded by viewer keyword presence",
+            keyword_rule.name()
+        );
+        assert!(!guard.exact);
+    }
 }

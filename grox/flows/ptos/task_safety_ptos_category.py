@@ -3,11 +3,12 @@ import logging
 from grox.core.tasks.task import Task, TaskWithPost, TaskResultCategory
 from monitor.metrics import Metrics
 from grox.core.schedules.types import TaskContext
-from grox.flows.ptos.state import SafetyPtosState
+from grox.flows.ptos.state import SafetyPostAnnotations, SafetyPtosState
 from grox.core.data_loaders.data_types import Post
 from grox.flows.ptos.classifier import SafetyPtosCategoryClassifier
 from grox.config.config import ModelName
 from grox.flows.ptos.mode import SafetyPtosMode
+from grox.flows.ptos.prior_nsfw import post_is_already_flagged_nsfw
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +51,24 @@ class TaskSafetyPtosCategoryDetection(TaskWithPost):
         )
         mode_suffix = "" if mode == SafetyPtosMode.STANDARD else f" ({mode.value})"
 
-        safety_annotations = await active_classifier.classify_post(post)
+        try:
+            safety_annotations = await active_classifier.classify_post(post)
+        except Exception as e:
+            will_recheck = mode.triggers_high_fav_adult_recheck(
+                ctx.payload.task_type, post
+            ) and not await post_is_already_flagged_nsfw(ctx, post)
+            Metrics.counter(f"{metric_prefix}.classify_error.count").add(
+                1, attributes={"fallback": str(will_recheck).lower()}
+            )
+            if not will_recheck:
+                raise
+            logger.warning(
+                f"Post {post.id}: category classification failed{mode_suffix}, continuing with empty violations for high-fav adult recheck: {e}"
+            )
+            ctx.state(SafetyPtosState).annotations = SafetyPostAnnotations(
+                violatedPolicies=[]
+            )
+            return
         ctx.state(SafetyPtosState).annotations = safety_annotations
 
         safety_categories = safety_annotations.violatedPolicies or []

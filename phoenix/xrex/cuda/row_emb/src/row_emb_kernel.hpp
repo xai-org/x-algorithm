@@ -94,6 +94,7 @@ void launch_scatter_lookup(
 void launch_segment_reduce_rows(
     const bf16* grads,
     int64_t width,
+    const int32_t* unique,
     const int32_t* order,
     const int32_t* offsets,
     const int32_t* n_unique,
@@ -105,6 +106,7 @@ void launch_segment_reduce_rows(
 void launch_owner_reduce_rows(
     bf16* grads,
     int64_t width,
+    const int32_t* unique,
     const int32_t* order,
     const int32_t* offsets,
     const int32_t* n_unique,

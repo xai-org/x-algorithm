@@ -74,6 +74,18 @@ class RecsysRowwiseAdagradOptimizer(RecsysEmbeddingOptimizer, AsyncEmbOptimizer)
             raise ValueError(f"{weight_decay_exempt_window=} must be >= 0")
         if (weight_decay_exempt_window > 0 or stochastic_rounding) and not lazy_decay:
             raise ValueError("weight_decay_exempt_window and stochastic_rounding need lazy_decay")
+        if lazy_decay and half_life_steps is not None:
+            if half_life_steps <= 0 or not (
+                _LN2 / half_life_steps >= float(jnp.finfo(jnp.float32).tiny)
+            ):
+                raise ValueError(
+                    "lazy_decay with half_life_steps needs finite half_life_steps > 0 "
+                    "with float32-normal decay rate"
+                )
+            if initial_accumulator_value != 0.0:
+                raise ValueError(
+                    "lazy_decay with half_life_steps needs initial_accumulator_value == 0.0"
+                )
         self._learning_rate = learning_rate
         self._eps = eps
         self._initial_accumulator_value = initial_accumulator_value
@@ -266,10 +278,13 @@ class RecsysRowwiseAdagradOptimizer(RecsysEmbeddingOptimizer, AsyncEmbOptimizer)
             current_step = full_state.step
             small_last_step = full_state.last_step["table"][unique_tokens]
             delta = jnp.maximum(0, current_step - small_last_step)
+        bias_correction_factor: float | jax.Array = 1.0
         if self._decay_rate is not None:
             if self._lazy_decay:
-                assert delta is not None
+                assert delta is not None and full_state.step is not None
                 decay_factor = jnp.exp(-delta * self._decay_rate)
+                step = jnp.maximum(0.0, full_state.step.astype(jnp.float32))
+                bias_correction_factor = -jnp.expm1(-self._decay_rate * (step + 1.0))
             else:
                 decay_factor = self.decay_factor
             small_accum = small_accum * decay_factor
@@ -277,7 +292,7 @@ class RecsysRowwiseAdagradOptimizer(RecsysEmbeddingOptimizer, AsyncEmbOptimizer)
         g = grads.x.astype(jnp.float32)
         row_mean_sq = jnp.mean(g**2, axis=-1)
         new_small_accum = small_accum + row_mean_sq
-        scale = 1.0 / (jnp.sqrt(new_small_accum) + eps)
+        scale = 1.0 / (jnp.sqrt(new_small_accum / bias_correction_factor) + eps)
         update = -self._learning_rate * scale[:, None] * g
 
         wd_factor = None

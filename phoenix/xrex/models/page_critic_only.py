@@ -57,6 +57,14 @@ def _diag_overlap_features(
     return overlap_features(same_author.any(axis=-1), cpl.max(axis=-1), sids_sorted.shape[-1])
 
 
+def _open_pool_zscore(q: jax.Array, open_mask: jax.Array, eps: float) -> jax.Array:
+    m = open_mask.astype(jnp.float32)
+    n = jnp.maximum(m.sum(axis=-1, keepdims=True), 1.0)
+    mean = (q * m).sum(axis=-1, keepdims=True) / n
+    var = (jnp.square(q - mean) * m).sum(axis=-1, keepdims=True) / n
+    return (q - mean) / (jnp.sqrt(var) + eps)
+
+
 class PageCriticTransformer(hk.Module):
     def __init__(self, config: PageCriticOnlyConfig, name: str = "page_critic_only"):
         super().__init__(name=name)
@@ -204,6 +212,7 @@ class PageCriticTransformer(hk.Module):
         nu_author: jax.Array | float,
         nu_sid: jax.Array | float,
         prior_tau: jax.Array | float,
+        q_norm_eps: float | None = None,
     ) -> PageDecodeOutputs:
         B, P, _ = pool_emb.shape
         T = max_steps
@@ -239,6 +248,8 @@ class PageCriticTransformer(hk.Module):
             q = self.q_head(
                 jnp.broadcast_to(state, (*keys.shape[:2], state.shape[-1])), keys, feats
             )
+            if q_norm_eps is not None:
+                q = _open_pool_zscore(q, pool_mask & ~picked_mask, q_norm_eps)
             utility = prior + q / eta - nu_author * run_author - nu_sid * run_cpl
             logits = jnp.where(picked_mask | ~pool_mask, -jnp.inf, utility)
             gumbel = jax.random.gumbel(jax.random.fold_in(rng, t), logits.shape, jnp.float32)

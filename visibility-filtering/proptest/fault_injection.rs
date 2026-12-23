@@ -13,7 +13,7 @@ use crate::models::{
 };
 use crate::post_evaluator::NoTrace;
 use crate::result_label::{filter_label, state_label};
-use crate::rules::{ACCEPTED_BEST_EFFORT_READS, QuoteEntries, SafetyLevel};
+use crate::rules::{ACCEPTED_BEST_EFFORT_READS, QuoteEntries, RuleEngine, SafetyLevel};
 use crate::treatment;
 use std::sync::Arc;
 use vf_pb::tweet_evaluation::Outcome;
@@ -126,7 +126,7 @@ struct BestEffortCase {
 }
 
 impl BestEffortCase {
-    fn generate(rng: &mut Rng) -> Self {
+    fn generate(rng: &mut Rng, engine: &RuleEngine) -> Self {
         let healthy = WorldSpec::generate(rng, false);
         let level = *rng.choose(&post_levels());
         let mut faults = FaultSpec::default();
@@ -147,28 +147,9 @@ impl BestEffortCase {
         if rng.weighted(1, 2) && !healthy.authors.is_empty() {
             faults.missing_graphs.push(Graph::Follows);
         }
-        let best_effort_viewer_edges = match level {
-            SafetyLevel::TimelineHomeHydration
-            | SafetyLevel::TimelineHomePromotedHydration
-            | SafetyLevel::DesTweetDetail => true,
-            SafetyLevel::FilterAll
-            | SafetyLevel::TimelineHome
-            | SafetyLevel::TimelineHomeRecommendations
-            | SafetyLevel::ImmersiveExpandedRecommendations
-            | SafetyLevel::QuotedTweetRules
-            | SafetyLevel::NotificationsFollow
-            | SafetyLevel::NotificationsWriterV2
-            | SafetyLevel::SearchTop
-            | SafetyLevel::SearchLatest
-            | SafetyLevel::SearchPhoto
-            | SafetyLevel::SearchVideo => false,
-        };
-        if best_effort_viewer_edges && rng.weighted(1, 2) {
-            let graph = if rng.bool() {
-                Graph::Follows
-            } else {
-                Graph::Blocks
-            };
+        let best_effort_viewer_edges = engine.plan(level).best_effort_flock_graphs();
+        if !best_effort_viewer_edges.is_empty() && rng.weighted(1, 2) {
+            let graph = *rng.choose(&best_effort_viewer_edges);
             if rng.bool() {
                 faults.failed_graphs.push(graph);
             } else {
@@ -406,6 +387,7 @@ async fn arbitrary_fault_subsets_never_panic_and_preserve_request_order() {
                         match treatment::evaluate_tweets_state(
                             &expected.evaluation,
                             case.level,
+                            expected.placement,
                             &policies,
                         ) {
                             Some(state) => {
@@ -486,10 +468,11 @@ async fn arbitrary_fault_subsets_never_panic_and_preserve_request_order() {
 #[tokio::test(start_paused = true)]
 async fn best_effort_faults_never_partial_or_unresolve_and_respect_fail_open_direction() {
     let harness = Arc::new(WorldHarness::new());
+    let gen_harness = Arc::clone(&harness);
     check_async_prop(
         "best_effort_faults_never_partial_or_unresolve_and_respect_fail_open_direction",
         100,
-        BestEffortCase::generate,
+        move |rng| BestEffortCase::generate(rng, gen_harness.rule_engine()),
         |case| {
             let harness = Arc::clone(&harness);
             async move {

@@ -59,30 +59,6 @@ impl<'a> RuleContext<'a> {
     }
 
     #[inline]
-    pub(super) fn for_post_author(
-        viewer: &'a ViewerFeatures,
-        candidate: &'a PostCandidate,
-        user_reads: Hydrators,
-        placement: Placement,
-        countries: ViewerCountryMatch,
-    ) -> Self {
-        Self {
-            viewer,
-            author: &candidate.author,
-            edges: candidate.edges,
-            quote: None,
-            post: None,
-            failed: candidate.failed.intersection(user_reads),
-            placement,
-            countries,
-            #[cfg(test)]
-            hydrated: Hydrators::all(),
-            #[cfg(test)]
-            allowed: Hydrators::all(),
-        }
-    }
-
-    #[inline]
     pub(super) fn for_user(
         viewer: &'a ViewerFeatures,
         user: &'a UserCandidate,

@@ -62,6 +62,7 @@ tower = { workspace = true }
 zstd = { workspace = true }
 tonic-reflection = { workspace = true }
 xai-recsys = { workspace = true }
+xai-recsys-grpc-middleware = { workspace = true }
 xai-recsys-proto = { workspace = true }
 xai-recsys-server = { workspace = true }
 xai-recsys-sid-proto = { workspace = true }

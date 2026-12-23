@@ -187,6 +187,9 @@ pub struct ScoredPostsQuery {
         Arc<OnceLock<Arc<crate::util::video_carousel_ctr_model::CtrModel>>>,
     #[serde(skip)]
     pub served_post_score_infos: Arc<OnceLock<HashMap<u64, xai_recsys_proto::ScoreInfo>>>,
+    #[serde(default)]
+    pub disallowed_restricted_content_categories:
+        Vec<xai_core_entities::entities::RestrictedContentCategory>,
 }
 
 pub use xai_candidate_pipeline::component_library::clients::strato_client::UserDemographics;
@@ -325,7 +328,13 @@ impl ScoredPostsQuery {
             video_carousel: Arc::new(OnceLock::new()),
             video_carousel_ctr_model: Arc::new(OnceLock::new()),
             served_post_score_infos: Arc::new(OnceLock::new()),
+            disallowed_restricted_content_categories: Vec::new(),
         }
+    }
+
+    pub fn is_licensed_gambling_disallowed(&self) -> bool {
+        self.disallowed_restricted_content_categories
+            .contains(&xai_core_entities::entities::RestrictedContentCategory::LicensedGambling)
     }
 
     pub fn is_topic_request(&self) -> bool {

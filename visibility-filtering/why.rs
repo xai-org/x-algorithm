@@ -222,7 +222,7 @@ impl Why {
                         evaluation.verdict().limited_engagement_reasons(),
                         &Metrics::none(),
                     );
-                    evaluate_tweets_label(&evaluation, level, &policies)
+                    evaluate_tweets_label(&evaluation, level, requested.placement, &policies)
                 }
             },
         };

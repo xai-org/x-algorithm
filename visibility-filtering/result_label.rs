@@ -5,7 +5,9 @@ use crate::rules::SafetyLevel;
 use crate::treatment;
 use std::fmt::Debug;
 use xai_visibility_filtering_proto as vf_pb;
-use xai_x_thrift::action::Action;
+use xai_x_thrift::action::{
+    Action, AnyInterstitial, Interstitial, InterstitialReason, TweetInterstitial,
+};
 use xai_x_thrift::get_tweet_fields::TweetFieldsResultState;
 use xai_x_thrift::safety_result::FilteredReason;
 
@@ -54,6 +56,7 @@ pub(crate) fn renders_alike(vf: &Label, tweetypie: &Label) -> bool {
         || (vf.0 == <&str>::from(Class::BareDrop)
             && tweetypie.0 == <&str>::from(Class::Drop)
             && !SCREENED_DROPS.contains(&tweetypie.1.as_str()))
+        || (vf.0 == <&str>::from(Class::Allow) && tweetypie.0 == "avoid")
 }
 
 pub(crate) fn label(class: Class, reason: impl Into<String>) -> Label {
@@ -150,9 +153,10 @@ pub(crate) fn search_label(result: &vf_pb::SearchVisibilityResult) -> Label {
 pub(crate) fn evaluate_tweets_label(
     evaluation: &Evaluation,
     level: SafetyLevel,
+    placement: crate::models::Placement,
     policies: &LimitedActionsPolicies,
 ) -> Label {
-    treatment::evaluate_tweets_state(evaluation, level, policies)
+    treatment::evaluate_tweets_state(evaluation, level, placement, policies)
         .map_or_else(|| label(Class::Failed, NONE), |state| state_label(&state))
 }
 
@@ -206,13 +210,73 @@ pub(crate) fn state_label(state: &TweetFieldsResultState) -> Label {
     }
 }
 
+pub(crate) fn without_avoid_label(state: &TweetFieldsResultState) -> Label {
+    let TweetFieldsResultState::Found(found) = state else {
+        return state_label(state);
+    };
+    let Some(FilteredReason::SafetyResult(result)) = &found.suppress_reason else {
+        return state_label(state);
+    };
+    if result.reason.is_some() {
+        return state_label(state);
+    }
+    let Action::TweetInterstitial(TweetInterstitial {
+        interstitial,
+        soft_intervention: None,
+        limited_engagements,
+        downrank_hometimeline: None,
+        avoid: Some(_),
+        media_action: None,
+        tweet_visibility_nudge: None,
+        abusive_quality: None,
+        appealable: None,
+        all_media_visibility_results,
+    }) = &result.action
+    else {
+        return state_label(state);
+    };
+    match (
+        interstitial,
+        limited_engagements,
+        all_media_visibility_results,
+    ) {
+        (None, None, None) => label(Class::Allow, NONE),
+        (None, Some(le), None) => ("limited_engagements".to_string(), debug_label(le).1),
+        (None, None, Some(media)) => (
+            "composed_media_visibility_results".to_string(),
+            debug_label(media).1,
+        ),
+        (
+            Some(AnyInterstitial::Interstitial(Interstitial {
+                reason: Some(InterstitialReason::ContainsNsfwMedia(true)),
+                localized_message: None,
+            })),
+            None,
+            None,
+        ) => label(Class::Suppressed, "contain_nsfw_media"),
+        _ => state_label(state),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xai_x_thrift::action::{
+        Avoid, AvoidReason, BlurredImageInterstitial, ComposedMediaVisibilityActions,
+        ConversationControl, LimitedEngagementReason, LimitedEngagements, LocalizedMessage,
+        MediaInterstitial, StaleTweet,
+    };
+    use xai_x_thrift::get_tweet_fields::TweetFieldsResultFound;
+    use xai_x_thrift::safety_result::{SafetyResult, SafetyResultReason};
 
     #[test]
-    fn renders_alike_matches_only_vf_bare_drop_to_an_unscreened_tweetypie_drop() {
+    fn renders_alike_matches_bare_drop_to_unscreened_drop_and_allow_to_avoid() {
         let bare_drop = label(Class::BareDrop, NONE);
+        let allow = label(Class::Allow, NONE);
+        let avoid = (
+            "avoid".to_string(),
+            "might_not_be_suitable_for_ads".to_string(),
+        );
         let deactivated = label(Class::Drop, "author_is_deactivated");
         let suspended = label(Class::Drop, "author_is_suspended");
         for (vf, tweetypie, alike) in [
@@ -221,11 +285,117 @@ mod tests {
             (&deactivated, &bare_drop, false),
             (&suspended, &deactivated, false),
             (&suspended, &suspended, true),
+            (&allow, &avoid, true),
+            (&avoid, &allow, false),
+            (&bare_drop, &avoid, false),
         ] {
             assert_eq!(
                 renders_alike(vf, tweetypie),
                 alike,
                 "vf {vf:?}, tweetypie {tweetypie:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_avoid_label_unwraps_only_single_action_avoid_composites() {
+        let found = |reason, ti| {
+            TweetFieldsResultState::Found(TweetFieldsResultFound::new(Some(
+                FilteredReason::SafetyResult(SafetyResult::new(
+                    reason,
+                    Action::TweetInterstitial(ti),
+                )),
+            )))
+        };
+        let avoid = || Some(Avoid::new(AvoidReason::ContainsNsfwMedia(true), None, None));
+        let limit = |reason| Some(LimitedEngagements::new(reason, None, None));
+        let conv = || {
+            limit(LimitedEngagementReason::ConversationControl(
+                ConversationControl::new(),
+            ))
+        };
+        let stale = || limit(LimitedEngagementReason::StaleTweet(StaleTweet::new()));
+        let blur = || {
+            Some(ComposedMediaVisibilityActions::new(Box::new(
+                MediaInterstitial::BlurredImageInterstitial(BlurredImageInterstitial::new(
+                    InterstitialReason::Nudity(true),
+                    None,
+                    None,
+                    None,
+                )),
+            )))
+        };
+        let nsfw = |msg| {
+            Some(AnyInterstitial::Interstitial(Interstitial::new(
+                InterstitialReason::ContainsNsfwMedia(true),
+                msg,
+            )))
+        };
+        let ti = |interstitial, limited_engagements, all_media_visibility_results, avoid| {
+            TweetInterstitial {
+                interstitial,
+                limited_engagements,
+                all_media_visibility_results,
+                avoid,
+                ..TweetInterstitial::default()
+            }
+        };
+
+        let cases = [
+            (
+                found(None, ti(None, conv(), None, avoid())),
+                ("limited_engagements", "conversation_control"),
+            ),
+            (
+                found(None, ti(None, stale(), None, avoid())),
+                ("limited_engagements", "stale_tweet"),
+            ),
+            (
+                found(None, ti(None, None, blur(), avoid())),
+                ("composed_media_visibility_results", "nudity"),
+            ),
+            (
+                found(None, ti(nsfw(None), None, None, avoid())),
+                ("suppressed", "contain_nsfw_media"),
+            ),
+            (found(None, ti(None, None, None, avoid())), ("allow", NONE)),
+            (
+                found(None, ti(None, conv(), blur(), avoid())),
+                ("tweet_interstitial", "conversation_control"),
+            ),
+            (
+                found(
+                    None,
+                    ti(
+                        nsfw(Some(LocalizedMessage::new(
+                            "Sensitive".into(),
+                            "en".into(),
+                            None,
+                        ))),
+                        None,
+                        None,
+                        avoid(),
+                    ),
+                ),
+                ("tweet_interstitial", "contains_nsfw_media"),
+            ),
+            (
+                found(
+                    Some(SafetyResultReason::FOSNR_HATEFUL_CONDUCT),
+                    ti(None, conv(), None, avoid()),
+                ),
+                ("tweet_interstitial", "safety_result_reason_25"),
+            ),
+            (
+                found(None, ti(None, conv(), None, None)),
+                ("tweet_interstitial", "conversation_control"),
+            ),
+        ];
+        for (state, (class, reason)) in cases {
+            assert_eq!(
+                without_avoid_label(&state),
+                (class.to_string(), reason.to_string()),
+                "{state:?}"
             );
         }
     }

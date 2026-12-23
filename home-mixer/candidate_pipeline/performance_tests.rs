@@ -44,6 +44,7 @@ impl PhoenixRetrievalClient for RetrievalFixture {
         assert_eq!(request.top_k as usize, COUNT);
         self.calls.fetch_add(1, Ordering::Relaxed);
         Ok(RetrieveTopKCandidatesResponse {
+            encoded: None,
             top_k_candidates: vec![ScoredCandidates {
                 user_id: VIEWER,
                 candidates: self

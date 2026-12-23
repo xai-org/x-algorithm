@@ -1128,6 +1128,7 @@ class RecsysTrainer(Trainer):
                 ads_head_masking=self.model_config.ads_head_masking,
                 enable_platform_metrics=self.model_config.enable_platform_metrics,
                 enable_broadcast_metrics=self.model_config.enable_broadcast_metrics,
+                enable_entry_metrics=self.model_config.entry_token.enabled,
                 metric_mask_keys=self.model_config.metric_mask_keys,
             ).keys()
         )
@@ -2253,10 +2254,9 @@ class RecsysTrainer(Trainer):
 
         resume_position = self._data_position
         self._data_position = None
+        loaded_ckpt = getattr(self, "_loaded_checkpoint", None) or ctx.checkpoint
         should_reset_data = (
-            self.reset_data_position
-            and ctx.checkpoint is not None
-            and ctx.checkpoint.is_manual_load()
+            self.reset_data_position and loaded_ckpt is not None and loaded_ckpt.is_manual_load()
         )
         if should_reset_data:
             resume_position = None

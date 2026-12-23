@@ -695,11 +695,21 @@ impl Hydrator {
         matches!(self.spec().declared.tier(), Tier::BestEffort)
     }
 
+    pub(crate) const fn available_before_follows(self) -> bool {
+        if matches!(self, Hydrator::Follows) || self.relation().is_some() {
+            return false;
+        }
+        matches!(
+            self.input_at(RequestRows::Posts),
+            None | Some(Hydrator::PureCore)
+        )
+    }
+
     pub(crate) const fn relation(self) -> Option<Relation> {
         self.spec().relation
     }
 
-    pub(super) const fn input_at(self, rows: RequestRows) -> Option<Hydrator> {
+    pub(crate) const fn input_at(self, rows: RequestRows) -> Option<Hydrator> {
         let input = self.spec_at(rows).input;
         match (input, self.relation()) {
             (None, Some(relation)) => relation.input(),
@@ -886,10 +896,26 @@ const fn stakes_fit_their_nodes() -> bool {
     true
 }
 
+const fn follows_demand_inputs_are_acyclic() -> bool {
+    let mut rest = Hydrator::VARIANTS;
+    while let [node, tail @ ..] = rest {
+        if node.available_before_follows()
+            && Hydrators::of(*node)
+                .closed(RequestRows::Posts)
+                .contains(Hydrator::Follows)
+        {
+            return false;
+        }
+        rest = tail;
+    }
+    true
+}
+
 const _: () = assert!(inputs_precede_nodes());
 const _: () = assert!(stakes_fit_their_nodes());
 const _: () = assert!(best_effort_inputs_key_only_best_effort_nodes());
 const _: () = assert!(quote_only_overrides_preserve_reads());
+const _: () = assert!(follows_demand_inputs_are_acyclic());
 const _: () = assert!(Hydrator::VARIANTS.len() <= u64::BITS as usize);
 
 const fn variants_match_discriminants() -> bool {

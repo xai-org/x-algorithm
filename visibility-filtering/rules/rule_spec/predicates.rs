@@ -22,6 +22,11 @@ pub enum Predicate {
     Post(PostLeaf),
 }
 
+pub(crate) const HRCJ_COUNTRIES: [&str; 18] = [
+    "ae", "bh", "eg", "id", "in", "jp", "kr", "kw", "lk", "my", "om", "ph", "qa", "sa", "sg", "th",
+    "tr", "vn",
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
 pub enum UserLeaf {
@@ -41,6 +46,8 @@ pub enum UserLeaf {
     ViewerNoStatedAge,
     ViewerAllowsSensitiveMedia,
     ViewerAccountOrRequestCountryIn(CountryList),
+    ViewerInHrcj,
+    ViewerRequestAndAccountCountryIs(&'static str),
     ViewerHasVerifiedBadge,
     ViewerReadOnly,
     ViewerIsSuspended,
@@ -84,6 +91,7 @@ pub enum UserLeaf {
 pub enum PostLeaf {
     TweetCreatedAfter(u64),
     TweetIsRetweet,
+    TweetIsReply,
     TweetHasLabel(SafetyLabelType),
 
     TweetNsfwUserFlag,
@@ -121,6 +129,10 @@ pub enum PostLeaf {
     ViewerIsBlockedByConversationRootAuthor,
     ViewerHasMatchingMutedKeyword,
     ViewerHasMatchingMutedKeywordExcludingFollowed,
+    ViewerHasMatchingMutedKeywordForHomeTimeline,
+    ViewerHasMatchingReplyMutedKeyword,
+    ViewerHasMatchingReplyMutedKeywordExcludingFollowed,
+    ViewerHasMatchingRestrictedKeyword,
     ViewerIsInAllowedCountry,
     ViewerMutesRetweetsFromAuthor,
     ViewerIsFollowedByConversationRootAuthor,
@@ -161,6 +173,8 @@ impl UserLeaf {
             }
             Self::ViewerAllowsSensitiveMedia
             | Self::ViewerAccountOrRequestCountryIn(_)
+            | Self::ViewerInHrcj
+            | Self::ViewerRequestAndAccountCountryIs(_)
             | Self::ViewerMentionFilterIsFollowing => Hydrators::of(H::ViewerAccount),
             Self::ViewerHasVerifiedBadge
             | Self::ViewerReadOnly
@@ -203,6 +217,11 @@ impl UserLeaf {
         let extended = || ctx.viewer_profile(H::ViewerExtendedProfile);
         let safety = || ctx.viewer_profile(H::ViewerSafety);
         let filters = || ctx.viewer_profile(H::ViewerNotificationFilters);
+        let matching_country = || {
+            account()
+                .and_then(|profile| profile.account_country_code.as_deref())
+                .filter(|&code| ctx.request_country() == Some(code))
+        };
         match self {
             Self::ViewerLoggedOut => ctx.viewer_id().is_none(),
             Self::IsQuotedInnerTweet => {
@@ -228,6 +247,10 @@ impl UserLeaf {
                 account().is_some_and(|profile| profile.allows_sensitive_media)
             }
             Self::ViewerAccountOrRequestCountryIn(list) => ctx.account_or_request_country_in(list),
+            Self::ViewerInHrcj => {
+                matching_country().is_some_and(|code| HRCJ_COUNTRIES.contains(&code))
+            }
+            Self::ViewerRequestAndAccountCountryIs(country) => matching_country() == Some(country),
             Self::ViewerHasVerifiedBadge => {
                 safety().is_some_and(|profile| profile.has_verified_badge)
             }
@@ -299,7 +322,9 @@ impl UserLeaf {
             Self::RequestCountryIn(list) | Self::ViewerAccountOrRequestCountryIn(list) => {
                 format!("{list:?}")
             }
-            Self::RequestCountryIs(country) => country.to_owned(),
+            Self::RequestCountryIs(country) | Self::ViewerRequestAndAccountCountryIs(country) => {
+                country.to_owned()
+            }
             Self::ClientVerifyBlurSupportIs(support) => format!("{support:?}"),
             Self::ClientHas(switch) => <&str>::from(switch).to_owned(),
             Self::RuleSwitchEnabled(switch) => <&str>::from(switch).to_owned(),
@@ -313,6 +338,7 @@ impl UserLeaf {
             | Self::ViewerUnderage
             | Self::ViewerNoStatedAge
             | Self::ViewerAllowsSensitiveMedia
+            | Self::ViewerInHrcj
             | Self::ViewerHasVerifiedBadge
             | Self::ViewerReadOnly
             | Self::ViewerIsSuspended
@@ -359,6 +385,7 @@ impl PostLeaf {
             Self::TweetHasDmcaMedia | Self::TweetMediaGeoRestrictedInRequestCountry => true,
             Self::TweetCreatedAfter(_)
             | Self::TweetIsRetweet
+            | Self::TweetIsReply
             | Self::TweetHasLabel(_)
             | Self::TweetNsfwUserFlag
             | Self::TweetNsfwAdminFlag
@@ -389,6 +416,10 @@ impl PostLeaf {
             | Self::ViewerIsBlockedByConversationRootAuthor
             | Self::ViewerHasMatchingMutedKeyword
             | Self::ViewerHasMatchingMutedKeywordExcludingFollowed
+            | Self::ViewerHasMatchingMutedKeywordForHomeTimeline
+            | Self::ViewerHasMatchingReplyMutedKeyword
+            | Self::ViewerHasMatchingReplyMutedKeywordExcludingFollowed
+            | Self::ViewerHasMatchingRestrictedKeyword
             | Self::ViewerIsInAllowedCountry
             | Self::ViewerMutesRetweetsFromAuthor
             | Self::ViewerIsFollowedByConversationRootAuthor
@@ -403,7 +434,7 @@ impl PostLeaf {
         use Hydrator as H;
         match self {
             Self::TweetCreatedAfter(_) => Hydrators::empty(),
-            Self::TweetIsRetweet => Hydrators::of(H::PureCore),
+            Self::TweetIsRetweet | Self::TweetIsReply => Hydrators::of(H::PureCore),
             Self::TweetHasLabel(_) => Hydrators::of(H::TweetSafetyLabels),
             Self::TweetNsfwUserFlag
             | Self::TweetNsfwAdminFlag
@@ -442,7 +473,11 @@ impl PostLeaf {
                 Hydrators::BLOCKED_BY_CONVERSATION_ROOT_AUTHOR
             }
             Self::ViewerHasMatchingMutedKeyword
-            | Self::ViewerHasMatchingMutedKeywordExcludingFollowed => {
+            | Self::ViewerHasMatchingMutedKeywordExcludingFollowed
+            | Self::ViewerHasMatchingMutedKeywordForHomeTimeline
+            | Self::ViewerHasMatchingReplyMutedKeyword
+            | Self::ViewerHasMatchingReplyMutedKeywordExcludingFollowed
+            | Self::ViewerHasMatchingRestrictedKeyword => {
                 Hydrators::of(H::Tweet).with(H::ViewerMutedKeywords)
             }
             Self::ViewerIsInAllowedCountry => {
@@ -475,6 +510,7 @@ impl PostLeaf {
                 .post(H::PureCore)
                 .and_then(|p| p.source_tweet_id)
                 .is_some(),
+            Self::TweetIsReply => ctx.post(H::PureCore).is_some_and(|p| p.is_reply),
             Self::TweetHasLabel(label) => ctx
                 .post(H::TweetSafetyLabels)
                 .is_some_and(|post| post.safety_labels.has_label(label)),
@@ -598,6 +634,30 @@ impl PostLeaf {
                         .notification_muted_keywords
                         .mutes_excluding_followed(&tweet.text)
                 }),
+            Self::ViewerHasMatchingMutedKeywordForHomeTimeline => tweet()
+                .zip(ctx.viewer_profile(H::ViewerMutedKeywords))
+                .is_some_and(|(tweet, profile)| {
+                    profile.home_timeline_muted_keywords.mutes(&tweet.text)
+                }),
+            Self::ViewerHasMatchingReplyMutedKeyword => tweet()
+                .zip(ctx.viewer_profile(H::ViewerMutedKeywords))
+                .is_some_and(|(tweet, profile)| {
+                    profile
+                        .reply_muted_keywords
+                        .matched_from_anyone(&tweet.text)
+                        .is_some()
+                }),
+            Self::ViewerHasMatchingReplyMutedKeywordExcludingFollowed => tweet()
+                .zip(ctx.viewer_profile(H::ViewerMutedKeywords))
+                .is_some_and(|(tweet, profile)| {
+                    profile
+                        .reply_muted_keywords
+                        .matched_excluding_followed(&tweet.text)
+                        .is_some()
+                }),
+            Self::ViewerHasMatchingRestrictedKeyword => tweet()
+                .zip(ctx.viewer_profile(H::ViewerMutedKeywords))
+                .is_some_and(|(tweet, profile)| profile.restricted_keywords.matches(&tweet.text)),
             Self::ViewerIsInAllowedCountry => control()
                 .zip(
                     ctx.post(H::ViewerCountry)
@@ -623,6 +683,7 @@ impl PostLeaf {
             Self::TweetHasLabel(label) | Self::ReactedToPostHasLabel(label) => spelled_label(label),
             Self::TweetHasConversationControl(arm) => format!("{arm:?}"),
             Self::TweetIsRetweet
+            | Self::TweetIsReply
             | Self::TweetNsfwUserFlag
             | Self::TweetNsfwAdminFlag
             | Self::TweetHasDmcaMedia
@@ -652,6 +713,10 @@ impl PostLeaf {
             | Self::ViewerIsBlockedByConversationRootAuthor
             | Self::ViewerHasMatchingMutedKeyword
             | Self::ViewerHasMatchingMutedKeywordExcludingFollowed
+            | Self::ViewerHasMatchingMutedKeywordForHomeTimeline
+            | Self::ViewerHasMatchingReplyMutedKeyword
+            | Self::ViewerHasMatchingReplyMutedKeywordExcludingFollowed
+            | Self::ViewerHasMatchingRestrictedKeyword
             | Self::ViewerIsInAllowedCountry
             | Self::ViewerMutesRetweetsFromAuthor
             | Self::ViewerIsFollowedByConversationRootAuthor

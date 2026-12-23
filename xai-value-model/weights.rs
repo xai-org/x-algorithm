@@ -41,6 +41,12 @@ pub struct ValueModelWeights {
     pub user_video_continuation: f64,
     pub profile_visit_secs: f64,
     pub future_time_5m: f64,
+    pub dormant_in_network_favorite: f64,
+    pub dormant_in_network_dwell: f64,
+    pub dormant_in_network_large_dwell: f64,
+    pub dormant_in_network_large_favorite: f64,
+    pub dormant_in_network_retweet: f64,
+    pub dormant_in_network_favorite_or_retweet: f64,
     pub min_video_duration_ms: i32,
     pub enable_quoted_vqv_duration_check: bool,
     pub bidirectional_follow_reply_weight_boost: f64,
@@ -78,6 +84,12 @@ impl ValueModelWeights {
             + self.post_unexplored
             + self.post_video
             + self.grok_analyze
+            + self.dormant_in_network_favorite
+            + self.dormant_in_network_dwell
+            + self.dormant_in_network_large_dwell
+            + self.dormant_in_network_large_favorite
+            + self.dormant_in_network_retweet
+            + self.dormant_in_network_favorite_or_retweet
     }
 
     pub fn negative_sum(&self) -> f64 {
@@ -155,7 +167,7 @@ impl ValueModelWeights {
         self
     }
 
-    fn weights_mut(&mut self) -> [(&'static str, &mut f64); 31] {
+    fn weights_mut(&mut self) -> [(&'static str, &mut f64); 37] {
         [
             ("favorite", &mut self.favorite),
             ("reply", &mut self.reply),
@@ -183,6 +195,30 @@ impl ValueModelWeights {
             ("post_video", &mut self.post_video),
             ("grok_analyze", &mut self.grok_analyze),
             ("completion", &mut self.completion),
+            (
+                "dormant_in_network_favorite",
+                &mut self.dormant_in_network_favorite,
+            ),
+            (
+                "dormant_in_network_dwell",
+                &mut self.dormant_in_network_dwell,
+            ),
+            (
+                "dormant_in_network_large_dwell",
+                &mut self.dormant_in_network_large_dwell,
+            ),
+            (
+                "dormant_in_network_large_favorite",
+                &mut self.dormant_in_network_large_favorite,
+            ),
+            (
+                "dormant_in_network_retweet",
+                &mut self.dormant_in_network_retweet,
+            ),
+            (
+                "dormant_in_network_favorite_or_retweet",
+                &mut self.dormant_in_network_favorite_or_retweet,
+            ),
             ("not_interested", &mut self.not_interested),
             ("block_author", &mut self.block_author),
             ("mute_author", &mut self.mute_author),

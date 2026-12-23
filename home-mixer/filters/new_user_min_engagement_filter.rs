@@ -2,7 +2,7 @@ use crate::models::candidate::PostCandidate;
 use crate::models::query::ScoredPostsQuery;
 use crate::params::{
     EnableNewUserMinEngagementFilter, NewUserMinEngagementFilterConditions,
-    NewUserMinEngagementFilterMaxAccountAgeSecs, NewUserMinEngagementFilterMaxResurrectionAgeSecs,
+    NewUserMinEngagementFilterMaxAccountAgeSecs, NewUserMinEngagementFilterMaxScoringSeqLength,
     NewUserMinEngagementFilterMetric, NewUserMinEngagementFilterUseRatio,
     NewUserMinEngagementThreshold,
 };
@@ -154,7 +154,8 @@ impl Condition {
 impl Filter<ScoredPostsQuery, PostCandidate> for NewUserMinEngagementFilter {
     fn enable(&self, query: &ScoredPostsQuery) -> bool {
         query.params.get(EnableNewUserMinEngagementFilter)
-            && (within_account_age(query) || within_resurrection_window(query))
+            && within_account_age(query)
+            && below_max_scoring_seq_length(query)
     }
 
     fn filter(
@@ -277,17 +278,20 @@ fn within_account_age(query: &ScoredPostsQuery) -> bool {
         .unwrap_or(false)
 }
 
-fn within_resurrection_window(query: &ScoredPostsQuery) -> bool {
-    let max_age_secs = query
+fn below_max_scoring_seq_length(query: &ScoredPostsQuery) -> bool {
+    let max_length = query
         .params
-        .get(NewUserMinEngagementFilterMaxResurrectionAgeSecs);
-    match query.resurrection_time_ms {
-        Some(ts_ms) => {
-            let age_ms = query.request_time_ms - ts_ms;
-            age_ms >= 0 && age_ms < (max_age_secs as i64) * 1000
-        }
-        None => false,
-    }
+        .get(NewUserMinEngagementFilterMaxScoringSeqLength);
+    max_length == 0 || scoring_sequence_length(query).is_none_or(|length| length < max_length)
+}
+
+fn scoring_sequence_length(query: &ScoredPostsQuery) -> Option<u64> {
+    query
+        .scoring_sequence
+        .as_ref()?
+        .metadata
+        .as_ref()
+        .map(|metadata| metadata.length)
 }
 
 fn raw_metric_value(candidate: &PostCandidate, metric: Metric) -> Option<f64> {

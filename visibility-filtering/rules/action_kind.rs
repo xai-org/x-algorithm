@@ -7,6 +7,8 @@ pub(crate) enum ActionKind {
     Appealable,
     Drop,
     Tombstone,
+    FosnrSoftIntervention,
+    FosnrInterstitial,
     LabelInterstitial,
     MediaRestriction,
     SoftIntervention,
@@ -26,6 +28,7 @@ impl ActionKind {
             Self::Appealable => 18,
             Self::Drop => 17,
             Self::Tombstone => 16,
+            Self::FosnrSoftIntervention | Self::FosnrInterstitial => 13,
             Self::LabelInterstitial => 11,
             Self::MediaRestriction => 10,
             Self::SoftIntervention => 8,
@@ -38,7 +41,12 @@ impl ActionKind {
             Self::LabelInterstitial => filled.label_interstitial,
             Self::MediaRestriction => filled.media,
             Self::SoftIntervention => filled.label_interstitial || filled.media,
-            Self::Appealable | Self::Drop | Self::Tombstone | Self::LimitedEngagement => false,
+            Self::Appealable
+            | Self::Drop
+            | Self::Tombstone
+            | Self::FosnrSoftIntervention
+            | Self::FosnrInterstitial
+            | Self::LimitedEngagement => false,
         }
     }
 
@@ -47,14 +55,23 @@ impl ActionKind {
             Self::LabelInterstitial => filled.label_interstitial,
             Self::MediaRestriction => filled.media,
             Self::LimitedEngagement => filled.engagement,
-            Self::Appealable | Self::Drop | Self::Tombstone | Self::SoftIntervention => false,
+            Self::Appealable
+            | Self::Drop
+            | Self::Tombstone
+            | Self::FosnrSoftIntervention
+            | Self::FosnrInterstitial
+            | Self::SoftIntervention => false,
         };
         !own_slot_filled && !self.suppressed_by(filled)
     }
 
     pub(super) const fn bucket(self) -> Bucket {
         match self {
-            Self::Appealable | Self::Drop | Self::Tombstone => Bucket::Withholding,
+            Self::Appealable
+            | Self::Drop
+            | Self::Tombstone
+            | Self::FosnrSoftIntervention
+            | Self::FosnrInterstitial => Bucket::Withholding,
             Self::LabelInterstitial | Self::MediaRestriction | Self::SoftIntervention => {
                 Bucket::Media
             }
@@ -67,23 +84,12 @@ impl ActionKind {
             Self::Appealable => VerdictAction::Appealable,
             Self::Drop => VerdictAction::Drop,
             Self::Tombstone => VerdictAction::Tombstone,
-            Self::LabelInterstitial | Self::MediaRestriction => VerdictAction::Interstitial,
-            Self::SoftIntervention => VerdictAction::SoftIntervention,
+            Self::FosnrInterstitial | Self::LabelInterstitial | Self::MediaRestriction => {
+                VerdictAction::Interstitial
+            }
+            Self::FosnrSoftIntervention | Self::SoftIntervention => VerdictAction::SoftIntervention,
             Self::LimitedEngagement => VerdictAction::LimitedEngagement,
         }
-    }
-
-    #[cfg(test)]
-    pub(super) const fn ends_the_fold(self) -> bool {
-        matches!(
-            self,
-            Self::Appealable | Self::Drop | Self::Tombstone | Self::SoftIntervention
-        )
-    }
-
-    #[cfg(test)]
-    pub(super) const fn lands_in_fosnr(self) -> bool {
-        matches!(self, Self::Appealable | Self::SoftIntervention)
     }
 
     #[cfg(test)]
@@ -92,6 +98,8 @@ impl ActionKind {
             Self::Appealable => ("appealable", "fosnr"),
             Self::Drop => ("drop", "withholding"),
             Self::Tombstone => ("tombstone", "withholding"),
+            Self::FosnrSoftIntervention => ("fosnr soft intervention", "fosnr"),
+            Self::FosnrInterstitial => ("fosnr interstitial", "fosnr"),
             Self::LabelInterstitial => ("label interstitial", "label-interstitial"),
             Self::MediaRestriction => ("media restriction", "media"),
             Self::SoftIntervention => ("soft intervention", "fosnr"),

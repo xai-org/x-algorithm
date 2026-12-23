@@ -1,8 +1,8 @@
 use super::{Role, Row, Subject};
-use crate::models::{AuthorFeatures, PostCandidate, SafetyLabelType, Verdict};
-use crate::rules::fixtures::{allow, appealed, author_candidate, candidate, dropped};
+use crate::models::{AuthorFeatures, PostCandidate, SafetyLabelType, TombstoneReason, Verdict};
+use crate::rules::fixtures::{allow, appealed, author_candidate, candidate, dropped, tombstoned};
 use crate::rules::SafetyLevel::{
-    TimelineHome, TimelineHomeHydration, TimelineHomePromotedHydration,
+    ConversationFocalTweet, TimelineHome, TimelineHomeHydration, TimelineHomePromotedHydration,
 };
 use xai_visibility_filtering::models::FilteredReason;
 use xai_x_thrift::action::AppealablePolicy;
@@ -47,6 +47,14 @@ pub(super) fn rows() -> Vec<Row> {
                     TimelineHomePromotedHydration,
                     Role::InnerQuoted(Box::new(Role::NonFollower)),
                     allow(),
+                ),
+                (
+                    ConversationFocalTweet,
+                    Role::each([Role::NonFollower, Role::Follower, Role::Author]),
+                    tombstoned(
+                        TombstoneReason::SuspendedAuthor,
+                        "suspended_author/tombstone",
+                    ),
                 ),
             ],
         },
@@ -98,7 +106,17 @@ pub(super) fn rows() -> Vec<Row> {
                 ),
                 (Role::Author, allow()),
             ],
-            at: vec![(TimelineHomePromotedHydration, Role::NonFollower, allow())],
+            at: vec![
+                (TimelineHomePromotedHydration, Role::NonFollower, allow()),
+                (
+                    ConversationFocalTweet,
+                    Role::each([Role::NonFollower, Role::Follower, Role::Author]),
+                    tombstoned(
+                        TombstoneReason::DeactivatedAuthor,
+                        "deactivated_author/tombstone",
+                    ),
+                ),
+            ],
         },
         Row {
             name: "suspended_and_deactivated_author",
@@ -136,7 +154,18 @@ pub(super) fn rows() -> Vec<Row> {
                 ),
                 (Role::Author, allow()),
             ],
-            at: vec![(TimelineHomePromotedHydration, Role::NonFollower, allow())],
+            at: vec![
+                (TimelineHomePromotedHydration, Role::NonFollower, allow()),
+                (
+                    ConversationFocalTweet,
+                    Role::each([Role::NonFollower, Role::Follower]),
+                    tombstoned(
+                        TombstoneReason::DeactivatedAuthor,
+                        "erased_author/tombstone/deactivated_author",
+                    ),
+                ),
+                (ConversationFocalTweet, Role::Author, allow()),
+            ],
         },
         Row {
             name: "offboarded_author",
@@ -151,7 +180,18 @@ pub(super) fn rows() -> Vec<Row> {
                 ),
                 (Role::Author, allow()),
             ],
-            at: vec![(TimelineHomePromotedHydration, Role::NonFollower, allow())],
+            at: vec![
+                (TimelineHomePromotedHydration, Role::NonFollower, allow()),
+                (
+                    ConversationFocalTweet,
+                    Role::each([Role::NonFollower, Role::Follower]),
+                    tombstoned(
+                        TombstoneReason::Unspecified,
+                        "offboarded_author/tombstone/unspecified",
+                    ),
+                ),
+                (ConversationFocalTweet, Role::Author, allow()),
+            ],
         },
         Row {
             name: "protected_author",
@@ -168,6 +208,19 @@ pub(super) fn rows() -> Vec<Row> {
                 (
                     TimelineHomePromotedHydration,
                     Role::InnerQuoted(Box::new(Role::NonFollower)),
+                    allow(),
+                ),
+                (
+                    ConversationFocalTweet,
+                    Role::each([Role::NonFollower, Role::LoggedOut]),
+                    tombstoned(
+                        TombstoneReason::ProtectedAuthor,
+                        "protected_author/tombstone",
+                    ),
+                ),
+                (
+                    ConversationFocalTweet,
+                    Role::each([Role::Follower, Role::Author]),
                     allow(),
                 ),
             ],

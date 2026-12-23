@@ -31,4 +31,10 @@ pub struct PhoenixScores {
     pub home_video_continuation_secs: Option<f64>,
     pub home_profile_visit_secs: Option<f64>,
     pub home_future_time_5m_secs: Option<f64>,
+    pub dormant_in_network_favorite_score: Option<f64>,
+    pub dormant_in_network_dwell_score: Option<f64>,
+    pub dormant_in_network_large_dwell_score: Option<f64>,
+    pub dormant_in_network_large_favorite_score: Option<f64>,
+    pub dormant_in_network_retweet_score: Option<f64>,
+    pub dormant_in_network_favorite_or_retweet_score: Option<f64>,
 }

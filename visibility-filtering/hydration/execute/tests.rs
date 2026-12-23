@@ -16,8 +16,9 @@ use crate::rules::{RuleEngine, SafetyLevel};
 use crate::scenario::{label_map, protected_user, raw, reaction_to, InRequestOrder};
 use std::collections::{BTreeSet, HashSet};
 use xai_core_entities::entities::{
-    ConversationControlArm, GizmoduckAdvancedFilters, GizmoduckMuteSettings, GizmoduckUser,
-    GizmoduckUserResult, Label, Labels, PureCoreData, Safety, UniversalQualityFiltering,
+    ConversationControlArm, GizmoduckAdvancedFilters, GizmoduckMuteSettings, GizmoduckMutedKeyword,
+    GizmoduckUser, GizmoduckUserResult, Label, Labels, MuteOption, MuteSurface, PureCoreData,
+    Safety, UniversalQualityFiltering,
 };
 use xai_x_thrift::user_labels::LabelValue;
 
@@ -669,6 +670,22 @@ async fn hydrate_quotes(
     engine.plan(level).hydrate(sources, request).await
 }
 
+fn follows_fwd_dests(sources: &InMemorySources) -> Vec<u64> {
+    let mut dests: Vec<u64> = sources
+        .selects()
+        .into_iter()
+        .flatten()
+        .filter(|q| {
+            q.graph == Graph::Follows
+                && q.direction == EdgeDirection::Forward
+                && q.from == EdgeFrom::Viewer
+        })
+        .flat_map(|q| q.destination_ids)
+        .collect();
+    dests.sort_unstable();
+    dests
+}
+
 #[tokio::test]
 async fn demand_driven_follows_skips_unneeded_lookups_across_post_levels_and_fetches_when_triggered(
 ) {
@@ -678,21 +695,6 @@ async fn demand_driven_follows_skips_unneeded_lookups_across_post_levels_and_fet
     };
 
     let fosnr = ClientCapability::DEFAULT.with(ClientSwitch::FosnrRules);
-    let follows_fwd_dests = |sources: &InMemorySources| -> Vec<u64> {
-        let mut dests: Vec<u64> = sources
-            .selects()
-            .into_iter()
-            .flatten()
-            .filter(|q| {
-                q.graph == Graph::Follows
-                    && q.direction == EdgeDirection::Forward
-                    && q.from == EdgeFrom::Viewer
-            })
-            .flat_map(|q| q.destination_ids)
-            .collect();
-        dests.sort_unstable();
-        dests
-    };
 
     let rec_sources = || {
         InMemorySources::default()
@@ -850,6 +852,113 @@ async fn demand_driven_follows_skips_unneeded_lookups_across_post_levels_and_fet
             .with(Hydrator::Mutes)
             .with(Hydrator::AuthorBlocksOuterAuthor)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn demand_driven_follows_gates_on_viewer_muted_keywords_for_explore_and_conversation_reply() {
+    use SafetyLevel::{ConversationReply, ExploreNsfwRecommendations};
+
+    let viewer_with_keywords = |keywords: Vec<GizmoduckMutedKeyword>| GizmoduckUser {
+        mute_settings: Some(GizmoduckMuteSettings {
+            muted_keywords: keywords,
+            advanced_notification_filters: GizmoduckAdvancedFilters::default(),
+        }),
+        ..Default::default()
+    };
+    let keyword = |surface: MuteSurface, exclude_followed: bool| GizmoduckMutedKeyword {
+        id: 1,
+        keyword: "spoiler".to_owned(),
+        mute_surfaces: vec![surface],
+        mute_options: exclude_followed
+            .then_some(MuteOption::ExcludeFollowingAccounts)
+            .into_iter()
+            .collect(),
+    };
+
+    let cases: [(&str, SafetyLevel, Vec<GizmoduckMutedKeyword>, &[u64]); 7] = [
+        (
+            "explore_no_muted_keywords",
+            ExploreNsfwRecommendations,
+            vec![],
+            &[],
+        ),
+        (
+            "explore_home_timeline_only_muted_keyword",
+            ExploreNsfwRecommendations,
+            vec![keyword(MuteSurface::HomeTimeline, false)],
+            &[],
+        ),
+        (
+            "explore_notifications_from_anyone_only",
+            ExploreNsfwRecommendations,
+            vec![keyword(MuteSurface::Notifications, false)],
+            &[],
+        ),
+        (
+            "explore_notifications_excluding_followed",
+            ExploreNsfwRecommendations,
+            vec![keyword(MuteSurface::Notifications, true)],
+            &[10],
+        ),
+        (
+            "conversation_reply_no_muted_keywords",
+            ConversationReply,
+            vec![],
+            &[],
+        ),
+        (
+            "conversation_reply_from_anyone_only",
+            ConversationReply,
+            vec![keyword(MuteSurface::TweetReplies, false)],
+            &[],
+        ),
+        (
+            "conversation_reply_excluding_followed",
+            ConversationReply,
+            vec![keyword(MuteSurface::TweetReplies, true)],
+            &[10],
+        ),
+    ];
+
+    let delay = BEST_EFFORT_HYDRATION_TIMEOUT / 10;
+    for (name, level, keywords, expected_dests) in cases {
+        for delayed in [
+            None,
+            Some(Source::TesPureCoreData),
+            Some(Source::GizmoduckViewer),
+        ] {
+            let mut sources = InMemorySources::default()
+                .tweet(1, 10)
+                .tweet(2, VIEWER)
+                .authors(&[10, VIEWER])
+                .viewer(VIEWER, viewer_with_keywords(keywords.clone()))
+                .edge(Graph::Follows, VIEWER, 10);
+            if let Some(source) = delayed {
+                sources = sources.fault(source, Fault::Delays(delay));
+            }
+            let scenario = executor(sources, level, Some(VIEWER));
+            let sources = scenario.sources();
+            let hydrated = scenario.hydrate(&raw_ids(&[1, 2])).await;
+            assert_eq!(
+                follows_fwd_dests(sources),
+                expected_dests,
+                "{name} delaying {delayed:?}"
+            );
+            assert!(
+                hydrated.candidates.iter().all(|c| c.failed.is_empty()),
+                "{name} delaying {delayed:?}"
+            );
+            assert_eq!(
+                hydrated.candidates[0].edges.contains(Hydrator::Follows),
+                !expected_dests.is_empty(),
+                "{name} non-author follows edge delaying {delayed:?}"
+            );
+            assert!(
+                !hydrated.candidates[1].edges.contains(Hydrator::Follows),
+                "{name} self-author skips follows delaying {delayed:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -1,8 +1,9 @@
 use super::{Role, Row, Subject};
-use crate::models::{PostCandidate, RequestFacts, TweetFeatures, ViewerFeatures};
+use crate::models::{PostCandidate, RequestFacts, TombstoneReason, TweetFeatures, ViewerFeatures};
 use crate::rules::fixtures::{
-    allow, author_viewer, candidate, dropped, tweet_candidate, viewer_in_country,
+    allow, author_viewer, candidate, dropped, tombstoned, tweet_candidate, viewer_in_country,
 };
+use crate::rules::SafetyLevel::ConversationFocalTweet;
 use xai_core_entities::entities::TakedownReason;
 use xai_visibility_filtering::models::FilteredReason;
 
@@ -29,7 +30,14 @@ pub(super) fn rows() -> Vec<Row> {
                     allow(),
                 ),
             ],
-            at: vec![],
+            at: vec![(
+                ConversationFocalTweet,
+                Role::As("in_us", viewer_in_country("us")),
+                tombstoned(
+                    TombstoneReason::LegalDemandsWithheldMedia,
+                    "legal_takedown/tombstone/legal_demands_withheld_media",
+                ),
+            )],
         },
         Row {
             name: "legal_takedown_worldwide",
@@ -135,7 +143,14 @@ pub(super) fn rows() -> Vec<Row> {
                     allow(),
                 ),
             ],
-            at: vec![],
+            at: vec![(
+                ConversationFocalTweet,
+                Role::As("in_de", viewer_in_country("de")),
+                tombstoned(
+                    TombstoneReason::LocalLawsWithheldMedia,
+                    "local_laws_takedown/tombstone/local_laws_withheld_media",
+                ),
+            )],
         },
         Row {
             name: "non_country_takedown",

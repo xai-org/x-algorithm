@@ -8,8 +8,9 @@ use xai_candidate_pipeline::query_hydrator::QueryHydrator;
 use xai_recsys_proto::{RecentSearchQueries, RecentSearchQuery};
 
 const MH_GET_TIMEOUT: Duration = Duration::from_millis(300);
-const MAX_QUERIES: usize = 16;
+const MAX_QUERIES: usize = 32;
 const EMBEDDING_BYTES: usize = 1024 * 2;
+const MAX_AGE_MS: i64 = 10 * 24 * 3600 * 1000;
 
 pub struct RecentSearchQueriesQueryHydrator {
     client: Arc<dyn RecentSearchQueriesStoreClient>,
@@ -44,10 +45,16 @@ impl QueryHydrator<ScoredPostsQuery> for RecentSearchQueriesQueryHydrator {
 }
 
 fn select(list: RecentSearchQueries, cutoff_ms: i64) -> RecentSearchQueries {
+    let lower_bound_ms = cutoff_ms.saturating_sub(MAX_AGE_MS);
     let mut queries: Vec<RecentSearchQuery> = list
         .queries
         .into_iter()
-        .filter(|q| q.timestamp_ms < cutoff_ms && q.embedding_bf16.len() == EMBEDDING_BYTES)
+        .filter(|q| {
+            q.timestamp_ms > 0
+                && q.timestamp_ms < cutoff_ms
+                && q.timestamp_ms >= lower_bound_ms
+                && q.embedding_bf16.len() == EMBEDDING_BYTES
+        })
         .map(|q| RecentSearchQuery {
             query: String::new(),
             ..q
@@ -76,12 +83,12 @@ mod tests {
         let request_time_ms = 1_000;
         let after_request = entry(5_000, EMBEDDING_BYTES);
         let wrong_embedding_size = entry(150, 8);
-        let mut queries: Vec<_> = (0..20).map(|t| entry(100 + t, EMBEDDING_BYTES)).collect();
+        let mut queries: Vec<_> = (0..40).map(|t| entry(100 + t, EMBEDDING_BYTES)).collect();
         queries.extend([after_request, wrong_embedding_size]);
         let out = select(RecentSearchQueries { queries }, request_time_ms);
 
         let ts: Vec<i64> = out.queries.iter().map(|q| q.timestamp_ms).collect();
-        assert_eq!(ts, (104..120).rev().collect::<Vec<_>>());
+        assert_eq!(ts, (108..140).rev().collect::<Vec<_>>());
         assert!(out.queries.iter().all(|q| q.query.is_empty()));
         assert!(out
             .queries

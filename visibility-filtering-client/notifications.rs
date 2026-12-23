@@ -28,6 +28,7 @@ pub enum NotificationKind {
     Quote,
     ContactJoined,
     AddedToList,
+    ListSubscription,
 }
 
 impl NotificationKind {
@@ -42,7 +43,8 @@ impl NotificationKind {
             | Self::Repost
             | Self::Quote
             | Self::ContactJoined
-            | Self::AddedToList => SafetyLevel::NOTIFICATIONS_WRITER_V2,
+            | Self::AddedToList
+            | Self::ListSubscription => SafetyLevel::NOTIFICATIONS_WRITER_V2,
         }
     }
 
@@ -61,6 +63,7 @@ impl NotificationKind {
             Kind::Quote(vf_pb::Quote { post_id }) => (Self::Quote, Some(*post_id)),
             Kind::ContactJoined(_) => (Self::ContactJoined, None),
             Kind::AddedToList(_) => (Self::AddedToList, None),
+            Kind::ListSubscription(_) => (Self::ListSubscription, None),
         }
     }
 }
@@ -85,6 +88,9 @@ pub enum Notification {
         actor_id: u64,
     },
     AddedToList {
+        actor_id: u64,
+    },
+    ListSubscription {
         actor_id: u64,
     },
 }
@@ -117,6 +123,9 @@ impl Notification {
                 (actor_id, Kind::ContactJoined(vf_pb::ContactJoined {}))
             }
             Self::AddedToList { actor_id } => (actor_id, Kind::AddedToList(vf_pb::AddedToList {})),
+            Self::ListSubscription { actor_id } => {
+                (actor_id, Kind::ListSubscription(vf_pb::ListSubscription {}))
+            }
         };
         vf_pb::Notification {
             actor_id,
@@ -361,6 +370,10 @@ mod tests {
             (
                 Notification::AddedToList { actor_id: 10 },
                 Kind::AddedToList(vf_pb::AddedToList {}),
+            ),
+            (
+                Notification::ListSubscription { actor_id: 10 },
+                Kind::ListSubscription(vf_pb::ListSubscription {}),
             ),
         ] {
             assert_eq!(

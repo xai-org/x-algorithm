@@ -4,14 +4,13 @@ use super::{
 };
 use crate::hydration::Hydration;
 use crate::models::viewer::Client;
-use crate::models::{Placement, RequestViewer, TweetId};
+use crate::models::{Placement, RequestViewer, SafetyLabelMap, TweetId};
 use crate::post_evaluator::PostEvaluation;
 use crate::result_label::{label, Class, NONE};
 use crate::rules::SafetyLevel;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::time::timeout;
-use xai_safety_label_store_proto as sls_pb;
 use xai_twittercontext_proto::TwitterContextViewer;
 
 impl Lens {
@@ -20,16 +19,20 @@ impl Lens {
         match (self, &outer.quoted) {
             (Self::Standalone | Self::Outer, _) => outer.clone(),
             (Self::InnerQuoted | Self::QuotePass, Some(quoted)) => (**quoted).clone(),
-            (Self::InnerQuoted | Self::QuotePass, None) => TpResult {
-                label: if outer.label.0 == failed_class {
+            (Self::InnerQuoted | Self::QuotePass, None) => {
+                let label = if outer.label.0 == failed_class {
                     outer.label.clone()
                 } else {
                     label(Class::Missing, NONE)
-                },
-                result: None,
-                strato_error: outer.strato_error.clone(),
-                quoted: None,
-            },
+                };
+                TpResult {
+                    renders_as: label.clone(),
+                    label,
+                    result: None,
+                    strato_error: outer.strato_error.clone(),
+                    quoted: None,
+                }
+            }
         }
     }
 }
@@ -96,7 +99,7 @@ impl TweetypieReference {
             country_code: country_code.as_deref(),
             tp,
             vf: Some(&served.outcome),
-            safety_labels: served.safety_labels.as_deref(),
+            safety_labels: served.safety_labels.as_ref(),
         }));
         BatchOutcome::Compared
     }
@@ -106,7 +109,7 @@ struct Served {
     lens: Lens,
     fetched: TweetId,
     outcome: PostEvaluation,
-    safety_labels: Option<Arc<sls_pb::SafetyLabelMap>>,
+    safety_labels: Option<SafetyLabelMap>,
 }
 
 struct EntryComparisons {
@@ -118,7 +121,7 @@ struct EntryComparisons {
 fn entry_comparisons(
     safety_level: SafetyLevel,
     outcomes: &[PostEvaluation],
-    safety_labels: impl Fn(TweetId) -> Option<Arc<sls_pb::SafetyLabelMap>>,
+    safety_labels: impl Fn(TweetId) -> Option<SafetyLabelMap>,
 ) -> Option<EntryComparisons> {
     let params = tweetypie_request_params(safety_level)?;
     let outers: HashSet<TweetId> = outcomes
@@ -146,20 +149,16 @@ fn entry_comparisons(
         if !fetched.contains(&id) {
             fetched.push(id);
         }
-        let labels = safety_labels(outcome.tweet_id);
-        if outcome.quote_pass.is_some() {
-            served.push(Served {
-                lens: Lens::QuotePass,
-                fetched: id,
-                outcome: outcome.clone(),
-                safety_labels: labels.clone(),
-            });
-        }
+        let lens = if outcome.quote_pass.is_some() {
+            Lens::QuotePass
+        } else {
+            lens
+        };
         served.push(Served {
             lens,
             fetched: id,
             outcome: outcome.clone(),
-            safety_labels: labels,
+            safety_labels: safety_labels(outcome.tweet_id),
         });
     }
     (!served.is_empty()).then_some(EntryComparisons {
@@ -171,7 +170,7 @@ fn entry_comparisons(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{compared, counted, outcome, pair};
+    use super::super::tests::{compared, counted, outcome, pair, tp};
     use super::super::{tp_failed, tp_result};
     use super::*;
     use crate::hydration::{Hydrators, Lookup};
@@ -279,42 +278,32 @@ mod tests {
             (Lens::Standalone, 3, 3),
             (Lens::InnerQuoted, 20, 2),
         ];
-        let compared_levels = [
-            (
-                SafetyLevel::TimelineHomeHydration,
+        assert_eq!(
+            selected(SafetyLevel::TimelineHomeHydration, &request),
+            Some((
                 ThriftSafetyLevel::TIMELINE_HOME_HYDRATION,
                 VISIBILITY_POLICY_USER_VISIBLE,
-            ),
-            (
-                SafetyLevel::TimelineHomePromotedHydration,
+                expected_fetched.clone(),
+                expected_served.clone(),
+            ))
+        );
+        assert_eq!(
+            selected(SafetyLevel::TimelineHomePromotedHydration, &request),
+            Some((
                 ThriftSafetyLevel::TIMELINE_HOME_PROMOTED_HYDRATION,
                 VISIBILITY_POLICY_NO_FILTERING,
-            ),
-            (
-                SafetyLevel::DesTweetDetail,
-                ThriftSafetyLevel::DES_TWEET_DETAIL,
-                VISIBILITY_POLICY_USER_VISIBLE,
-            ),
-        ];
-        for (level, thrift_level, policy) in compared_levels {
+                expected_fetched,
+                expected_served,
+            ))
+        );
+        assert_eq!(selected(SafetyLevel::TimelineHome, &request), None);
+
+        for &level in SafetyLevel::VARIANTS {
             assert_eq!(
-                selected(level, &request),
-                Some((
-                    thrift_level,
-                    policy,
-                    expected_fetched.clone(),
-                    expected_served.clone(),
-                )),
+                selected(level, &request).is_some(),
+                level.spec().tweetypie_visibility_policy().is_some(),
                 "{level:?}"
             );
-        }
-        for &level in SafetyLevel::VARIANTS {
-            if !compared_levels
-                .iter()
-                .any(|&(compared_level, _, _)| compared_level == level)
-            {
-                assert!(selected(level, &request).is_none(), "{level:?}");
-            }
         }
         assert_eq!(
             selected(SafetyLevel::TimelineHomeHydration, &request[2..3]),
@@ -346,7 +335,6 @@ mod tests {
             [
                 (Lens::Outer, 10, false),
                 (Lens::QuotePass, 1, true),
-                (Lens::InnerQuoted, 1, true),
                 (Lens::Standalone, 3, false),
                 (Lens::InnerQuoted, 2, false),
             ]
@@ -380,12 +368,7 @@ mod tests {
         let entries =
             entry_comparisons(SafetyLevel::TimelineHomeHydration, &request, |_| None).unwrap();
         assert_eq!(entries.fetched, [TweetId(1), TweetId(2), TweetId(3)]);
-        let tp = TpResult {
-            label: pair("allow", NONE),
-            result: None,
-            strato_error: None,
-            quoted: None,
-        };
+        let tp = tp("allow", NONE);
         let vf: Vec<_> = entries
             .served
             .iter()
@@ -410,12 +393,7 @@ mod tests {
 
     #[test]
     fn the_quote_pass_lens_compares_the_pass_result_and_names_its_outcome() {
-        let tp = TpResult {
-            label: pair("drop", "author_is_suspended"),
-            result: None,
-            strato_error: None,
-            quoted: None,
-        };
+        let tp = tp("drop", "author_is_suspended");
         let dropped = PassOutcome::Dropped(Rerendered {
             by: RuleId::SuspendedAuthor,
             reason: RerenderReason::AuthorSuspended,

@@ -76,8 +76,8 @@ void warmupKernels(int8_t* scratch, cudaStream_t stream) {
   launch_owner_counts(i32, i32 + 16, ownership, i32 + 24, stream);
   launch_gather_rows(rows, 1, 8, i32, 1, ownership, 0, rows + 8, stream);
   launch_scatter_lookup(rows, 8, i32, 1, rows + 8, stream);
-  launch_segment_reduce_rows(rows, 8, i32, i32 + 8, i32 + 16, 1, rows + 8, stream);
-  launch_owner_reduce_rows(rows, 8, i32, i32 + 8, i32 + 16, 1, f32, scalars, stream);
+  launch_segment_reduce_rows(rows, 8, i32 + 24, i32, i32 + 8, i32 + 16, 1, rows + 8, stream);
+  launch_owner_reduce_rows(rows, 8, i32 + 24, i32, i32 + 8, i32 + 16, 1, f32, scalars, stream);
   launch_rowwise_adagrad_apply(
       rows,
       i32,
@@ -801,6 +801,7 @@ void RowEmbContext::enqueueUpdate(
   launch_owner_reduce_rows(
       grads,
       spec.emb_width,
+      owner_unique,
       owner_order,
       owner_offsets,
       owner_count,
@@ -970,6 +971,7 @@ void RowEmbContext::stageUpdate(const bf16* grads, const int32_t* pending, cudaS
   launch_segment_reduce_rows(
       grads,
       spec_.emb_width,
+      slot.unique,
       slot.order,
       slot.offsets,
       slot.n_unique,

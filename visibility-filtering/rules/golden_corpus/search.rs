@@ -1,52 +1,62 @@
 use super::{Role, Row, Subject};
 use crate::hydration::Hydrator;
 use crate::models::{
-    AuthorFeatures, AuthorLabel, NsfwFeature, RequestFacts, SafetyLabelType, SearchContext,
-    SearchQueryScope, TweetFeatures, ViewerFeatures,
+    AuthorFeatures, AuthorLabel, ClientCapability, NsfwFeature, NsfwViewerDropReason, RequestFacts,
+    RequestViewer, SafetyLabelType, SearchContext, SearchQueryScope, TweetFeatures, Viewer,
+    ViewerAge, ViewerFeatures, ViewerProfile,
 };
-use crate::rules::fixtures::{allow, candidate, dropped, labeled, viewer, VIEWER_ID};
+use crate::rules::fixtures::{
+    allow, candidate, dropped, labeled, no_stated_age_viewer, nsfw_viewer_dropped, viewer,
+    viewer_with_age, AUTHOR_ID, VIEWER_ID,
+};
 use xai_visibility_filtering::models::FilteredReason;
 use xai_visibility_filtering::search::SearchPreferences;
 
-fn viewer_with_search(search: SearchContext) -> ViewerFeatures {
-    let mut v = viewer(VIEWER_ID);
+fn with_search(mut v: ViewerFeatures, search: SearchContext) -> ViewerFeatures {
     v.facts = RequestFacts::default().with_search(search);
     v
 }
 
+const SAFE_SEARCH_OFF: SearchContext = SearchContext {
+    preferences: SearchPreferences {
+        safe_search: false,
+        hide_blocked_and_muted: true,
+    },
+    query_scope: SearchQueryScope::Unspecified,
+};
+
+const FROM_AUTHOR: SearchContext = SearchContext {
+    preferences: SearchPreferences {
+        safe_search: true,
+        hide_blocked_and_muted: true,
+    },
+    query_scope: SearchQueryScope::FromAuthor,
+};
+
 fn safe_search_off() -> Role {
     Role::As(
         "safe_search_off",
-        viewer_with_search(SearchContext {
-            preferences: SearchPreferences {
-                safe_search: false,
-                hide_blocked_and_muted: true,
-            },
-            query_scope: SearchQueryScope::Unspecified,
-        }),
+        with_search(viewer(VIEWER_ID), SAFE_SEARCH_OFF),
     )
 }
 
 fn from_author() -> Role {
-    Role::As(
-        "from_author",
-        viewer_with_search(SearchContext {
-            preferences: SearchPreferences::default(),
-            query_scope: SearchQueryScope::FromAuthor,
-        }),
-    )
+    Role::As("from_author", with_search(viewer(VIEWER_ID), FROM_AUTHOR))
 }
 
 fn show_blocked_and_muted() -> Role {
     Role::As(
         "show_blocked_and_muted",
-        viewer_with_search(SearchContext {
-            preferences: SearchPreferences {
-                safe_search: true,
-                hide_blocked_and_muted: false,
+        with_search(
+            viewer(VIEWER_ID),
+            SearchContext {
+                preferences: SearchPreferences {
+                    safe_search: true,
+                    hide_blocked_and_muted: false,
+                },
+                query_scope: SearchQueryScope::Unspecified,
             },
-            query_scope: SearchQueryScope::Unspecified,
-        }),
+        ),
     )
 }
 
@@ -100,16 +110,13 @@ pub(super) fn rows() -> Vec<Row> {
             ),
             expect: vec![
                 (
-                    Role::NonFollower,
+                    Role::each([Role::NonFollower, from_author()]),
                     dropped(
                         FilteredReason::ContainNsfwMedia,
                         "safe_search_nsfw_admin_author/drop/nsfw_media",
                     ),
                 ),
-                (
-                    Role::each([Role::Author, safe_search_off(), from_author()]),
-                    allow(),
-                ),
+                (Role::each([Role::Author, safe_search_off()]), allow()),
             ],
             at: vec![],
         },
@@ -125,16 +132,13 @@ pub(super) fn rows() -> Vec<Row> {
             ),
             expect: vec![
                 (
-                    Role::NonFollower,
+                    Role::each([Role::NonFollower, from_author()]),
                     dropped(
                         FilteredReason::ContainNsfwMedia,
                         "safe_search_nsfw_user_author/drop/nsfw_media",
                     ),
                 ),
-                (
-                    Role::each([Role::Author, safe_search_off(), from_author()]),
-                    allow(),
-                ),
+                (Role::each([Role::Author, safe_search_off()]), allow()),
             ],
             at: vec![],
         },
@@ -153,16 +157,13 @@ pub(super) fn rows() -> Vec<Row> {
             ),
             expect: vec![
                 (
-                    Role::NonFollower,
+                    Role::each([Role::NonFollower, from_author()]),
                     dropped(
                         FilteredReason::ContainNsfwMedia,
                         "safe_search_nsfw_admin_tweet_flag/drop/nsfw_media",
                     ),
                 ),
-                (
-                    Role::each([Role::Author, safe_search_off(), from_author()]),
-                    allow(),
-                ),
+                (Role::each([Role::Author, safe_search_off()]), allow()),
             ],
             at: vec![],
         },
@@ -181,16 +182,13 @@ pub(super) fn rows() -> Vec<Row> {
             ),
             expect: vec![
                 (
-                    Role::NonFollower,
+                    Role::each([Role::NonFollower, from_author()]),
                     dropped(
                         FilteredReason::ContainNsfwMedia,
                         "safe_search_nsfw_user_tweet_flag/drop/nsfw_media",
                     ),
                 ),
-                (
-                    Role::each([Role::Author, safe_search_off(), from_author()]),
-                    allow(),
-                ),
+                (Role::each([Role::Author, safe_search_off()]), allow()),
             ],
             at: vec![],
         },
@@ -248,7 +246,7 @@ pub(super) fn rows() -> Vec<Row> {
             FilteredReason::ContainNsfwMedia,
             "safe_search_nsfw_high_precision_user_label/drop/nsfw_media",
             false,
-            true,
+            false,
             true,
         ),
         (
@@ -257,7 +255,7 @@ pub(super) fn rows() -> Vec<Row> {
             FilteredReason::ContainNsfwMedia,
             "safe_search_nsfw_high_recall_user_label/drop/nsfw_media",
             false,
-            true,
+            false,
             true,
         ),
         (
@@ -266,7 +264,7 @@ pub(super) fn rows() -> Vec<Row> {
             FilteredReason::ContainNsfwMedia,
             "safe_search_nsfw_avatar_user_label/drop/nsfw_media",
             false,
-            true,
+            false,
             true,
         ),
         (
@@ -275,7 +273,7 @@ pub(super) fn rows() -> Vec<Row> {
             FilteredReason::ContainNsfwMedia,
             "safe_search_nsfw_banner_user_label/drop/nsfw_media",
             false,
-            true,
+            false,
             true,
         ),
         (
@@ -284,7 +282,7 @@ pub(super) fn rows() -> Vec<Row> {
             FilteredReason::ContainNsfwMedia,
             "safe_search_nsfw_text_user_label/drop/nsfw_media",
             false,
-            true,
+            false,
             true,
         ),
         (
@@ -293,7 +291,7 @@ pub(super) fn rows() -> Vec<Row> {
             FilteredReason::UnspecifiedReason,
             "safe_search_abusive_high_recall_user_label/drop/unspecified",
             true,
-            true,
+            false,
             true,
         ),
         (
@@ -302,7 +300,7 @@ pub(super) fn rows() -> Vec<Row> {
             FilteredReason::UnspecifiedReason,
             "safe_search_not_graduated_user_label/drop/unspecified",
             true,
-            true,
+            false,
             true,
         ),
         (
@@ -311,7 +309,7 @@ pub(super) fn rows() -> Vec<Row> {
             FilteredReason::UnspecifiedReason,
             "safe_search_downrank_spam_reply_user_label/drop/unspecified",
             false,
-            true,
+            false,
             true,
         ),
     ];
@@ -319,12 +317,15 @@ pub(super) fn rows() -> Vec<Row> {
     for (name, label, reason, rule, non_followers_only, relaxed_by_from, safe_search_only) in
         author_label_rules
     {
+        let mut dropped_roles = vec![Role::NonFollower];
         let mut allowed = vec![Role::Author];
         if non_followers_only {
             allowed.push(Role::Follower);
         }
         if relaxed_by_from {
             allowed.push(from_author());
+        } else if safe_search_only {
+            dropped_roles.push(from_author());
         }
         if safe_search_only {
             allowed.push(safe_search_off());
@@ -333,7 +334,7 @@ pub(super) fn rows() -> Vec<Row> {
             name,
             subject: Subject::Post(candidate().with_author_user_label(label).build()),
             expect: vec![
-                (Role::NonFollower, dropped(reason, rule)),
+                (Role::Each(dropped_roles), dropped(reason, rule)),
                 (Role::Each(allowed), allow()),
             ],
             at: vec![],
@@ -359,6 +360,16 @@ pub(super) fn rows() -> Vec<Row> {
             false,
             false,
             false,
+            false,
+        ),
+        (
+            "search_high_proactive_tos_score",
+            SafetyLabelType::HIGH_PROACTIVE_TOS_SCORE,
+            FilteredReason::UnspecifiedReason,
+            "high_proactive_tos_score/drop/unspecified",
+            false,
+            true,
+            true,
             false,
         ),
         (
@@ -428,7 +439,7 @@ pub(super) fn rows() -> Vec<Row> {
             "safe_search_gore_and_violence_topic_high_recall/drop/unspecified",
             false,
             false,
-            true,
+            false,
             true,
         ),
         (
@@ -438,7 +449,7 @@ pub(super) fn rows() -> Vec<Row> {
             "safe_search_nsfw_high_precision/drop/nsfw_media",
             false,
             false,
-            true,
+            false,
             true,
         ),
         (
@@ -448,7 +459,7 @@ pub(super) fn rows() -> Vec<Row> {
             "safe_search_nsfw_text_high_precision/drop/nsfw_media",
             false,
             false,
-            true,
+            false,
             true,
         ),
         (
@@ -458,7 +469,7 @@ pub(super) fn rows() -> Vec<Row> {
             "safe_search_gore_and_violence_high_precision/drop/nsfw_media",
             false,
             false,
-            true,
+            false,
             true,
         ),
         (
@@ -468,7 +479,7 @@ pub(super) fn rows() -> Vec<Row> {
             "safe_search_nsfw_reported_heuristics/drop/nsfw_media",
             false,
             false,
-            true,
+            false,
             true,
         ),
         (
@@ -478,7 +489,7 @@ pub(super) fn rows() -> Vec<Row> {
             "safe_search_gore_and_violence_reported_heuristics/drop/nsfw_media",
             false,
             false,
-            true,
+            false,
             true,
         ),
         (
@@ -488,7 +499,7 @@ pub(super) fn rows() -> Vec<Row> {
             "safe_search_nsfw_card_image/drop/nsfw_media",
             false,
             false,
-            true,
+            false,
             true,
         ),
         (
@@ -498,7 +509,7 @@ pub(super) fn rows() -> Vec<Row> {
             "safe_search_nsfw_high_recall/drop/nsfw_media",
             false,
             false,
-            true,
+            false,
             true,
         ),
         (
@@ -508,7 +519,7 @@ pub(super) fn rows() -> Vec<Row> {
             "safe_search_nsfw_video/drop/nsfw_media",
             false,
             false,
-            true,
+            false,
             true,
         ),
         (
@@ -518,7 +529,7 @@ pub(super) fn rows() -> Vec<Row> {
             "safe_search_nsfw_text/drop/nsfw_media",
             false,
             false,
-            true,
+            false,
             true,
         ),
         (
@@ -528,7 +539,7 @@ pub(super) fn rows() -> Vec<Row> {
             "safe_search_abusive/drop/unspecified",
             false,
             false,
-            true,
+            false,
             true,
         ),
         (
@@ -538,7 +549,7 @@ pub(super) fn rows() -> Vec<Row> {
             "safe_search_gore_and_violence/drop/unspecified",
             false,
             false,
-            true,
+            false,
             true,
         ),
         (
@@ -548,7 +559,7 @@ pub(super) fn rows() -> Vec<Row> {
             "safe_search_untrusted_url/drop/unspecified",
             false,
             false,
-            true,
+            false,
             true,
         ),
         (
@@ -558,7 +569,7 @@ pub(super) fn rows() -> Vec<Row> {
             "safe_search_downrank_spam_reply/drop/unspecified",
             false,
             false,
-            true,
+            false,
             true,
         ),
         (
@@ -568,7 +579,7 @@ pub(super) fn rows() -> Vec<Row> {
             "safe_search_bystander_abusive/drop/unspecified",
             false,
             false,
-            true,
+            false,
             true,
         ),
     ];
@@ -584,6 +595,7 @@ pub(super) fn rows() -> Vec<Row> {
         safe_search_only,
     ) in post_label_rules
     {
+        let mut dropped_roles = vec![Role::NonFollower];
         let mut allowed = Vec::new();
         if !everyone {
             allowed.push(Role::Author);
@@ -593,11 +605,13 @@ pub(super) fn rows() -> Vec<Row> {
         }
         if relaxed_by_from {
             allowed.push(from_author());
+        } else if safe_search_only {
+            dropped_roles.push(from_author());
         }
         if safe_search_only {
             allowed.push(safe_search_off());
         }
-        let mut expect = vec![(Role::NonFollower, dropped(reason, rule))];
+        let mut expect = vec![(Role::Each(dropped_roles), dropped(reason, rule))];
         if !allowed.is_empty() {
             expect.push((Role::Each(allowed), allow()));
         }
@@ -605,6 +619,273 @@ pub(super) fn rows() -> Vec<Row> {
             name,
             subject: Subject::Post(labeled(label)),
             expect,
+            at: vec![],
+        });
+    }
+
+    let underage_author = || {
+        Role::As(
+            "underage_author",
+            ViewerFeatures {
+                viewer: Viewer::LoggedIn {
+                    id: AUTHOR_ID,
+                    profile: ViewerProfile {
+                        viewer_age: ViewerAge::Known(17),
+                        ..ViewerProfile::default()
+                    },
+                    has_age_verified_18_label: false,
+                },
+                ..ViewerFeatures::default()
+            },
+        )
+    };
+    for (name, label) in [
+        ("search_nsfa_grok_underage", SafetyLabelType::GROK_NSFA),
+        ("search_nsfa_soft_nsfw_underage", SafetyLabelType::SOFT_NSFW),
+    ] {
+        rows.push(Row {
+            name,
+            subject: Subject::Post(labeled(label)),
+            expect: vec![
+                (
+                    Role::each([
+                        Role::As("underage", viewer_with_age(ViewerAge::Known(17))),
+                        Role::As(
+                            "underage_safe_search_off",
+                            with_search(viewer_with_age(ViewerAge::Known(17)), SAFE_SEARCH_OFF),
+                        ),
+                        Role::As(
+                            "underage_from_author",
+                            with_search(viewer_with_age(ViewerAge::Known(17)), FROM_AUTHOR),
+                        ),
+                    ]),
+                    nsfw_viewer_dropped(
+                        NsfwViewerDropReason::IsUnderage,
+                        "search_nsfa_viewer_underage/drop",
+                    ),
+                ),
+                (
+                    Role::each([
+                        Role::As("adult", viewer_with_age(ViewerAge::Known(18))),
+                        underage_author(),
+                        Role::LoggedOut,
+                        Role::As("no_stated_age_in_gb", no_stated_age_viewer("gb")),
+                    ]),
+                    allow(),
+                ),
+            ],
+            at: vec![],
+        });
+    }
+
+    let hrcj_viewer = |id: u64,
+                       request_country: &str,
+                       account_country: &str,
+                       age: ViewerAge,
+                       scope: SearchQueryScope| {
+        let request_viewer = RequestViewer::new(Some(id), Some(request_country.to_owned()));
+        let facts = RequestFacts::new(request_viewer, ClientCapability::DEFAULT).with_search(
+            SearchContext {
+                preferences: SearchPreferences {
+                    safe_search: false,
+                    hide_blocked_and_muted: true,
+                },
+                query_scope: scope,
+            },
+        );
+        ViewerFeatures {
+            viewer: Viewer::LoggedIn {
+                id,
+                profile: ViewerProfile {
+                    viewer_age: age,
+                    account_country_code: Some(account_country.to_owned()),
+                    ..ViewerProfile::default()
+                },
+                has_age_verified_18_label: false,
+            },
+            facts,
+        }
+    };
+    let adult = ViewerAge::Known(25);
+    let minor = ViewerAge::Known(17);
+    let hrcj_sa = || {
+        Role::As(
+            "hrcj_sa_safe_search_off",
+            hrcj_viewer(VIEWER_ID, "sa", "sa", adult, SearchQueryScope::Unspecified),
+        )
+    };
+    let hrcj_allowed = |id: u64| {
+        Role::each([
+            Role::As(
+                "hrcj_mismatched_country",
+                hrcj_viewer(id, "sa", "us", adult, SearchQueryScope::Unspecified),
+            ),
+            Role::As(
+                "hrcj_de_adult",
+                hrcj_viewer(
+                    id,
+                    "de",
+                    "de",
+                    ViewerAge::Known(18),
+                    SearchQueryScope::Unspecified,
+                ),
+            ),
+            Role::As(
+                "hrcj_de_mismatched_country",
+                hrcj_viewer(id, "de", "us", minor, SearchQueryScope::Unspecified),
+            ),
+        ])
+    };
+
+    for (name, label) in [
+        (
+            "search_hrcj_nsfw_high_precision_author",
+            AuthorLabel::NsfwHighPrecision,
+        ),
+        (
+            "search_hrcj_nsfw_high_recall_author",
+            AuthorLabel::NsfwHighRecall,
+        ),
+        (
+            "search_hrcj_nsfw_avatar_author",
+            AuthorLabel::NsfwAvatarImage,
+        ),
+        (
+            "search_hrcj_nsfw_banner_author",
+            AuthorLabel::NsfwBannerImage,
+        ),
+    ] {
+        rows.push(Row {
+            name,
+            subject: Subject::Post(candidate().with_author_user_label(label).build()),
+            expect: vec![
+                (
+                    Role::each([
+                        hrcj_sa(),
+                        Role::As(
+                            "hrcj_tr_from_author_safe_search_off",
+                            hrcj_viewer(VIEWER_ID, "tr", "tr", adult, SearchQueryScope::FromAuthor),
+                        ),
+                    ]),
+                    dropped(
+                        FilteredReason::ContainNsfwMedia,
+                        "hrcj_nsfw_author/drop/nsfw_media",
+                    ),
+                ),
+                (
+                    Role::each([
+                        Role::As(
+                            "hrcj_de_underage",
+                            hrcj_viewer(
+                                VIEWER_ID,
+                                "de",
+                                "de",
+                                minor,
+                                SearchQueryScope::Unspecified,
+                            ),
+                        ),
+                        Role::As(
+                            "hrcj_de_no_stated_age_from_author",
+                            hrcj_viewer(
+                                VIEWER_ID,
+                                "de",
+                                "de",
+                                ViewerAge::NotStated,
+                                SearchQueryScope::FromAuthor,
+                            ),
+                        ),
+                    ]),
+                    dropped(
+                        FilteredReason::ContainNsfwMedia,
+                        "hrcj_germany_underage_nsfw_author/drop/nsfw_media",
+                    ),
+                ),
+                (
+                    Role::each([
+                        Role::As(
+                            "hrcj_author_self",
+                            hrcj_viewer(
+                                AUTHOR_ID,
+                                "sa",
+                                "sa",
+                                adult,
+                                SearchQueryScope::Unspecified,
+                            ),
+                        ),
+                        hrcj_allowed(VIEWER_ID),
+                    ]),
+                    allow(),
+                ),
+            ],
+            at: vec![],
+        });
+    }
+
+    for (name, label) in [
+        (
+            "search_hrcj_nsfw_high_precision_tweet",
+            SafetyLabelType::NSFW_HIGH_PRECISION,
+        ),
+        (
+            "search_hrcj_nsfw_high_recall_tweet",
+            SafetyLabelType::NSFW_HIGH_RECALL,
+        ),
+        (
+            "search_hrcj_gore_high_precision_tweet",
+            SafetyLabelType::GORE_AND_VIOLENCE_HIGH_PRECISION,
+        ),
+        (
+            "search_hrcj_nsfw_card_image_tweet",
+            SafetyLabelType::NSFW_CARD_IMAGE,
+        ),
+    ] {
+        rows.push(Row {
+            name,
+            subject: Subject::Post(labeled(label)),
+            expect: vec![
+                (
+                    Role::each([
+                        hrcj_sa(),
+                        Role::As(
+                            "hrcj_kw_author_self",
+                            hrcj_viewer(AUTHOR_ID, "kw", "kw", adult, SearchQueryScope::FromAuthor),
+                        ),
+                    ]),
+                    dropped(
+                        FilteredReason::ContainNsfwMedia,
+                        "hrcj_nsfw_tweet/drop/nsfw_media",
+                    ),
+                ),
+                (
+                    Role::each([
+                        Role::As(
+                            "hrcj_de_underage_author",
+                            hrcj_viewer(
+                                AUTHOR_ID,
+                                "de",
+                                "de",
+                                minor,
+                                SearchQueryScope::Unspecified,
+                            ),
+                        ),
+                        Role::As(
+                            "hrcj_de_no_stated_age_author",
+                            hrcj_viewer(
+                                AUTHOR_ID,
+                                "de",
+                                "de",
+                                ViewerAge::NotStated,
+                                SearchQueryScope::FromAuthor,
+                            ),
+                        ),
+                    ]),
+                    dropped(
+                        FilteredReason::ContainNsfwMedia,
+                        "hrcj_germany_underage_nsfw_tweet/drop/nsfw_media",
+                    ),
+                ),
+                (hrcj_allowed(AUTHOR_ID), allow()),
+            ],
             at: vec![],
         });
     }

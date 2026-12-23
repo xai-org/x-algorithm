@@ -4,22 +4,193 @@ use crate::models::{
     AuthorId, Deletion, MediaFeature, NsfwFeature, PostText, PureCore, ReactionContext, ReplyTo,
     TweetFeatures, TweetId,
 };
-use crate::thrift_read::{read_fields, skip_elements, string_range, SKIP_DEPTH};
-use anyhow::{anyhow, bail, Result};
+use crate::thrift_read::{SKIP_DEPTH, read_fields, skip_elements, string_range};
+use anyhow::{Result, anyhow, bail};
 use std::num::NonZeroU64;
 use std::ops::Range;
-use std::sync::Arc;
 use thrift::protocol::{TInputProtocol, TType};
 use xai_core_entities::entities::{
     ExclusiveTweetControl, PureCoreData, TakedownReason, TrustedFriendsControl,
 };
-use xai_strato::strato_thrift::{strato_decode, MValProtocol, StratoRead};
+use xai_strato::strato_thrift::{MValProtocol, StratoRead, strato_decode};
 use xai_strato::{Bytes, MValCodec};
 
-#[derive(Clone, Default)]
+const HAS_PURE_CORE: u32 = 1 << 0;
+const HAS_ROW: u32 = 1 << 1;
+const HAS_MEDIA_RESTRICTIONS: u32 = 1 << 2;
+const HAS_MEDIA: u32 = 1 << 3;
+const HAS_UPLOADED_MEDIA: u32 = 1 << 4;
+const HAS_DMCA_MEDIA: u32 = 1 << 5;
+const NSFW_USER: u32 = 1 << 6;
+const NSFW_ADMIN: u32 = 1 << 7;
+const IS_NULLCAST: u32 = 1 << 8;
+
+const LATEST_EDIT_MASK: u32 = 0b11 << 9;
+const LATEST_EDIT_NONE: u32 = 0b00 << 9;
+const LATEST_EDIT_SELF: u32 = 0b01 << 9;
+const LATEST_EDIT_SPARSE: u32 = 0b10 << 9;
+
+const IS_REPLY: u32 = 1 << 11;
+const REL_MASK: u32 = 0b11 << 12;
+const REL_NONE: u32 = 0b00 << 12;
+const REL_RETWEET: u32 = 0b01 << 12;
+const REL_REPLY_ROOT: u32 = 0b10 << 12;
+const REL_REPLY_NESTED: u32 = 0b11 << 12;
+const HAS_REL_A: u32 = 1 << 14;
+const HAS_REL_B: u32 = 1 << 15;
+const HAS_PURE_CORE_OVERFLOW: u32 = 1 << 16;
+
+const MEDIA_RESTRICTION_FLAGS: u32 = HAS_MEDIA_RESTRICTIONS | HAS_DMCA_MEDIA;
+const ROW_FLAGS: u32 = HAS_ROW
+    | HAS_MEDIA_RESTRICTIONS
+    | HAS_MEDIA
+    | HAS_UPLOADED_MEDIA
+    | HAS_DMCA_MEDIA
+    | NSFW_USER
+    | NSFW_ADMIN
+    | IS_NULLCAST
+    | LATEST_EDIT_MASK;
+const PURE_CORE_FLAGS: u32 =
+    HAS_PURE_CORE | IS_REPLY | REL_MASK | HAS_REL_A | HAS_REL_B | HAS_PURE_CORE_OVERFLOW;
+
+const _: () = assert!(PURE_CORE_FLAGS & ROW_FLAGS == 0);
+
+#[derive(Default)]
 pub(crate) struct CachedTweet {
-    pure_core: Option<PureCore>,
-    row: Option<CachedTweetRow>,
+    author_id: u64,
+    rel_a: u64,
+    rel_b: u64,
+    sparse: Option<Box<Sparse>>,
+    flags: u32,
+}
+
+const _: () = assert!(size_of::<CachedTweet>() == 40);
+
+const SPARSE_TRUSTED_FRIENDS: u8 = 1 << 0;
+const SPARSE_LATEST_EDIT: u8 = 1 << 1;
+const SPARSE_EXCLUSIVE_AUTHOR: u8 = 1 << 2;
+const SPARSE_NARROWCAST_PLACE: u8 = 1 << 3;
+const SPARSE_REACTION: u8 = 1 << 4;
+
+#[derive(Default)]
+struct SparseExtra {
+    geo_allow_list: Vec<String>,
+    geo_deny_list: Vec<String>,
+    takedown_reasons: Vec<TakedownReason>,
+    pure_core_reply_to: Option<ReplyTo>,
+}
+
+impl SparseExtra {
+    fn has_row_lists(&self) -> bool {
+        !self.geo_allow_list.is_empty()
+            || !self.geo_deny_list.is_empty()
+            || !self.takedown_reasons.is_empty()
+    }
+}
+
+#[derive(Default)]
+struct Sparse {
+    quoted_tweet_id: Option<NonZeroU64>,
+    community_id: Option<NonZeroU64>,
+    article_id: Option<NonZeroU64>,
+    extra: Option<Box<SparseExtra>>,
+    trusted_friends_list_id: u64,
+    latest_edit_tweet_id: u64,
+    exclusive_conversation_author_id: u64,
+    narrowcast_place_id: u64,
+    reaction_post_id: u64,
+    reaction_user_id: u64,
+    present: u8,
+}
+
+const _: () = assert!(size_of::<Sparse>() <= 96);
+
+impl Sparse {
+    fn trusted_friends_list_id(&self) -> Option<u64> {
+        ((self.present & SPARSE_TRUSTED_FRIENDS) != 0).then_some(self.trusted_friends_list_id)
+    }
+
+    fn latest_edit_tweet_id(&self) -> Option<u64> {
+        ((self.present & SPARSE_LATEST_EDIT) != 0).then_some(self.latest_edit_tweet_id)
+    }
+
+    fn exclusive_conversation_author_id(&self) -> Option<u64> {
+        ((self.present & SPARSE_EXCLUSIVE_AUTHOR) != 0)
+            .then_some(self.exclusive_conversation_author_id)
+    }
+
+    fn narrowcast_place_id(&self) -> Option<u64> {
+        ((self.present & SPARSE_NARROWCAST_PLACE) != 0).then_some(self.narrowcast_place_id)
+    }
+
+    fn reaction_context(&self) -> Option<ReactionContext> {
+        ((self.present & SPARSE_REACTION) != 0).then_some(ReactionContext {
+            reacted_to_post_id: self.reaction_post_id,
+            reacted_to_user_id: self.reaction_user_id,
+        })
+    }
+
+    fn pure_core_reply_to(&self) -> Option<ReplyTo> {
+        self.extra.as_deref().and_then(|e| e.pure_core_reply_to)
+    }
+
+    fn set_pure_core_reply_to(&mut self, reply: Option<ReplyTo>) {
+        match reply {
+            Some(reply) => {
+                self.extra
+                    .get_or_insert_with(Default::default)
+                    .pure_core_reply_to = Some(reply);
+            }
+            None => {
+                if let Some(extra) = self.extra.as_mut() {
+                    extra.pure_core_reply_to = None;
+                    if !extra.has_row_lists() {
+                        self.extra = None;
+                    }
+                }
+            }
+        }
+    }
+
+    fn has_row_data(&self) -> bool {
+        self.present != 0
+            || self.quoted_tweet_id.is_some()
+            || self.community_id.is_some()
+            || self.article_id.is_some()
+            || self
+                .extra
+                .as_deref()
+                .is_some_and(SparseExtra::has_row_lists)
+    }
+
+    fn clear_row_data(&mut self) {
+        self.quoted_tweet_id = None;
+        self.community_id = None;
+        self.article_id = None;
+        self.trusted_friends_list_id = 0;
+        self.latest_edit_tweet_id = 0;
+        self.exclusive_conversation_author_id = 0;
+        self.narrowcast_place_id = 0;
+        self.reaction_post_id = 0;
+        self.reaction_user_id = 0;
+        self.present = 0;
+        if let Some(extra) = self.extra.as_mut() {
+            extra.geo_allow_list.clear();
+            extra.geo_deny_list.clear();
+            extra.takedown_reasons.clear();
+            if extra.pure_core_reply_to.is_none() {
+                self.extra = None;
+            }
+        }
+    }
+}
+
+fn latest_edit_tweet_id(flags: u32, key: u64, sparse: Option<&Sparse>) -> Option<u64> {
+    match flags & LATEST_EDIT_MASK {
+        LATEST_EDIT_SELF => Some(key),
+        LATEST_EDIT_SPARSE => sparse.and_then(Sparse::latest_edit_tweet_id),
+        _ => None,
+    }
 }
 
 pub(crate) type TweetFallbackCache = FallbackCache<CachedTweet>;
@@ -28,32 +199,208 @@ pub(crate) fn tweet_fallback_cache(capacity: usize) -> TweetFallbackCache {
     FallbackCache::new("tweet", capacity)
 }
 
+pub(crate) struct StoredPureCore {
+    author_id: u64,
+    rel_a: u64,
+    rel_b: u64,
+    flags: u32,
+    sparse: Option<Box<Sparse>>,
+}
+
+impl StoredPureCore {
+    fn deferred(sparse: Box<Sparse>) -> Self {
+        Self {
+            author_id: 0,
+            rel_a: 0,
+            rel_b: 0,
+            flags: 0,
+            sparse: Some(sparse),
+        }
+    }
+}
+
 pub(crate) struct PureCoreColumn;
 
 impl Column for PureCoreColumn {
     type Entry = CachedTweet;
     type Value = PureCore;
-    type Stored = PureCore;
+    type Stored = StoredPureCore;
     const NAME: &'static str = "pure_core";
 
-    fn store(value: &PureCore) -> PureCore {
-        *value
+    fn store(_key: u64, value: &PureCore) -> StoredPureCore {
+        let PureCore {
+            author_id,
+            source_tweet_id,
+            source_author_id,
+            is_reply,
+            reply_to,
+        } = *value;
+        let mut flags = HAS_PURE_CORE | if is_reply { IS_REPLY } else { 0 };
+        let (rel_a, rel_b, overflow_reply_to) =
+            if source_tweet_id.is_some() || source_author_id.is_some() {
+                flags |= REL_RETWEET;
+                let rel_a = match source_tweet_id {
+                    Some(TweetId(id)) => {
+                        flags |= HAS_REL_A;
+                        id
+                    }
+                    None => 0,
+                };
+                let rel_b = match source_author_id {
+                    Some(AuthorId(id)) => {
+                        flags |= HAS_REL_B;
+                        id
+                    }
+                    None => 0,
+                };
+                if reply_to.is_some() {
+                    flags |= HAS_PURE_CORE_OVERFLOW;
+                }
+                (rel_a, rel_b, reply_to)
+            } else {
+                match reply_to {
+                    None => {
+                        flags |= REL_NONE;
+                        (0, 0, None)
+                    }
+                    Some(ReplyTo::Root {
+                        conversation_id,
+                        root_author_id,
+                    }) => {
+                        flags |= REL_REPLY_ROOT;
+                        (conversation_id.0, root_author_id.0, None)
+                    }
+                    Some(ReplyTo::Nested {
+                        conversation_id,
+                        parent_id,
+                    }) => {
+                        flags |= REL_REPLY_NESTED;
+                        (conversation_id.0, parent_id.0, None)
+                    }
+                }
+            };
+        let sparse = overflow_reply_to.map(|reply| {
+            Box::new(Sparse {
+                extra: Some(Box::new(SparseExtra {
+                    pure_core_reply_to: Some(reply),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })
+        });
+        StoredPureCore {
+            author_id: author_id.0,
+            rel_a,
+            rel_b,
+            flags,
+            sparse,
+        }
     }
-    fn read(entry: &CachedTweet) -> Option<PureCore> {
-        entry.pure_core
+
+    fn read(_key: u64, entry: &CachedTweet) -> Option<PureCore> {
+        if (entry.flags & HAS_PURE_CORE) == 0 {
+            return None;
+        }
+        let is_reply = (entry.flags & IS_REPLY) != 0;
+        let (source_tweet_id, source_author_id, reply_to) = match entry.flags & REL_MASK {
+            REL_RETWEET => (
+                ((entry.flags & HAS_REL_A) != 0).then_some(TweetId(entry.rel_a)),
+                ((entry.flags & HAS_REL_B) != 0).then_some(AuthorId(entry.rel_b)),
+                if (entry.flags & HAS_PURE_CORE_OVERFLOW) != 0 {
+                    entry.sparse.as_deref().and_then(Sparse::pure_core_reply_to)
+                } else {
+                    None
+                },
+            ),
+            REL_REPLY_ROOT => (
+                None,
+                None,
+                Some(ReplyTo::Root {
+                    conversation_id: TweetId(entry.rel_a),
+                    root_author_id: AuthorId(entry.rel_b),
+                }),
+            ),
+            REL_REPLY_NESTED => (
+                None,
+                None,
+                Some(ReplyTo::Nested {
+                    conversation_id: TweetId(entry.rel_a),
+                    parent_id: TweetId(entry.rel_b),
+                }),
+            ),
+            _ => (None, None, None),
+        };
+        Some(PureCore {
+            author_id: AuthorId(entry.author_id),
+            source_tweet_id,
+            source_author_id,
+            is_reply,
+            reply_to,
+        })
     }
-    fn write(entry: &mut CachedTweet, stored: PureCore) -> Option<PureCore> {
-        entry.pure_core.replace(stored)
+
+    fn matches(key: u64, entry: &CachedTweet, value: &PureCore) -> bool {
+        Self::read(key, entry).as_ref() == Some(value)
     }
-    fn clear(entry: &mut CachedTweet) -> Option<PureCore> {
-        entry.pure_core.take()
+
+    fn write(entry: &mut CachedTweet, stored: StoredPureCore) -> (bool, Option<StoredPureCore>) {
+        let was_held = (entry.flags & HAS_PURE_CORE) != 0;
+        let had_overflow = (entry.flags & HAS_PURE_CORE_OVERFLOW) != 0;
+        entry.author_id = stored.author_id;
+        entry.rel_a = stored.rel_a;
+        entry.rel_b = stored.rel_b;
+        entry.flags = (entry.flags & !PURE_CORE_FLAGS) | stored.flags;
+        let deferred = match stored.sparse {
+            Some(new_sparse) => match entry.sparse.as_mut() {
+                None => {
+                    entry.sparse = Some(new_sparse);
+                    None
+                }
+                Some(existing) => {
+                    existing.set_pure_core_reply_to(new_sparse.pure_core_reply_to());
+                    Some(new_sparse)
+                }
+            },
+            None if had_overflow => clear_pure_core_overflow(&mut entry.sparse),
+            None => None,
+        };
+        (was_held, deferred.map(StoredPureCore::deferred))
     }
+
+    fn clear(entry: &mut CachedTweet) -> Option<StoredPureCore> {
+        let had_overflow = (entry.flags & HAS_PURE_CORE_OVERFLOW) != 0;
+        entry.author_id = 0;
+        entry.rel_a = 0;
+        entry.rel_b = 0;
+        entry.flags &= !PURE_CORE_FLAGS;
+        had_overflow
+            .then(|| clear_pure_core_overflow(&mut entry.sparse))
+            .flatten()
+            .map(StoredPureCore::deferred)
+    }
+
     fn holds(entry: &CachedTweet) -> bool {
-        entry.pure_core.is_some()
+        (entry.flags & HAS_PURE_CORE) != 0
     }
+
     fn others_hold(entry: &CachedTweet) -> bool {
-        entry.row.is_some()
+        (entry.flags & HAS_ROW) != 0
     }
+}
+
+fn clear_pure_core_overflow(slot: &mut Option<Box<Sparse>>) -> Option<Box<Sparse>> {
+    let sparse = slot.as_mut()?;
+    sparse.set_pure_core_reply_to(None);
+    if sparse.has_row_data() {
+        None
+    } else {
+        slot.take()
+    }
+}
+
+pub(crate) struct StoredTweetRow {
+    flags: u32,
+    sparse: Option<Box<Sparse>>,
 }
 
 pub(crate) struct TweetRow<const FULL: bool>;
@@ -64,78 +411,11 @@ pub(crate) type TweetCoreRowColumn = TweetRow<false>;
 impl<const FULL: bool> Column for TweetRow<FULL> {
     type Entry = CachedTweet;
     type Value = TweetFeatures;
-    type Stored = CachedTweetRow;
+    type Stored = StoredTweetRow;
     const NAME: &'static str = "tweet_row";
     const EVICTS_ENTRY_ON_NOT_FOUND: bool = true;
 
-    fn store(value: &TweetFeatures) -> CachedTweetRow {
-        CachedTweetRow::new(value, FULL)
-    }
-    fn read(entry: &CachedTweet) -> Option<TweetFeatures> {
-        entry
-            .row
-            .as_ref()
-            .filter(|row| !FULL || row.has_media_restrictions)
-            .map(|row| row.features(FULL))
-    }
-    fn write(entry: &mut CachedTweet, mut stored: CachedTweetRow) -> Option<CachedTweetRow> {
-        if let Some(previous) = entry.row.as_ref().filter(|_| !FULL) {
-            stored.preserve_media_restrictions(previous);
-        }
-        entry
-            .row
-            .replace(stored)
-            .filter(|row| !FULL || row.has_media_restrictions)
-    }
-    fn clear(entry: &mut CachedTweet) -> Option<CachedTweetRow> {
-        entry
-            .row
-            .take()
-            .filter(|row| !FULL || row.has_media_restrictions)
-    }
-    fn holds(entry: &CachedTweet) -> bool {
-        entry
-            .row
-            .as_ref()
-            .is_some_and(|row| !FULL || row.has_media_restrictions)
-    }
-    fn others_hold(entry: &CachedTweet) -> bool {
-        entry.pure_core.is_some()
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct CachedTweetRow {
-    has_media_restrictions: bool,
-    has_media: bool,
-    has_uploaded_media: bool,
-    has_dmca_media: bool,
-    nsfw_user: bool,
-    nsfw_admin: bool,
-    is_nullcast: bool,
-    is_trusted_friends_tweet: bool,
-    trusted_friends_list_id: u64,
-    community_id: Option<NonZeroU64>,
-    latest_edit_tweet_id: Option<NonZeroU64>,
-    exclusive_conversation_author_id: Option<NonZeroU64>,
-    article_id: Option<NonZeroU64>,
-    quoted_tweet_id: Option<NonZeroU64>,
-    sparse: Option<Arc<Sparse>>,
-}
-
-const _: () = assert!(size_of::<CachedTweetRow>() == 64);
-
-#[derive(Clone, Default)]
-struct Sparse {
-    geo_allow_list: Vec<String>,
-    geo_deny_list: Vec<String>,
-    takedown_reasons: Vec<TakedownReason>,
-    narrowcast_place_id: Option<u64>,
-    reaction_context: Option<ReactionContext>,
-}
-
-impl CachedTweetRow {
-    fn new(tweet: &TweetFeatures, has_media_restrictions: bool) -> Self {
+    fn store(key: u64, value: &TweetFeatures) -> StoredTweetRow {
         let TweetFeatures {
             text: _,
             media:
@@ -157,125 +437,324 @@ impl CachedTweetRow {
             narrowcast_place_id,
             reaction_context,
             quoted_tweet_id,
-        } = tweet;
-        let (geo_allow_list, geo_deny_list) = if has_media_restrictions {
+        } = value;
+
+        let (latest_edit_flag, sparse_latest_edit) = match *latest_edit_tweet_id {
+            None => (LATEST_EDIT_NONE, None),
+            Some(id) if id == key => (LATEST_EDIT_SELF, None),
+            Some(id) => (LATEST_EDIT_SPARSE, Some(id)),
+        };
+
+        let mut flags = HAS_ROW | latest_edit_flag;
+        if FULL {
+            flags |= HAS_MEDIA_RESTRICTIONS;
+            if *has_dmca_media {
+                flags |= HAS_DMCA_MEDIA;
+            }
+        }
+        if *has_media {
+            flags |= HAS_MEDIA;
+        }
+        if *has_uploaded_media {
+            flags |= HAS_UPLOADED_MEDIA;
+        }
+        if *user {
+            flags |= NSFW_USER;
+        }
+        if *admin {
+            flags |= NSFW_ADMIN;
+        }
+        if *is_nullcast {
+            flags |= IS_NULLCAST;
+        }
+
+        let (geo_allow, geo_deny) = if FULL {
             (geo_allow_list.as_slice(), geo_deny_list.as_slice())
         } else {
             (&[][..], &[][..])
         };
-        let is_sparse = !(geo_allow_list.is_empty()
-            && geo_deny_list.is_empty()
-            && takedown_reasons.is_empty()
-            && narrowcast_place_id.is_none()
-            && reaction_context.is_none());
-        Self {
-            has_media_restrictions,
-            has_media: *has_media,
-            has_uploaded_media: *has_uploaded_media,
-            has_dmca_media: has_media_restrictions && *has_dmca_media,
-            nsfw_user: *user,
-            nsfw_admin: *admin,
-            is_nullcast: *is_nullcast,
-            is_trusted_friends_tweet: trusted_friends_list_id.is_some(),
-            trusted_friends_list_id: trusted_friends_list_id.unwrap_or_default(),
-            community_id: *community_id,
-            latest_edit_tweet_id: latest_edit_tweet_id.map(stored_id),
-            exclusive_conversation_author_id: exclusive_conversation_author_id.map(stored_id),
-            article_id: *article_id,
+        let has_lists =
+            !geo_allow.is_empty() || !geo_deny.is_empty() || !takedown_reasons.is_empty();
+        let mut present = 0u8;
+        let trusted_friends_id = match *trusted_friends_list_id {
+            Some(id) => {
+                present |= SPARSE_TRUSTED_FRIENDS;
+                id
+            }
+            None => 0,
+        };
+        let latest_edit_id = match sparse_latest_edit {
+            Some(id) => {
+                present |= SPARSE_LATEST_EDIT;
+                id
+            }
+            None => 0,
+        };
+        let exclusive_author_id = match *exclusive_conversation_author_id {
+            Some(id) => {
+                present |= SPARSE_EXCLUSIVE_AUTHOR;
+                id
+            }
+            None => 0,
+        };
+        let narrowcast_id = match *narrowcast_place_id {
+            Some(id) => {
+                present |= SPARSE_NARROWCAST_PLACE;
+                id
+            }
+            None => 0,
+        };
+        let (reaction_post_id, reaction_user_id) = match *reaction_context {
+            Some(ctx) => {
+                present |= SPARSE_REACTION;
+                (ctx.reacted_to_post_id, ctx.reacted_to_user_id)
+            }
+            None => (0, 0),
+        };
+        let sparse = Sparse {
             quoted_tweet_id: *quoted_tweet_id,
-            sparse: is_sparse.then(|| {
-                Arc::new(Sparse {
-                    geo_allow_list: geo_allow_list.to_vec(),
-                    geo_deny_list: geo_deny_list.to_vec(),
+            community_id: *community_id,
+            article_id: *article_id,
+            extra: has_lists.then(|| {
+                Box::new(SparseExtra {
+                    geo_allow_list: geo_allow.to_vec(),
+                    geo_deny_list: geo_deny.to_vec(),
                     takedown_reasons: takedown_reasons.clone(),
-                    narrowcast_place_id: *narrowcast_place_id,
-                    reaction_context: *reaction_context,
+                    pure_core_reply_to: None,
                 })
             }),
-        }
-    }
-
-    fn preserve_media_restrictions(&mut self, previous: &Self) {
-        if !previous.has_media_restrictions {
-            return;
-        }
-        self.has_media_restrictions = true;
-        self.has_dmca_media = previous.has_dmca_media;
-        let Some(prev) = previous
-            .sparse
-            .as_ref()
-            .filter(|s| !s.geo_allow_list.is_empty() || !s.geo_deny_list.is_empty())
-        else {
-            return;
+            trusted_friends_list_id: trusted_friends_id,
+            latest_edit_tweet_id: latest_edit_id,
+            exclusive_conversation_author_id: exclusive_author_id,
+            narrowcast_place_id: narrowcast_id,
+            reaction_post_id,
+            reaction_user_id,
+            present,
         };
-        let sparse = Arc::make_mut(self.sparse.get_or_insert_with(Default::default));
-        sparse.geo_allow_list = prev.geo_allow_list.clone();
-        sparse.geo_deny_list = prev.geo_deny_list.clone();
+        let sparse = sparse.has_row_data().then(|| Box::new(sparse));
+
+        StoredTweetRow { flags, sparse }
     }
 
-    fn features(&self, include_media_restrictions: bool) -> TweetFeatures {
-        let (
-            geo_allow_list,
-            geo_deny_list,
-            takedown_reasons,
-            narrowcast_place_id,
-            reaction_context,
-        ) = match self.sparse.as_deref() {
-            Some(sparse) => (
-                if include_media_restrictions {
-                    sparse.geo_allow_list.clone()
+    fn read(key: u64, entry: &CachedTweet) -> Option<TweetFeatures> {
+        if !Self::holds(entry) {
+            return None;
+        }
+        let flags = entry.flags;
+        let sparse = entry.sparse.as_deref();
+        let extra = sparse.and_then(|s| s.extra.as_deref());
+        let (geo_allow_list, geo_deny_list, takedown_reasons) = match extra {
+            Some(extra) => (
+                if FULL {
+                    extra.geo_allow_list.clone()
                 } else {
                     Vec::new()
                 },
-                if include_media_restrictions {
-                    sparse.geo_deny_list.clone()
+                if FULL {
+                    extra.geo_deny_list.clone()
                 } else {
                     Vec::new()
                 },
-                sparse.takedown_reasons.clone(),
-                sparse.narrowcast_place_id,
-                sparse.reaction_context,
+                extra.takedown_reasons.clone(),
             ),
-            None => (Vec::new(), Vec::new(), Vec::new(), None, None),
+            None => (Vec::new(), Vec::new(), Vec::new()),
         };
-        TweetFeatures {
+        Some(TweetFeatures {
             text: PostText::default(),
             media: MediaFeature {
-                has_media: self.has_media,
-                has_uploaded_media: self.has_uploaded_media,
-                has_dmca_media: include_media_restrictions && self.has_dmca_media,
+                has_media: (flags & HAS_MEDIA) != 0,
+                has_uploaded_media: (flags & HAS_UPLOADED_MEDIA) != 0,
+                has_dmca_media: FULL && (flags & HAS_DMCA_MEDIA) != 0,
                 geo_allow_list,
                 geo_deny_list,
             },
             takedown_reasons,
             nsfw: NsfwFeature {
-                user: self.nsfw_user,
-                admin: self.nsfw_admin,
+                user: (flags & NSFW_USER) != 0,
+                admin: (flags & NSFW_ADMIN) != 0,
             },
-            is_nullcast: self.is_nullcast,
-            community_id: self.community_id,
-            trusted_friends_list_id: self
-                .is_trusted_friends_tweet
-                .then_some(self.trusted_friends_list_id),
-            latest_edit_tweet_id: self.latest_edit_tweet_id.map(read_id),
-            exclusive_conversation_author_id: self.exclusive_conversation_author_id.map(read_id),
-            article_id: self.article_id,
+            is_nullcast: (flags & IS_NULLCAST) != 0,
+            community_id: sparse.and_then(|s| s.community_id),
+            trusted_friends_list_id: sparse.and_then(Sparse::trusted_friends_list_id),
+            latest_edit_tweet_id: latest_edit_tweet_id(flags, key, sparse),
+            exclusive_conversation_author_id: sparse
+                .and_then(Sparse::exclusive_conversation_author_id),
+            article_id: sparse.and_then(|s| s.article_id),
+            narrowcast_place_id: sparse.and_then(Sparse::narrowcast_place_id),
+            reaction_context: sparse.and_then(Sparse::reaction_context),
+            quoted_tweet_id: sparse.and_then(|s| s.quoted_tweet_id),
+        })
+    }
+
+    fn matches(key: u64, entry: &CachedTweet, value: &TweetFeatures) -> bool {
+        if !Self::holds(entry) {
+            return false;
+        }
+        let TweetFeatures {
+            text: _,
+            media:
+                MediaFeature {
+                    has_media,
+                    has_uploaded_media,
+                    has_dmca_media,
+                    geo_allow_list,
+                    geo_deny_list,
+                },
+            takedown_reasons,
+            nsfw: NsfwFeature { user, admin },
+            is_nullcast,
+            community_id,
+            trusted_friends_list_id,
+            latest_edit_tweet_id: expected_latest_edit,
+            exclusive_conversation_author_id,
+            article_id,
             narrowcast_place_id,
             reaction_context,
-            quoted_tweet_id: self.quoted_tweet_id,
+            quoted_tweet_id,
+        } = value;
+
+        let flags = entry.flags;
+        let sparse = entry.sparse.as_deref();
+        if ((flags & HAS_MEDIA) != 0) != *has_media
+            || ((flags & HAS_UPLOADED_MEDIA) != 0) != *has_uploaded_media
+            || (FULL && ((flags & HAS_DMCA_MEDIA) != 0) != *has_dmca_media)
+            || ((flags & NSFW_USER) != 0) != *user
+            || ((flags & NSFW_ADMIN) != 0) != *admin
+            || ((flags & IS_NULLCAST) != 0) != *is_nullcast
+            || latest_edit_tweet_id(flags, key, sparse) != *expected_latest_edit
+        {
+            return false;
+        }
+
+        match sparse {
+            Some(sparse) => {
+                if sparse.community_id != *community_id
+                    || sparse.trusted_friends_list_id() != *trusted_friends_list_id
+                    || sparse.exclusive_conversation_author_id()
+                        != *exclusive_conversation_author_id
+                    || sparse.article_id != *article_id
+                    || sparse.narrowcast_place_id() != *narrowcast_place_id
+                    || sparse.reaction_context() != *reaction_context
+                    || sparse.quoted_tweet_id != *quoted_tweet_id
+                {
+                    return false;
+                }
+                match sparse.extra.as_deref() {
+                    Some(extra) => {
+                        (!FULL
+                            || (extra.geo_allow_list == *geo_allow_list
+                                && extra.geo_deny_list == *geo_deny_list))
+                            && extra.takedown_reasons == *takedown_reasons
+                    }
+                    None => {
+                        (!FULL || (geo_allow_list.is_empty() && geo_deny_list.is_empty()))
+                            && takedown_reasons.is_empty()
+                    }
+                }
+            }
+            None => {
+                community_id.is_none()
+                    && trusted_friends_list_id.is_none()
+                    && exclusive_conversation_author_id.is_none()
+                    && article_id.is_none()
+                    && narrowcast_place_id.is_none()
+                    && reaction_context.is_none()
+                    && quoted_tweet_id.is_none()
+                    && (!FULL || (geo_allow_list.is_empty() && geo_deny_list.is_empty()))
+                    && takedown_reasons.is_empty()
+            }
         }
     }
-}
 
-fn stored_id(id: u64) -> NonZeroU64 {
-    NonZeroU64::new(id).unwrap_or(NonZeroU64::MAX)
-}
+    fn write(
+        entry: &mut CachedTweet,
+        mut stored: StoredTweetRow,
+    ) -> (bool, Option<StoredTweetRow>) {
+        let was_held = Self::holds(entry);
+        let mut prev = entry.sparse.take();
+        if !FULL
+            && (entry.flags & (HAS_ROW | HAS_MEDIA_RESTRICTIONS)
+                == HAS_ROW | HAS_MEDIA_RESTRICTIONS)
+        {
+            stored.flags |= entry.flags & MEDIA_RESTRICTION_FLAGS;
+            if let Some(prev_sparse) = prev.as_mut()
+                && prev_sparse
+                    .extra
+                    .as_deref()
+                    .is_some_and(|e| !e.geo_allow_list.is_empty() || !e.geo_deny_list.is_empty())
+            {
+                if let Some(dst_sparse) = stored.sparse.as_mut() {
+                    if let Some(dst_extra) = dst_sparse.extra.as_mut() {
+                        if let Some(prev_extra) = prev_sparse.extra.as_mut() {
+                            dst_extra.geo_allow_list =
+                                std::mem::take(&mut prev_extra.geo_allow_list);
+                            dst_extra.geo_deny_list = std::mem::take(&mut prev_extra.geo_deny_list);
+                        }
+                    } else if let Some(mut moved_extra) = prev_sparse.extra.take() {
+                        moved_extra.takedown_reasons.clear();
+                        dst_sparse.extra = Some(moved_extra);
+                    }
+                } else {
+                    let preserved_extra = prev_sparse.extra.take().map(|mut e| {
+                        e.takedown_reasons.clear();
+                        e
+                    });
+                    prev_sparse.clear_row_data();
+                    prev_sparse.extra = preserved_extra;
+                    stored.sparse = prev.take();
+                }
+            }
+        }
+        entry.flags = (entry.flags & !ROW_FLAGS) | stored.flags;
+        let previous = match (stored.sparse, prev) {
+            (Some(mut new), prev) => {
+                if let Some(reply) = prev.as_deref().and_then(Sparse::pure_core_reply_to) {
+                    new.set_pure_core_reply_to(Some(reply));
+                }
+                entry.sparse = Some(new);
+                prev
+            }
+            (None, Some(mut prev)) if prev.pure_core_reply_to().is_some() => {
+                prev.clear_row_data();
+                entry.sparse = Some(prev);
+                None
+            }
+            (None, prev) => prev,
+        };
+        (
+            was_held,
+            previous.map(|sparse| StoredTweetRow {
+                flags: 0,
+                sparse: Some(sparse),
+            }),
+        )
+    }
 
-fn read_id(id: NonZeroU64) -> u64 {
-    if id == NonZeroU64::MAX {
-        0
-    } else {
-        id.get()
+    fn clear(entry: &mut CachedTweet) -> Option<StoredTweetRow> {
+        entry.flags &= !ROW_FLAGS;
+        let mut prev = entry.sparse.take()?;
+        if prev.pure_core_reply_to().is_some() {
+            prev.clear_row_data();
+            entry.sparse = Some(prev);
+            return None;
+        }
+        Some(StoredTweetRow {
+            flags: 0,
+            sparse: Some(prev),
+        })
+    }
+
+    fn holds(entry: &CachedTweet) -> bool {
+        let required = if FULL {
+            HAS_ROW | HAS_MEDIA_RESTRICTIONS
+        } else {
+            HAS_ROW
+        };
+        (entry.flags & required) == required
+    }
+
+    fn others_hold(entry: &CachedTweet) -> bool {
+        (entry.flags & HAS_PURE_CORE) != 0
     }
 }
 
@@ -284,6 +763,7 @@ pub(crate) fn pure_core(core: &PureCoreData) -> PureCore {
         author_id: AuthorId(core.author_id),
         source_tweet_id: core.source_tweet_id.map(TweetId),
         source_author_id: core.source_user_id.filter(|&id| id != 0).map(AuthorId),
+        is_reply: core.in_reply_to_tweet_id.is_some(),
         reply_to: reply_to(core),
     }
 }
@@ -700,7 +1180,7 @@ fn read_id_field<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clients::strato::answer::Thrift::{self, Bool, List, Str, Struct, I64};
+    use crate::clients::strato::answer::Thrift::{self, Bool, I64, List, Str, Struct};
     use crate::clients::strato::answer::{found, no_row};
     use crate::hydration::batch::{Hydrated, HydrationBatch};
     use crate::metrics::Metrics;
@@ -762,7 +1242,9 @@ mod tests {
                 in_reply_to_user_id,
                 ..Default::default()
             };
-            assert_eq!(pure_core(&core).reply_to, expected, "{ids:?}");
+            let decoded = pure_core(&core);
+            assert_eq!(decoded.reply_to, expected, "{ids:?}");
+            assert_eq!(decoded.is_reply, in_reply_to_tweet_id.is_some(), "{ids:?}");
         }
     }
 
@@ -773,34 +1255,299 @@ mod tests {
             300,
             GeneratedTweetWire::generate,
             |wire| {
-                let expected = TweetFeatures {
-                    text: PostText::default(),
-                    ..wire.features.clone()
+                const KEY: u64 = 42;
+                let other_edit = match wire.features.latest_edit_tweet_id {
+                    Some(id) if id != KEY => id,
+                    _ => KEY + 1,
                 };
-                let direct = CachedTweetRow::new(&wire.features, true).features(true);
-                if direct != expected {
-                    return Err(format!(
-                        "CachedTweetRow::new mismatch:\n  got:      {direct:?}\n  expected: {expected:?}"
-                    ));
-                }
-                let cache = tweet_fallback_cache(1);
-                cache.resolve_hydration_batch::<TweetRowColumn>(
-                    &Metrics::none(),
-                    HydrationBatch::from_hydrated(FxHashMap::from_iter([(
-                        1,
-                        Hydrated::Found(wire.features.clone()),
-                    )])),
-                );
-                let cached = cache
-                    .get::<TweetRowColumn>(1)
-                    .ok_or_else(|| "TweetRowColumn did not cache features".to_owned())?;
-                if cached != expected {
-                    return Err(format!(
-                        "TweetRowColumn cache mismatch:\n  cached:   {cached:?}\n  expected: {expected:?}"
-                    ));
+                for latest_edit_tweet_id in [Some(KEY), Some(other_edit), None] {
+                    let features = TweetFeatures {
+                        latest_edit_tweet_id,
+                        ..wire.features.clone()
+                    };
+                    let expected = TweetFeatures {
+                        text: PostText::default(),
+                        ..features.clone()
+                    };
+                    let expected_core = TweetFeatures {
+                        media: MediaFeature {
+                            has_dmca_media: false,
+                            geo_allow_list: Vec::new(),
+                            geo_deny_list: Vec::new(),
+                            ..expected.media.clone()
+                        },
+                        ..expected.clone()
+                    };
+                    let mut entry = CachedTweet::default();
+                    let _ =
+                        TweetRowColumn::write(&mut entry, TweetRowColumn::store(KEY, &features));
+                    if !TweetRowColumn::matches(KEY, &entry, &features)
+                        || !TweetCoreRowColumn::matches(KEY, &entry, &features)
+                    {
+                        return Err(format!(
+                            "TweetRow::matches rejected its own features: {features:?}"
+                        ));
+                    }
+                    let direct = TweetRowColumn::read(KEY, &entry);
+                    if direct.as_ref() != Some(&expected) {
+                        return Err(format!(
+                            "TweetRowColumn::read mismatch:\n  got:      {direct:?}\n  expected: {expected:?}"
+                        ));
+                    }
+                    let direct_core = TweetCoreRowColumn::read(KEY, &entry);
+                    if direct_core.as_ref() != Some(&expected_core) {
+                        return Err(format!(
+                            "TweetCoreRowColumn::read mismatch:\n  got:      {direct_core:?}\n  expected: {expected_core:?}"
+                        ));
+                    }
+                    let cache = tweet_fallback_cache(1);
+                    cache.resolve_hydration_batch::<TweetRowColumn>(
+                        &Metrics::none(),
+                        HydrationBatch::from_hydrated(FxHashMap::from_iter([(
+                            KEY,
+                            Hydrated::Found(features),
+                        )])),
+                    );
+                    let cached = cache
+                        .get::<TweetRowColumn>(KEY)
+                        .ok_or_else(|| "TweetRowColumn did not cache features".to_owned())?;
+                    if cached != expected {
+                        return Err(format!(
+                            "TweetRowColumn cache mismatch:\n  cached:   {cached:?}\n  expected: {expected:?}"
+                        ));
+                    }
                 }
                 Ok(())
             },
+        );
+    }
+
+    #[test]
+    fn plain_tweet_with_self_latest_edit_allocates_no_sparse() {
+        const KEY: u64 = 123_456;
+        let features = TweetFeatures {
+            media: MediaFeature {
+                has_media: true,
+                has_uploaded_media: true,
+                has_dmca_media: true,
+                ..Default::default()
+            },
+            nsfw: NsfwFeature {
+                user: true,
+                admin: false,
+            },
+            is_nullcast: true,
+            latest_edit_tweet_id: Some(KEY),
+            ..Default::default()
+        };
+        let mut entry = CachedTweet::default();
+        let _ = TweetRowColumn::write(&mut entry, TweetRowColumn::store(KEY, &features));
+        let reply = PureCore {
+            author_id: AuthorId(77),
+            source_tweet_id: None,
+            source_author_id: None,
+            is_reply: true,
+            reply_to: Some(ReplyTo::Nested {
+                conversation_id: TweetId(100),
+                parent_id: TweetId(101),
+            }),
+        };
+        let _ = PureCoreColumn::write(&mut entry, PureCoreColumn::store(KEY, &reply));
+        assert!(entry.sparse.is_none());
+
+        let quote = TweetFeatures {
+            quoted_tweet_id: NonZeroU64::new(999),
+            latest_edit_tweet_id: Some(KEY),
+            ..Default::default()
+        };
+        let mut quote_entry = CachedTweet::default();
+        let _ = TweetRowColumn::write(&mut quote_entry, TweetRowColumn::store(KEY, &quote));
+        assert!(quote_entry.sparse.as_deref().unwrap().extra.is_none());
+    }
+
+    #[test]
+    fn pure_core_round_trip_and_column_isolation() {
+        const KEY: u64 = 55;
+        let cases = [
+            PureCore {
+                author_id: AuthorId(10),
+                source_tweet_id: None,
+                source_author_id: None,
+                is_reply: false,
+                reply_to: None,
+            },
+            PureCore {
+                author_id: AuthorId(0),
+                source_tweet_id: None,
+                source_author_id: None,
+                is_reply: true,
+                reply_to: None,
+            },
+            PureCore {
+                author_id: AuthorId(11),
+                source_tweet_id: Some(TweetId(20)),
+                source_author_id: Some(AuthorId(30)),
+                is_reply: false,
+                reply_to: None,
+            },
+            PureCore {
+                author_id: AuthorId(12),
+                source_tweet_id: Some(TweetId(0)),
+                source_author_id: None,
+                is_reply: false,
+                reply_to: None,
+            },
+            PureCore {
+                author_id: AuthorId(13),
+                source_tweet_id: None,
+                source_author_id: Some(AuthorId(0)),
+                is_reply: false,
+                reply_to: None,
+            },
+            PureCore {
+                author_id: AuthorId(15),
+                source_tweet_id: None,
+                source_author_id: None,
+                is_reply: true,
+                reply_to: Some(ReplyTo::Root {
+                    conversation_id: TweetId(0),
+                    root_author_id: AuthorId(0),
+                }),
+            },
+            PureCore {
+                author_id: AuthorId(16),
+                source_tweet_id: None,
+                source_author_id: None,
+                is_reply: true,
+                reply_to: Some(ReplyTo::Nested {
+                    conversation_id: TweetId(100),
+                    parent_id: TweetId(101),
+                }),
+            },
+            PureCore {
+                author_id: AuthorId(17),
+                source_tweet_id: Some(TweetId(200)),
+                source_author_id: Some(AuthorId(300)),
+                is_reply: true,
+                reply_to: Some(ReplyTo::Root {
+                    conversation_id: TweetId(400),
+                    root_author_id: AuthorId(500),
+                }),
+            },
+        ];
+
+        for core in cases {
+            let mut entry = CachedTweet::default();
+            let (was_held, replaced) =
+                PureCoreColumn::write(&mut entry, PureCoreColumn::store(KEY, &core));
+            assert!(!was_held);
+            assert!(replaced.is_none());
+            assert_eq!(PureCoreColumn::read(KEY, &entry), Some(core), "{core:?}");
+            assert!(PureCoreColumn::matches(KEY, &entry, &core), "{core:?}");
+            assert!(!TweetRowColumn::holds(&entry));
+            let is_overflow = (core.source_tweet_id.is_some() || core.source_author_id.is_some())
+                && core.reply_to.is_some();
+            assert_eq!(entry.sparse.is_some(), is_overflow, "{core:?}");
+        }
+
+        let plain_core = cases[0];
+        let overflow_core = cases[7];
+        let restricted = MediaFeature {
+            has_media: true,
+            has_uploaded_media: true,
+            has_dmca_media: true,
+            geo_allow_list: vec!["us".to_owned()],
+            geo_deny_list: vec!["de".to_owned()],
+        };
+        let full_row = TweetFeatures {
+            media: restricted.clone(),
+            takedown_reasons: vec![TakedownReason::Dmca],
+            quoted_tweet_id: NonZeroU64::new(900),
+            latest_edit_tweet_id: Some(KEY + 7),
+            ..Default::default()
+        };
+
+        let mut entry = CachedTweet::default();
+        let _ = TweetRowColumn::write(&mut entry, TweetRowColumn::store(KEY, &full_row));
+        let sparse_ptr: *const Sparse = entry.sparse.as_deref().unwrap();
+
+        let (was_held, replaced) =
+            PureCoreColumn::write(&mut entry, PureCoreColumn::store(KEY, &plain_core));
+        assert!(!was_held);
+        assert!(replaced.is_none());
+        assert_eq!(
+            entry.sparse.as_deref().unwrap() as *const Sparse,
+            sparse_ptr
+        );
+
+        let (was_held, replaced) =
+            PureCoreColumn::write(&mut entry, PureCoreColumn::store(KEY, &overflow_core));
+        assert!(was_held);
+        assert!(replaced.is_some());
+        assert_eq!(PureCoreColumn::read(KEY, &entry), Some(overflow_core));
+        assert_eq!(TweetRowColumn::read(KEY, &entry), Some(full_row.clone()));
+
+        let plain_update = TweetFeatures {
+            media: MediaFeature {
+                has_media: true,
+                has_uploaded_media: true,
+                ..Default::default()
+            },
+            latest_edit_tweet_id: Some(KEY),
+            ..Default::default()
+        };
+        let _ =
+            TweetCoreRowColumn::write(&mut entry, TweetCoreRowColumn::store(KEY, &plain_update));
+        assert_eq!(PureCoreColumn::read(KEY, &entry), Some(overflow_core));
+        assert_eq!(
+            TweetRowColumn::read(KEY, &entry),
+            Some(TweetFeatures {
+                media: restricted,
+                ..plain_update.clone()
+            })
+        );
+
+        let _ = TweetRowColumn::write(&mut entry, TweetRowColumn::store(KEY, &plain_update));
+        assert_eq!(PureCoreColumn::read(KEY, &entry), Some(overflow_core));
+        assert_eq!(
+            TweetRowColumn::read(KEY, &entry),
+            Some(plain_update.clone())
+        );
+
+        let (was_held, replaced) =
+            PureCoreColumn::write(&mut entry, PureCoreColumn::store(KEY, &plain_core));
+        assert!(was_held);
+        assert!(replaced.is_some());
+        assert!(entry.sparse.is_none());
+        assert_eq!(PureCoreColumn::read(KEY, &entry), Some(plain_core));
+        assert_eq!(TweetRowColumn::read(KEY, &entry), Some(plain_update));
+
+        let dmca_only = TweetFeatures {
+            media: MediaFeature {
+                has_dmca_media: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut dmca_entry = CachedTweet::default();
+        let _ = TweetRowColumn::write(&mut dmca_entry, TweetRowColumn::store(KEY, &dmca_only));
+        assert!(dmca_entry.sparse.is_none());
+        let nsfw_core = TweetFeatures {
+            nsfw: NsfwFeature {
+                user: true,
+                admin: false,
+            },
+            ..Default::default()
+        };
+        let _ =
+            TweetCoreRowColumn::write(&mut dmca_entry, TweetCoreRowColumn::store(KEY, &nsfw_core));
+        assert!(dmca_entry.sparse.is_none());
+        assert_eq!(
+            TweetRowColumn::read(KEY, &dmca_entry),
+            Some(TweetFeatures {
+                media: dmca_only.media,
+                ..nsfw_core
+            })
         );
     }
 
@@ -847,10 +1594,12 @@ mod tests {
         };
         let (metrics, recording) = Metrics::recording();
         put::<TweetRowColumn>(&cache, &metrics, Hydrated::Found(full));
-        assert!(recording
-            .take(&FALLBACK_CACHE_RESIDENT_KEYS.family)
-            .iter()
-            .any(|s| s.label("result") == Some("absent") && s.value == 1.0));
+        assert!(
+            recording
+                .take(&FALLBACK_CACHE_RESIDENT_KEYS.family)
+                .iter()
+                .any(|s| s.label("result") == Some("absent") && s.value == 1.0)
+        );
 
         let mut update = core;
         update.narrowcast_place_id = Some(99);
@@ -869,6 +1618,7 @@ mod tests {
             author_id: AuthorId(77),
             source_tweet_id: None,
             source_author_id: None,
+            is_reply: false,
             reply_to: None,
         };
         put::<PureCoreColumn>(&cache, &Metrics::none(), Hydrated::Found(pure));
@@ -876,6 +1626,119 @@ mod tests {
         assert!(cache.get::<PureCoreColumn>(1).is_none());
         assert_eq!(cache.get::<TweetRowColumn>(1), None);
         assert_eq!(cache.get::<TweetCoreRowColumn>(1), None);
+    }
+
+    #[test]
+    fn tweet_columns_match_and_preserve_projections_on_repeat_writes() {
+        let core = TweetFeatures {
+            text: PostText::from("ignored"),
+            nsfw: NsfwFeature {
+                user: true,
+                admin: false,
+            },
+            trusted_friends_list_id: Some(0),
+            latest_edit_tweet_id: Some(0),
+            exclusive_conversation_author_id: Some(0),
+            ..Default::default()
+        };
+        let restricted = MediaFeature {
+            has_dmca_media: true,
+            geo_allow_list: vec!["us".to_owned()],
+            geo_deny_list: vec!["de".to_owned()],
+            ..Default::default()
+        };
+        let full = TweetFeatures {
+            media: restricted.clone(),
+            ..core.clone()
+        };
+
+        let mut core_entry = CachedTweet::default();
+        let _ = TweetCoreRowColumn::write(&mut core_entry, TweetCoreRowColumn::store(1, &core));
+        assert!(TweetCoreRowColumn::matches(1, &core_entry, &core));
+        assert!(TweetCoreRowColumn::matches(1, &core_entry, &full));
+        assert!(!TweetRowColumn::matches(1, &core_entry, &core));
+        assert!(!TweetRowColumn::matches(1, &core_entry, &full));
+        assert!(!TweetCoreRowColumn::matches(
+            1,
+            &core_entry,
+            &TweetFeatures {
+                trusted_friends_list_id: None,
+                ..core.clone()
+            }
+        ));
+        assert!(!TweetCoreRowColumn::matches(
+            1,
+            &core_entry,
+            &TweetFeatures {
+                latest_edit_tweet_id: None,
+                ..core.clone()
+            }
+        ));
+
+        let mut full_entry = CachedTweet::default();
+        let _ = TweetRowColumn::write(&mut full_entry, TweetRowColumn::store(1, &full));
+        assert!(TweetRowColumn::matches(1, &full_entry, &full));
+        assert!(TweetCoreRowColumn::matches(1, &full_entry, &core));
+        assert!(!TweetRowColumn::matches(1, &full_entry, &core));
+
+        let cache = tweet_fallback_cache(8);
+        assert_eq!(
+            cache
+                .record_put_residency::<TweetCoreRowColumn>(1, core.clone())
+                .as_deref(),
+            Some("absent")
+        );
+        assert_eq!(
+            cache
+                .record_put_residency::<TweetCoreRowColumn>(1, core.clone())
+                .as_deref(),
+            Some("resident")
+        );
+        assert_eq!(
+            cache
+                .record_put_residency::<TweetRowColumn>(1, full.clone())
+                .as_deref(),
+            Some("absent")
+        );
+        assert_eq!(
+            cache
+                .record_put_residency::<TweetRowColumn>(1, full.clone())
+                .as_deref(),
+            Some("resident")
+        );
+        assert_eq!(
+            cache
+                .record_put_residency::<TweetCoreRowColumn>(1, core)
+                .as_deref(),
+            Some("resident")
+        );
+        assert_eq!(
+            cache.get::<TweetRowColumn>(1),
+            Some(TweetFeatures {
+                text: PostText::default(),
+                ..full
+            })
+        );
+
+        let pure = PureCore {
+            author_id: AuthorId(77),
+            source_tweet_id: None,
+            source_author_id: None,
+            is_reply: false,
+            reply_to: None,
+        };
+        assert_eq!(
+            cache
+                .record_put_residency::<PureCoreColumn>(1, pure)
+                .as_deref(),
+            Some("absent")
+        );
+        assert_eq!(
+            cache
+                .record_put_residency::<PureCoreColumn>(1, pure)
+                .as_deref(),
+            Some("resident")
+        );
     }
 
     fn exclusive_conversation() -> (i16, Thrift) {
@@ -1181,7 +2044,7 @@ mod tests {
         assert_eq!(error.to_string(), "tweet value without coreData");
     }
 
-    fn recorded(name: &str) -> Vec<u8> {
+        fn recorded(name: &str) -> Vec<u8> {
         let path = format!("tests/fixtures/tweet_for_visibility/{name}.hex");
         let hex = std::fs::read_to_string(crate::pinned::crate_path(&path)).unwrap();
         hex.trim()

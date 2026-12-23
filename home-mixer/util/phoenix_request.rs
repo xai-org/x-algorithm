@@ -869,6 +869,7 @@ mod tests {
     #[test]
     fn retrieval_candidates_keep_order_fields_scores_and_served_type_positions() {
         let response = RetrieveTopKCandidatesResponse {
+            encoded: None,
             top_k_candidates: vec![
                 ScoredCandidates {
                     user_id: 1,
@@ -934,6 +935,7 @@ mod tests {
 
     fn response() -> RetrieveTopKCandidatesResponse {
         RetrieveTopKCandidatesResponse {
+            encoded: None,
             top_k_candidates: vec![ScoredCandidates {
                 user_id: 1,
                 candidates: (0..3000u64)

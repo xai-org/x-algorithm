@@ -1,4 +1,6 @@
-use crate::clients::hedge::{HedgeBatch, HedgeLabel, HedgePolicy, error_expired, status_expired};
+use crate::clients::hedge::{
+    HedgeBatch, HedgeLabel, HedgePolicy, NotFoundPolicy, error_expired, status_expired,
+};
 use crate::clients::sls_client::SlsSafetyLabelsClient;
 use crate::clients::socialgraph_client::{EdgeQuery, SocialgraphClient};
 use crate::clients::wingman_client::WingmanClient;
@@ -9,14 +11,14 @@ use crate::hydration::execute::{InFlight, Timed, send};
 use crate::hydration::fetcher::{Fetcher, FetcherId, Fetchers};
 use crate::hydration::hydrator::{Edge, EdgeKey};
 use crate::hydration::inventory::Answer;
+use crate::hydration::plan::SafetyLabelQuery;
 use crate::hydration::store::{CallRequest, FetcherKey, Store};
 use crate::metrics::RequestMetrics;
 use futures::future::{BoxFuture, join_all};
 use rustc_hash::FxHashMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::hash::Hash;
-use std::slice::Chunks;
+use std::hash::{BuildHasher, Hash};
 use std::sync::Arc;
 use std::time::Duration;
 use strum::VariantArray;
@@ -32,7 +34,7 @@ mod strato;
 mod tes;
 mod wingman;
 
-pub(crate) use strato::CommunityPost;
+pub(crate) use strato::{CommunityPost, STRATOSERVER_MAX_BATCH_SIZE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Expired;
@@ -91,7 +93,9 @@ pub(crate) struct Input<'c> {
     pub(crate) fields: &'c [QueryFields],
     pub(crate) queries: &'c [EdgeQuery],
     pub(crate) community_posts: &'c [CommunityPost],
+    pub(crate) safety_labels: &'c SafetyLabelQuery,
     pub(crate) label: (&'static str, &'static str),
+    pub(crate) metrics: &'c RequestMetrics,
     #[cfg(test)]
     pub(crate) fetcher: FetcherId,
 }
@@ -361,24 +365,35 @@ fn all_map_expired<K: Eq + Hash, T, S: std::hash::BuildHasher>(
     is_expired(first) && keys.all(is_expired)
 }
 
-struct BatchAttempt<B> {
-    batch: B,
+struct BatchAttempt<V> {
+    batch: RawHydrationBatch<V>,
     all_expired: bool,
 }
 
-impl<B> BatchAttempt<B> {
-    fn into_result(self) -> Result<B, Expired> {
+impl<V> BatchAttempt<V> {
+    fn into_result(self) -> Result<RawHydrationBatch<V>, Expired> {
         if self.all_expired {
             Err(Expired)
         } else {
             Ok(self.batch)
         }
     }
+
+    fn from_results<S: BuildHasher>(
+        keys: impl IntoIterator<Item = u64> + Clone,
+        results: HashMap<u64, anyhow::Result<Option<V>>, S>,
+    ) -> Self {
+        let all_expired = all_map_expired(keys.clone(), &results);
+        Self {
+            batch: HydrationBatch::from_results(keys, results),
+            all_expired,
+        }
+    }
 }
 
-impl<K, B: HedgeBatch<K>> HedgeBatch<K> for BatchAttempt<B> {
-    fn is_complete(&self, keys: &[K]) -> bool {
-        self.batch.is_complete(keys)
+impl<V> HedgeBatch<u64> for BatchAttempt<V> {
+    fn is_complete(&self, keys: &[u64], not_found: NotFoundPolicy) -> bool {
+        self.batch.is_complete(keys, not_found)
     }
 
     fn has_any_ok(&self) -> bool {
@@ -397,31 +412,49 @@ impl<K, B: HedgeBatch<K>> HedgeBatch<K> for BatchAttempt<B> {
     }
 }
 
-async fn hedge_chunks<'a, K, B, R, Fut>(
-    hedge: &HedgePolicy,
-    label: HedgeLabel,
-    keys: &'a [K],
+async fn run_chunks<'a, I, V, Fut>(
+    items: &'a [I],
     chunk_size: usize,
-    call: impl Fn(&'a [K]) -> Fut,
-    single: impl FnOnce(B) -> R,
-    merge: impl FnOnce(Chunks<'a, K>, Vec<BatchAttempt<B>>) -> R,
-) -> Result<R, Expired>
+    run_chunk: impl Fn(&'a [I]) -> Fut,
+) -> Result<RawHydrationBatch<V>, Expired>
 where
-    B: HedgeBatch<K>,
-    Fut: Future<Output = BatchAttempt<B>>,
+    Fut: Future<Output = BatchAttempt<V>>,
 {
-    let run_chunk = |chunk: &'a [K]| {
-        let call = &call;
-        hedge.run_batch(label, chunk, move || call(chunk))
-    };
-    if keys.len() <= chunk_size {
-        return Ok(single(run_chunk(keys).await.into_result()?));
+    if items.is_empty() {
+        return Ok(HydrationBatch::default());
     }
-    let attempts = join_all(keys.chunks(chunk_size).map(run_chunk)).await;
+    if items.len() <= chunk_size {
+        return run_chunk(items).await.into_result();
+    }
+    let attempts = join_all(items.chunks(chunk_size).map(run_chunk)).await;
     if attempts.iter().all(|attempt| attempt.all_expired) {
         return Err(Expired);
     }
-    Ok(merge(keys.chunks(chunk_size), attempts))
+    let mut results = FxHashMap::with_capacity_and_hasher(items.len(), Default::default());
+    for attempt in attempts {
+        for (key, hydrated) in attempt.batch.into_hydrated() {
+            results.entry(key).or_insert(hydrated);
+        }
+    }
+    Ok(HydrationBatch::from_hydrated(results))
+}
+
+async fn hedge_chunks<'a, V, Fut>(
+    hedge: &HedgePolicy,
+    label: HedgeLabel,
+    keys: &'a [u64],
+    chunk_size: usize,
+    not_found: NotFoundPolicy,
+    call: impl Fn(&'a [u64]) -> Fut,
+) -> Result<RawHydrationBatch<V>, Expired>
+where
+    Fut: Future<Output = BatchAttempt<V>>,
+{
+    run_chunks(keys, chunk_size, |chunk| {
+        let call = &call;
+        hedge.run_batch(label, chunk, not_found, move || call(chunk))
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -429,7 +462,6 @@ mod expiry_tests {
     use super::*;
     use crate::clients::hedge::{HedgeOutcome, RecordingHedgeMetrics};
     use std::collections::HashMap;
-    use std::convert::identity;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::time::{Instant, sleep};
@@ -467,15 +499,14 @@ mod expiry_tests {
 
     #[tokio::test(start_paused = true)]
     async fn hedge_chunks_hedges_independently_fast_paths_single_chunk_and_classifies_expiry() {
-        type Chunk = Vec<Result<Option<u64>, &'static str>>;
         let delay = Duration::from_millis(20);
         let label = ("tes", "chunk_test");
-        let merge = |_: Chunks<'_, u64>, attempts: Vec<BatchAttempt<Chunk>>| {
-            attempts
-                .into_iter()
-                .flat_map(|attempt| attempt.batch)
-                .collect::<Chunk>()
-        };
+        fn chunk_batch(
+            chunk: &[u64],
+            mut make: impl FnMut(u64) -> Hydrated<u64>,
+        ) -> RawHydrationBatch<u64> {
+            HydrationBatch::from_hydrated(chunk.iter().map(|&k| (k, make(k))).collect())
+        }
 
         let recorded = Mutex::new(Vec::<Vec<u64>>::new());
         let chunk2_attempts = AtomicUsize::new(0);
@@ -487,6 +518,7 @@ mod expiry_tests {
             label,
             &[1, 2, 3, 4],
             2,
+            NotFoundPolicy::Complete,
             |chunk| {
                 recorded.lock().unwrap().push(chunk.to_vec());
                 let is_chunk2 = chunk.first() == Some(&3);
@@ -499,23 +531,25 @@ mod expiry_tests {
                     let ms = if !is_chunk2 || attempt > 0 { 5 } else { 100 };
                     sleep(Duration::from_millis(ms)).await;
                     BatchAttempt {
-                        batch: chunk
-                            .iter()
-                            .map(|&k| Ok(Some(k * 10 + u64::try_from(attempt).unwrap())))
-                            .collect(),
+                        batch: chunk_batch(chunk, |k| {
+                            Hydrated::Found(k * 10 + u64::try_from(attempt).unwrap())
+                        }),
                         all_expired: false,
                     }
                 }
             },
-            |_| unreachable!("multi-chunk must call merge"),
-            merge,
         )
         .await
         .unwrap();
         assert_eq!(start.elapsed(), delay + Duration::from_millis(5));
         assert_eq!(
-            out,
-            [Ok(Some(10)), Ok(Some(20)), Ok(Some(31)), Ok(Some(41))]
+            [1, 2, 3, 4].map(|k| out.hydrated(&k).cloned()),
+            [
+                Some(Hydrated::Found(10)),
+                Some(Hydrated::Found(20)),
+                Some(Hydrated::Found(31)),
+                Some(Hydrated::Found(41)),
+            ]
         );
         let calls = recorded.into_inner().unwrap();
         assert_eq!(calls.len(), 3);
@@ -530,61 +564,82 @@ mod expiry_tests {
             let attempts = AtomicUsize::new(0);
             let policy = HedgePolicy::funded(delay, 1);
             let start = Instant::now();
-            let out: Vec<Result<Option<u64>, &str>> = hedge_chunks(
+            let out = hedge_chunks(
                 &policy,
                 label,
                 &[1u64, 2],
                 2,
+                NotFoundPolicy::Complete,
                 |chunk| {
                     let attempt = attempts.fetch_add(1, Ordering::SeqCst);
                     async move {
                         let ms = if slow && attempt == 0 { 100 } else { 5 };
                         sleep(Duration::from_millis(ms)).await;
                         BatchAttempt {
-                            batch: chunk.iter().map(|&k| Ok(Some(k))).collect(),
+                            batch: chunk_batch(chunk, Hydrated::Found),
                             all_expired: false,
                         }
                     }
                 },
-                identity,
-                |_, _| unreachable!("single chunk must not call merge"),
             )
             .await
             .unwrap();
             assert_eq!(start.elapsed(), Duration::from_millis(expected_ms));
             assert_eq!(attempts.load(Ordering::SeqCst), expected_calls);
-            assert_eq!(out, [Ok(Some(1)), Ok(Some(2))]);
+            assert_eq!(
+                [1, 2].map(|k| out.hydrated(&k).cloned()),
+                [Some(Hydrated::Found(1)), Some(Hydrated::Found(2))]
+            );
         }
 
         let unfunded = HedgePolicy::unfunded(delay);
-        for (all, expected) in [
-            (
-                false,
-                Ok(vec![Ok(Some(1)), Ok(Some(2)), Err("exp"), Err("exp")]),
-            ),
-            (true, Err(Expired)),
-        ] {
-            let out = hedge_chunks(
-                &unfunded,
-                label,
-                &[1, 2, 3, 4],
-                2,
-                |chunk| async move {
-                    let expired = all || chunk.first() == Some(&3);
-                    BatchAttempt {
-                        batch: chunk
-                            .iter()
-                            .map(|&k| if expired { Err("exp") } else { Ok(Some(k)) })
-                            .collect(),
-                        all_expired: expired,
-                    }
-                },
-                identity,
-                merge,
-            )
-            .await;
-            assert_eq!(out, expected);
-        }
+        let partial = hedge_chunks(
+            &unfunded,
+            label,
+            &[1, 2, 3, 4],
+            2,
+            NotFoundPolicy::Complete,
+            |chunk| async move {
+                let expired = chunk.first() == Some(&3);
+                BatchAttempt {
+                    batch: chunk_batch(chunk, |k| {
+                        if expired {
+                            Hydrated::Failed
+                        } else {
+                            Hydrated::Found(k)
+                        }
+                    }),
+                    all_expired: expired,
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            [1, 2, 3, 4].map(|k| partial.hydrated(&k).cloned()),
+            [
+                Some(Hydrated::Found(1)),
+                Some(Hydrated::Found(2)),
+                Some(Hydrated::Failed),
+                Some(Hydrated::Failed),
+            ]
+        );
+
+        let all_exp = hedge_chunks(
+            &unfunded,
+            label,
+            &[1, 2, 3, 4],
+            2,
+            NotFoundPolicy::Complete,
+            |chunk| async move {
+                BatchAttempt {
+                    batch: chunk_batch(chunk, |_| Hydrated::Failed),
+                    all_expired: true,
+                }
+            },
+        )
+        .await;
+        assert_eq!(all_exp.err(), Some(Expired));
     }
 }
 

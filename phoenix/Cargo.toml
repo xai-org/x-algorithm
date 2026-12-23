@@ -5,6 +5,7 @@ resolver = "2"
 members = [
     "crates/common/xai-recsys",
     "crates/serving/xai-recsys-engine",
+    "crates/serving/xai-recsys-grpc-middleware",
     "crates/serving/xai-recsys-mm-server",
     "crates/serving/xai-recsys-proto",
     "crates/serving/xai-recsys-server",
@@ -90,6 +91,7 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 url = "2"
 xai-o2 = { path = "crates/storage/xai-o2" }
 xai-recsys = { path = "crates/common/xai-recsys" }
+xai-recsys-grpc-middleware = { path = "crates/serving/xai-recsys-grpc-middleware" }
 xai-recsys-mm-server = { path = "crates/serving/xai-recsys-mm-server" }
 xai-recsys-proto = { path = "crates/serving/xai-recsys-proto" }
 xai-recsys-server = { path = "crates/serving/xai-recsys-server" }

@@ -196,7 +196,10 @@ fn rerender(level: SafetyLevel, by: RuleId) -> Option<Rerendered> {
         return None;
     };
     let &(_, reason) = rerenders.iter().find(|(id, _)| *id == by)?;
-    Some(Rerendered { by, reason })
+    Some(Rerendered {
+        by,
+        reason: reason?,
+    })
 }
 
 fn record(metrics: &RequestMetrics, outcomes: &[PostEvaluation], author_evals: &[Evaluation]) {

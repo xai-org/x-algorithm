@@ -486,6 +486,7 @@ async fn the_pass_judges_outer_then_quoted_author_by_every_wired_rule_and_sends_
                 treatment::evaluate_tweets_outcome(
                     Some(&eval.evaluation),
                     SafetyLevel::TimelineHomeHydration,
+                    eval.placement,
                     &policies,
                 )
             })
@@ -1001,4 +1002,200 @@ async fn a_failed_outer_fails_only_its_quotes_pair_nodes() {
             outcomes[shown_idx]
         );
     }
+}
+
+#[tokio::test]
+async fn conversation_focal_tweet_quote_pass_rerenders_tombstones_and_defers_viewer_edges() {
+    use crate::models::TombstoneReason;
+    use xai_x_thrift::action::{
+        Action, Interstitial, InterstitialReason, Tombstone,
+        TombstoneReason as ThriftTombstoneReason,
+    };
+    use xai_x_thrift::safety_result::{FilteredReason as ThriftFilteredReason, SafetyResult};
+    use xai_x_thrift::tweet_service::{
+        TweetFieldsResultFiltered, TweetFieldsResultFound, TweetFieldsResultState,
+    };
+
+    let decode = |outcome: &Outcome| {
+        let Outcome::ResultStateThriftCompact(bytes) = outcome else {
+            panic!("expected compact thrift state, got {outcome:?}");
+        };
+        xai_x_thrift::deserialize_compact::<TweetFieldsResultState>(bytes).unwrap()
+    };
+    let tombstone = |reason| {
+        TweetFieldsResultState::Filtered(TweetFieldsResultFiltered::new(
+            ThriftFilteredReason::SafetyResult(SafetyResult::new(
+                None,
+                Action::Tombstone(Tombstone::new(Some(reason), None)),
+            )),
+        ))
+    };
+    let viewer_interstitial = |reason, message: &str| {
+        TweetFieldsResultState::Found(TweetFieldsResultFound::new(
+            ThriftFilteredReason::SafetyResult(SafetyResult::new(
+                None,
+                Action::Interstitial(Interstitial::new(
+                    reason,
+                    Some(xai_x_thrift::action::LocalizedMessage::new(
+                        message.to_string(),
+                        "en".to_string(),
+                        Some(vec![]),
+                    )),
+                )),
+            )),
+        ))
+    };
+    let sources = Arc::new(
+        InMemorySources::default()
+            .tweet(101, QUOTING_AUTHOR)
+            .tweet(102, QUOTING_AUTHOR)
+            .tweet(103, QUOTING_AUTHOR)
+            .tweet(104, QUOTING_AUTHOR)
+            .tweet(105, QUOTING_AUTHOR)
+            .tweet(106, QUOTING_AUTHOR)
+            .tweet(107, QUOTING_AUTHOR)
+            .tweet(108, QUOTING_AUTHOR)
+            .tweet(1, 21)
+            .tweet(2, 22)
+            .tweet(3, 23)
+            .tweet(4, 24)
+            .tweet(5, 25)
+            .tweet(6, 26)
+            .tweet(7, 27)
+            .tweet(8, 28)
+            .quote(101, 1, 21)
+            .quote(102, 2, 22)
+            .quote(103, 3, 23)
+            .quote(104, 4, 24)
+            .quote(105, 5, 25)
+            .quote(106, 6, 26)
+            .quote(107, 7, 27)
+            .quote(108, 8, 28)
+            .authors(&[QUOTING_AUTHOR, 26, 27, 28])
+            .user(21, suspended())
+            .user(
+                22,
+                author(Safety {
+                    deactivated: true,
+                    ..Default::default()
+                }),
+            )
+            .user(
+                23,
+                author(Safety {
+                    erased: true,
+                    ..Default::default()
+                }),
+            )
+            .user(
+                24,
+                author(Safety {
+                    offboarded: true,
+                    ..Default::default()
+                }),
+            )
+            .user(25, protected())
+            .edge(Graph::Blocks, 26, QUOTING_AUTHOR)
+            .edge(Graph::Blocks, VIEWER, 27)
+            .edge(Graph::Mutes, VIEWER, 28),
+    );
+    let mut served = Served::new(sources, FallbackCaches::default());
+    served.level = ThriftLevel::CONVERSATION_FOCAL_TWEET;
+    let tweets: Vec<_> = (1..=8u64)
+        .flat_map(|id| [tweet_data(100 + id, None), tweet_data(id, Some(100 + id))])
+        .collect();
+    let (outcomes, passes) = served.serve(Some(VIEWER), tweets).await;
+
+    assert_eq!(
+        passes
+            .iter()
+            .map(|(key, pass)| (key.tweet_id.0, pass.outcome))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                1,
+                dropped(
+                    "suspended_author/drop",
+                    RerenderReason::Tombstone(TombstoneReason::SuspendedAuthor),
+                ),
+            ),
+            (
+                2,
+                dropped(
+                    "deactivated_author/drop",
+                    RerenderReason::Tombstone(TombstoneReason::DeactivatedAuthor),
+                ),
+            ),
+            (
+                3,
+                dropped(
+                    "erased_author/drop/inactive",
+                    RerenderReason::Tombstone(TombstoneReason::DeactivatedAuthor),
+                ),
+            ),
+            (
+                4,
+                dropped(
+                    "offboarded_author/drop/inactive",
+                    RerenderReason::Tombstone(TombstoneReason::Unspecified),
+                ),
+            ),
+            (
+                5,
+                dropped(
+                    "protected_quoted_author/drop",
+                    RerenderReason::Tombstone(TombstoneReason::ProtectedAuthor),
+                ),
+            ),
+            (
+                6,
+                dropped(
+                    "quoted_author_blocks_quoting_author/drop/author_block_viewer",
+                    RerenderReason::AuthorBlocksViewer,
+                ),
+            ),
+            (7, PassOutcome::NotRerendered),
+            (8, PassOutcome::NotRerendered),
+        ]
+    );
+    assert_eq!(
+        decode(&outcomes[1]),
+        tombstone(ThriftTombstoneReason::SUSPENDED_AUTHOR)
+    );
+    assert_eq!(
+        decode(&outcomes[3]),
+        tombstone(ThriftTombstoneReason::DEACTIVATED_AUTHOR)
+    );
+    assert_eq!(
+        decode(&outcomes[5]),
+        tombstone(ThriftTombstoneReason::DEACTIVATED_AUTHOR)
+    );
+    assert_eq!(
+        decode(&outcomes[7]),
+        tombstone(ThriftTombstoneReason::UNSPECIFIED)
+    );
+    assert_eq!(
+        decode(&outcomes[9]),
+        tombstone(ThriftTombstoneReason::PROTECTED_AUTHOR)
+    );
+    assert_eq!(
+        decode(&outcomes[11]),
+        TweetFieldsResultState::Filtered(TweetFieldsResultFiltered::new(
+            ThriftFilteredReason::AuthorBlockViewer(true),
+        ))
+    );
+    assert_eq!(
+        decode(&outcomes[13]),
+        viewer_interstitial(
+            InterstitialReason::ViewerBlocksAuthor(true),
+            "This Post is from an account you blocked.",
+        )
+    );
+    assert_eq!(
+        decode(&outcomes[15]),
+        viewer_interstitial(
+            InterstitialReason::ViewerMutesAuthor(true),
+            "This Post is from an account you muted.",
+        )
+    );
 }

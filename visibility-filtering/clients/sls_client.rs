@@ -1,14 +1,19 @@
 use super::hedge::{HedgeLabel, HedgePolicy, is_retryable_status, status_expired};
+use futures::future::join_all;
+use std::future::Future;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
 use tonic::codec::CompressionEncoding;
+use tonic::{Request, Response, Status};
 use tracing::warn;
 use xai_safety_label_store_proto as sls_pb;
 use xai_safety_label_store_proto::safety_label_store_service_client::SafetyLabelStoreServiceClient;
 use xai_visibility_common::client_rpc::{ChannelParams, XdsChannelBuilder};
 use xai_visibility_common::safety_label_wire::{
-    DEFAULT_MAX_BATCH_SIZE, UniqueChunk, UniqueTweetIds,
+    DEFAULT_MAX_BATCH_SIZE, DEFAULT_PRESENCE_MAX_BATCH_SIZE, UniqueChunk, UniqueTweetIds,
+    validate_presence_label_types,
 };
 
 #[cfg(not(test))]
@@ -51,8 +56,8 @@ impl Service<http::Request<Body>> for SlsChannel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SlsDeadlineExpired;
 
-enum ChunkOutcome {
-    Ok(sls_pb::GetSafetyLabelsResponse),
+enum ChunkOutcome<R> {
+    Ok(R),
     Expired,
     Failed,
 }
@@ -63,7 +68,7 @@ fn wrap_client(channel: SlsChannel) -> SafetyLabelStoreServiceClient<SlsChannel>
 
 fn record_chunk_results(
     chunk: UniqueChunk<'_>,
-    outcome: ChunkOutcome,
+    outcome: ChunkOutcome<sls_pb::GetSafetyLabelsResponse>,
     results: &mut Vec<(u64, Option<Arc<sls_pb::SafetyLabelMap>>)>,
 ) {
     match outcome {
@@ -73,6 +78,29 @@ fn record_chunk_results(
                     .normalize_response(response.results, &response.failed_ids)
                     .map(|(id, map)| (id, map.map(Arc::new))),
             );
+        }
+        ChunkOutcome::Expired | ChunkOutcome::Failed => {
+            results.extend(chunk.as_slice().iter().map(|&id| (id, None)));
+        }
+    }
+}
+
+fn record_presence_chunk_results(
+    chunk: UniqueChunk<'_>,
+    outcome: ChunkOutcome<(Vec<u64>, Vec<usize>)>,
+    results: &mut Vec<(u64, Option<u64>)>,
+) {
+    match outcome {
+        ChunkOutcome::Ok((masks, failed_positions)) => {
+            let mut failed = failed_positions.into_iter().peekable();
+            for (idx, (&id, mask)) in chunk.as_slice().iter().zip(masks).enumerate() {
+                if failed.peek().copied() == Some(idx) {
+                    failed.next();
+                    results.push((id, None));
+                } else {
+                    results.push((id, Some(mask)));
+                }
+            }
         }
         ChunkOutcome::Expired | ChunkOutcome::Failed => {
             results.extend(chunk.as_slice().iter().map(|&id| (id, None)));
@@ -127,13 +155,18 @@ impl SlsSafetyLabelsClient {
         }
     }
 
-    async fn send_chunk(
+    async fn send_rpc<R, F, Fut>(
         &self,
+        rpc_name: &'static str,
         batch_index: usize,
-        chunk: UniqueChunk<'_>,
         effective_deadline: Instant,
         label: HedgeLabel,
-    ) -> ChunkOutcome {
+        mut call: F,
+    ) -> ChunkOutcome<R>
+    where
+        F: FnMut(SafetyLabelStoreServiceClient<SlsChannel>, Duration) -> Fut,
+        Fut: Future<Output = Result<R, Status>>,
+    {
         let result = self
             .hedge
             .run_unary(
@@ -141,25 +174,16 @@ impl SlsSafetyLabelsClient {
                 |status| is_retryable_status(status) && Instant::now() < effective_deadline,
                 status_expired,
                 || {
-                    let mut client = self.client.clone();
-                    let tweet_ids = chunk.to_vec();
+                    let client = self.client.clone();
+                    let remaining = effective_deadline.saturating_duration_since(Instant::now());
+                    let rpc = (!remaining.is_zero()).then(|| call(client, remaining));
                     async move {
-                        let remaining =
-                            effective_deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            return Err(tonic::Status::deadline_exceeded("SLS deadline expired"));
-                        }
-                        let mut request =
-                            tonic::Request::new(sls_pb::GetSafetyLabelsRequest { tweet_ids });
-                        request.set_timeout(remaining);
-                        match tokio::time::timeout_at(
-                            effective_deadline,
-                            client.get_safety_labels(request),
-                        )
-                        .await
-                        {
-                            Ok(response) => response.map(tonic::Response::into_inner),
-                            Err(_) => Err(tonic::Status::deadline_exceeded("SLS deadline expired")),
+                        let Some(rpc) = rpc else {
+                            return Err(Status::deadline_exceeded("SLS deadline expired"));
+                        };
+                        match timeout_at(effective_deadline, rpc).await {
+                            Ok(response) => response,
+                            Err(_) => Err(Status::deadline_exceeded("SLS deadline expired")),
                         }
                     }
                 },
@@ -174,11 +198,65 @@ impl SlsSafetyLabelsClient {
                     batch = batch_index,
                     code = ?status.code(),
                     %status,
-                    "SLS GetSafetyLabels batch failed"
+                    "SLS {rpc_name} batch failed"
                 );
                 ChunkOutcome::Failed
             }
         }
+    }
+
+    async fn run_batched<'a, R, V, SendFn, SendFut, RecordFn>(
+        unique: &'a UniqueTweetIds<'_>,
+        max_batch_size: NonZeroUsize,
+        deadline: Option<Instant>,
+        mut send: SendFn,
+        mut record: RecordFn,
+    ) -> Result<Vec<(u64, Option<V>)>, SlsDeadlineExpired>
+    where
+        SendFn: FnMut(usize, UniqueChunk<'a>, Instant) -> SendFut,
+        SendFut: Future<Output = ChunkOutcome<R>>,
+        RecordFn: FnMut(UniqueChunk<'a>, ChunkOutcome<R>, &mut Vec<(u64, Option<V>)>),
+    {
+        let now = Instant::now();
+        let effective_deadline = match deadline {
+            Some(deadline) if deadline <= now => return Err(SlsDeadlineExpired),
+            Some(deadline) => deadline,
+            None => now + SLS_DEFAULT_TIMEOUT,
+        };
+
+        let mut chunks = unique.chunks(max_batch_size);
+        if chunks.len() == 1
+            && let Some(chunk) = chunks.next()
+        {
+            return match send(0, chunk, effective_deadline).await {
+                ChunkOutcome::Expired => Err(SlsDeadlineExpired),
+                outcome @ (ChunkOutcome::Ok(_) | ChunkOutcome::Failed) => {
+                    let mut results = Vec::with_capacity(unique.len());
+                    record(chunk, outcome, &mut results);
+                    Ok(results)
+                }
+            };
+        }
+
+        let outcomes = join_all(
+            chunks
+                .clone()
+                .enumerate()
+                .map(|(i, chunk)| send(i, chunk, effective_deadline)),
+        )
+        .await;
+
+        if outcomes
+            .iter()
+            .all(|outcome| matches!(outcome, ChunkOutcome::Expired))
+        {
+            return Err(SlsDeadlineExpired);
+        }
+        let mut results = Vec::with_capacity(unique.len());
+        for (chunk, outcome) in chunks.zip(outcomes) {
+            record(chunk, outcome, &mut results);
+        }
+        Ok(results)
     }
 
     pub(crate) async fn get_safety_labels(
@@ -191,46 +269,88 @@ impl SlsSafetyLabelsClient {
         if unique.is_empty() {
             return Ok(Vec::new());
         }
-        let now = Instant::now();
-        let effective_deadline = match deadline {
-            Some(deadline) if deadline <= now => return Err(SlsDeadlineExpired),
-            Some(deadline) => deadline,
-            None => now + SLS_DEFAULT_TIMEOUT,
-        };
-
-        let mut chunks = unique.chunks(DEFAULT_MAX_BATCH_SIZE);
-        if chunks.len() == 1
-            && let Some(chunk) = chunks.next()
-        {
-            return match self.send_chunk(0, chunk, effective_deadline, label).await {
-                ChunkOutcome::Expired => Err(SlsDeadlineExpired),
-                outcome @ (ChunkOutcome::Ok(_) | ChunkOutcome::Failed) => {
-                    let mut results = Vec::with_capacity(unique.len());
-                    record_chunk_results(chunk, outcome, &mut results);
-                    Ok(results)
-                }
-            };
-        }
-
-        let outcomes = futures::future::join_all(
-            chunks
-                .clone()
-                .enumerate()
-                .map(|(i, chunk)| self.send_chunk(i, chunk, effective_deadline, label)),
+        Self::run_batched(
+            &unique,
+            DEFAULT_MAX_BATCH_SIZE,
+            deadline,
+            |i, chunk, effective_deadline| {
+                self.send_rpc(
+                    "GetSafetyLabels",
+                    i,
+                    effective_deadline,
+                    label,
+                    move |mut client, remaining| {
+                        let mut request = Request::new(sls_pb::GetSafetyLabelsRequest {
+                            tweet_ids: chunk.to_vec(),
+                        });
+                        request.set_timeout(remaining);
+                        async move {
+                            client
+                                .get_safety_labels(request)
+                                .await
+                                .map(Response::into_inner)
+                        }
+                    },
+                )
+            },
+            record_chunk_results,
         )
-        .await;
+        .await
+    }
 
-        if outcomes
-            .iter()
-            .all(|outcome| matches!(outcome, ChunkOutcome::Expired))
-        {
-            return Err(SlsDeadlineExpired);
+    pub(crate) async fn get_safety_label_presence(
+        &self,
+        tweet_ids: &[u64],
+        label_types: &[i32],
+        deadline: Option<Instant>,
+        label: HedgeLabel,
+    ) -> Result<Vec<(u64, Option<u64>)>, SlsDeadlineExpired> {
+        if let Err(reason) = validate_presence_label_types(label_types.len()) {
+            warn!(reason, "SLS GetSafetyLabelPresence rejected locally");
+            let unique = UniqueTweetIds::from_slice(tweet_ids);
+            return Ok(unique.as_slice().iter().map(|&id| (id, None)).collect());
         }
-        let mut results = Vec::with_capacity(unique.len());
-        for (chunk, outcome) in chunks.zip(outcomes) {
-            record_chunk_results(chunk, outcome, &mut results);
+        let unique = UniqueTweetIds::from_slice(tweet_ids);
+        if unique.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(results)
+        if label_types.is_empty() {
+            return Ok(unique.as_slice().iter().map(|&id| (id, Some(0))).collect());
+        }
+        Self::run_batched(
+            &unique,
+            DEFAULT_PRESENCE_MAX_BATCH_SIZE,
+            deadline,
+            |i, chunk, effective_deadline| {
+                self.send_rpc(
+                    "GetSafetyLabelPresence",
+                    i,
+                    effective_deadline,
+                    label,
+                    move |mut client, remaining| {
+                        let mut request = Request::new(sls_pb::GetSafetyLabelPresenceRequest {
+                            tweet_ids: chunk.to_vec(),
+                            label_types: label_types.to_vec(),
+                        });
+                        request.set_timeout(remaining);
+                        async move {
+                            let response = client
+                                .get_safety_label_presence(request)
+                                .await?
+                                .into_inner();
+                            chunk
+                                .normalize_presence_response(
+                                    response.presence_masks,
+                                    response.failed_ids,
+                                )
+                                .map_err(|mismatch| Status::internal(mismatch.to_string()))
+                        }
+                    },
+                )
+            },
+            record_presence_chunk_results,
+        )
+        .await
     }
 }
 
@@ -243,18 +363,25 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::time::sleep;
-    use tonic::{Request, Response, Status};
     use xai_safety_label_store_proto::safety_label_store_service_server::SafetyLabelStoreService;
+    use xai_visibility_common::safety_label_wire::MAX_PRESENCE_LABEL_TYPES;
 
     const TEST_LABEL: HedgeLabel = ("safety_labels", "tweet_safety_labels");
 
     type ResponseFuture =
         futures::future::BoxFuture<'static, Result<sls_pb::GetSafetyLabelsResponse, Status>>;
+    type LabelsHandler = Arc<dyn Fn(Vec<u64>) -> ResponseFuture + Send + Sync>;
     type Recorded = Arc<Mutex<Vec<(Vec<u64>, Option<Duration>)>>>;
+    type PresenceFuture =
+        futures::future::BoxFuture<'static, Result<sls_pb::GetSafetyLabelPresenceResponse, Status>>;
+    type PresenceHandler = Arc<dyn Fn(Vec<u64>, Vec<i32>) -> PresenceFuture + Send + Sync>;
+    type PresenceRecorded = Arc<Mutex<Vec<(Vec<u64>, Vec<i32>)>>>;
 
     struct TestSlsServer {
         recorded: Recorded,
-        handler: Arc<dyn Fn(Vec<u64>) -> ResponseFuture + Send + Sync>,
+        labels_handler: Option<LabelsHandler>,
+        presence_recorded: PresenceRecorded,
+        presence_handler: Option<PresenceHandler>,
     }
 
     #[tonic::async_trait]
@@ -263,13 +390,33 @@ mod tests {
             &self,
             request: Request<sls_pb::GetSafetyLabelsRequest>,
         ) -> Result<Response<sls_pb::GetSafetyLabelsResponse>, Status> {
+            let Some(handler) = &self.labels_handler else {
+                return Err(Status::unimplemented("labels not configured"));
+            };
             let grpc_timeout = xai_x_rpc::parse_grpc_timeout(request.metadata());
             let tweet_ids = request.into_inner().tweet_ids;
             self.recorded
                 .lock()
                 .unwrap()
                 .push((tweet_ids.clone(), grpc_timeout));
-            (self.handler)(tweet_ids).await.map(Response::new)
+            handler(tweet_ids).await.map(Response::new)
+        }
+
+        async fn get_safety_label_presence(
+            &self,
+            request: Request<sls_pb::GetSafetyLabelPresenceRequest>,
+        ) -> Result<Response<sls_pb::GetSafetyLabelPresenceResponse>, Status> {
+            let Some(handler) = &self.presence_handler else {
+                return Err(Status::unimplemented("presence not configured"));
+            };
+            let req = request.into_inner();
+            self.presence_recorded
+                .lock()
+                .unwrap()
+                .push((req.tweet_ids.clone(), req.label_types.clone()));
+            handler(req.tweet_ids, req.label_types)
+                .await
+                .map(Response::new)
         }
     }
 
@@ -281,7 +428,26 @@ mod tests {
         let client = SlsSafetyLabelsClient::loopback(
             TestSlsServer {
                 recorded: Arc::clone(&recorded),
-                handler: Arc::new(handler),
+                labels_handler: Some(Arc::new(handler)),
+                presence_recorded: Arc::new(Mutex::new(Vec::new())),
+                presence_handler: None,
+            },
+            hedge,
+        );
+        (client, recorded)
+    }
+
+    fn serve_presence(
+        hedge: HedgePolicy,
+        handler: impl Fn(Vec<u64>, Vec<i32>) -> PresenceFuture + Send + Sync + 'static,
+    ) -> (SlsSafetyLabelsClient, PresenceRecorded) {
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let client = SlsSafetyLabelsClient::loopback(
+            TestSlsServer {
+                recorded: Arc::new(Mutex::new(Vec::new())),
+                labels_handler: None,
+                presence_recorded: Arc::clone(&recorded),
+                presence_handler: Some(Arc::new(handler)),
             },
             hedge,
         );
@@ -565,6 +731,15 @@ mod tests {
                     .map(str::to_owned);
                 Ok(Response::new(scored(1, 0.9)))
             }
+
+            async fn get_safety_label_presence(
+                &self,
+                _: Request<sls_pb::GetSafetyLabelPresenceRequest>,
+            ) -> Result<Response<sls_pb::GetSafetyLabelPresenceResponse>, Status> {
+                Err(Status::unimplemented(
+                    "presence not configured in InspectHeaders",
+                ))
+            }
         }
 
         let request_encoding = Arc::new(Mutex::new(None));
@@ -593,5 +768,206 @@ mod tests {
             "expected zstd in grpc-accept-encoding, got {accept:?}"
         );
         assert_eq!(results[&1].as_ref().unwrap().labels[&4].score, Some(0.9));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn get_safety_label_presence_dedups_chunks_normalizes_and_hedges() {
+        let (client, recorded) =
+            serve_presence(HedgePolicy::unfunded(SLS_HEDGE_DELAY), |tweet_ids, _| {
+                Box::pin(async move {
+                    let mut failed_ids = Vec::new();
+                    let presence_masks = tweet_ids
+                        .iter()
+                        .map(|&id| {
+                            if id == 7 || id == 255 {
+                                failed_ids.push(id);
+                                0b11
+                            } else if id % 2 == 0 {
+                                0b10
+                            } else {
+                                0b01
+                            }
+                        })
+                        .collect();
+                    Ok(sls_pb::GetSafetyLabelPresenceResponse {
+                        presence_masks,
+                        failed_ids,
+                    })
+                })
+            });
+
+        let mut ids: Vec<u64> = (1..=270).collect();
+        ids.extend([1, 125, 270]);
+        let results: HashMap<u64, Option<u64>> = client
+            .get_safety_label_presence(&ids, &[3, 19], None, TEST_LABEL)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(results.len(), 270);
+        assert_eq!(results[&1], Some(0b01));
+        assert_eq!(results[&2], Some(0b10));
+        assert_eq!(results[&7], None);
+        assert_eq!(results[&255], None);
+        {
+            let calls = recorded.lock().unwrap();
+            let mut sizes: Vec<usize> = calls.iter().map(|(ids, _)| ids.len()).collect();
+            sizes.sort_unstable();
+            assert_eq!(sizes, vec![20, 250]);
+            assert!(calls.iter().all(|(_, lt)| lt == &[3, 19]));
+        }
+
+        let (mismatch_client, _) =
+            serve_presence(HedgePolicy::unfunded(SLS_HEDGE_DELAY), |_, _| {
+                Box::pin(async {
+                    Ok(sls_pb::GetSafetyLabelPresenceResponse {
+                        presence_masks: vec![0b01],
+                        failed_ids: Vec::new(),
+                    })
+                })
+            });
+        let mismatch = mismatch_client
+            .get_safety_label_presence(&[1, 2], &[3], None, TEST_LABEL)
+            .await
+            .unwrap();
+        assert_eq!(mismatch, vec![(1, None), (2, None)]);
+
+        let attempts = AtomicUsize::new(0);
+        let (hedge_client, _) =
+            serve_presence(HedgePolicy::funded(SLS_HEDGE_DELAY, 1), move |_, _| {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if attempt == 0 {
+                        sleep(Duration::from_millis(80)).await;
+                        Ok(sls_pb::GetSafetyLabelPresenceResponse {
+                            presence_masks: vec![0b01],
+                            failed_ids: Vec::new(),
+                        })
+                    } else {
+                        sleep(Duration::from_millis(2)).await;
+                        Ok(sls_pb::GetSafetyLabelPresenceResponse {
+                            presence_masks: vec![0b10],
+                            failed_ids: Vec::new(),
+                        })
+                    }
+                })
+            });
+        let start = Instant::now();
+        let hedged = hedge_client
+            .get_safety_label_presence(
+                &[1],
+                &[3, 19],
+                Some(start + Duration::from_millis(100)),
+                TEST_LABEL,
+            )
+            .await
+            .unwrap();
+        assert_eq!(start.elapsed(), SLS_HEDGE_DELAY + Duration::from_millis(2));
+        assert_eq!(hedged, vec![(1, Some(0b10))]);
+
+        let recording = Arc::new(RecordingHedgeMetrics::default());
+        let retry_attempts = AtomicUsize::new(0);
+        let (retry_client, retry_recorded) = serve_presence(
+            HedgePolicy::funded_with(SLS_HEDGE_DELAY, 1, Arc::clone(&recording) as _),
+            move |_, _| {
+                let attempt = retry_attempts.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if attempt == 0 {
+                        sleep(Duration::from_millis(2)).await;
+                        Ok(sls_pb::GetSafetyLabelPresenceResponse {
+                            presence_masks: vec![0b01],
+                            failed_ids: Vec::new(),
+                        })
+                    } else {
+                        sleep(Duration::from_millis(1)).await;
+                        Ok(sls_pb::GetSafetyLabelPresenceResponse {
+                            presence_masks: vec![0b01, 0b10],
+                            failed_ids: Vec::new(),
+                        })
+                    }
+                })
+            },
+        );
+        let start = Instant::now();
+        let rescued = retry_client
+            .get_safety_label_presence(
+                &[1, 2],
+                &[3, 19],
+                Some(start + Duration::from_millis(100)),
+                TEST_LABEL,
+            )
+            .await
+            .unwrap();
+        assert_eq!(start.elapsed(), Duration::from_millis(3));
+        assert_eq!(rescued, vec![(1, Some(0b01)), (2, Some(0b10))]);
+        assert_eq!(retry_recorded.lock().unwrap().len(), 2);
+        assert_eq!(
+            recording.take(),
+            [
+                (TEST_LABEL, HedgeOutcome::Fired),
+                (TEST_LABEL, HedgeOutcome::Won),
+            ]
+        );
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (unfunded_client, _) = serve_presence(HedgePolicy::unfunded(SLS_HEDGE_DELAY), {
+            let calls = Arc::clone(&calls);
+            move |tweet_ids, _| {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if n < 25 {
+                        Ok(sls_pb::GetSafetyLabelPresenceResponse {
+                            presence_masks: vec![0b01],
+                            failed_ids: Vec::new(),
+                        })
+                    } else {
+                        sleep(Duration::from_millis(80)).await;
+                        Ok(sls_pb::GetSafetyLabelPresenceResponse {
+                            presence_masks: vec![0b01; tweet_ids.len()],
+                            failed_ids: Vec::new(),
+                        })
+                    }
+                })
+            }
+        });
+        for _ in 0..25 {
+            let res = unfunded_client
+                .get_safety_label_presence(&[1, 2], &[3], None, TEST_LABEL)
+                .await
+                .unwrap();
+            assert_eq!(res, vec![(1, None), (2, None)]);
+        }
+        let slow_start = Instant::now();
+        let slow = unfunded_client
+            .get_safety_label_presence(
+                &[1, 2],
+                &[3],
+                Some(slow_start + Duration::from_millis(100)),
+                TEST_LABEL,
+            )
+            .await
+            .unwrap();
+        assert_eq!(slow_start.elapsed(), Duration::from_millis(80));
+        assert_eq!(slow, vec![(1, Some(0b01)), (2, Some(0b01))]);
+        assert_eq!(calls.load(Ordering::SeqCst), 26);
+
+        let (limit_client, limit_recorded) =
+            serve_presence(HedgePolicy::unfunded(SLS_HEDGE_DELAY), |_, _| {
+                Box::pin(async { unreachable!("oversized label_types must not send an RPC") })
+            });
+        let too_many: Vec<i32> = (0..=MAX_PRESENCE_LABEL_TYPES as i32).collect();
+        assert!(
+            limit_client
+                .get_safety_label_presence(&[], &too_many, None, TEST_LABEL)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let rejected = limit_client
+            .get_safety_label_presence(&[1, 2, 1], &too_many, None, TEST_LABEL)
+            .await
+            .unwrap();
+        assert_eq!(rejected, vec![(1, None), (2, None)]);
+        assert!(limit_recorded.lock().unwrap().is_empty());
     }
 }

@@ -15,6 +15,7 @@ PURCHASE_VALUE_VT_METRIC_PREFIX = "WebPurchaseValue_delayed_website"
 PURCHASE_VALUE_EMA_KEY = "purchase_value"
 
 VALUE_EMA_STATE_SIZE = 10
+OFFSET_POISSON_EMA_STATE_SIZE = 11
 
 
 @dataclasses.dataclass(frozen=True)
@@ -78,6 +79,16 @@ def value_bin_readout(logits: jax.Array, values: tuple[float, ...]) -> jax.Array
     return jnp.sum(probs * jnp.asarray(values, dtype=jnp.float32), axis=-1)
 
 
+OFFSET_POISSON_RATIO_CAP = 50.0
+
+
+def value_offset_poisson_readout(
+    log_ratio: jax.Array, ratio_cap: float = OFFSET_POISSON_RATIO_CAP
+) -> jax.Array:
+    log_cap = math.log(float(ratio_cap))
+    return jnp.exp(jnp.clip(log_ratio[..., 0].astype(jnp.float32), -log_cap, log_cap))
+
+
 def fit_value_bin_table(
     labels: jax.Array, edges: tuple[float, ...], smoothing: float
 ) -> tuple[jax.Array, jax.Array]:
@@ -139,6 +150,10 @@ def value_sums_key(metric_prefix: str) -> str:
 
 def value_binned_sums_key(metric_prefix: str) -> str:
     return f"_{metric_prefix}-binned-sums"
+
+
+def value_offset_poisson_sums_key(metric_prefix: str) -> str:
+    return f"_{metric_prefix}-ev-sums"
 
 
 def _trained_loss(
@@ -300,6 +315,169 @@ def value_head_loss_compute(
     return loss, stats
 
 
+def _safe_div(num: jax.Array, denom: jax.Array, valid: jax.Array | None = None) -> jax.Array:
+    ok = (denom > 0.0) if valid is None else valid
+    return jnp.where(ok, num / jnp.where(ok, denom, 1.0), 0.0)
+
+
+def _update_value_ema(
+    batch_stat: jax.Array,
+    rce_ema: dict[str, jax.Array],
+    batch_size: jax.Array,
+    smoothing_windows: tuple[int, ...],
+    ema_key: str,
+) -> tuple[jax.Array, dict[str, jax.Array]]:
+    alpha = jnp.minimum(1.0, batch_size / jnp.array(smoothing_windows, dtype=jnp.float32))[:, None]
+    old = jnp.stack(
+        [
+            rce_ema.get(f"{ema_key}/{ws}", jnp.zeros_like(batch_stat, dtype=jnp.float32))
+            for ws in smoothing_windows
+        ]
+    )
+    raw_updated = (1.0 - alpha) * old + alpha * batch_stat[None, :]
+    updated = jnp.where(
+        jnp.isnan(raw_updated),
+        jnp.where(jnp.isnan(old), batch_stat[None, :], old),
+        raw_updated,
+    )
+    new_ema = {f"{ema_key}/{ws}": updated[i] for i, ws in enumerate(smoothing_windows)}
+    return updated, new_ema
+
+
+def value_offset_poisson_stats(sums: jax.Array, metric_prefix: str) -> dict[str, jax.Array]:
+    has_buyer = sums[6] > 0.0
+    has_nonbuyer = sums[8] > 0.0
+    buyer_pvr = _safe_div(sums[5], sums[6], has_buyer)
+    nonbuyer_pvr = _safe_div(sums[7], sums[8], has_nonbuyer)
+    return {
+        f"{metric_prefix}_ev_loss": _safe_div(sums[0], sums[2]),
+        f"{metric_prefix}_ev_calib": _safe_div(sums[1], sums[3]),
+        f"{metric_prefix}_p_calib": _safe_div(sums[2], sums[4]),
+        f"{metric_prefix}_buyer_pvr": buyer_pvr,
+        f"{metric_prefix}_nonbuyer_pvr": nonbuyer_pvr,
+        f"{metric_prefix}_buyer_to_nonbuyer_ratio": _safe_div(
+            buyer_pvr, nonbuyer_pvr, has_buyer & has_nonbuyer & (nonbuyer_pvr > 0.0)
+        ),
+        f"{metric_prefix}_delayed_pvr": _safe_div(sums[1], sums[2]),
+        f"{metric_prefix}_fresh_pvr": _safe_div(sums[9], sums[10]),
+    }
+
+
+def value_offset_poisson_smoothed_stats(
+    sums: jax.Array,
+    rce_ema: dict[str, jax.Array],
+    batch_size: jax.Array,
+    smoothing_windows: tuple[int, ...],
+    ema_key: str,
+    metric_prefix: str,
+) -> tuple[dict[str, jax.Array], dict[str, jax.Array]]:
+    updated, new_ema = _update_value_ema(sums, rce_ema, batch_size, smoothing_windows, ema_key)
+    stats: dict[str, jax.Array] = {}
+    for i, ws in enumerate(smoothing_windows):
+        window_stats = value_offset_poisson_stats(updated[i], f"{metric_prefix}_smoothed")
+        for key, value in window_stats.items():
+            stats[f"{key}_{ws}"] = value
+    return stats, new_ema
+
+
+def value_offset_poisson_loss_compute(
+    log_ratio: jax.Array,
+    raw_ratio: jax.Array,
+    baseline_mean_usd: jax.Array,
+    valid_mask: jax.Array,
+    candidate_mask: jax.Array,
+    is_purchase: jax.Array,
+    offset_prob: jax.Array,
+    metric_prefix: str,
+    *,
+    ratio_cap: float = OFFSET_POISSON_RATIO_CAP,
+    prior_weight: float = 0.0,
+    prior_mask: jax.Array | None = None,
+    raw_weights: jax.Array | None = None,
+    fresh_weights: jax.Array | None = None,
+    loss_denominator: jax.Array | None = None,
+) -> tuple[jax.Array, dict[str, jax.Array]]:
+    z = log_ratio[..., 0].astype(jnp.float32)
+    log_cap = math.log(float(ratio_cap))
+    clipped_z = jnp.clip(z, -log_cap, log_cap)
+    pred_ratio = jnp.exp(clipped_z)
+
+    baseline = baseline_mean_usd.astype(jnp.float32)
+    has_baseline = jnp.isfinite(baseline) & (baseline > 0.0)
+    weights = jnp.ones_like(baseline) if raw_weights is None else raw_weights.astype(jnp.float32)
+    good_weight = jnp.isfinite(weights) & (weights > 0.0)
+
+    prob = jnp.where(
+        jnp.isfinite(offset_prob), jnp.clip(offset_prob.astype(jnp.float32), 0.0, 1.0), 0.0
+    )
+
+    valid_buyer, _ = value_valid_weights(raw_ratio, baseline_mean_usd, valid_mask, raw_weights)
+    cand_with_baseline = candidate_mask.astype(jnp.bool_) & has_baseline & good_weight
+    purchased = is_purchase.astype(jnp.bool_) | valid_buyer
+    buyer = cand_with_baseline & valid_buyer
+    unvalued_purchase = cand_with_baseline & purchased & (~valid_buyer)
+    nonbuyer = cand_with_baseline & (~purchased)
+
+    w_all = jnp.where(cand_with_baseline, weights, 0.0)
+    capped_buyer_ratio = jnp.minimum(
+        jnp.where(buyer, raw_ratio.astype(jnp.float32), 0.0), ratio_cap
+    )
+    imputed_unvalued_ratio = jnp.asarray(1.0, dtype=jnp.float32)
+    target = jnp.where(
+        buyer,
+        capped_buyer_ratio,
+        jnp.where(unvalued_purchase, imputed_unvalued_ratio, 0.0),
+    )
+    per_row_loss = prob * (pred_ratio - 1.0) - target * clipped_z
+    data_loss_sum = jnp.sum(jnp.where(cand_with_baseline, per_row_loss * w_all, 0.0))
+    prior_loss_sum = jnp.zeros((), dtype=jnp.float32)
+    if prior_weight > 0.0:
+        prior_active = (
+            cand_with_baseline
+            if prior_mask is None
+            else (prior_mask.astype(jnp.bool_) & good_weight)
+        )
+        prior_per_row = float(prior_weight) * (pred_ratio - 1.0 - clipped_z)
+        prior_loss_sum = jnp.sum(jnp.where(prior_active, prior_per_row * weights, 0.0))
+    ev_p_sum = jnp.sum(w_all * prob)
+    row_denominator = jnp.where(ev_p_sum > 0.0, ev_p_sum, 1.0)
+    trained_loss = _trained_loss(data_loss_sum + prior_loss_sum, row_denominator, loss_denominator)
+
+    pred_sg = jax.lax.stop_gradient(pred_ratio)
+    if fresh_weights is None:
+        fresh_pred_sum = jnp.zeros((), dtype=jnp.float32)
+        fresh_p_sum = jnp.zeros((), dtype=jnp.float32)
+    else:
+        fw = jnp.where(
+            jnp.isfinite(fresh_weights),
+            jnp.maximum(fresh_weights.astype(jnp.float32), 0.0),
+            0.0,
+        )
+        fresh_pred_sum = jnp.sum(fw * pred_sg)
+        fresh_p_sum = jnp.sum(fw)
+
+    w_buyer = jnp.where(buyer, weights, 0.0)
+    w_nonbuyer_p = jnp.where(nonbuyer, weights * prob, 0.0)
+    sums = jnp.stack(
+        [
+            jax.lax.stop_gradient(data_loss_sum),
+            jnp.sum(w_all * prob * pred_sg),
+            ev_p_sum,
+            jnp.sum(w_all * target),
+            jnp.sum(jnp.where(cand_with_baseline & purchased, weights, 0.0)),
+            jnp.sum(w_buyer * pred_sg),
+            jnp.sum(w_buyer),
+            jnp.sum(w_nonbuyer_p * pred_sg),
+            jnp.sum(w_nonbuyer_p),
+            fresh_pred_sum,
+            fresh_p_sum,
+        ]
+    )
+    stats = value_offset_poisson_stats(sums, metric_prefix)
+    stats[value_offset_poisson_sums_key(metric_prefix)] = sums
+    return trained_loss, stats
+
+
 def value_head_stats(sums: dict[str, jax.Array], metric_prefix: str) -> dict[str, jax.Array]:
     stats = value_ratio_stats(sums[value_sums_key(metric_prefix)], metric_prefix)
     binned = sums.get(value_binned_sums_key(metric_prefix))
@@ -318,25 +496,13 @@ def value_smoothed_stats(
     metric_prefix: str,
 ) -> tuple[dict[str, jax.Array], dict[str, jax.Array]]:
     batch_stat = jnp.concatenate([sums, slice_count.astype(jnp.float32)[None]])
-    a = jnp.minimum(1.0, batch_size / jnp.array(smoothing_windows, dtype=jnp.float32))[:, None]
-    old = jnp.stack(
-        [
-            rce_ema.get(f"{ema_key}/{ws}", jnp.zeros((VALUE_EMA_STATE_SIZE,), dtype=jnp.float32))
-            for ws in smoothing_windows
-        ]
-    )
-    raw_updated = (1.0 - a) * old + a * batch_stat[None, :]
-    updated = jnp.where(
-        jnp.isnan(raw_updated),
-        jnp.where(jnp.isnan(old), batch_stat[None, :], old),
-        raw_updated,
+    updated, new_ema = _update_value_ema(
+        batch_stat, rce_ema, batch_size, smoothing_windows, ema_key
     )
     weight = jnp.maximum(updated[:, 4], 1e-12)
     has_labels = updated[:, 5] > 0
     stats: dict[str, jax.Array] = {}
-    new_ema: dict[str, jax.Array] = {}
     for i, ws in enumerate(smoothing_windows):
-        new_ema[f"{ema_key}/{ws}"] = updated[i]
         prefix = f"{metric_prefix}_smoothed"
         for name, col in (("loss", 0), ("ratio_mae", 1), ("usd_mae", 7)):
             stats[f"{prefix}_{name}_{ws}"] = jnp.where(
@@ -354,6 +520,12 @@ def value_smoothed_stats(
 
 
 WITHIN_LI_SLICES = ("all", "clean", "ct", "vt")
+
+
+def within_li_slices(click_slices: bool) -> tuple[str, ...]:
+    return WITHIN_LI_SLICES if click_slices else WITHIN_LI_SLICES[:2]
+
+
 WITHIN_LI_STATE_COLS = 6
 WITHIN_LI_CLEAN_MIN_USD = 1.0
 
@@ -403,7 +575,7 @@ def value_within_li_smoothed_stats(
     valid_mask: jax.Array,
     pred_ratio: jax.Array,
     line_item_id: jax.Array,
-    clicked: jax.Array,
+    clicked: jax.Array | None,
     rce_ema: dict[str, jax.Array],
     batch_size: jax.Array,
     windows: tuple[int, ...],
@@ -414,13 +586,10 @@ def value_within_li_smoothed_stats(
     valid, _ = value_valid_weights(raw_ratio, baseline_mean_usd, valid_mask, None)
     valid = valid & (line_item_id > 0)
     usd = raw_ratio.astype(jnp.float32) * baseline_mean_usd.astype(jnp.float32)
-    clicked = clicked.astype(jnp.bool_)
-    masks = {
-        "all": valid,
-        "clean": valid & (usd >= WITHIN_LI_CLEAN_MIN_USD),
-        "ct": valid & clicked,
-        "vt": valid & ~clicked,
-    }
+    masks = {"all": valid, "clean": valid & (usd >= WITHIN_LI_CLEAN_MIN_USD)}
+    if clicked is not None:
+        clicked = clicked.astype(jnp.bool_)
+        masks |= {"ct": valid & clicked, "vt": valid & ~clicked}
     bucket = line_item_buckets(line_item_id, num_buckets)
     batch_sums = {
         name: within_li_bucket_sums(raw_ratio, pred_ratio, mask, bucket, num_buckets)

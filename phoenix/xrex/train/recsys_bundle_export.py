@@ -2,6 +2,7 @@
 # Copyright 2026 X.AI Corp.
 from __future__ import annotations
 
+import collections
 import dataclasses
 import json
 import logging
@@ -668,6 +669,17 @@ def _dense_candidate_len_rungs(
     return tuple(None if n == candidate_seq_len else n for n in lens)
 
 
+def _shard_rungs(rungs: list[Any], kernels: list[Any], shard: tuple[int, int]) -> list[Any]:
+    index, count = shard
+    rungs_of = collections.Counter(kernels)
+    work = [0] * count
+    owner = {}
+    for kernel in sorted(rungs_of, key=lambda k: (-rungs_of[k], k)):
+        owner[kernel] = work.index(min(work))
+        work[owner[kernel]] += rungs_of[kernel] + 1
+    return [rung for rung, kernel in zip(rungs, kernels, strict=True) if owner[kernel] == index]
+
+
 def _compact_outer_candidate_len(
     trainer: Any, packed_seq_len: int, num_user_prefix_tokens: int, history_seq_len: int
 ) -> int:
@@ -1311,6 +1323,7 @@ def build_bundle(
     mesh_devices: int = 1,
     dataset_capacities: Mapping[str, int] | None = None,
     input_files: list[dict[str, Any]] | None = None,
+    shard: tuple[int, int] | None = None,
 ) -> list[BundleFile]:
     import flatbuffers
     from jax import export as jax_export
@@ -1440,6 +1453,9 @@ def build_bundle(
         for dense_cand_len in dense_cand_rungs
         for decode in ((False, True) if serve_page_decoder else (False,))
     ]
+    if shard is not None:
+        kernels = [(n or 0, 0 if n else bs, cand or 0) for bs, n, cand, _ in rungs]
+        rungs = _shard_rungs(rungs, kernels, shard)
     for bs_per_device, packed_seq_len, dense_cand_len, decode in rungs:
         start = time.perf_counter()
         bs = bs_per_device * mesh_devices
@@ -1660,6 +1676,8 @@ def build_bundle(
             custom_call_targets,
         )
 
+    if shard is not None and not rungs:
+        return []
     manifest = _build_manifest(
         trainer,
         export_cfg,
@@ -1770,6 +1788,11 @@ def _prep_spec(
         "ranker_group_features": side_inputs.ranker_group_features,
         "history_app_conv_values": "app_conv_event_values_usd" in hist,
         "candidate_app_purchase_value_mean": "app_purchase_value_baseline_mean_usd" in cand,
+        "purchase_value_served_head": (
+            "app"
+            if getattr(model_config, "app_purchase_value_served", False)
+            else ("web" if getattr(model_config, "purchase_value_enabled", False) else "none")
+        ),
         "history_seq_len": history_seq_len,
         "candidate_seq_len": candidate_seq_len,
         "sid_num_levels": _leaf_width(hist, "post_sids", 2),

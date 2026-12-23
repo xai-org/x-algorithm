@@ -20,7 +20,7 @@ class PostSafetyDeluxeClassifier:
     result_pattern = re.compile(r"(.*)<json>(.*)</json>", re.DOTALL)
 
     def __init__(self):
-        vlm_config = grox_config.get_model(ModelName.GROK_4_1_FAST_HEDGEHOG_CRITICAL)
+        vlm_config = grox_config.get_model(ModelName.GROK_4_1_FAST_HEDGEHOG)
         self.llm = VisionSampler(GrokModelConfig(**vlm_config.model_dump()))
 
     @property

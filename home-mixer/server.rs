@@ -179,6 +179,8 @@ impl QueryBuilder {
         query.request_type = request_type;
         query.device_state = device_state;
         query.resurrection_time_ms = resurrection_time_ms;
+        query.disallowed_restricted_content_categories =
+            viewer_data.disallowed_restricted_content_categories;
         query.fs_recipient_inputs = Some(fs_recipient_inputs);
         query.is_under_the_hood_request =
             proto_query.is_under_the_hood_request && query.params.get(params::EnableUnderTheHood);

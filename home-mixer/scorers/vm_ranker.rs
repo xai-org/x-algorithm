@@ -4,16 +4,16 @@ use crate::models::query::ScoredPostsQuery;
 use crate::params::*;
 use crate::scorers::author_cold_start::{AuthorColdStart, ColdStartOutcome};
 use crate::scorers::page_decode_rerank_scorer::page_decode_params;
-use crate::scorers::phoenix_scorer::{record_ranker_vm_rank, PhoenixScorer};
+use crate::scorers::phoenix_scorer::{PhoenixScorer, record_ranker_vm_rank};
 use crate::scorers::value_model;
-use crate::scorers::vm_ranker_engagement_labels::{fetch_post_labels, PostLabels};
+use crate::scorers::vm_ranker_engagement_labels::{PostLabels, fetch_post_labels};
 use crate::scorers::vm_ranker_request::RequestShape;
 use crate::side_effects::redis_post_candidate_cache_side_effect::REDIS_TTL_SECONDS;
 use crate::util::egress::PredictionDispatch;
 use crate::util::phoenix_request::parse_experiment_overrides;
 use crate::util::post_annotations::fetch_post_topics;
-use prost::bytes::Bytes;
 use prost::Message;
+use prost::bytes::Bytes;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,8 +29,8 @@ use xai_vm_ranker_proto::{RankRequest, RankResponse, RankedCandidate};
 const METRIC_PREFIX: &str = "VMRanker";
 
 pub struct VMRanker {
-    pub client: Arc<dyn VMRankerClient>,
-    pub xds_client: Option<Arc<dyn VMRankerClient>>,
+        pub client: Arc<dyn VMRankerClient>,
+                    pub xds_client: Option<Arc<dyn VMRankerClient>>,
     pub phoenix_dispatch: Option<PredictionDispatch>,
     pub author_cold_start: AuthorColdStart,
     pub strato_client: Arc<dyn StratoClient + Send + Sync>,
@@ -188,25 +188,50 @@ impl VMRanker {
         weighted: &[f64],
     ) -> Vec<PostLabels> {
         let limit = query.params.get(EngagementLabelsMaxCandidates);
+        let propagate_quoted_shares = query.params.get(VMRankerPropagateQuotedPromotesShares);
+        let order = top_by_weighted(weighted, candidates.len());
         let mut seen =
             FxHashSet::with_capacity_and_hasher(limit.min(candidates.len()), Default::default());
-        let ids = top_by_weighted(weighted, candidates.len())
-            .into_iter()
-            .flat_map(|i| {
-                std::iter::once(source_id(&candidates[i]))
-                    .chain(pasted_media_post_ids(&candidates[i]))
+        let mut ids: Vec<u64> = order
+            .iter()
+            .flat_map(|&i| {
+                let c = &candidates[i];
+                std::iter::once(source_id(c)).chain(pasted_media_post_ids(c))
             })
             .filter(|&id| seen.insert(id))
             .take(limit)
             .collect();
+        if propagate_quoted_shares {
+            let mut quoted_added = 0usize;
+            for &i in &order {
+                if quoted_added >= limit {
+                    break;
+                }
+                let c = &candidates[i];
+                if seen.contains(&source_id(c))
+                    && let Some(quoted_id) = c.quoted_tweet_id
+                    && seen.insert(quoted_id)
+                {
+                    ids.push(quoted_id);
+                    quoted_added += 1;
+                }
+            }
+        }
         let by_id = fetch_post_labels(self.safety_label_client.as_ref(), ids).await;
         candidates
             .iter()
             .map(|c| {
                 let own = by_id.get(&source_id(c)).copied().unwrap_or_default();
+                let with_quoted = if propagate_quoted_shares {
+                    c.quoted_tweet_id
+                        .and_then(|id| by_id.get(&id))
+                        .map_or(own, |quoted| own.with_quoted_share_ineligible_of(*quoted))
+                } else {
+                    own
+                };
                 pasted_media_post_ids(c)
                     .filter_map(|id| by_id.get(&id))
-                    .fold(own, |labels, original| {
+                    .fold(with_quoted, |labels, original| {
                         labels.with_video_quality_of(*original)
                     })
             })
@@ -608,5 +633,236 @@ mod tests {
         scorer.score(&query(true), &cached).await;
         assert_eq!(sent(), labeled);
         assert_eq!(*labels.lookups.lock().unwrap(), [[1, 3, 4, 6, 2]]);
+    }
+
+    #[tokio::test]
+    async fn propagates_quoted_promotes_shares_behind_feature_flag() {
+        use xai_safety_label_store_client::InMemoryTweetSafetyLabelClient;
+
+        let make_query = |propagate_quoted: bool| {
+            let fs = FeatureSwitches::new(vec![]).unwrap();
+            let mut results = fs.match_recipient(&RecipientBuilder::new().build());
+            for (key, value) in [
+                (
+                    "rust_home_mixer_vm_ranker_send_engagement_ineligible",
+                    "true",
+                ),
+                (
+                    "rust_home_mixer_vm_ranker_propagate_quoted_promotes_shares",
+                    if propagate_quoted { "true" } else { "false" },
+                ),
+                ("rust_home_mixer_engagement_labels_max_candidates", "20"),
+                ("rust_home_mixer_value_model_mode", "weighted"),
+                ("rust_home_mixer_vm_ranker_send_pacing_inputs", "false"),
+                ("rust_home_mixer_vm_ranker_send_post_topics", "false"),
+            ] {
+                results.override_fs(key.to_string(), value);
+            }
+            ScoredPostsQuery {
+                params: results.into(),
+                ..Default::default()
+            }
+        };
+
+        let label_client = Arc::new(
+            InMemoryTweetSafetyLabelClient::new()
+                .with_tweet_labels(
+                    100,
+                    [
+                        SafetyLabelType::PROMOTES_SHARES,
+                        SafetyLabelType::PROMOTES_CLICKS,
+                        SafetyLabelType::VIDEO_NOT_HIGH_RES,
+                    ],
+                )
+                .with_tweet_labels(
+                    200,
+                    [
+                        SafetyLabelType::PROMOTES_CLICKS,
+                        SafetyLabelType::NEGATIVE_SENTIMENT,
+                    ],
+                )
+                .with_tweet_labels(
+                    300,
+                    [
+                        SafetyLabelType::PROMOTES_REPLIES,
+                        SafetyLabelType::NEGATIVE_SENTIMENT,
+                    ],
+                ),
+        );
+
+        let candidates = vec![
+            PostCandidate {
+                tweet_id: 100,
+                ..Default::default()
+            },
+            PostCandidate {
+                tweet_id: 101,
+                retweeted_tweet_id: Some(100),
+                ..Default::default()
+            },
+            PostCandidate {
+                tweet_id: 300,
+                quoted_tweet_id: Some(100),
+                ..Default::default()
+            },
+            PostCandidate {
+                tweet_id: 301,
+                quoted_tweet_id: Some(200),
+                ..Default::default()
+            },
+        ];
+
+        let decode_flags = |ranker: &Ranker| -> Vec<(bool, bool, bool, bool, bool)> {
+            let requests = ranker.requests.lock().unwrap();
+            let last = requests.last().unwrap();
+            last.candidates
+                .iter()
+                .map(|c| {
+                    if c.experiment_payload.is_empty() {
+                        return (false, false, false, false, false);
+                    }
+                    let p = CandidatePayload::decode(c.experiment_payload.as_ref()).unwrap();
+                    (
+                        p.reply_ineligible,
+                        p.share_ineligible,
+                        p.click_ineligible,
+                        p.negative_sentiment,
+                        p.video_not_high_res,
+                    )
+                })
+                .collect()
+        };
+
+        let ranker_on = Arc::new(Ranker::default());
+        let scorer_on = VMRanker {
+            client: ranker_on.clone(),
+            xds_client: None,
+            phoenix_dispatch: None,
+            author_cold_start: AuthorColdStart {
+                author_rules: Arc::new(AuthorRulesEvaluator::new(Arc::new(
+                    FeatureSwitches::new(vec![]).unwrap(),
+                ))),
+            },
+            strato_client: Arc::new(MockStratoClient::default()),
+            safety_label_client: label_client.clone(),
+        };
+        scorer_on.score(&make_query(true), &candidates).await;
+        assert_eq!(
+            decode_flags(&ranker_on),
+            vec![
+                (false, true, true, false, true),
+                (false, true, true, false, true),
+                (true, true, false, true, false),
+                (false, false, false, false, false),
+            ]
+        );
+        assert_eq!(
+            label_client.presence_tweet_ids(),
+            vec![vec![100, 300, 301, 200]]
+        );
+
+        let ranker_off = Arc::new(Ranker::default());
+        let scorer_off = VMRanker {
+            client: ranker_off.clone(),
+            xds_client: None,
+            phoenix_dispatch: None,
+            author_cold_start: AuthorColdStart {
+                author_rules: Arc::new(AuthorRulesEvaluator::new(Arc::new(
+                    FeatureSwitches::new(vec![]).unwrap(),
+                ))),
+            },
+            strato_client: Arc::new(MockStratoClient::default()),
+            safety_label_client: label_client.clone(),
+        };
+        scorer_off.score(&make_query(false), &candidates).await;
+        assert_eq!(
+            decode_flags(&ranker_off),
+            vec![
+                (false, true, true, false, true),
+                (false, true, true, false, true),
+                (true, false, false, true, false),
+                (false, false, false, false, false),
+            ]
+        );
+        assert_eq!(
+            label_client.presence_tweet_ids(),
+            vec![vec![100, 300, 301, 200], vec![100, 300, 301]]
+        );
+    }
+
+    #[tokio::test]
+    async fn quoted_lookups_do_not_displace_primary_candidate_labels() {
+        use xai_safety_label_store_client::InMemoryTweetSafetyLabelClient;
+
+        let fs = FeatureSwitches::new(vec![]).unwrap();
+        let mut results = fs.match_recipient(&RecipientBuilder::new().build());
+        for (key, value) in [
+            (
+                "rust_home_mixer_vm_ranker_send_engagement_ineligible",
+                "true",
+            ),
+            (
+                "rust_home_mixer_vm_ranker_propagate_quoted_promotes_shares",
+                "true",
+            ),
+            ("rust_home_mixer_engagement_labels_max_candidates", "2"),
+            ("rust_home_mixer_value_model_mode", "weighted"),
+            ("rust_home_mixer_vm_ranker_send_pacing_inputs", "false"),
+            ("rust_home_mixer_vm_ranker_send_post_topics", "false"),
+        ] {
+            results.override_fs(key.to_string(), value);
+        }
+        let query = ScoredPostsQuery {
+            params: results.into(),
+            ..Default::default()
+        };
+
+        let label_client = Arc::new(
+            InMemoryTweetSafetyLabelClient::new()
+                .with_tweet_labels(100, [SafetyLabelType::PROMOTES_SHARES])
+                .with_tweet_labels(202, [SafetyLabelType::PROMOTES_REPLIES]),
+        );
+        let candidates = vec![
+            PostCandidate {
+                tweet_id: 201,
+                quoted_tweet_id: Some(100),
+                phoenix_scores: crate::models::candidate::PhoenixScores {
+                    favorite_score: Some(0.9),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            PostCandidate {
+                tweet_id: 202,
+                phoenix_scores: crate::models::candidate::PhoenixScores {
+                    favorite_score: Some(0.5),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ];
+
+        let ranker = Arc::new(Ranker::default());
+        let scorer = VMRanker {
+            client: ranker.clone(),
+            xds_client: None,
+            phoenix_dispatch: None,
+            author_cold_start: AuthorColdStart {
+                author_rules: Arc::new(AuthorRulesEvaluator::new(Arc::new(
+                    FeatureSwitches::new(vec![]).unwrap(),
+                ))),
+            },
+            strato_client: Arc::new(MockStratoClient::default()),
+            safety_label_client: label_client.clone(),
+        };
+        scorer.score(&query, &candidates).await;
+
+        let requests = ranker.requests.lock().unwrap();
+        let last = requests.last().unwrap();
+        let p0 = CandidatePayload::decode(last.candidates[0].experiment_payload.as_ref()).unwrap();
+        let p1 = CandidatePayload::decode(last.candidates[1].experiment_payload.as_ref()).unwrap();
+        assert!(p0.share_ineligible);
+        assert!(p1.reply_ineligible);
+        assert_eq!(label_client.presence_tweet_ids(), vec![vec![201, 202, 100]]);
     }
 }

@@ -14,6 +14,7 @@ from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 
 from xai_configlib import Config, configclass
+from xrex.data.recsys.entry_token import ENTRY_ROLE_ENTRY, ENTRY_ROLE_KEY
 from xrex.data.recsys.feature_config import (
     WEB_CONV_TRACKING_INTEGRATION_CARDINALITY,
     BoolFeature,
@@ -213,6 +214,7 @@ class FeaturePrepConfig(Config):
     home_excursion_history_norm_scale: float = 300.0
     enable_video_completion_rate_history: bool = False
     video_completion_rate_history_cap: float = 3.0
+    enable_entry_token: bool = False
     enable_web_conv_time_on_site: bool = False
     web_conv_time_on_site_norm_scale: float = 1800.0
     enable_web_conv_tracking_integration: bool = False
@@ -446,6 +448,10 @@ MIN_VALID_DWELL_SEC = 0.0
 MAX_VALID_DWELL_SEC = 86_400.0
 
 DWELL_TABLE_PARAM_NAME = "hist_dwell_time_table"
+ENTRY_TYPE_PARAM_NAME = "entry_type_vec"
+ENTRY_ACTION_PARAM_NAME = "entry_preclick_action_emb"
+ENTRY_DWELL_TABLE_PARAM_NAME = "entry_preclick_dwell_table"
+ENTRY_DWELL_VEC_PARAM_NAME = "entry_preclick_dwell_vec"
 
 
 def dwell_negative_action_ids() -> tuple[int, ...]:
@@ -1036,11 +1042,26 @@ def _add_history_features(
 ) -> jax.Array:
     fprop_dtype = DTYPE_BY_NAME[config.fprop_dtype]
 
+    is_entry: jax.Array | None = None
+    entry_role = batch["history_seq"].get(ENTRY_ROLE_KEY) if config.enable_entry_token else None
+    if entry_role is not None:
+        is_entry = (_cast_jax(entry_role).astype(jnp.int32) == ENTRY_ROLE_ENTRY)[..., None]
+        entry_type = _get_learned_vector(
+            ENTRY_TYPE_PARAM_NAME, config.emb_size, config, zero_init=True
+        )
+        result = result + (is_entry * entry_type).astype(fprop_dtype)
+
     actions = batch["history_seq"]["actions"]
     if actions is not None:
         actions_jax = _cast_jax(actions).astype(jnp.float32)
         action_mask = jnp.any(actions_jax != 0, axis=-1)
         action_emb = _embed_multi_hot(actions_jax, "hist_action_emb", output_vocab_size, config)
+        if is_entry is not None:
+            entry_table = _get_emb_table(
+                ENTRY_ACTION_PARAM_NAME, output_vocab_size, config.emb_size, config, zero_init=True
+            )
+            entry_action_emb = jnp.dot(actions_jax.astype(entry_table.dtype), entry_table)
+            action_emb = jnp.where(is_entry, entry_action_emb, action_emb)
         action_emb = action_emb * action_mask[..., None]
         result = result + action_emb.astype(fprop_dtype)
 
@@ -1055,15 +1076,31 @@ def _add_history_features(
             DWELL_TABLE_PARAM_NAME, weights.shape[-1], config.emb_size, config, zero_init=True
         )
         dwell_emb = jnp.einsum("bsr,rd->bsd", weights.astype(table.dtype), table)
+        if is_entry is not None:
+            entry_table = _get_emb_table(
+                ENTRY_DWELL_TABLE_PARAM_NAME,
+                weights.shape[-1],
+                config.emb_size,
+                config,
+                zero_init=True,
+            )
+            entry_dwell_emb = jnp.einsum(
+                "bsr,rd->bsd", weights.astype(entry_table.dtype), entry_table
+            )
+            dwell_emb = jnp.where(is_entry, entry_dwell_emb, dwell_emb)
         result = result + dwell_emb.astype(fprop_dtype)
     elif config.enable_dwell_time and cont_actions is not None:
         dwell_raw = _cast_jax(cont_actions)[:, :, 1].astype(jnp.float32)
         dwell_normalized = (
             jnp.clip(dwell_raw, 0.0, config.dwell_time_norm_scale) / config.dwell_time_norm_scale
         )
-        result = result + _embed_scalar_times_vector(
-            dwell_normalized, "hist_dwell_time_vec", config
-        ).astype(fprop_dtype)
+        dwell_emb = _embed_scalar_times_vector(dwell_normalized, "hist_dwell_time_vec", config)
+        if is_entry is not None:
+            entry_vec = _get_learned_vector(
+                ENTRY_DWELL_VEC_PARAM_NAME, config.emb_size, config, zero_init=True
+            )
+            dwell_emb = jnp.where(is_entry, dwell_normalized[..., None] * entry_vec, dwell_emb)
+        result = result + dwell_emb.astype(fprop_dtype)
 
     if config.enable_bridge_prob:
         from xai_proto import recsys_pb2

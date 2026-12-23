@@ -1,10 +1,9 @@
 use crate::hydration::{Hydrator, Hydrators};
 use crate::models::{
-    DropReason, EmergencyCopy, FosnrReason, LabelInterstitial, LimitedEngagementReason,
-    MediaInterstitial, MediaRestriction, Notice, NsfwViewerDropReason, PublicInterest,
-    SafetyLabelMap, SafetyLabelType, TombstoneReason, Withholding,
+    AuthorMediaWarningReason, DropReason, EmergencyCopy, FosnrReason, LabelInterstitial,
+    LimitedEngagementReason, MediaInterstitial, MediaRestriction, Notice, NsfwViewerDropReason,
+    PublicInterest, SafetyLabelMap, SafetyLabelType, TombstoneReason, Withholding,
 };
-use crate::result_label::snake as snake_case;
 use crate::rules::RuleContext;
 use crate::rules::action_kind::ActionKind;
 use rule::{NamedCond, RuleCond};
@@ -15,7 +14,9 @@ use xai_visibility_filtering::models::{FilteredReason, SafetyResult, SafetyResul
 use xai_x_thrift::action::{AppealablePolicy, InterstitialAction, InterstitialReason};
 use xai_x_thrift::safety_result::SafetyResultReason as ThriftSafetyResultReason;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr, strum::EnumString)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr, strum::EnumString, strum::VariantArray,
+)]
 #[strum(serialize_all = "snake_case")]
 pub(crate) enum RuleId {
     FilterAll,
@@ -27,6 +28,8 @@ pub(crate) enum RuleId {
     ProtectedAuthor,
     ViewerBlocksAuthor,
     ViewerMutesAuthor,
+    ReplyViewerBlocksAuthor,
+    ReplyViewerMutesAuthor,
     ViewerMutesRetweets,
     QuotedViewerMutesAuthorNotFollowing,
     QuotedAuthorBlocksQuotingAuthor,
@@ -41,6 +44,9 @@ pub(crate) enum RuleId {
     OnlyPeopleIFollow,
     OnlyPeopleIFollowOutsideCommunity,
     MutedKeyword,
+    MutedKeywordHomeTimeline,
+    MutedKeywordTweetReplies,
+    RestrictedKeyword,
 
     Pdna,
     Bounce,
@@ -53,6 +59,7 @@ pub(crate) enum RuleId {
     FosnrAbuse,
     FosnrCivicIntegrity,
     FosnrAbuseInsults,
+    FosnrAbuseInsultsNonAuthor,
     FosnrAbuseInsultsNonFollower,
     FosnrAbuseInsultsFollower,
     FosnrAuthor,
@@ -66,16 +73,23 @@ pub(crate) enum RuleId {
     ProtectedCommunityTweet,
     HiddenCommunityTweet,
     AuthorRemovedCommunityTweet,
+    OuterCommunityTweet,
 
     SensitiveViewerLoggedOut,
     SensitiveViewerUnderage,
     SensitiveViewerNoStatedAge,
+    NsfwViewerUnderage,
+    NsfwViewerNoStatedAge,
+    GraphicViewerUnderage,
+    GraphicViewerNoStatedAge,
     NsfwSensitiveViewerTweet,
     NsfwSensitiveViewerUser,
 
     ExclusiveTweet,
+    ExclusiveReply,
     AllExclusiveTweets,
     AuthorBlocksViewerExclusiveContent,
+    RootAuthorBlocksViewerExclusiveContent,
     CreatorTweetNsfw,
     TrustedFriendsTweet,
     AllTrustedFriendsTweets,
@@ -103,15 +117,20 @@ pub(crate) enum RuleId {
     MaliciousUrl,
     SpamHighRecall,
     BrazilElectionLegal,
+    Abusive,
     LowQuality,
     DuplicateContent,
     SmyteSpamTweet,
+    GoreAndViolence,
+    GoreAndViolenceTopicHighRecall,
+    BystanderAbusive,
     DuplicateMentionUqf,
     AbusiveUqf,
     UntrustedUrlUqf,
     DownrankSpamReplyUqf,
     SpamHighRecallOon,
     RiskyHighVizReplyOon,
+    RiskyHighVizReplyWithNsfwHp,
 
     NsfwHighRecallUserLabel,
     NsfwHighPrecisionUserLabel,
@@ -146,8 +165,11 @@ pub(crate) enum RuleId {
     SafeSearchAbusiveHighRecallUserLabel,
     SafeSearchNotGraduatedUserLabel,
     SafeSearchDownrankSpamReplyUserLabel,
+    HrcjNsfwAuthor,
+    HrcjGermanyUnderageNsfwAuthor,
 
     RiskyHighVizReply,
+    HighProactiveTosScore,
     CopypastaSpamAllViewers,
     CopypastaSpamNonFollower,
     SearchBlacklistTweet,
@@ -169,6 +191,9 @@ pub(crate) enum RuleId {
     SafeSearchBystanderAbusive,
     SafeSearchDownrankSpamReply,
     SafeSearchUntrustedUrl,
+    SearchNsfaViewerUnderage,
+    HrcjNsfwTweet,
+    HrcjGermanyUnderageNsfwTweet,
 
     BlockedViewer,
     LimitRepliesByInvitation,
@@ -210,22 +235,17 @@ pub(super) fn rule_name(id: RuleId, action: &ActionSpec) -> String {
     let (kind, reason, prompt) = match action {
         ActionSpec::Drop(reason) => ("drop", Some(<&str>::from(reason).to_owned()), None),
         ActionSpec::Tombstone(reason) => ("tombstone", Some(<&str>::from(reason).to_owned()), None),
-        ActionSpec::MediaRestriction(MediaRestriction::MediaInterstitial(blur)) => {
-            #[expect(
-                clippy::wildcard_enum_match_arm,
-                reason = "InterstitialReason is a generated Thrift union; every variant but PossiblyUndesirable takes its snake-cased name, including any the IDL adds"
-            )]
-            let reason = match &blur.reason {
-                InterstitialReason::PossiblyUndesirable(_) => "undesirable".to_owned(),
-                reason => snake(reason),
-            };
-            let prompt = blur.prompt.map(|prompt| match prompt {
+        ActionSpec::MediaRestriction(MediaRestrictionSpec::MediaInterstitial {
+            reason,
+            prompt,
+        }) => {
+            let prompt = prompt.map(|prompt| match prompt {
                 InterstitialAction::AGE_VERIFICATION_PROMPT => "age_prompt".to_owned(),
                 prompt => prompt.0.to_string(),
             });
-            ("blur", Some(reason), prompt)
+            ("blur", Some(<&str>::from(reason).to_owned()), prompt)
         }
-        ActionSpec::MediaRestriction(MediaRestriction::NsfwInterstitial) => {
+        ActionSpec::MediaRestriction(MediaRestrictionSpec::NsfwInterstitial) => {
             ("legacy_interstitial", None, None)
         }
         ActionSpec::LimitedEngagement(reason) => (
@@ -233,14 +253,27 @@ pub(super) fn rule_name(id: RuleId, action: &ActionSpec) -> String {
             Some(<&str>::from(reason).to_owned()),
             None,
         ),
-        ActionSpec::SoftIntervention(notice) => {
-            let policy = match notice.policy {
-                AppealablePolicy::ABUSE => "abuse".to_owned(),
-                policy => policy.0.to_string(),
-            };
-            ("soft_intervention", Some(policy), None)
+        ActionSpec::SoftIntervention(notice) => (
+            "soft_intervention",
+            Some(appealable_policy_name(notice.policy)),
+            None,
+        ),
+        ActionSpec::SoftInterventionAbusiveQuality(_) => {
+            ("soft_intervention_abusive_quality", None, None)
         }
+        ActionSpec::FosnrInterstitial(notice) => (
+            "fosnr_interstitial",
+            Some(appealable_policy_name(notice.policy)),
+            None,
+        ),
         ActionSpec::Appealable(_) => ("appealable", None, None),
+        ActionSpec::LabelInterstitial(LabelInterstitialSpec::AuthorMediaWarning(reason)) => (
+            "author_warning",
+            Some(<&str>::from(reason).to_owned()),
+            None,
+        ),
+        ActionSpec::LabelInterstitial(LabelInterstitialSpec::MutedKeywordTweetReplies)
+        | ActionSpec::ViewerInterstitial(_) => ("interstitial", None, None),
         ActionSpec::LabelInterstitial(_) => ("label_interstitial", None, None),
     };
     let keeps_reason = matches!(action, ActionSpec::SoftIntervention(_));
@@ -254,8 +287,14 @@ pub(super) fn rule_name(id: RuleId, action: &ActionSpec) -> String {
     name
 }
 
-fn snake(value: &impl std::fmt::Debug) -> String {
-    snake_case(format!("{value:?}").split('(').next().unwrap_or_default())
+fn appealable_policy_name(policy: AppealablePolicy) -> String {
+    match policy {
+        AppealablePolicy::ABUSE => "abuse".to_owned(),
+        AppealablePolicy::HATEFUL_CONDUCT => "hateful_conduct".to_owned(),
+        AppealablePolicy::VIOLENT_SPEECH => "violent_speech".to_owned(),
+        AppealablePolicy::CIVIC_INTEGRITY => "civic_integrity".to_owned(),
+        policy => policy.0.to_string(),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,6 +308,9 @@ pub(super) struct FosnrNotice {
 pub(super) enum LabelInterstitialSpec {
         PublicInterest,
         EmergencyDynamic,
+        Fosnr(FosnrNotice),
+        AuthorMediaWarning(AuthorMediaWarningReason),
+        MutedKeywordTweetReplies,
 }
 
 impl LabelInterstitialSpec {
@@ -276,22 +318,65 @@ impl LabelInterstitialSpec {
         match self {
             Self::PublicInterest => &PUBLIC_INTEREST_LABELS,
             Self::EmergencyDynamic => &[SafetyLabelType::FOR_EMERGENCY_USE_ONLY],
+            Self::Fosnr(_) | Self::AuthorMediaWarning(_) | Self::MutedKeywordTweetReplies => &[],
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ViewerInterstitialReason {
+    ViewerBlocksAuthor,
+    ViewerMutesAuthor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+pub(super) enum BlurReason {
+    Sensitive,
+    Nudity,
+    Violence,
+    SensitiveUser,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MediaRestrictionSpec {
+    MediaInterstitial {
+        reason: BlurReason,
+        prompt: Option<InterstitialAction>,
+    },
+    NsfwInterstitial,
+}
+
+impl MediaRestrictionSpec {
+    fn into_restriction(self) -> MediaRestriction {
+        match self {
+            Self::MediaInterstitial { reason, prompt } => {
+                let reason = match reason {
+                    BlurReason::Sensitive => InterstitialReason::Sensitive(true),
+                    BlurReason::Nudity => InterstitialReason::Nudity(true),
+                    BlurReason::Violence => InterstitialReason::Violence(true),
+                    BlurReason::SensitiveUser => InterstitialReason::SensitiveUser(true),
+                };
+                MediaRestriction::MediaInterstitial(MediaInterstitial { reason, prompt })
+            }
+            Self::NsfwInterstitial => MediaRestriction::NsfwInterstitial,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ActionSpec {
     Drop(DropAs),
     Tombstone(TombstoneReason),
-    MediaRestriction(MediaRestriction),
+    MediaRestriction(MediaRestrictionSpec),
     SoftIntervention(FosnrNotice),
+    SoftInterventionAbusiveQuality(FosnrNotice),
+    FosnrInterstitial(FosnrNotice),
     LimitedEngagement(LimitedEngagementReason),
         Appealable(&'static [FosnrNotice]),
     LabelInterstitial(LabelInterstitialSpec),
+    ViewerInterstitial(ViewerInterstitialReason),
 }
-
-impl Eq for ActionSpec {}
 
 pub(super) type RuleAction = ActionSpec;
 
@@ -394,6 +479,30 @@ pub(super) const fn soft_intervention(
     })
 }
 
+pub(super) const fn soft_intervention_abusive_quality(
+    label: SafetyLabelType,
+    policy: AppealablePolicy,
+    level: i8,
+) -> ActionSpec {
+    ActionSpec::SoftInterventionAbusiveQuality(FosnrNotice {
+        label,
+        policy,
+        level,
+    })
+}
+
+pub(super) const fn fosnr_interstitial(
+    label: SafetyLabelType,
+    policy: AppealablePolicy,
+    level: i8,
+) -> ActionSpec {
+    ActionSpec::FosnrInterstitial(FosnrNotice {
+        label,
+        policy,
+        level,
+    })
+}
+
 pub(super) const fn appealable(violations: &'static [FosnrNotice]) -> ActionSpec {
     ActionSpec::Appealable(violations)
 }
@@ -402,26 +511,40 @@ pub(super) const fn label_interstitial(spec: LabelInterstitialSpec) -> ActionSpe
     ActionSpec::LabelInterstitial(spec)
 }
 
-pub(super) const fn blur(reason: InterstitialReason) -> ActionSpec {
-    media_interstitial(reason, None)
-}
-
-pub(super) const fn blur_with_age_prompt(reason: InterstitialReason) -> ActionSpec {
-    media_interstitial(reason, Some(InterstitialAction::AGE_VERIFICATION_PROMPT))
-}
-
-const fn media_interstitial(
-    reason: InterstitialReason,
-    prompt: Option<InterstitialAction>,
+pub(super) const fn fosnr_label_interstitial(
+    label: SafetyLabelType,
+    policy: AppealablePolicy,
+    level: i8,
 ) -> ActionSpec {
-    ActionSpec::MediaRestriction(MediaRestriction::MediaInterstitial(MediaInterstitial {
-        reason,
-        prompt,
+    ActionSpec::LabelInterstitial(LabelInterstitialSpec::Fosnr(FosnrNotice {
+        label,
+        policy,
+        level,
     }))
 }
 
+pub(super) const fn author_media_warning(reason: AuthorMediaWarningReason) -> ActionSpec {
+    ActionSpec::LabelInterstitial(LabelInterstitialSpec::AuthorMediaWarning(reason))
+}
+
+pub(super) const fn viewer_interstitial(reason: ViewerInterstitialReason) -> ActionSpec {
+    ActionSpec::ViewerInterstitial(reason)
+}
+
+pub(super) const fn blur(reason: BlurReason) -> ActionSpec {
+    media_interstitial(reason, None)
+}
+
+pub(super) const fn blur_with_age_prompt(reason: BlurReason) -> ActionSpec {
+    media_interstitial(reason, Some(InterstitialAction::AGE_VERIFICATION_PROMPT))
+}
+
+const fn media_interstitial(reason: BlurReason, prompt: Option<InterstitialAction>) -> ActionSpec {
+    ActionSpec::MediaRestriction(MediaRestrictionSpec::MediaInterstitial { reason, prompt })
+}
+
 pub(super) const fn legacy_nsfw_interstitial() -> ActionSpec {
-    ActionSpec::MediaRestriction(MediaRestriction::NsfwInterstitial)
+    ActionSpec::MediaRestriction(MediaRestrictionSpec::NsfwInterstitial)
 }
 
 #[cfg(test)]
@@ -442,15 +565,26 @@ impl ActionSpec {
         match self {
             ActionSpec::Drop(reason) => format!("{:?}", reason.reason()),
             ActionSpec::Tombstone(reason) => format!("{reason:?}"),
-            ActionSpec::MediaRestriction(restriction) => format!("{restriction:?}"),
-            ActionSpec::SoftIntervention(notice) => notice.spelled(),
+            ActionSpec::MediaRestriction(spec) => format!("{:?}", spec.into_restriction()),
+            ActionSpec::SoftIntervention(notice)
+            | ActionSpec::SoftInterventionAbusiveQuality(notice)
+            | ActionSpec::FosnrInterstitial(notice) => notice.spelled(),
             ActionSpec::LimitedEngagement(reason) => format!("{reason:?}"),
             ActionSpec::Appealable(notices) => notices
                 .iter()
                 .map(|notice| notice.spelled())
                 .collect::<Vec<_>>()
                 .join(", "),
-            ActionSpec::LabelInterstitial(kind) => format!("{kind:?}"),
+            ActionSpec::LabelInterstitial(LabelInterstitialSpec::Fosnr(notice)) => {
+                format!("Fosnr({})", notice.spelled())
+            }
+            ActionSpec::LabelInterstitial(
+                kind @ (LabelInterstitialSpec::PublicInterest
+                | LabelInterstitialSpec::EmergencyDynamic
+                | LabelInterstitialSpec::AuthorMediaWarning(_)
+                | LabelInterstitialSpec::MutedKeywordTweetReplies),
+            ) => format!("{kind:?}"),
+            ActionSpec::ViewerInterstitial(reason) => format!("{reason:?}"),
         }
     }
 }
@@ -467,13 +601,26 @@ pub enum Contribution {
 impl ActionSpec {
     pub(super) const fn requirements(&self) -> Hydrators {
         match self {
-            Self::SoftIntervention(_) | Self::Appealable(_) | Self::LabelInterstitial(_) => {
-                Hydrators::of(Hydrator::TweetSafetyLabels)
+            Self::SoftIntervention(_)
+            | Self::SoftInterventionAbusiveQuality(_)
+            | Self::FosnrInterstitial(_)
+            | Self::Appealable(_)
+            | Self::LabelInterstitial(
+                LabelInterstitialSpec::PublicInterest
+                | LabelInterstitialSpec::EmergencyDynamic
+                | LabelInterstitialSpec::Fosnr(_),
+            ) => Hydrators::of(Hydrator::TweetSafetyLabels),
+            Self::LabelInterstitial(LabelInterstitialSpec::MutedKeywordTweetReplies) => {
+                Hydrators::of(Hydrator::Tweet)
+                    .with(Hydrator::ViewerMutedKeywords)
+                    .with(Hydrator::Follows)
             }
-            Self::Drop(_)
+            Self::LabelInterstitial(LabelInterstitialSpec::AuthorMediaWarning(_))
+            | Self::Drop(_)
             | Self::Tombstone(_)
             | Self::MediaRestriction(_)
-            | Self::LimitedEngagement(_) => Hydrators::empty(),
+            | Self::LimitedEngagement(_)
+            | Self::ViewerInterstitial(_) => Hydrators::empty(),
         }
     }
 
@@ -484,6 +631,7 @@ impl ActionSpec {
                 | Self::Tombstone(_)
                 | Self::MediaRestriction(_)
                 | Self::LimitedEngagement(_)
+                | Self::ViewerInterstitial(_)
         )
     }
 
@@ -498,10 +646,24 @@ impl ActionSpec {
             Self::Tombstone(reason) => {
                 Some(Contribution::Withholding(Withholding::Tombstone(*reason)))
             }
-            Self::MediaRestriction(restriction) => Some(Contribution::Media(restriction.clone())),
+            Self::MediaRestriction(spec) => Some(Contribution::Media(spec.into_restriction())),
             Self::LimitedEngagement(reason) => Some(Contribution::Engagement(*reason)),
             Self::SoftIntervention(notice) => ctx.post(Hydrator::TweetSafetyLabels).map(|post| {
                 Contribution::Notice(Notice::SoftIntervention(fosnr_reason(
+                    *notice,
+                    &post.safety_labels,
+                )))
+            }),
+            Self::SoftInterventionAbusiveQuality(notice) => {
+                ctx.post(Hydrator::TweetSafetyLabels).map(|post| {
+                    Contribution::Notice(Notice::SoftInterventionAbusiveQuality(fosnr_reason(
+                        *notice,
+                        &post.safety_labels,
+                    )))
+                })
+            }
+            Self::FosnrInterstitial(notice) => ctx.post(Hydrator::TweetSafetyLabels).map(|post| {
+                Contribution::Notice(Notice::Interstitial(fosnr_reason(
                     *notice,
                     &post.safety_labels,
                 )))
@@ -510,15 +672,94 @@ impl ActionSpec {
                 .post(Hydrator::TweetSafetyLabels)
                 .and_then(|post| appeal(violations, &post.safety_labels))
                 .map(Contribution::Notice),
-            Self::LabelInterstitial(kind) => ctx
+            Self::LabelInterstitial(LabelInterstitialSpec::AuthorMediaWarning(reason)) => Some(
+                Contribution::LabelInterstitial(LabelInterstitial::AuthorMediaWarning(*reason)),
+            ),
+            Self::LabelInterstitial(LabelInterstitialSpec::PublicInterest) => ctx
                 .post(Hydrator::TweetSafetyLabels)
-                .and_then(|post| match kind {
-                    LabelInterstitialSpec::PublicInterest => public_interest(&post.safety_labels),
-                    LabelInterstitialSpec::EmergencyDynamic => {
-                        emergency_dynamic(&post.safety_labels)
-                    }
+                .and_then(|post| public_interest(&post.safety_labels))
+                .map(Contribution::LabelInterstitial),
+            Self::LabelInterstitial(LabelInterstitialSpec::EmergencyDynamic) => ctx
+                .post(Hydrator::TweetSafetyLabels)
+                .and_then(|post| emergency_dynamic(&post.safety_labels))
+                .map(Contribution::LabelInterstitial),
+            Self::LabelInterstitial(LabelInterstitialSpec::Fosnr(notice)) => {
+                ctx.post(Hydrator::TweetSafetyLabels).map(|post| {
+                    Contribution::LabelInterstitial(LabelInterstitial::Fosnr(fosnr_reason(
+                        *notice,
+                        &post.safety_labels,
+                    )))
+                })
+            }
+            Self::LabelInterstitial(LabelInterstitialSpec::MutedKeywordTweetReplies) => ctx
+                .post(Hydrator::Tweet)
+                .zip(ctx.viewer_profile(Hydrator::ViewerMutedKeywords))
+                .and_then(|(post, profile)| {
+                    let text = &post.tweet_features.text;
+                    profile
+                        .reply_muted_keywords
+                        .matched_from_anyone(text)
+                        .or_else(|| {
+                            (!ctx.edge(Hydrator::Follows))
+                                .then(|| {
+                                    profile
+                                        .reply_muted_keywords
+                                        .matched_excluding_followed(text)
+                                })
+                                .flatten()
+                        })
+                        .map(|keyword| LabelInterstitial::MatchesMutedKeyword(keyword.to_owned()))
                 })
                 .map(Contribution::LabelInterstitial),
+            Self::ViewerInterstitial(reason) => {
+                Some(Contribution::LabelInterstitial(match reason {
+                    ViewerInterstitialReason::ViewerBlocksAuthor => {
+                        LabelInterstitial::ViewerBlocksAuthor
+                    }
+                    ViewerInterstitialReason::ViewerMutesAuthor => {
+                        LabelInterstitial::ViewerMutesAuthor
+                    }
+                }))
+            }
+        }
+    }
+
+    pub(super) fn safety_label_reads(
+        &self,
+        labels: &mut Vec<SafetyLabelType>,
+        metadata: &mut Vec<SafetyLabelType>,
+    ) {
+        match self {
+            Self::SoftIntervention(FosnrNotice { label, .. })
+            | Self::SoftInterventionAbusiveQuality(FosnrNotice { label, .. })
+            | Self::FosnrInterstitial(FosnrNotice { label, .. })
+            | Self::LabelInterstitial(LabelInterstitialSpec::Fosnr(FosnrNotice {
+                label, ..
+            })) => {
+                metadata.push(*label);
+                labels.push(SafetyLabelType::FOSNR_APPEAL_SUBMITTED);
+            }
+            Self::Appealable(violations) => {
+                for FosnrNotice { label, .. } in *violations {
+                    metadata.push(*label);
+                }
+                labels.push(SafetyLabelType::FOSNR_APPEAL_SUBMITTED);
+            }
+            Self::LabelInterstitial(
+                spec @ (LabelInterstitialSpec::PublicInterest
+                | LabelInterstitialSpec::EmergencyDynamic),
+            ) => {
+                metadata.extend(spec.labels().iter().copied());
+            }
+            Self::LabelInterstitial(
+                LabelInterstitialSpec::AuthorMediaWarning(_)
+                | LabelInterstitialSpec::MutedKeywordTweetReplies,
+            )
+            | Self::Drop(_)
+            | Self::Tombstone(_)
+            | Self::MediaRestriction(_)
+            | Self::LimitedEngagement(_)
+            | Self::ViewerInterstitial(_) => {}
         }
     }
 
@@ -527,8 +768,15 @@ impl ActionSpec {
             Self::Appealable(_) => ActionKind::Appealable,
             Self::Drop(_) => ActionKind::Drop,
             Self::Tombstone(_) => ActionKind::Tombstone,
-            Self::LabelInterstitial(_) => ActionKind::LabelInterstitial,
+            Self::FosnrInterstitial(_) => ActionKind::FosnrInterstitial,
+            Self::LabelInterstitial(_) | Self::ViewerInterstitial(_) => {
+                ActionKind::LabelInterstitial
+            }
             Self::MediaRestriction(_) => ActionKind::MediaRestriction,
+            Self::SoftIntervention(notice) if notice.level == 3 => {
+                ActionKind::FosnrSoftIntervention
+            }
+            Self::SoftInterventionAbusiveQuality(_) => ActionKind::FosnrSoftIntervention,
             Self::SoftIntervention(_) => ActionKind::SoftIntervention,
             Self::LimitedEngagement(_) => ActionKind::LimitedEngagement,
         }

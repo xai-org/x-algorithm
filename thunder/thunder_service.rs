@@ -30,7 +30,7 @@ use crate::posts::post_store::PostStore;
 use crate::strato_client::StratoClient;
 
 lazy_static! {
-        static ref BLACKLISTED_USER_IDS: HashSet<i64> = {
+    static ref BLACKLISTED_USER_IDS: HashSet<i64> = {
         let mut set = HashSet::new();
         set.insert(1720665183188922368); // @grok bot account
         set.insert(1909390269533011968); // @gork bot account

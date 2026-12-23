@@ -1,13 +1,16 @@
 use super::{Role, Row, Subject};
 use crate::models::{
     EmergencyCopy, LabelInterstitial, LimitedEngagementReason, PublicInterest, SafetyLabelType,
+    TombstoneReason,
 };
 use crate::rules::fixtures::{
     allow, blurred, blurred_and_limited, candidate, dropped, label_interstitial,
-    legacy_interstitial, limited, on_client, read_only_viewer, viewer, with_label_interstitial,
-    VIEWER_ID,
+    legacy_interstitial, limited, on_client, read_only_viewer, tombstoned, viewer,
+    with_label_interstitial, VIEWER_ID,
 };
-use crate::rules::SafetyLevel::{TimelineHome, TimelineHomeHydration};
+use crate::rules::SafetyLevel::{
+    ConversationReply, ExploreNsfwRecommendations, TimelineHome, TimelineHomeHydration,
+};
 use xai_visibility_filtering::models::FilteredReason;
 use xai_x_thrift::action::InterstitialReason;
 use xai_x_thrift::safety_result::SafetyResultReason;
@@ -165,6 +168,14 @@ pub(super) fn rows() -> Vec<Row> {
             expect: vec![(Role::NonFollower, allow())],
             at: vec![
                 (
+                    ExploreNsfwRecommendations,
+                    Role::NonFollower,
+                    dropped(
+                        FilteredReason::UnspecifiedReason,
+                        "low_quality/drop/unspecified",
+                    ),
+                ),
+                (
                     crate::rules::SafetyLevel::SearchTop,
                     Role::NonFollower,
                     dropped(
@@ -178,6 +189,14 @@ pub(super) fn rows() -> Vec<Row> {
                     dropped(
                         FilteredReason::UnspecifiedReason,
                         "low_quality/drop/unspecified",
+                    ),
+                ),
+                (
+                    ConversationReply,
+                    Role::NonFollower,
+                    tombstoned(
+                        TombstoneReason::Unspecified,
+                        "low_quality/tombstone/unspecified",
                     ),
                 ),
             ],
@@ -198,7 +217,14 @@ pub(super) fn rows() -> Vec<Row> {
                     None,
                 ),
             )],
-            at: vec![],
+            at: vec![(
+                ExploreNsfwRecommendations,
+                Role::each([Role::NonFollower, Role::Author]),
+                dropped(
+                    FilteredReason::UnspecifiedReason,
+                    "public_interest/drop/unspecified",
+                ),
+            )],
         },
         Row {
             name: "for_emergency_use_only_label_with_copy",

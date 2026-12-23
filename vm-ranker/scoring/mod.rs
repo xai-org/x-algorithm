@@ -658,6 +658,73 @@ rust_home_mixer_author_exploration:
         assert_eq!(scores(vec![weight, gate_10s]).await, scores(vec![]).await);
     }
 
+    #[tokio::test]
+    async fn dormant_in_network_weights_come_from_the_request_params() {
+        let with_dormant_scores = |c: RankCandidate| RankCandidate {
+            phoenix_scores: Some(PhoenixScores {
+                dormant_in_network_favorite_score: Some(0.11),
+                dormant_in_network_dwell_score: Some(0.12),
+                dormant_in_network_large_dwell_score: Some(0.13),
+                dormant_in_network_large_favorite_score: Some(0.14),
+                dormant_in_network_retweet_score: Some(0.15),
+                dormant_in_network_favorite_or_retweet_score: Some(0.16),
+                ..c.phoenix_scores.clone().unwrap()
+            }),
+            ..c
+        };
+        let plain = vec![
+            candidate(1, 10, 0.5, None, true, 1.0),
+            candidate(2, 20, 0.5, None, false, 1.0),
+        ];
+        let candidates: Vec<RankCandidate> =
+            plain.iter().cloned().map(with_dormant_scores).collect();
+        let scores = |candidates: Vec<RankCandidate>, param: Option<&'static str>| {
+            let mut req = request(candidates, "US");
+            if let Some(param) = param {
+                let fs_overrides = &mut req.viewer.as_mut().unwrap().fs_overrides;
+                fs_overrides.insert(param.to_string(), "2.0".to_string());
+            }
+            async move {
+                rank(req, context(config(), DebiasModels::default()))
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.score)
+                    .collect::<Vec<f64>>()
+            }
+        };
+
+        let base = scores(plain, None).await;
+        assert_eq!(scores(candidates.clone(), None).await, base);
+
+        for (param, probability) in [
+            ("rust_home_mixer_dormant_in_network_favorite_weight", 0.11),
+            ("rust_home_mixer_dormant_in_network_dwell_weight", 0.12),
+            (
+                "rust_home_mixer_dormant_in_network_large_dwell_weight",
+                0.13,
+            ),
+            (
+                "rust_home_mixer_dormant_in_network_large_favorite_weight",
+                0.14,
+            ),
+            ("rust_home_mixer_dormant_in_network_retweet_weight", 0.15),
+            (
+                "rust_home_mixer_dormant_in_network_favorite_or_retweet_weight",
+                0.16,
+            ),
+        ] {
+            let got = scores(candidates.clone(), Some(param)).await;
+            let want = base[0] + 2.0 * probability;
+            assert!(
+                (got[0] - want).abs() < 1e-12,
+                "{param}: got {} want {want}",
+                got[0]
+            );
+            assert_eq!(got[1], base[1], "{param}");
+        }
+    }
+
     #[test]
     fn dpp_skipped_for_topic_requests_by_default() {
         let mut req = request(vec![], "US");

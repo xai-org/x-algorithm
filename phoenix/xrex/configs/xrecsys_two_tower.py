@@ -636,6 +636,31 @@ MODEL_CFGS = {
         item_hash_vocab_size=100_000_000,
         author_vocab_size=30_000_000,
     ),
+    "xrecsys_two_tower_home_only_post_id": _make_cfg(
+        {
+            **_home_retrieval_base(),
+            **_HOME_RETRIEVAL_H100_OVERRIDES,
+            "use_post_embedding": True,
+            "num_item_hashes": 1,
+            "sid_cross_attn": False,
+            "sid_embed_dim": 1024,
+            "empty_history_user_dropout_rate": 0.0,
+            "eval_full_history": True,
+            "emb_optim_config": replace(
+                _home_retrieval_base()["emb_optim_config"],
+                rowwise_adagrad=replace(
+                    _home_retrieval_base()["emb_optim_config"].rowwise_adagrad,
+                    learning_rate=0.28,
+                    half_life_steps=2500,
+                    weight_decay=5.6e-4,
+                ),
+            ),
+        },
+        user_vocab_size=0,
+        item_vocab_size=100_000_000,
+        item_hash_vocab_size=100_000_000,
+        author_vocab_size=30_000_000,
+    ),
     "xrecsys_two_tower_combined_gb300": _make_cfg(
         {**_xrecsys_two_tower_combined_base(), **_GB300_OVERRIDES},
         user_vocab_size=0,

@@ -20,6 +20,7 @@ constexpr int kSideGrid = 2048;
 constexpr int kMainGrid = 4096;
 constexpr int kRowVecs = 4;
 constexpr int kChunkCols = kRowVecs * kWarpThreads * 8;
+constexpr int32_t kPadToken = 0;
 
 void check_width(int64_t width) {
   XAI_ASSERT(width > 0 && width % 8 == 0, ": row width must be a positive multiple of 8");
@@ -243,6 +244,7 @@ constexpr int kLongWarps = kLongThreads / kWarpThreads;
 __global__ void segment_reduce_rows_kernel(
     const bf16* grads,
     int64_t width,
+    const int32_t* unique,
     const int32_t* order,
     const int32_t* offsets,
     const int32_t* n_unique,
@@ -253,9 +255,13 @@ __global__ void segment_reduce_rows_kernel(
   const int64_t warps = int64_t(gridDim.x) * kWarpsPerBlock;
   for (int64_t u = int64_t(blockIdx.x) * kWarpsPerBlock + threadIdx.x / kWarpThreads; u < n;
        u += warps) {
+    bf16* dst = out + u * width;
+    if (__ldg(unique + u) == kPadToken) {
+      zero_row(dst, width, lane);
+      continue;
+    }
     const int32_t begin = __ldg(offsets + u), end = __ldg(offsets + u + 1);
     if (end - begin > kLongSegment) continue;
-    bf16* dst = out + u * width;
     for (int64_t col0 = 0; col0 < width; col0 += kChunkCols) {
       float acc[kRowVecs][8];
       sum_occurrences(grads, width, order, begin, end, col0, lane, acc);
@@ -271,6 +277,7 @@ __global__ void segment_reduce_rows_kernel(
 __global__ void __launch_bounds__(kLongThreads) long_segment_reduce_rows_kernel(
     const bf16* grads,
     int64_t width,
+    const int32_t* unique,
     const int32_t* order,
     const int32_t* offsets,
     const int32_t* n_unique,
@@ -281,6 +288,7 @@ __global__ void __launch_bounds__(kLongThreads) long_segment_reduce_rows_kernel(
   const int warp = threadIdx.x / kWarpThreads;
   const int n = *n_unique;
   for (int64_t u = blockIdx.x; u < n; u += gridDim.x) {
+    if (__ldg(unique + u) == kPadToken) continue;
     const int32_t begin = __ldg(offsets + u), end = __ldg(offsets + u + 1);
     if (end - begin <= kLongSegment) continue;
     bf16* dst = out + u * width;
@@ -325,6 +333,7 @@ __global__ void __launch_bounds__(kLongThreads) long_segment_reduce_rows_kernel(
 __global__ void owner_reduce_rows_kernel(
     bf16* grads,
     int64_t width,
+    const int32_t* unique,
     const int32_t* order,
     const int32_t* offsets,
     const int32_t* n_unique,
@@ -340,6 +349,11 @@ __global__ void owner_reduce_rows_kernel(
   for (int64_t u = int64_t(blockIdx.x) * kWarpsPerBlock + warp; u < n; u += warps) {
     const int32_t begin = __ldg(offsets + u), end = __ldg(offsets + u + 1);
     bf16* dst = grads + int64_t(__ldg(order + begin)) * width;
+    if (__ldg(unique + u) == kPadToken) {
+      zero_row(dst, width, lane);
+      if (lane == 0) row_sq_sums[u] = 0.f;
+      continue;
+    }
     float ss = 0.f;
     for (int64_t col0 = 0; col0 < width; col0 += kChunkCols) {
       float acc[kRowVecs][8];
@@ -409,6 +423,10 @@ __global__ void rowwise_adagrad_apply_kernel(
     scalars->valid = apply ? 1 : 0;
   }
   if (!apply) return;
+  const float bias_correction_factor =
+      (lazy && adagrad.accum_decay_rate > 0.f)
+          ? -expm1f(-adagrad.accum_decay_rate * (fmaxf(0.f, float(clock)) + 1.f))
+          : 1.f;
   const int lane = threadIdx.x % kWarpThreads;
   const int n = *n_unique;
   const int64_t warps = int64_t(gridDim.x) * kWarpsPerBlock;
@@ -416,7 +434,7 @@ __global__ void rowwise_adagrad_apply_kernel(
        u += warps) {
     const int64_t g = __ldg(unique + u);
     const int64_t r = ownership.local(g);
-    if (ownership.owner(g) != rank || r >= rows_local) continue;
+    if (g <= kPadToken || ownership.owner(g) != rank || r >= rows_local) continue;
     const float ss = __ldg(row_sq_sums + u);
     float accum_factor = adagrad.decay;
     float wd = ss > 0.f ? adagrad.weight_decay_factor : 1.f;
@@ -428,7 +446,7 @@ __global__ void rowwise_adagrad_apply_kernel(
                : 1.f;
     }
     const float accum = row_state[r] * accum_factor + ss * adagrad.inv_emb_width;
-    const float step = (-adagrad.lr) * (1.f / (sqrtf(accum) + adagrad.eps));
+    const float step = (-adagrad.lr) * (1.f / (sqrtf(accum / bias_correction_factor) + adagrad.eps));
     const bf16* g_row = grads + int64_t(__ldg(order + __ldg(offsets + u))) * width;
     bf16* x_row = table + r * width;
     for (int64_t v = lane; v < width / 8; v += kWarpThreads) {
@@ -561,6 +579,7 @@ void launch_scatter_lookup(
 void launch_segment_reduce_rows(
     const bf16* grads,
     int64_t width,
+    const int32_t* unique,
     const int32_t* order,
     const int32_t* offsets,
     const int32_t* n_unique,
@@ -574,10 +593,10 @@ void launch_segment_reduce_rows(
       grid_1d(capacity, kWarpsPerBlock, kMainGrid),
       kThreads,
       0,
-      stream>>>(grads, width, order, offsets, n_unique, out);
+      stream>>>(grads, width, unique, order, offsets, n_unique, out);
   XAI_CUDA_LAUNCH_CHECK();
   long_segment_reduce_rows_kernel<<<grid_1d(capacity, 1, 256), kLongThreads, 0, stream>>>(
-      grads, width, order, offsets, n_unique, out
+      grads, width, unique, order, offsets, n_unique, out
   );
   XAI_CUDA_LAUNCH_CHECK();
 }
@@ -585,6 +604,7 @@ void launch_segment_reduce_rows(
 void launch_owner_reduce_rows(
     bf16* grads,
     int64_t width,
+    const int32_t* unique,
     const int32_t* order,
     const int32_t* offsets,
     const int32_t* n_unique,
@@ -598,7 +618,7 @@ void launch_owner_reduce_rows(
       grid_1d(std::max<int64_t>(capacity, 1), kWarpsPerBlock, kSideGrid),
       kThreads,
       0,
-      stream>>>(grads, width, order, offsets, n_unique, row_sq_sums, scalars);
+      stream>>>(grads, width, unique, order, offsets, n_unique, row_sq_sums, scalars);
   XAI_CUDA_LAUNCH_CHECK();
 }
 

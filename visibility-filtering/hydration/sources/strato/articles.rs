@@ -1,10 +1,9 @@
+use super::hedge_strato_batch;
 use crate::clients::strato;
 use crate::hydration::batch::{HydrationBatch, RawHydrationBatch};
 #[cfg(test)]
 use crate::hydration::sources::InMemoryCall;
-use crate::hydration::sources::{
-    all_map_expired, source, Backends, BatchAttempt, Expired, Input, SourceFetch,
-};
+use crate::hydration::sources::{all_map_expired, source, Backends, Expired, Input, SourceFetch};
 use crate::models::ArticleLifecycle;
 use crate::thrift_read::read_fields;
 use std::collections::HashMap;
@@ -26,22 +25,7 @@ impl SourceFetch for source::ArticleLifecycle {
     type Reply = RawHydrationBatch<ArticleLifecycle>;
 
     async fn fetch(backends: &Backends, input: &Input<'_>) -> Result<Self::Reply, Expired> {
-        let rows = backends
-            .stratoserver_hedge
-            .run_batch(input.label, input.keys, || async {
-                let rows = lifecycles(&backends.strato, input.keys).await;
-                let all_expired = all_map_expired(input.keys.iter().copied(), &rows);
-                BatchAttempt {
-                    batch: rows,
-                    all_expired,
-                }
-            })
-            .await
-            .into_result()?;
-        Ok(HydrationBatch::from_results(
-            input.keys.iter().copied(),
-            rows,
-        ))
+        hedge_strato_batch(backends, input.label, input.keys, 1, lifecycles).await
     }
 
     #[cfg(test)]

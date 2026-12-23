@@ -1,3 +1,5 @@
+use strum::VariantArray;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AuthorFeatures {
     pub is_suspended: bool,
@@ -39,6 +41,24 @@ pub enum AuthorLabel {
     EgregiousNsfw,
     SpammyUserModelHighPrecision,
     DelayedRemediation,
+}
+
+impl AuthorLabel {
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "const block proves INDEX is in bounds and matches AuthorLabel::VARIANTS"
+    )]
+    pub(crate) const fn from_index<const INDEX: u8>() -> Self {
+        const {
+            let mut i = 0;
+            while i < Self::VARIANTS.len() {
+                assert!(Self::VARIANTS[i] as usize == i);
+                i += 1;
+            }
+            assert!((INDEX as usize) < Self::VARIANTS.len());
+        }
+        Self::VARIANTS[INDEX as usize]
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

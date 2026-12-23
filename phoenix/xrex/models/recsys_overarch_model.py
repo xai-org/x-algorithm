@@ -168,8 +168,12 @@ class RecsysOverArchModel(RecsysAggregatedModel):
         )
 
     @hk.transparent
-    def decode_aux_value_heads(self, inputs: jax.Array) -> dict[str, jax.Array]:
-        heads = super().decode_aux_value_heads(inputs)
+    def decode_aux_value_heads(
+        self, inputs: jax.Array, app_purchase_value_features: jax.Array | None = None
+    ) -> dict[str, jax.Array]:
+        heads = super().decode_aux_value_heads(
+            inputs, app_purchase_value_features=app_purchase_value_features
+        )
         if self.config.distill_teacher and self.config.distill_separate_head:
             heads = {**heads, **self.decode_distill_head(inputs)}
         return heads

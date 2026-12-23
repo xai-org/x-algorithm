@@ -1,12 +1,8 @@
-use std::collections::hash_map::Entry;
-use std::collections::HashMap;
-use std::hash::{BuildHasher, Hash};
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{sleep, timeout_at, Instant};
 use tower::retry::budget::{Budget, TpsBudget};
-use xai_strato::Bytes;
 use xai_visibility_common::client_rpc::grpc_timeout_expired;
 
 pub(crate) fn status_expired(status: &tonic::Status) -> bool {
@@ -147,7 +143,13 @@ impl HedgePolicy {
         .await
     }
 
-    pub(crate) async fn run_batch<K, B, F, Fut>(&self, label: HedgeLabel, keys: &[K], call: F) -> B
+    pub(crate) async fn run_batch<K, B, F, Fut>(
+        &self,
+        label: HedgeLabel,
+        keys: &[K],
+        not_found: NotFoundPolicy,
+        call: F,
+    ) -> B
     where
         B: HedgeBatch<K>,
         F: FnMut() -> Fut,
@@ -159,106 +161,22 @@ impl HedgePolicy {
             &*self.metrics,
             label,
             call,
-            BatchStrategy { keys },
+            BatchStrategy { keys, not_found },
         )
         .await
     }
 }
 
-pub(crate) trait HedgeValue {
-    fn prefer_candidate(&self, _candidate: &Self) -> bool {
-        false
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotFoundPolicy {
+    Complete,
+    Incomplete,
 }
-
-impl<V> HedgeValue for Option<V> {
-    fn prefer_candidate(&self, candidate: &Self) -> bool {
-        self.is_none() && candidate.is_some()
-    }
-}
-
-impl HedgeValue for Bytes {}
 
 pub(crate) trait HedgeBatch<K>: Sized {
-    fn is_complete(&self, keys: &[K]) -> bool;
+    fn is_complete(&self, keys: &[K], not_found: NotFoundPolicy) -> bool;
     fn has_any_ok(&self) -> bool;
     fn merge(self, second: Self) -> (Self, bool);
-}
-
-fn should_replace<V: HedgeValue, E>(existing: &Result<V, E>, candidate: &Result<V, E>) -> bool {
-    match existing {
-        Err(_) => candidate.is_ok(),
-        Ok(existing) => match candidate {
-            Ok(candidate) => existing.prefer_candidate(candidate),
-            Err(_) => false,
-        },
-    }
-}
-
-impl<K, V, E, S> HedgeBatch<K> for HashMap<K, Result<V, E>, S>
-where
-    K: Eq + Hash,
-    V: HedgeValue,
-    S: BuildHasher,
-{
-    fn is_complete(&self, keys: &[K]) -> bool {
-        keys.iter().all(|key| matches!(self.get(key), Some(Ok(_))))
-    }
-
-    fn has_any_ok(&self) -> bool {
-        self.values().any(Result::is_ok)
-    }
-
-    fn merge(mut self, second: Self) -> (Self, bool) {
-        let mut rescued = false;
-        for (key, candidate) in second {
-            match self.entry(key) {
-                Entry::Vacant(slot) => {
-                    rescued |= candidate.is_ok();
-                    slot.insert(candidate);
-                }
-                Entry::Occupied(mut slot) => {
-                    if should_replace(slot.get(), &candidate) {
-                        *slot.get_mut() = candidate;
-                        rescued = true;
-                    }
-                }
-            }
-        }
-        (self, rescued)
-    }
-}
-
-impl<K, V, E> HedgeBatch<K> for Vec<Result<V, E>>
-where
-    V: HedgeValue,
-{
-    fn is_complete(&self, keys: &[K]) -> bool {
-        self.len() >= keys.len() && self.iter().all(Result::is_ok)
-    }
-
-    fn has_any_ok(&self) -> bool {
-        self.iter().any(Result::is_ok)
-    }
-
-    fn merge(mut self, second: Self) -> (Self, bool) {
-        let mut rescued = false;
-        for (idx, candidate) in second.into_iter().enumerate() {
-            match self.get_mut(idx) {
-                Some(slot) => {
-                    if should_replace(slot, &candidate) {
-                        *slot = candidate;
-                        rescued = true;
-                    }
-                }
-                None => {
-                    rescued |= candidate.is_ok();
-                    self.push(candidate);
-                }
-            }
-        }
-        (self, rescued)
-    }
 }
 
 trait Strategy<R> {
@@ -315,6 +233,7 @@ where
 
 struct BatchStrategy<'a, K> {
     keys: &'a [K],
+    not_found: NotFoundPolicy,
 }
 
 impl<K, B> Strategy<B> for BatchStrategy<'_, K>
@@ -322,11 +241,11 @@ where
     B: HedgeBatch<K>,
 {
     fn is_complete(&self, response: &B) -> bool {
-        response.is_complete(self.keys)
+        response.is_complete(self.keys, self.not_found)
     }
 
     fn should_deposit(&self, response: &B) -> bool {
-        !self.keys.is_empty() && response.is_complete(self.keys)
+        !self.keys.is_empty() && response.is_complete(self.keys, self.not_found)
     }
 
     fn partial_wait_cap(first: &B, delay: Duration) -> Option<Instant> {
@@ -455,13 +374,14 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::hash_map::Entry;
+    use std::collections::HashMap;
     use std::future::pending;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::time::timeout;
     use xai_x_rpc::WithBudget;
 
     const DELAY: Duration = Duration::from_millis(20);
-    const SLOW_DELAY: Duration = Duration::from_millis(35);
     const LABEL: HedgeLabel = ("tes", "test_call");
 
     fn funded(delay: Duration, tokens: usize) -> HedgePolicy {
@@ -476,8 +396,53 @@ mod tests {
         }
     }
 
-    fn err_batch(err: &'static str) -> HashMap<u64, Result<Option<&'static str>, &'static str>> {
-        HashMap::from([(1, Err(err))])
+    struct TestBatch<V>(HashMap<u64, Result<Option<V>, &'static str>>);
+
+    impl<V> TestBatch<V> {
+        fn from_rows<const N: usize>(rows: [(u64, Result<Option<V>, &'static str>); N]) -> Self {
+            Self(HashMap::from(rows))
+        }
+    }
+
+    impl<V> HedgeBatch<u64> for TestBatch<V> {
+        fn is_complete(&self, keys: &[u64], not_found: NotFoundPolicy) -> bool {
+            keys.iter().all(|key| match self.0.get(key) {
+                Some(Ok(Some(_))) => true,
+                Some(Ok(None)) => not_found == NotFoundPolicy::Complete,
+                Some(Err(_)) | None => false,
+            })
+        }
+
+        fn has_any_ok(&self) -> bool {
+            self.0.values().any(Result::is_ok)
+        }
+
+        fn merge(mut self, second: Self) -> (Self, bool) {
+            let mut rescued = false;
+            for (key, candidate) in second.0 {
+                match self.0.entry(key) {
+                    Entry::Vacant(slot) => {
+                        rescued |= candidate.is_ok();
+                        slot.insert(candidate);
+                    }
+                    Entry::Occupied(mut slot) => {
+                        let replace = matches!(
+                            (slot.get(), &candidate),
+                            (Err(_), Ok(_)) | (Ok(None), Ok(Some(_)))
+                        );
+                        if replace {
+                            *slot.get_mut() = candidate;
+                            rescued = true;
+                        }
+                    }
+                }
+            }
+            (self, rescued)
+        }
+    }
+
+    fn err_batch(err: &'static str) -> TestBatch<&'static str> {
+        TestBatch::from_rows([(1, Err(err))])
     }
 
     #[tokio::test(start_paused = true)]
@@ -510,17 +475,17 @@ mod tests {
 
         for _ in 0..DEPOSITS_PER_HEDGE {
             let empty = policy
-                .run_batch(LABEL, &[] as &[u64], || async {
-                    HashMap::<u64, Result<Option<usize>, &str>>::new()
+                .run_batch(LABEL, &[] as &[u64], NotFoundPolicy::Complete, || async {
+                    TestBatch::<usize>(HashMap::new())
                 })
                 .await;
-            assert!(empty.is_empty());
+            assert!(empty.0.is_empty());
         }
         assert!(!policy.budget.withdraw());
 
         let mut err_calls = 0usize;
         let err_result = policy
-            .run_batch(LABEL, &[1], || {
+            .run_batch(LABEL, &[1], NotFoundPolicy::Complete, || {
                 err_calls += 1;
                 async {
                     sleep(Duration::from_millis(5)).await;
@@ -528,21 +493,21 @@ mod tests {
                 }
             })
             .await;
-        assert_eq!(err_result[&1], Err("boom"));
+        assert_eq!(err_result.0[&1], Err("boom"));
         assert_eq!(err_calls, 1);
         assert!(!policy.budget.withdraw());
 
         let mut batch_calls = 0usize;
         let result = policy
-            .run_batch(LABEL, &[1], || {
+            .run_batch(LABEL, &[1], NotFoundPolicy::Complete, || {
                 batch_calls += 1;
                 async {
                     sleep(Duration::from_millis(5)).await;
-                    HashMap::from([(1u64, Ok::<Option<&'static str>, &str>(Some("ok")))])
+                    TestBatch::from_rows([(1, Ok(Some("ok")))])
                 }
             })
             .await;
-        assert_eq!(result[&1], Ok(Some("ok")));
+        assert_eq!(result.0[&1], Ok(Some("ok")));
         assert_eq!(batch_calls, 1);
         assert!(policy.budget.withdraw());
         assert!(!policy.budget.withdraw());
@@ -602,7 +567,7 @@ mod tests {
         let primary_dropped = Arc::new(AtomicUsize::new(0));
         let start = Instant::now();
         let batch = policy
-            .run_batch(LABEL, &[1], || {
+            .run_batch(LABEL, &[1], NotFoundPolicy::Complete, || {
                 let attempt = calls;
                 calls += 1;
                 let dropped = Arc::clone(&primary_dropped);
@@ -610,18 +575,15 @@ mod tests {
                     if attempt == 0 {
                         let _guard = DropCounter(dropped);
                         sleep(Duration::from_millis(100)).await;
-                        HashMap::from([(
-                            1u64,
-                            Ok::<Option<&'static str>, &'static str>(Some("primary")),
-                        )])
+                        TestBatch::from_rows([(1, Ok(Some("primary")))])
                     } else {
                         sleep(Duration::from_millis(5)).await;
-                        HashMap::from([(1u64, Ok(None))])
+                        TestBatch::from_rows([(1, Ok(None))])
                     }
                 }
             })
             .await;
-        assert_eq!(batch[&1], Ok(None));
+        assert_eq!(batch.0[&1], Ok(None));
         assert_eq!(calls, 2);
         assert_eq!(start.elapsed(), DELAY + Duration::from_millis(5));
         assert_eq!(primary_dropped.load(Ordering::SeqCst), 1);
@@ -646,6 +608,48 @@ mod tests {
         assert_eq!(result.unwrap(), "primary");
         assert_eq!(calls, 1);
         assert_eq!(start.elapsed(), Duration::from_millis(50));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn not_found_policy_controls_hedge_completion_and_budget_deposits() {
+        let policy = funded(DELAY, 1);
+        let mut calls = 0usize;
+        let start = Instant::now();
+        let waited = policy
+            .run_batch(LABEL, &[1], NotFoundPolicy::Incomplete, || {
+                let attempt = calls;
+                calls += 1;
+                async move {
+                    if attempt == 0 {
+                        sleep(Duration::from_millis(35)).await;
+                        TestBatch::from_rows([(1, Ok(Some("primary")))])
+                    } else {
+                        sleep(Duration::from_millis(5)).await;
+                        TestBatch::from_rows([(1, Ok(None))])
+                    }
+                }
+            })
+            .await;
+        assert_eq!(waited.0[&1], Ok(Some("primary")));
+        assert_eq!(calls, 2);
+        assert_eq!(start.elapsed(), Duration::from_millis(35));
+
+        let unfunded_incomplete = HedgePolicy::unfunded(DELAY);
+        let unfunded_complete = HedgePolicy::unfunded(DELAY);
+        for _ in 0..DEPOSITS_PER_HEDGE {
+            unfunded_incomplete
+                .run_batch(LABEL, &[1], NotFoundPolicy::Incomplete, || async {
+                    TestBatch::<&str>::from_rows([(1, Ok(None))])
+                })
+                .await;
+            unfunded_complete
+                .run_batch(LABEL, &[1], NotFoundPolicy::Complete, || async {
+                    TestBatch::<&str>::from_rows([(1, Ok(None))])
+                })
+                .await;
+        }
+        assert!(!unfunded_incomplete.budget.withdraw());
+        assert!(unfunded_complete.budget.withdraw());
     }
 
     #[tokio::test(start_paused = true)]
@@ -807,7 +811,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn batch_hashmap_merges_partial_and_error_responses() {
+    async fn batch_merges_partial_and_error_responses() {
         let policy = funded(DELAY, 3);
 
         for (hedge_val, expected) in [
@@ -817,7 +821,7 @@ mod tests {
             let mut calls = 0usize;
             let start = Instant::now();
             let result = policy
-                .run_batch(LABEL, &[1], || {
+                .run_batch(LABEL, &[1], NotFoundPolicy::Complete, || {
                     let attempt = calls;
                     calls += 1;
                     async move {
@@ -826,12 +830,12 @@ mod tests {
                             err_batch("primary failed")
                         } else {
                             sleep(Duration::from_millis(15)).await;
-                            HashMap::from([(1u64, hedge_val)])
+                            TestBatch::from_rows([(1, hedge_val)])
                         }
                     }
                 })
                 .await;
-            assert_eq!(result[&1], expected);
+            assert_eq!(result.0[&1], expected);
             assert_eq!(calls, 2);
             assert_eq!(start.elapsed(), DELAY + Duration::from_millis(15));
         }
@@ -839,134 +843,35 @@ mod tests {
         let mut calls = 0usize;
         let partial_start = Instant::now();
         let result = policy
-            .run_batch(LABEL, &[1, 2, 3, 4], || {
+            .run_batch(LABEL, &[1, 2, 3, 4], NotFoundPolicy::Complete, || {
                 let attempt = calls;
                 calls += 1;
                 async move {
                     if attempt == 0 {
                         sleep(Duration::from_millis(25)).await;
-                        HashMap::from([
-                            (1u64, Ok(Some("from-primary"))),
-                            (2u64, Err("bad key")),
-                            (3u64, Ok(None)),
+                        TestBatch::from_rows([
+                            (1, Ok(Some("from-primary"))),
+                            (2, Err("bad key")),
+                            (3, Ok(None)),
                         ])
                     } else {
                         sleep(Duration::from_millis(15)).await;
-                        HashMap::from([
-                            (1u64, Err("hedge missed 1")),
-                            (2u64, Ok(Some("rescued-by-hedge"))),
-                            (3u64, Ok(Some("restrictive-from-hedge"))),
-                            (4u64, Ok(None)),
+                        TestBatch::from_rows([
+                            (1, Err("hedge missed 1")),
+                            (2, Ok(Some("rescued-by-hedge"))),
+                            (3, Ok(Some("restrictive-from-hedge"))),
+                            (4, Ok(None)),
                         ])
                     }
                 }
             })
             .await;
-        assert_eq!(result[&1], Ok(Some("from-primary")));
-        assert_eq!(result[&2], Ok(Some("rescued-by-hedge")));
-        assert_eq!(result[&3], Ok(Some("restrictive-from-hedge")));
-        assert_eq!(result[&4], Ok(None));
+        assert_eq!(result.0[&1], Ok(Some("from-primary")));
+        assert_eq!(result.0[&2], Ok(Some("rescued-by-hedge")));
+        assert_eq!(result.0[&3], Ok(Some("restrictive-from-hedge")));
+        assert_eq!(result.0[&4], Ok(None));
         assert_eq!(calls, 2);
         assert_eq!(partial_start.elapsed(), DELAY + Duration::from_millis(15));
-
-        let slow_policy = funded(SLOW_DELAY, 1);
-        let mut bytes_calls = 0usize;
-        let bytes_start = Instant::now();
-        let bytes_merged = slow_policy
-            .run_batch(LABEL, &[1, 2, 3, 4], || {
-                let attempt = bytes_calls;
-                bytes_calls += 1;
-                async move {
-                    if attempt == 0 {
-                        sleep(Duration::from_millis(40)).await;
-                        HashMap::from([
-                            (1u64, Ok(Bytes::from_static(b"primary-1"))),
-                            (2u64, Err("primary-err-2")),
-                            (4u64, Err("primary-err-4")),
-                        ])
-                    } else {
-                        sleep(Duration::from_millis(15)).await;
-                        HashMap::from([
-                            (1u64, Ok(Bytes::from_static(b"hedge-1"))),
-                            (2u64, Ok(Bytes::from_static(b"hedge-2"))),
-                            (3u64, Ok(Bytes::from_static(b"hedge-3"))),
-                            (4u64, Err("hedge-err-4")),
-                        ])
-                    }
-                }
-            })
-            .await;
-        assert_eq!(bytes_merged[&1], Ok(Bytes::from_static(b"primary-1")));
-        assert_eq!(bytes_merged[&2], Ok(Bytes::from_static(b"hedge-2")));
-        assert_eq!(bytes_merged[&3], Ok(Bytes::from_static(b"hedge-3")));
-        assert_eq!(bytes_merged[&4], Err("primary-err-4"));
-        assert_eq!(bytes_calls, 2);
-        assert_eq!(
-            bytes_start.elapsed(),
-            SLOW_DELAY + Duration::from_millis(15)
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn batch_vec_merges_errors_short_responses_and_option_values() {
-        let slow_policy = funded(SLOW_DELAY, 1);
-        let mut calls = 0usize;
-        let merged = slow_policy
-            .run_batch(LABEL, &[1, 2, 3, 4], || {
-                let attempt = calls;
-                calls += 1;
-                async move {
-                    if attempt == 0 {
-                        sleep(Duration::from_millis(40)).await;
-                        vec![
-                            Ok(Bytes::from_static(b"primary-1")),
-                            Err("primary-err-2"),
-                            Err("primary-err-3"),
-                        ]
-                    } else {
-                        sleep(Duration::from_millis(15)).await;
-                        vec![
-                            Ok(Bytes::from_static(b"hedge-1")),
-                            Ok(Bytes::from_static(b"hedge-2")),
-                            Err("hedge-err-3"),
-                            Ok(Bytes::from_static(b"hedge-4")),
-                        ]
-                    }
-                }
-            })
-            .await;
-        assert_eq!(
-            merged,
-            vec![
-                Ok(Bytes::from_static(b"primary-1")),
-                Ok(Bytes::from_static(b"hedge-2")),
-                Err("primary-err-3"),
-                Ok(Bytes::from_static(b"hedge-4")),
-            ]
-        );
-        assert_eq!(calls, 2);
-
-        let policy = funded(DELAY, 1);
-        let mut opt_calls = 0usize;
-        let opt_merged = policy
-            .run_batch(LABEL, &[1, 2], || {
-                let attempt = opt_calls;
-                opt_calls += 1;
-                async move {
-                    if attempt == 0 {
-                        sleep(Duration::from_millis(25)).await;
-                        vec![Ok(None)]
-                    } else {
-                        sleep(Duration::from_millis(10)).await;
-                        vec![Ok(Some("from-hedge")), Ok(Some("tail"))]
-                    }
-                }
-            })
-            .await;
-        assert_eq!(
-            opt_merged,
-            vec![Ok::<_, &str>(Some("from-hedge")), Ok(Some("tail"))]
-        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -977,21 +882,19 @@ mod tests {
                 let mut calls = 0usize;
                 let start = Instant::now();
                 let result = policy
-                    .run_batch(LABEL, &[1, 2], || {
+                    .run_batch(LABEL, &[1, 2], NotFoundPolicy::Complete, || {
                         let attempt = calls;
                         calls += 1;
                         async move {
                             if (attempt == 0) == primary_partial {
                                 let delay = if attempt == 0 { 25 } else { 5 };
                                 sleep(Duration::from_millis(delay)).await;
-                                HashMap::from([
-                                    (1u64, Ok(Some("kept"))),
-                                    (2u64, Err("partial-err")),
+                                TestBatch::from_rows([
+                                    (1, Ok(Some("kept"))),
+                                    (2, Err("partial-err")),
                                 ])
                             } else {
-                                pending::<HashMap<u64, Result<Option<&'static str>, &'static str>>>(
-                                )
-                                .await
+                                pending::<TestBatch<&'static str>>().await
                             }
                         }
                     })
@@ -1001,11 +904,11 @@ mod tests {
 
                 assert_eq!(calls, 2);
                 assert_eq!(
-                    result[&1],
+                    result.0[&1],
                     Ok(Some("kept")),
                     "primary_partial={primary_partial} budget_ms={budget_ms}"
                 );
-                assert_eq!(result[&2], Err("partial-err"));
+                assert_eq!(result.0[&2], Err("partial-err"));
                 assert!(
                     start.elapsed() <= Duration::from_millis(budget_ms),
                     "outlived budget: elapsed={:?} budget={budget_ms}ms",
@@ -1095,36 +998,40 @@ mod tests {
         )
         .await;
 
-        type Batch = HashMap<u64, Result<Option<i32>, &'static str>>;
         let batch = |tokens,
                      p_ms: Option<u64>,
                      p_rows: [(u64, Result<Option<i32>, &'static str>); 2],
                      h_ms,
-                     h_rows,
+                     h_rows: [(u64, Result<Option<i32>, &'static str>); 2],
                      expected: &'static [HedgeOutcome]| {
             let recording = Arc::clone(&recording);
             async move {
                 let policy = HedgePolicy::funded_with(DELAY, tokens, recording);
                 let mut attempt = 0usize;
                 let _ = policy
-                    .run_batch(("articles", "article_lifecycle"), &[1, 2], || {
-                        let n = attempt;
-                        attempt += 1;
-                        async move {
-                            if n == 0 {
-                                match p_ms {
-                                    Some(ms) => {
-                                        sleep(Duration::from_millis(ms)).await;
-                                        Batch::from(p_rows)
+                    .run_batch(
+                        ("articles", "article_lifecycle"),
+                        &[1, 2],
+                        NotFoundPolicy::Complete,
+                        || {
+                            let n = attempt;
+                            attempt += 1;
+                            async move {
+                                if n == 0 {
+                                    match p_ms {
+                                        Some(ms) => {
+                                            sleep(Duration::from_millis(ms)).await;
+                                            TestBatch::from_rows(p_rows)
+                                        }
+                                        None => pending::<TestBatch<i32>>().await,
                                     }
-                                    None => pending::<Batch>().await,
+                                } else {
+                                    sleep(Duration::from_millis(h_ms)).await;
+                                    TestBatch::from_rows(h_rows)
                                 }
-                            } else {
-                                sleep(Duration::from_millis(h_ms)).await;
-                                Batch::from(h_rows)
                             }
-                        }
-                    })
+                        },
+                    )
                     .await;
                 outcomes(("articles", "article_lifecycle"), expected);
             }

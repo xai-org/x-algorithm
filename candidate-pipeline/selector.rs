@@ -132,6 +132,25 @@ where
     }
 }
 
+pub struct PassthroughSelector;
+
+impl<Q, C> Selector<Q, C> for PassthroughSelector
+where
+    Q: PipelineQuery,
+    C: PipelineCandidate,
+{
+    fn select(&self, _query: &Q, candidates: Vec<C>) -> SelectResult<C> {
+        SelectResult {
+            selected: candidates,
+            non_selected: Vec::new(),
+        }
+    }
+
+    fn score(&self, _candidate: &C) -> f64 {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -271,6 +271,12 @@ OPTIONAL_COLUMNS: list[str] = [
     "rewardRerankSlotProbSeq",
     "pageDecodeSlotProbSeq",
     "servedTimeMsSeq",
+    "entryPostId",
+    "entrySessionServedCount",
+    "entryPreClickActionMultiHot",
+    "entryPreClickDwellMs",
+    "entryPreClickProductSurface",
+    "entryPostClickWatchMs",
 ]
 
 

@@ -36,6 +36,13 @@ impl From<&pb::PhoenixScores> for PhoenixScores {
             home_video_continuation_secs: s.home_video_continuation_secs,
             home_profile_visit_secs: s.home_profile_visit_secs,
             home_future_time_5m_secs: s.home_future_time_5m_secs,
+            dormant_in_network_favorite_score: s.dormant_in_network_favorite_score,
+            dormant_in_network_dwell_score: s.dormant_in_network_dwell_score,
+            dormant_in_network_large_dwell_score: s.dormant_in_network_large_dwell_score,
+            dormant_in_network_large_favorite_score: s.dormant_in_network_large_favorite_score,
+            dormant_in_network_retweet_score: s.dormant_in_network_retweet_score,
+            dormant_in_network_favorite_or_retweet_score: s
+                .dormant_in_network_favorite_or_retweet_score,
         }
     }
 }
@@ -75,6 +82,13 @@ impl From<&PhoenixScores> for pb::PhoenixScores {
             home_profile_visit_secs: s.home_profile_visit_secs,
             continuous_values: Default::default(),
             home_future_time_5m_secs: s.home_future_time_5m_secs,
+            dormant_in_network_favorite_score: s.dormant_in_network_favorite_score,
+            dormant_in_network_dwell_score: s.dormant_in_network_dwell_score,
+            dormant_in_network_large_dwell_score: s.dormant_in_network_large_dwell_score,
+            dormant_in_network_large_favorite_score: s.dormant_in_network_large_favorite_score,
+            dormant_in_network_retweet_score: s.dormant_in_network_retweet_score,
+            dormant_in_network_favorite_or_retweet_score: s
+                .dormant_in_network_favorite_or_retweet_score,
         }
     }
 }

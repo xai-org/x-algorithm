@@ -13,6 +13,14 @@ pub(in crate::rules) const HAS_NSFW_MEDIA_LABEL: RuleCond = RuleCond::Named(&Nam
     ],
 });
 
+pub(in crate::rules) const HAS_NSFW_ONLY_MEDIA_LABEL: RuleCond = RuleCond::Named(&NamedCond {
+    name: "has_nsfw_only_media_label",
+    condition: any![
+        TweetHasLabel(SafetyLabelType::NSFW_HIGH_PRECISION),
+        TweetHasLabel(SafetyLabelType::NSFW_HIGH_RECALL)
+    ],
+});
+
 pub(in crate::rules) const IS_NSFW_FLAGGED: RuleCond = RuleCond::Named(&NamedCond {
     name: "is_nsfw_flagged",
     condition: any![
@@ -107,7 +115,39 @@ pub(in crate::rules) const VIEWER_IS_NEITHER_ROOT_AUTHOR_NOR_INVITED: RuleCond =
         ]),
     });
 
-pub(in crate::rules) const SAFE_SEARCH_ACTIVE: RuleCond = RuleCond::Named(&NamedCond {
-    name: "safe_search_active",
-    condition: all![ViewerOptInSafeSearch, !SearchQueryScopedToAuthor],
+pub(in crate::rules) const HAS_HRCJ_NSFW_AUTHOR_LABEL: RuleCond = RuleCond::Named(&NamedCond {
+    name: "has_hrcj_nsfw_author_label",
+    condition: any![
+        AuthorHasLabel(AuthorLabel::NsfwHighPrecision),
+        AuthorHasLabel(AuthorLabel::NsfwHighRecall),
+        AuthorHasLabel(AuthorLabel::NsfwAvatarImage),
+        AuthorHasLabel(AuthorLabel::NsfwBannerImage)
+    ],
+});
+
+pub(in crate::rules) const HAS_HRCJ_NSFW_TWEET_LABEL: RuleCond = RuleCond::Named(&NamedCond {
+    name: "has_hrcj_nsfw_tweet_label",
+    condition: any![
+        TweetHasLabel(SafetyLabelType::NSFW_HIGH_PRECISION),
+        TweetHasLabel(SafetyLabelType::NSFW_HIGH_RECALL),
+        TweetHasLabel(SafetyLabelType::GORE_AND_VIOLENCE_HIGH_PRECISION),
+        TweetHasLabel(SafetyLabelType::NSFW_CARD_IMAGE)
+    ],
+});
+
+pub(in crate::rules) const PUBLIC_INTEREST_LABELS_START: u64 = 1554076800000;
+
+pub(in crate::rules) const PUBLIC_INTEREST_CONDITION: RuleCond = RuleCond::Named(&NamedCond {
+    name: "public_interest_condition",
+    condition: all![
+        TweetCreatedAfter(PUBLIC_INTEREST_LABELS_START),
+        any![
+            TweetHasLabel(SafetyLabelType::LOW_QUALITY),
+            TweetHasLabel(SafetyLabelType::MISINFO_CIVIC),
+            TweetHasLabel(SafetyLabelType::MISINFO_GENERIC),
+            TweetHasLabel(SafetyLabelType::MISINFO_MEDICAL),
+            TweetHasLabel(SafetyLabelType::MISINFO_CRISIS),
+            TweetHasLabel(SafetyLabelType::IPI_DEVELOPMENT_ONLY)
+        ]
+    ],
 });

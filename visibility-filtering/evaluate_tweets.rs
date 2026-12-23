@@ -1,7 +1,7 @@
 use crate::hydration::Hydration;
 use crate::ingress::{self, Entry, ParsedPost};
 use crate::metrics::{self as ft_metrics, Endpoint, RequestLevel, RequestMetrics};
-use crate::models::{Evaluation, RequestViewer};
+use crate::models::{Evaluation, Placement, RequestViewer};
 use crate::params::ClientSwitches;
 use crate::post_evaluator::{NoTrace, PostEvaluation, PostEvaluator};
 use crate::rules::{Rpc, SafetyLevel, WireLevel};
@@ -101,6 +101,8 @@ impl EvaluateTweetsEndpoint {
             .post_evaluator
             .run(request, metrics, &mut NoTrace)
             .await;
+        self.client_switches
+            .log_exposures(&hydrated.hydration().viewer().facts);
         let viewer = hydrated.viewer();
         let mut evaluated = outcomes.iter().peekable();
         let answers: Vec<Answer> = entries
@@ -154,12 +156,16 @@ impl EvaluateTweetsEndpoint {
                         None => treatment::evaluate_tweets_outcome(
                             Some(&outcome.evaluation),
                             safety_level,
+                            outcome.placement,
                             &policies,
                         ),
                     },
-                    Answer::Unpaired => {
-                        treatment::evaluate_tweets_outcome(None, safety_level, &policies)
-                    }
+                    Answer::Unpaired => treatment::evaluate_tweets_outcome(
+                        None,
+                        safety_level,
+                        Placement::Standalone,
+                        &policies,
+                    ),
                 };
                 vf_pb::TweetEvaluation {
                     outcome: Some(outcome),

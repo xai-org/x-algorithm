@@ -252,6 +252,17 @@ impl Experiments {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_impressor(
+        store: Arc<ReloadableAbDeciderStore>,
+        impressor: Arc<dyn ExperimentBucketImpressor>,
+    ) -> Self {
+        Self {
+            store: Some(store),
+            impressor,
+        }
+    }
+
     fn engine(&self, features: Vec<Feature>) -> xai_feature_switches::Result<FeatureSwitches> {
         let chooser: Arc<dyn ExperimentBucketsChooser> = match &self.store {
             Some(store) => Arc::new(

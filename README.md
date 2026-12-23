@@ -327,14 +327,18 @@ These produce the scores and labels that Visibility Filtering reads.
 
 | Component                                                      | What it does                                                                                                                                                                                                  |
 | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`visibility-filtering/`](visibility-filtering/)               | Determines whether a post is shown to a viewer. Rules in [`rules/registry.rs`](visibility-filtering/rules/registry.rs).                                                                                       |
+| [`visibility-filtering/`](visibility-filtering/)               | Determines whether a post is shown to a viewer. Each level's rules, in evaluation order, are in [`rules/levels.rs`](visibility-filtering/rules/levels.rs).                                                                                       |
 | [`scarecrow/`](scarecrow/)                                     | Applies label rules to events as they happen. Embeds `botmaker` as its rule engine.                                                                                                                           |
 | [`botmaker/`](botmaker/)                                       | That rule engine: the language rules are written in, its compiler, and its runtime.                                                                                                                           |
 | [`botmaker-rules/`](botmaker-rules/)                           | The rules `scarecrow` loads. To reduce the risk of gaming to circumvent these systems, some rules aren't currently in this repository.                                                                        |
 | [`abuse-enforcement-service/`](abuse-enforcement-service/)     | Acts on model scores about an account rather than on events: labels it or its posts, challenges it, or suspends it.                                                                                           |
 | [`abuse-ledger-service/`](abuse-ledger-service/)               | Answers whether an account has an active appeal hold: when an enforcement is overturned on appeal, `abuse-enforcement-service` does not re-apply that action for a fixed period, set per appeal queue.        |
 | [`safety-label-user-agg/`](safety-label-user-agg/)             | Labels an account for what its posts collected.                                                                                                                                                               |
-| [`visibility-filtering-client/`](visibility-filtering-client/) | The client callers use to reach visibility filtering, and the post safety-label types it answers with.                                                                                                        |
+| [`visibility-filtering-client/`](visibility-filtering-client/) | The client callers use to reach visibility filtering.                                                                                                                                                         |
+| [`safety-label-store/`](safety-label-store/)                   | Serves post safety labels to visibility filtering and other callers: reads and caches them, invalidates stale entries, and decodes stored labels.                                                             |
+| [`safety-label-store-client/`](safety-label-store-client/)     | The client callers use to fetch post safety labels from `safety-label-store`.                                                                                                                                 |
+| [`safety-label-store-types/`](safety-label-store-types/)       | The post safety-label types and decoding shared by `visibility-filtering`, its callers and `safety-label-store`.                                                                                              |
+| [`visibility-common/`](visibility-common/)                     | RPC plumbing shared by `visibility-filtering` and `visibility-filtering-client`.                                                                                                                              |
 | [`under-the-hood/`](under-the-hood/)                           | Builds the per-account [Under the Hood](#under-the-hood-label-transparency-tool) report: daily jobs collect the labels applied to an account and its posts, which the serving layer aggregates over a period, and displays as a [page](under-the-hood/jetfuel/) or JSON file. |
 | [`takedowns/`](takedowns/)                                     | Produces the takedown-reason list that [`rules/context.rs`](visibility-filtering/rules/context.rs) applies: the tweet entity service merges a post's own reasons with its author's account-level ones. |
 
@@ -395,13 +399,12 @@ Three adjustments follow:
 | `PreviouslySeenPostsFilter`       | Posts the viewer has already been shown                                                           |
 | `PreviouslySeenPostsBackupFilter` | The same, from a second record of impressions                                                     |
 | `PreviouslyServedPostsFilter`     | Posts already served earlier in the session                                                       |
-| `MutedKeywordFilter`              | Posts matching the viewer's muted keywords                                                        |
+| `ViewerMutedKeywordFilter`        | Posts matching the viewer's muted keywords                                                        |
 | `AuthorSocialgraphFilter`         | Posts from accounts the viewer blocks or mutes                                                    |
+| `LicensedGamblingContentFilter`   | Posts involving licensed gambling accounts the viewer does not follow, for viewers who have opted out of gambling content in enabled countries ([countries and account list](home-mixer/params/param.rs)) |
 | `VideoFilter`                     | Video posts, when the request excludes video                                                      |
 | `TopicIdsFilter`                  | Posts outside the requested topics, and posts in excluded topics                                  |
-| `NewUserMinEngagementFilter`      | For new accounts, out-of-network posts below an engagement threshold                              |
-| `InventoryHoldoutFilter`          | A configured percentage of posts, chosen deterministically per post and viewer                    |
-| `FavHoldoutFilter`                | A percentage of posts set by each post's like count, chosen deterministically per post and viewer |
+| `FairShareRankingFilter`          | Posts past Phoenix's 2,800-post budget, cut from each retrieval source in proportion to its share |
 
 
 Already-seen posts are handled twice over: `ThunderSource` is passed the list and leaves them out, the other sources are not, so their repeats are caught by the filters above.
@@ -409,17 +412,18 @@ Already-seen posts are handled twice over: `ThunderSource` is passed the list an
 **Post-Selection Filters:**
 
 
-| Filter                    | Removes                                                        |
-| ------------------------- | -------------------------------------------------------------- |
-| `VFFilter`                | Posts `visibility-filtering/` answered drop for                |
-| `AncillaryVFFilter`       | Posts whose parent, quoted or reposted post was itself dropped |
-| `DedupConversationFilter` | Additional branches of the same conversation                   |
+| Filter                    | Removes                                                                        |
+| ------------------------- | ------------------------------------------------------------------------------ |
+| `VFFilter`                | Posts `visibility-filtering/` answered drop for                                |
+| `AncillaryVFFilter`       | Posts whose parent, quoted or reposted post was itself dropped                 |
+| `AncestorVideoFilter`     | Replies whose parent or thread root has video, when the request excludes video |
+| `DedupConversationFilter` | Additional branches of the same conversation                                   |
 
 
 Two things to know about how the rules run:
 
 - The first rule that answers drop ends the evaluation.
-- A further set of rules applies only when the post is a recommendation from an account the viewer does not follow, and those rules can only drop — spam caught at high recall, for instance. The same post is allowed to a follower. Both sets are listed in evaluation order in [`visibility-filtering/rules/registry.rs`](visibility-filtering/rules/registry.rs).
+- A further set of rules applies only when the post is a recommendation from an account the viewer does not follow, and those rules can only drop — spam caught at high recall, for instance. The same post is allowed to a follower. Both sets are listed in evaluation order in [`visibility-filtering/rules/levels.rs`](visibility-filtering/rules/levels.rs).
 
 ---
 

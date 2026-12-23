@@ -49,19 +49,30 @@ def pin_visible_devices(n: int) -> None:
 
 def _build_trainer_context(run_config: Any) -> Any:
     from xrex.train.trainer import TrainerContext
-    from xrex.utils import metadata
+    from xrex.utils import checkpoint_o2, metadata
 
     ckpt_cfg = getattr(run_config, "checkpoint_config", None)
-    ckpt_dir = getattr(ckpt_cfg, "checkpoint_dir", None) if ckpt_cfg is not None else None
+    raw_ckpt_dir = getattr(ckpt_cfg, "checkpoint_dir", None) if ckpt_cfg is not None else None
+    ckpt_dir = metadata.resolve_checkpoint_dir(raw_ckpt_dir)
+    if ckpt_cfg is not None and raw_ckpt_dir is None and ckpt_dir is not None:
+        ckpt_cfg.checkpoint_dir = ckpt_dir
     if not ckpt_dir:
         ckpt_dir = tempfile.mkdtemp(prefix="phoenix-oss-ckpt-")
 
-    meta = metadata.build_metadata_manager(ckpt_dir)
+    direct_o2 = checkpoint_o2.is_nfs_free_o2(ckpt_dir) and not bool(
+        getattr(ckpt_cfg, "encrypt", False)
+    )
+    meta = metadata.build_metadata_manager(ckpt_dir, direct_o2=direct_o2)
 
     run_name = getattr(run_config, "name", "phoenix")
     run, checkpoint = meta.init_run(run_name, run_config, load=getattr(run_config, "load", None))
 
-    run_dir = Path(metadata.checkpoint_dir_or_default(ckpt_dir)) / "run"
+    if direct_o2:
+        scratch = checkpoint_o2.local_scratch_dir()
+        assert scratch is not None
+        run_dir = Path(scratch) / "runs" / run.run_id
+    else:
+        run_dir = Path(metadata.checkpoint_dir_or_default(ckpt_dir)) / "run"
     run_dir.mkdir(parents=True, exist_ok=True)
 
     ctx = TrainerContext(

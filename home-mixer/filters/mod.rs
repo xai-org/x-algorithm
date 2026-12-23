@@ -13,6 +13,7 @@ pub mod following_viewer_muted_keyword_filter;
 pub mod ineligible_subscription_filter;
 pub mod invalid_conversation_module_filter;
 pub mod inventory_holdout_filter;
+pub mod licensed_gambling_content_filter;
 pub mod new_user_min_engagement_filter;
 pub mod new_user_soft_nsfw_filter;
 pub mod non_nsfw_consumer_soft_nsfw_filter;

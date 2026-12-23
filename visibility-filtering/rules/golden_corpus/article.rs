@@ -1,16 +1,17 @@
 use super::{Role, Row, Subject};
 use crate::hydration::Hydrator;
 use crate::models::{
-    ArticleLifecycle, NsfwViewerDropReason, PostCandidate, SafetyLabelType, Verdict, Viewer,
-    ViewerAge,
+    ArticleLifecycle, AuthorMediaWarningReason, LabelInterstitial, NsfwViewerDropReason,
+    PostCandidate, SafetyLabelType, TombstoneReason, Verdict, Viewer, ViewerAge,
 };
 use crate::rules::fixtures::{
-    allow, author_viewer, blurred, candidate, dropped, nsfw_viewer_dropped, on_client,
-    sensitive_opt_in_viewer, tweet_candidate, viewer_with_age, AUTHOR_ID,
+    allow, author_viewer, blurred, candidate, dropped, label_interstitial, nsfw_viewer_dropped,
+    on_client, sensitive_opt_in_viewer, tombstoned, tweet_candidate, viewer_with_age, AUTHOR_ID,
 };
 use crate::rules::SafetyLevel::{
-    ImmersiveExpandedRecommendations, SearchLatest, SearchTop, TimelineHome, TimelineHomeHydration,
-    TimelineHomeRecommendations,
+    ConversationFocalTweet, ExploreNsfwRecommendations, ImmersiveExpandedRecommendations,
+    SearchLatest, SearchTop, TimelineHome, TimelineHomeHydration, TimelineHomeRecommendations,
+    TweetDetail,
 };
 use std::num::NonZeroU64;
 use xai_visibility_filtering::models::FilteredReason;
@@ -48,7 +49,19 @@ pub(super) fn rows() -> Vec<Row> {
             name: "article_draft",
             subject: Subject::Post(article_post(Some(ArticleLifecycle::Draft))),
             expect: every_role(unpublished),
-            at: vec![],
+            at: vec![(
+                ConversationFocalTweet,
+                Role::each([
+                    Role::NonFollower,
+                    Role::Follower,
+                    Role::LoggedOut,
+                    Role::Author,
+                ]),
+                tombstoned(
+                    TombstoneReason::Unspecified,
+                    "article_tweet_content/tombstone/unspecified",
+                ),
+            )],
         },
         Row {
             name: "article_soft_deleted",
@@ -152,6 +165,14 @@ pub(super) fn rows() -> Vec<Row> {
                     ),
                 ),
                 (
+                    ExploreNsfwRecommendations,
+                    age_gated_viewers.clone(),
+                    dropped(
+                        FilteredReason::ContainNsfwMedia,
+                        "nsfw_sensitive_viewer_user/drop/nsfw_media",
+                    ),
+                ),
+                (
                     ImmersiveExpandedRecommendations,
                     age_gated_viewers.clone(),
                     dropped(
@@ -211,6 +232,17 @@ pub(super) fn rows() -> Vec<Row> {
                 author_dropped("nsfw_user_author/drop/nsfw_media"),
             ),
             (
+                ExploreNsfwRecommendations,
+                Role::NonFollower,
+                author_dropped("nsfw_sensitive_viewer_user/drop/nsfw_media"),
+            ),
+            (
+                ExploreNsfwRecommendations,
+                Role::As("sensitive_opt_in", sensitive_opt_in_viewer()),
+                allow(),
+            ),
+            (ExploreNsfwRecommendations, Role::Author, allow()),
+            (
                 ImmersiveExpandedRecommendations,
                 Role::NonFollower,
                 author_dropped("nsfw_sensitive_viewer_user/drop/nsfw_media"),
@@ -254,12 +286,23 @@ pub(super) fn rows() -> Vec<Row> {
             (
                 Role::As(
                     "author_sensitive_opt_in",
-                    on_client("web", "us", author_sensitive_opt_in),
+                    on_client("web", "us", author_sensitive_opt_in.clone()),
                 ),
                 allow(),
             ),
         ],
-        at: vec![],
+        at: vec![(
+            TweetDetail,
+            Role::As(
+                "author_sensitive_opt_in",
+                on_client("web", "us", author_sensitive_opt_in),
+            ),
+            label_interstitial(
+                LabelInterstitial::AuthorMediaWarning(AuthorMediaWarningReason::Nudity),
+                "nsfw_high_precision/author_warning/nudity",
+                None,
+            ),
+        )],
     });
     rows
 }

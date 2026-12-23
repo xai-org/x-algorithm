@@ -1,10 +1,10 @@
 use super::{Role, Row, Subject};
 use crate::hydration::Hydrator::TrustedFriends;
-use crate::models::TweetFeatures;
+use crate::models::{TombstoneReason, TweetFeatures};
 use crate::rules::fixtures::{
-    allow, candidate, dropped, trusted_friends_dropped, CandidateBuilder,
+    allow, candidate, dropped, tombstoned, trusted_friends_dropped, CandidateBuilder,
 };
-use crate::rules::SafetyLevel::DesTweetDetail;
+use crate::rules::SafetyLevel::{ConversationFocalTweet, DesTweetDetail};
 use xai_visibility_filtering::models::FilteredReason;
 
 pub(super) fn rows() -> Vec<Row> {
@@ -26,16 +26,27 @@ pub(super) fn rows() -> Vec<Row> {
                 ),
                 (Role::Author, allow()),
             ],
-            at: vec![(
-                DesTweetDetail,
-                Role::each([
-                    Role::NonFollower,
-                    Role::Follower,
-                    Role::LoggedOut,
-                    Role::Author,
-                ]),
-                all_trusted_friends(),
-            )],
+            at: vec![
+                (
+                    DesTweetDetail,
+                    Role::each([
+                        Role::NonFollower,
+                        Role::Follower,
+                        Role::LoggedOut,
+                        Role::Author,
+                    ]),
+                    all_trusted_friends(),
+                ),
+                (
+                    ConversationFocalTweet,
+                    Role::each([Role::NonFollower, Role::Follower, Role::LoggedOut]),
+                    tombstoned(
+                        TombstoneReason::Unspecified,
+                        "trusted_friends_tweet/tombstone/unspecified",
+                    ),
+                ),
+                (ConversationFocalTweet, Role::Author, allow()),
+            ],
         },
         Row {
             name: "trusted_friends_list_member_or_owner",

@@ -1,24 +1,27 @@
 use crate::models::{
-    Decided, DropReason, EmergencyCopy, FosnrReason, LabelInterstitial, LimitedActionType,
-    LimitedEngagement, LimitedEngagementReason, MediaInterstitial, MediaRestriction, Notice,
-    NsfwViewerDropReason, PublicInterest, TombstoneReason, Verdict, Withholding,
+    AuthorMediaWarningReason, Decided, DropReason, EmergencyCopy, FosnrReason, LabelInterstitial,
+    LimitedActionType, LimitedEngagement, LimitedEngagementReason, MediaInterstitial,
+    MediaRestriction, Notice, NsfwViewerDropReason, PublicInterest, TombstoneReason, Verdict,
+    Withholding,
 };
-use crate::params::limited_actions::{Prompt, PromptKind, LEARN_MORE_PLACEHOLDER};
 use crate::params::LimitedActionsPolicies;
+use crate::params::limited_actions::{LEARN_MORE_PLACEHOLDER, Prompt, PromptKind};
 use crate::rules::{RerenderReason, SafetyLevel};
-use xai_visibility_filtering::graphql_results::translate;
+use xai_visibility_filtering::graphql_results::{
+    appealable_policy_slug_link, contextual_thrift_interstitial_resname_link, translate,
+};
 use xai_visibility_filtering::links;
 use xai_visibility_filtering::models::FilteredReason;
 use xai_x_thrift::action::{
     self, Action, AgeVerificationOption, AnyInterstitial, Appealable, AppealablePolicy,
     AppealableReason, Avoid, BasicLimitedActionPrompt, BlurredImageInterstitial,
-    BrandSafetyRiskLevel, ComposedMediaVisibilityActions, CtaLimitedActionPrompt,
-    EmergencyDynamicInterstitial, Interstitial, InterstitialAction, InterstitialLimitedEngagements,
-    InterstitialReason, LimitedAction, LimitedActionCtaType, LimitedActionPrompt,
-    LimitedActionsPolicy, LimitedEngagements, LocalizedMessage,
+    BrandSafetyRiskLevel, ComposedMediaVisibilityActions, ConversationSectionAbusiveQuality,
+    CtaLimitedActionPrompt, EmergencyDynamicInterstitial, Interstitial, InterstitialAction,
+    InterstitialLimitedEngagements, InterstitialReason, LimitedAction, LimitedActionCtaType,
+    LimitedActionPrompt, LimitedActionsPolicy, LimitedEngagements, LocalizedMessage,
     LocalizedMessageLimitedActionPrompt, MediaAction, MediaInterstitial as ThriftMediaInterstitial,
-    MessageLink, SoftIntervention as ThriftSoftIntervention, SoftInterventionDisplayType,
-    SoftInterventionReason, Tombstone, TweetInterstitial,
+    MessageLink, MutedKeywordReason, SoftIntervention as ThriftSoftIntervention,
+    SoftInterventionDisplayType, SoftInterventionReason, Tombstone, TweetInterstitial,
 };
 use xai_x_thrift::safety_result::{
     FilteredReason as ThriftFilteredReason, SafetyResult as ThriftSafetyResult, SafetyResultReason,
@@ -68,6 +71,32 @@ pub(crate) fn thrift_result_state(
             }),
         ),
         Verdict::Fosnr(Decided {
+            value: Notice::SoftInterventionAbusiveQuality(reason),
+            ..
+        }) => shown(
+            Some(fosnr_safety_result_reason(reason)),
+            Action::TweetInterstitial(TweetInterstitial {
+                soft_intervention: Some(soft_intervention(reason)),
+                avoid: Some(normal_avoid()),
+                abusive_quality: Some(ConversationSectionAbusiveQuality::new()),
+                ..TweetInterstitial::default()
+            }),
+        ),
+        Verdict::Fosnr(Decided {
+            value: Notice::Interstitial(reason),
+            ..
+        }) => shown(
+            Some(fosnr_safety_result_reason(reason)),
+            Action::TweetInterstitial(TweetInterstitial {
+                interstitial: Some(AnyInterstitial::Interstitial(fosnr_interstitial(
+                    reason,
+                    policies.language(),
+                ))),
+                avoid: Some(normal_avoid()),
+                ..TweetInterstitial::default()
+            }),
+        ),
+        Verdict::Fosnr(Decided {
             value: Notice::Appealable(reason),
             ..
         }) => shown(
@@ -87,9 +116,25 @@ pub(crate) fn thrift_result_state(
             media,
             engagement,
         } => {
-            let mut limit = LimitedEngagement::new(interstitial.limited_engagement_reason());
+            if let Some(viewer_interstitial) =
+                viewer_interstitial(interstitial, policies.language())
+                && media.is_none()
+                && engagement.is_none()
+            {
+                return shown(None, Action::Interstitial(viewer_interstitial));
+            }
+            let mut limit = interstitial
+                .limited_engagement_reason()
+                .map(LimitedEngagement::new);
             for reason in engagement.iter().flat_map(|held| held.value.reasons()) {
-                limit.add(reason);
+                match &mut limit {
+                    Some(held) => {
+                        held.add(reason);
+                    }
+                    None => {
+                        limit = Some(LimitedEngagement::new(reason));
+                    }
+                }
             }
             let (media_action, all_media_visibility_results) = match media {
                 Some(Decided {
@@ -102,15 +147,31 @@ pub(crate) fn thrift_result_state(
                 }) => (Some(MediaAction::Interstitial(nsfw_interstitial())), None),
                 None => (None, None),
             };
+            if let LabelInterstitial::AuthorMediaWarning(warning) = interstitial
+                && limit.is_none()
+                && media_action.is_none()
+                && all_media_visibility_results.is_none()
+            {
+                return shown(None, Action::Interstitial(author_media_warning(*warning)));
+            }
             let reason = match interstitial {
                 LabelInterstitial::PublicInterest(public_interest) => Some(public_interest.reason),
-                LabelInterstitial::EmergencyDynamic(_) => None,
+                LabelInterstitial::Fosnr(reason) => Some(fosnr_safety_result_reason(reason)),
+                LabelInterstitial::EmergencyDynamic(_)
+                | LabelInterstitial::AuthorMediaWarning(_)
+                | LabelInterstitial::ViewerBlocksAuthor
+                | LabelInterstitial::ViewerMutesAuthor
+                | LabelInterstitial::MatchesMutedKeyword(_) => None,
             };
+            let avoid = matches!(interstitial, LabelInterstitial::Fosnr(_)).then(normal_avoid);
             shown(
                 reason,
                 Action::TweetInterstitial(TweetInterstitial {
                     interstitial: Some(any_interstitial(interstitial, policies.language())),
-                    limited_engagements: Some(limited_engagements(&limit, policies)),
+                    avoid,
+                    limited_engagements: limit
+                        .as_ref()
+                        .map(|limit| limited_engagements(limit, policies)),
                     media_action,
                     all_media_visibility_results,
                     ..TweetInterstitial::default()
@@ -170,15 +231,19 @@ pub(crate) fn thrift_result_state(
 
 pub(crate) fn rerendered_state(reason: RerenderReason) -> TweetFieldsResultState {
     use ThriftFilteredReason as T;
-    let reason = match reason {
+    let drop_reason = match reason {
         RerenderReason::AuthorDeactivated => T::AuthorIsDeactivated(true),
         RerenderReason::AuthorInactive => T::AuthorAccountIsInactive(true),
         RerenderReason::AuthorSuspended => T::AuthorIsSuspended(true),
         RerenderReason::AuthorBlocksViewer => T::AuthorBlockViewer(true),
         RerenderReason::AuthorProtected => T::AuthorIsProtected(true),
         RerenderReason::Unspecified => T::UnspecifiedReason(true),
+        RerenderReason::Tombstone(tombstone) => T::SafetyResult(ThriftSafetyResult::new(
+            None,
+            Action::Tombstone(Tombstone::new(Some(tombstone_reason(tombstone)), None)),
+        )),
     };
-    TweetFieldsResultState::Filtered(TweetFieldsResultFiltered::new(reason))
+    TweetFieldsResultState::Filtered(TweetFieldsResultFiltered::new(drop_reason))
 }
 
 fn legacy_drop_reason(reason: &FilteredReason) -> Option<ThriftFilteredReason> {
@@ -243,6 +308,56 @@ fn soft_intervention(reason: &FosnrReason) -> ThriftSoftIntervention {
     }
 }
 
+fn fosnr_interstitial(reason: &FosnrReason, language: &str) -> Interstitial {
+    let localized = appealable_policy_slug_link(reason.policy.0, i32::from(reason.level)).map(
+        |(slug, link)| {
+            let audience = if slug == "civic_integrity" {
+                "viewer"
+            } else {
+                "non_follower"
+            };
+            let key = format!("appealable.{slug}_level{}_{audience}_message", reason.level);
+            localized_message(
+                translate(&key, language)
+                    .unwrap_or_default()
+                    .replace("%{", "{"),
+                Some(link),
+                language,
+            )
+        },
+    );
+    Interstitial::new(
+        InterstitialReason::FosnrReason(Box::new(appealable_reason(reason))),
+        localized,
+    )
+}
+
+fn viewer_interstitial(interstitial: &LabelInterstitial, language: &str) -> Option<Interstitial> {
+    let reason = match interstitial {
+        LabelInterstitial::ViewerBlocksAuthor => InterstitialReason::ViewerBlocksAuthor(true),
+        LabelInterstitial::ViewerMutesAuthor => InterstitialReason::ViewerMutesAuthor(true),
+        LabelInterstitial::MatchesMutedKeyword(keyword) => {
+            InterstitialReason::MatchesMutedKeyword(MutedKeywordReason::new(keyword.clone()))
+        }
+        LabelInterstitial::PublicInterest(_)
+        | LabelInterstitial::EmergencyDynamic(_)
+        | LabelInterstitial::Fosnr(_)
+        | LabelInterstitial::AuthorMediaWarning(_) => {
+            return None;
+        }
+    };
+    let localized = contextual_thrift_interstitial_resname_link(&reason).map(|(resname, link)| {
+        localized_message(
+            translate(resname, language)
+                .unwrap_or_default()
+                .replace("%{", "{"),
+            link,
+            language,
+        )
+    });
+    Some(Interstitial::new(reason, localized))
+}
+
 fn any_interstitial(interstitial: &LabelInterstitial, language: &str) -> AnyInterstitial {
     match interstitial {
         LabelInterstitial::PublicInterest(PublicInterest { reason, limit }) => {
@@ -271,7 +386,35 @@ fn any_interstitial(interstitial: &LabelInterstitial, language: &str) -> AnyInte
                 Box::new(localized_message(message, link.as_deref(), language)),
             ))
         }
+        LabelInterstitial::Fosnr(reason) => AnyInterstitial::Interstitial(Interstitial::new(
+            InterstitialReason::FosnrReason(Box::new(appealable_reason(reason))),
+            None,
+        )),
+        LabelInterstitial::AuthorMediaWarning(warning) => {
+            AnyInterstitial::Interstitial(author_media_warning(*warning))
+        }
+        LabelInterstitial::ViewerBlocksAuthor
+        | LabelInterstitial::ViewerMutesAuthor
+        | LabelInterstitial::MatchesMutedKeyword(_) =>
+        {
+            #[expect(
+                clippy::expect_used,
+                reason = "viewer_interstitial always returns Some for ViewerBlocksAuthor, ViewerMutesAuthor, and MatchesMutedKeyword"
+            )]
+            AnyInterstitial::Interstitial(
+                viewer_interstitial(interstitial, language)
+                    .expect("viewer interstitial variants produce an Interstitial"),
+            )
+        }
     }
+}
+
+fn author_media_warning(warning: AuthorMediaWarningReason) -> Interstitial {
+    let reason = match warning {
+        AuthorMediaWarningReason::Nudity => InterstitialReason::Nudity(true),
+        AuthorMediaWarningReason::Violence => InterstitialReason::Violence(true),
+    };
+    Interstitial::new(reason, None)
 }
 
 fn localized_message(text: String, link: Option<&str>, language: &str) -> LocalizedMessage {
@@ -338,12 +481,15 @@ fn nsfw_interstitial() -> Interstitial {
     Interstitial::new(InterstitialReason::ContainsNsfwMedia(true), None)
 }
 
-fn limited_engagements(
-    limit: &LimitedEngagement,
+fn limited_actions_policy(
+    reasons: impl IntoIterator<Item = LimitedEngagementReason>,
     policies: &LimitedActionsPolicies,
-) -> LimitedEngagements {
+) -> Option<LimitedActionsPolicy> {
     let mut actions: Vec<LimitedAction> = Vec::new();
-    for action in limit.reasons().flat_map(|reason| policies.actions(reason)) {
+    for action in reasons
+        .into_iter()
+        .flat_map(|reason| policies.actions(reason))
+    {
         let action_type = limited_action_type(action.action_type);
         if !actions
             .iter()
@@ -356,9 +502,16 @@ fn limited_engagements(
             actions.push(LimitedAction::new(action_type, prompt));
         }
     }
+    (!actions.is_empty()).then(|| LimitedActionsPolicy::new(actions))
+}
+
+fn limited_engagements(
+    limit: &LimitedEngagement,
+    policies: &LimitedActionsPolicies,
+) -> LimitedEngagements {
     LimitedEngagements::new(
         limited_engagement_reason(limit.reason()),
-        (!actions.is_empty()).then(|| LimitedActionsPolicy::new(actions)),
+        limited_actions_policy(limit.reasons(), policies),
         limit.reason().limited_actions_string().to_string(),
     )
 }
@@ -393,8 +546,8 @@ fn limited_action_prompt(prompt: &Prompt, language: &str) -> LimitedActionPrompt
 }
 
 fn limited_action_type(action_type: LimitedActionType) -> action::LimitedActionType {
-    use action::LimitedActionType as T;
     use LimitedActionType as L;
+    use action::LimitedActionType as T;
     match action_type {
         L::Reply => T::REPLY,
         L::Retweet => T::RETWEET,
@@ -488,7 +641,35 @@ fn drop_reason(reason: &DropReason, level: SafetyLevel) -> Option<action::DropRe
 
 fn tombstone_reason(reason: TombstoneReason) -> action::TombstoneReason {
     match reason {
+        TombstoneReason::Unspecified => action::TombstoneReason::UNSPECIFIED,
         TombstoneReason::Bounced => action::TombstoneReason::BOUNCED,
+        TombstoneReason::DeactivatedAuthor => action::TombstoneReason::DEACTIVATED_AUTHOR,
+        TombstoneReason::SuspendedAuthor => action::TombstoneReason::SUSPENDED_AUTHOR,
+        TombstoneReason::ProtectedAuthor => action::TombstoneReason::PROTECTED_AUTHOR,
+        TombstoneReason::AuthorBlocksViewer => action::TombstoneReason::AUTHOR_BLOCKS_VIEWER,
+        TombstoneReason::ExclusiveTweet => action::TombstoneReason::EXCLUSIVE_TWEET,
+        TombstoneReason::CommunityTweetHidden => action::TombstoneReason::COMMUNITY_TWEET_HIDDEN,
+        TombstoneReason::LegalDemandsWithheldPost => {
+            action::TombstoneReason::LEGAL_DEMANDS_WITHHELD_POST
+        }
+        TombstoneReason::LocalLawsWithheldPost => action::TombstoneReason::LOCAL_LAWS_WITHHELD_POST,
+        TombstoneReason::LegalDemandsWithheldMedia => {
+            action::TombstoneReason::LEGAL_DEMANDS_WITHHELD_MEDIA
+        }
+        TombstoneReason::LocalLawsWithheldMedia => {
+            action::TombstoneReason::LOCAL_LAWS_WITHHELD_MEDIA
+        }
+        TombstoneReason::NsfwLoggedOut => action::TombstoneReason::NSFW_LOGGED_OUT,
+        TombstoneReason::NsfwViewerIsUnderage => action::TombstoneReason::NSFW_VIEWER_IS_UNDERAGE,
+        TombstoneReason::NsfwViewerHasNoStatedAge => {
+            action::TombstoneReason::NSFW_VIEWER_HAS_NO_STATED_AGE
+        }
+        TombstoneReason::GraphicViewerIsUnderage => {
+            action::TombstoneReason::GRAPHIC_VIEWER_IS_UNDERAGE
+        }
+        TombstoneReason::GraphicViewerHasNoStatedAge => {
+            action::TombstoneReason::GRAPHIC_VIEWER_HAS_NO_STATED_AGE
+        }
         TombstoneReason::SensitiveViewerAgeVerification => {
             action::TombstoneReason::SENSITIVE_VIEWER_AGE_VERIFICATION
         }

@@ -159,7 +159,7 @@ pub(super) fn send<'p, F: SourceFetch, S: Fetches<F> + ?Sized>(
     reply: fn(F::Reply) -> Reply,
 ) -> InFlight<'p> {
     Box::pin(async move {
-        let input = call.input();
+        let input = call.input(context.metrics);
         let fetched = timed.run(sources.fetch(&input), call.queries().len()).await;
         let fetched = F::count(&context, &input, F::fall_back(&context, &input, fetched));
         (call, reply(fetched))

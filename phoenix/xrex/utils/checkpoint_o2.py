@@ -5,19 +5,27 @@ from __future__ import annotations
 import atexit
 import collections
 import concurrent.futures
+import contextlib
 import datetime
 import functools
 import json
 import logging
+import math
 import os
 import re
 import shutil
+import stat
 import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence, TypeVar, final
 from urllib.parse import urlsplit
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 import pyarrow.fs as pafs
 from serde.json import from_json, to_json
@@ -38,7 +46,7 @@ _COMPLETION_MARKERS = frozenset({metadata.COMPLETED_FILENAME, ".COMPLETED"})
 RESTORE_DIRNAME = ".o2_restore"
 
 _PROCESS_DIR = re.compile(r"ocdbt\.process_(\d+)")
-_INVALID_KEY_CHARS = re.compile(r"[^-_= a-zA-Z0-9.@+()!/]")
+_INVALID_KEY_CHARS = metadata.O2_INVALID_KEY_CHARS
 _MAX_OBJECT_BYTES = 10_000 * 10 * 1024 * 1024
 _UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024
 _SMALL_FILE_BYTES = 1024 * 1024
@@ -125,6 +133,10 @@ def end_of_run_wait_secs(checkpoint_dir: Optional[str]) -> float:
 
 
 LOCAL_SCRATCH_DIR_ENV = "XREX_O2_LOCAL_SCRATCH_DIR"
+SCRATCH_CLEANUP_ENV = "XREX_O2_SCRATCH_CLEANUP"
+SCRATCH_STALE_SECS_ENV = "XREX_O2_SCRATCH_STALE_SECS"
+DEFAULT_SCRATCH_STALE_SECS = 6 * 3600.0
+_RANK_DIR_RE = re.compile(r"^rank_\d+$")
 USE_RUST_UPLOAD_ENV = "XREX_O2_USE_RUST_UPLOAD"
 
 _DEFAULT_RUST_O2_S3_BACKEND = "xai-o2"
@@ -153,7 +165,7 @@ def is_nfs_free_o2(checkpoint_dir: Optional[str]) -> bool:
 
 
 def local_scratch_checkpoint_path(
-    checkpoint_dir: str,
+    checkpoint_dir: Optional[str],
     run_name: str,
     elapsed_samples: int,
     run_id: str,
@@ -176,7 +188,331 @@ def local_scratch_checkpoint_path(
     )
 
 
-def checkpoint_url(checkpoint_dir: str, local_path: str) -> str:
+def _scratch_cleanup_enabled() -> bool:
+    raw = os.environ.get(SCRATCH_CLEANUP_ENV)
+    if raw is None or not raw.strip():
+        return True
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+def _scratch_stale_secs(override: Optional[float] = None) -> float:
+    if override is not None:
+        if not math.isfinite(override) or override < 0:
+            raise ValueError(f"stale_secs must be finite and >= 0, got {override!r}")
+        return float(override)
+    raw = (os.environ.get(SCRATCH_STALE_SECS_ENV) or "").strip()
+    if not raw:
+        return DEFAULT_SCRATCH_STALE_SECS
+    try:
+        val = float(raw)
+    except ValueError:
+        logger.warning(
+            "Invalid %s=%r; using default %.0fs",
+            SCRATCH_STALE_SECS_ENV,
+            raw,
+            DEFAULT_SCRATCH_STALE_SECS,
+        )
+        return DEFAULT_SCRATCH_STALE_SECS
+    if not math.isfinite(val) or val <= 0:
+        logger.warning(
+            "Invalid %s=%r (must be > 0); using default %.0fs",
+            SCRATCH_STALE_SECS_ENV,
+            raw,
+            DEFAULT_SCRATCH_STALE_SECS,
+        )
+        return DEFAULT_SCRATCH_STALE_SECS
+    return val
+
+
+def _is_scratch_temp_name(name: str) -> bool:
+    return name.startswith(".trash_") or metadata.ORBAX_TMP_DIR_SUFFIX in name
+
+
+def _is_excluded_path(path: str, excluded: set[str]) -> bool:
+    if not excluded:
+        return False
+    for candidate in (os.path.abspath(path), os.path.realpath(path)):
+        for ex in excluded:
+            if (
+                candidate == ex
+                or candidate.startswith(ex + os.sep)
+                or ex.startswith(candidate + os.sep)
+            ):
+                return True
+    return False
+
+
+def _latest_local_mtime(path: str) -> Optional[float]:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        return None
+    latest = st.st_mtime
+    stack = [path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        est = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        return None
+                    if est.st_mtime > latest:
+                        latest = est.st_mtime
+                    if not stat.S_ISLNK(est.st_mode) and stat.S_ISDIR(est.st_mode):
+                        stack.append(entry.path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+    return latest
+
+
+def _remove_scratch_dir(path: str) -> bool:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError as e:
+        rank_logger.warning("Could not inspect stale local O2 scratch %s: %s", path, e)
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return False
+    try:
+        shutil.rmtree(path)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError as e:
+        rank_logger.warning("Could not remove stale local O2 scratch %s: %s", path, e)
+        return False
+
+
+def _sweep_own_run_scratch(own_run_dir: str, *, excluded: set[str]) -> list[str]:
+    try:
+        st = os.lstat(own_run_dir)
+    except OSError:
+        return []
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return []
+    removed: list[str] = []
+    try:
+        with os.scandir(own_run_dir) as it:
+            entries = list(it)
+    except OSError:
+        return removed
+    for entry in entries:
+        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+            continue
+        if _is_scratch_temp_name(entry.name):
+            if not _is_excluded_path(entry.path, excluded) and _remove_scratch_dir(entry.path):
+                removed.append(entry.path)
+        elif metadata.PATH1_RE.fullmatch(entry.name):
+            try:
+                with os.scandir(entry.path) as sub_it:
+                    children = list(sub_it)
+            except OSError:
+                continue
+            for child in children:
+                if child.is_symlink() or not child.is_dir(follow_symlinks=False):
+                    continue
+                if not _is_excluded_path(child.path, excluded) and _remove_scratch_dir(child.path):
+                    removed.append(child.path)
+            if not _is_excluded_path(entry.path, excluded):
+                try:
+                    os.rmdir(entry.path)
+                except OSError:
+                    pass
+    return removed
+
+
+def _sweep_stale_tree(
+    dir_path: str,
+    *,
+    excluded: set[str],
+    stale_secs: float,
+    now_secs: float,
+    removed: list[str],
+) -> bool:
+    try:
+        st = os.lstat(dir_path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return False
+    orig_mtime = st.st_mtime
+    try:
+        with os.scandir(dir_path) as it:
+            entries = list(it)
+    except OSError:
+        return False
+
+    did_remove = False
+    for entry in entries:
+        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+            continue
+        if _is_scratch_temp_name(entry.name):
+            if _is_excluded_path(entry.path, excluded):
+                continue
+            latest = _latest_local_mtime(entry.path)
+            if latest is not None and (now_secs - latest) >= stale_secs:
+                if _remove_scratch_dir(entry.path):
+                    removed.append(entry.path)
+                    did_remove = True
+        elif metadata.PATH1_RE.fullmatch(entry.name):
+            try:
+                e_mtime = os.lstat(entry.path).st_mtime
+                with os.scandir(entry.path) as sub_it:
+                    children = list(sub_it)
+            except OSError:
+                continue
+            removed_child = False
+            for child in children:
+                if child.is_symlink() or not child.is_dir(follow_symlinks=False):
+                    continue
+                if _is_excluded_path(child.path, excluded):
+                    continue
+                latest = _latest_local_mtime(child.path)
+                if latest is not None and (now_secs - latest) >= stale_secs:
+                    if _remove_scratch_dir(child.path):
+                        removed.append(child.path)
+                        removed_child = True
+                        did_remove = True
+            if not _is_excluded_path(entry.path, excluded) and (
+                removed_child or (not children and (now_secs - e_mtime) >= stale_secs)
+            ):
+                try:
+                    os.rmdir(entry.path)
+                    did_remove = True
+                except OSError:
+                    pass
+        else:
+            if _sweep_stale_tree(
+                entry.path,
+                excluded=excluded,
+                stale_secs=stale_secs,
+                now_secs=now_secs,
+                removed=removed,
+            ):
+                did_remove = True
+
+    if not _is_excluded_path(dir_path, excluded) and (
+        did_remove or (not entries and (now_secs - orig_mtime) >= stale_secs)
+    ):
+        try:
+            os.rmdir(dir_path)
+        except OSError:
+            pass
+    return did_remove
+
+
+@contextlib.contextmanager
+def _scratch_sweep_lock(scratch: str):
+    if fcntl is None:
+        yield True
+        return
+    lock_path = os.path.join(scratch, f".xrex-o2-sweep-{os.geteuid()}.lock")
+    fd: Optional[int] = None
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        if fd is not None:
+            os.close(fd)
+        yield False
+        return
+    except OSError as e:
+        if fd is not None:
+            os.close(fd)
+        rank_logger.debug("Could not acquire O2 scratch sweep lock %s: %s", lock_path, e)
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
+def cleanup_stale_local_scratch(
+    checkpoint_dir: Optional[str],
+    run_name: str,
+    *,
+    process_index: int = 0,
+    exclude_paths: Sequence[str] = (),
+    stale_secs: Optional[float] = None,
+    now_secs: Optional[float] = None,
+) -> list[str]:
+    if not _scratch_cleanup_enabled() or not is_nfs_free_o2(checkpoint_dir):
+        return []
+    scratch = local_scratch_dir()
+    root = o2_root(checkpoint_dir)
+    if scratch is None or root is None:
+        return []
+    try:
+        st = os.lstat(scratch)
+    except OSError:
+        return []
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return []
+
+    excluded: set[str] = set()
+    for p in exclude_paths:
+        if p:
+            excluded.add(os.path.abspath(p))
+            excluded.add(os.path.realpath(p))
+
+    removed: list[str] = []
+    scratch_abs = os.path.abspath(scratch)
+    rank_root = os.path.abspath(os.path.join(scratch_abs, f"rank_{process_index}", _key(root)))
+    if run_name and not os.path.isabs(run_name) and ".." not in Path(run_name).parts:
+        own_run_dir = os.path.abspath(os.path.join(rank_root, run_name))
+        if os.path.commonpath([rank_root, own_run_dir]) == rank_root and own_run_dir != rank_root:
+            removed.extend(_sweep_own_run_scratch(own_run_dir, excluded=excluded))
+
+    threshold = _scratch_stale_secs(stale_secs)
+    now = time.time() if now_secs is None else now_secs
+    with _scratch_sweep_lock(scratch_abs) as acquired:
+        if acquired:
+            try:
+                with os.scandir(scratch_abs) as it:
+                    rank_entries = [
+                        e
+                        for e in it
+                        if not e.is_symlink()
+                        and e.is_dir(follow_symlinks=False)
+                        and _RANK_DIR_RE.fullmatch(e.name)
+                    ]
+            except OSError:
+                rank_entries = []
+            for entry in rank_entries:
+                _sweep_stale_tree(
+                    entry.path,
+                    excluded=excluded,
+                    stale_secs=threshold,
+                    now_secs=now,
+                    removed=removed,
+                )
+
+    if removed:
+        rank_logger.info(
+            "Cleaned %d stale local O2 scratch director%s under %s",
+            len(removed),
+            "y" if len(removed) == 1 else "ies",
+            scratch_abs,
+        )
+    return removed
+
+
+def checkpoint_url(checkpoint_dir: Optional[str], local_path: str) -> str:
     root = o2_root(checkpoint_dir)
     if root is None:
         raise ValueError(f"{local_path!r} is not a checkpoint of checkpoint_dir={checkpoint_dir!r}")
@@ -199,11 +535,39 @@ def checkpoint_url(checkpoint_dir: str, local_path: str) -> str:
 
 
 def _check_key(key: str) -> None:
-    bad = sorted(set(_INVALID_KEY_CHARS.findall(key)))
-    if bad:
-        raise ValueError(
-            f"{key!r} cannot be an O2 object key: it contains {''.join(bad)!r}; O2 allows only "
-            "letters, digits, space and -_=.@+()!/"
+    metadata.check_o2_key(key)
+
+
+def _has_o2_credentials() -> bool:
+    ak, sk = _explicit_o2_keys()
+    if ak is not None and sk is not None:
+        return True
+    if (os.environ.get("AWS_ACCESS_KEY_ID") or "").strip() and (
+        os.environ.get("AWS_SECRET_ACCESS_KEY") or ""
+    ).strip():
+        return True
+    for var in (
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_PROFILE",
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "XAI_RECSYS_O2_MTLS_ROLE",
+    ):
+        if (os.environ.get(var) or "").strip():
+            return True
+    return os.path.isfile(os.path.expanduser("~/.aws/credentials"))
+
+
+def _ensure_o2_credentials(fs: pafs.FileSystem, target_url: str) -> None:
+    if isinstance(fs, pafs.S3FileSystem) and not _has_o2_credentials():
+        raise RuntimeError(
+            f"O2 checkpoint access for {target_url} failed: no O2 or AWS credentials found in "
+            "the environment (expected O2_ACCESS_KEY_ID/O2_SECRET_ACCESS_KEY, "
+            "XAI_O2_ACCESS_KEY_ID/XAI_O2_SECRET_ACCESS_KEY, or "
+            "AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY). Attach the 'o2-training-checkpoints' "
+            f"credential, or opt out to NFS with {metadata.CHECKPOINT_STORAGE_ENV}=nfs or an "
+            "explicit checkpoint_config.checkpoint_dir=/data/..."
         )
 
 
@@ -1305,14 +1669,27 @@ def _latest_committed(fs: pafs.FileSystem, run_key: str) -> Optional[tuple[str, 
 
 
 def _committed_at(fs: pafs.FileSystem, key: str) -> Optional[tuple[str, dict]]:
-    parts = key.split("/")
+    key = key.rstrip("/")
+    if not key or key.startswith("/"):
+        return None
+    parts = [p for p in key.split("/") if p]
+    if len(parts) < 2:
+        return None
+    norm_key = "/".join(parts)
     if _elapsed_samples(parts[-1]) is not None:
-        return _committed_in(fs, key)
-    if len(parts) >= 2 and _elapsed_samples(parts[-2]) is not None:
-        commit = _read_commit_or_direct(fs, key)
+        return _committed_in(fs, norm_key)
+    if _elapsed_samples(parts[-2]) is not None:
+        commit = _read_commit_or_direct(fs, norm_key)
         if commit is not None:
-            return key, commit
-    return None
+            return norm_key, commit
+        return None
+    if parts[-1] == "latest":
+        if len(parts) >= 3:
+            found = _latest_committed(fs, "/".join(parts[:-1]))
+            if found is not None:
+                return found
+        return _latest_committed(fs, norm_key)
+    return _latest_committed(fs, norm_key)
 
 
 @final
@@ -1336,6 +1713,7 @@ class ObjectStoreProvider(metadata.MetadataProvider):
 
         def find() -> tuple[bool, Optional[tuple[str, dict]]]:
             fs = _object_store()
+            _ensure_o2_credentials(fs, _url(run_key))
             if fs.get_file_info(bucket).type == pafs.FileType.NotFound:
                 return False, None
             return True, _latest_committed(fs, run_key)
@@ -1375,7 +1753,9 @@ class ObjectStoreProvider(metadata.MetadataProvider):
         if run_key is not None:
             found = self._own_checkpoint(run_key)
         if found is None and load_key is not None:
-            found, load_type = _committed_at(_object_store(), load_key), LoadType.MANUAL_LOAD
+            fs = _object_store()
+            _ensure_o2_credentials(fs, _url(load_key))
+            found, load_type = _committed_at(fs, load_key), LoadType.MANUAL_LOAD
         if found is None:
             return None
 

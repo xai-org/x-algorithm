@@ -1,5 +1,6 @@
 use crate::models::brand_safety::BrandSafetyVerdict;
 use crate::models::content_features;
+use crate::side_effects::served_post_head_outputs_cache_side_effect::HeadOutputs;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -97,6 +98,8 @@ pub struct PostCandidate {
     pub page_rl_exploration_prob: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backbone_scores: Option<Box<PhoenixScores>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_outputs: Option<HeadOutputs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub immersive_scores: Option<PhoenixScores>,
     #[serde(skip)]

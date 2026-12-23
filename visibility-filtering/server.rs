@@ -119,6 +119,7 @@ impl vf_pb::VisibilityFilteringService for VFServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hydration::decode::tweet::TweetState;
     use crate::hydration::sources::InMemorySources;
     use crate::params::ClientSwitches;
     use crate::scenario::{tweet_data, Wire};
@@ -171,13 +172,18 @@ mod tests {
     #[tokio::test]
     async fn evaluate_tweets_loopback_decodes_evaluated_and_not_evaluated() {
         let (channel, handle) = serve(server(
-            InMemorySources::default().tweet(1, 100).authors(&[100]),
+            InMemorySources::default()
+                .tweet(1, 100)
+                .authors(&[100])
+                .tweet_state(3, TweetState::BounceDeleted),
         ))
         .await;
         let client = XaiVfClient::from_channel(channel);
         let found = TweetFieldsResultState::Found(TweetFieldsResultFound::new(None));
         let not_found =
             TweetFieldsResultState::NotFound(TweetFieldsResultNotFound::new(false, false, None));
+        let bounce_deleted =
+            TweetFieldsResultState::NotFound(TweetFieldsResultNotFound::new(true, true, None));
         let home = client
             .evaluate_tweets(
                 vf_pb::EvaluateTweetsRequest {
@@ -186,6 +192,7 @@ mod tests {
                         tweet_data(1, None),
                         tweet_data(1, Some(2)),
                         tweet_data(2, None),
+                        tweet_data(3, None),
                     ],
                     ..Default::default()
                 },
@@ -201,6 +208,7 @@ mod tests {
                 EvaluationResult::Evaluated(Box::new(found)),
                 EvaluationResult::NotEvaluated,
                 EvaluationResult::Evaluated(Box::new(not_found)),
+                EvaluationResult::Evaluated(Box::new(bounce_deleted)),
             ]
         );
     }

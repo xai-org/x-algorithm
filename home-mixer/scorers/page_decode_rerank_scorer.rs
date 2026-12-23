@@ -64,6 +64,7 @@ fn ranking_score_weights(query: &ScoredPostsQuery) -> RankingScoreWeights {
         share_via_dm_weight: 0.0,
         share_via_copy_link_weight: 0.0,
         completion_weight: 0.0,
+        completion_min_duration_ms: 0.0,
     }
 }
 

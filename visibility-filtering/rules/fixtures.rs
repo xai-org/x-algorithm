@@ -187,17 +187,67 @@ pub(crate) fn with_label_interstitial(
     }
 }
 
-pub(crate) fn fosnr(proactive: bool, appeal_submitted: bool, by: &'static str) -> Verdict {
+pub(crate) fn fosnr_notice(
+    notice: fn(FosnrReason) -> Notice,
+    policy: AppealablePolicy,
+    level: i8,
+    proactive: bool,
+    appeal_submitted: bool,
+    by: &'static str,
+) -> Verdict {
     Verdict::Fosnr(Decided {
-        value: Notice::SoftIntervention(FosnrReason {
-            policy: AppealablePolicy::ABUSE,
-            level: 1,
+        value: notice(FosnrReason {
+            policy,
+            level,
             proactive,
             appeal_submitted,
         }),
         id: id_of(by),
         by,
     })
+}
+
+pub(crate) fn fosnr_level(
+    policy: AppealablePolicy,
+    level: i8,
+    proactive: bool,
+    appeal_submitted: bool,
+    by: &'static str,
+) -> Verdict {
+    fosnr_notice(
+        Notice::SoftIntervention,
+        policy,
+        level,
+        proactive,
+        appeal_submitted,
+        by,
+    )
+}
+
+pub(crate) fn fosnr(proactive: bool, appeal_submitted: bool, by: &'static str) -> Verdict {
+    fosnr_notice(
+        Notice::SoftIntervention,
+        AppealablePolicy::ABUSE,
+        1,
+        proactive,
+        appeal_submitted,
+        by,
+    )
+}
+
+pub(crate) fn fosnr_abusive_quality(
+    proactive: bool,
+    appeal_submitted: bool,
+    by: &'static str,
+) -> Verdict {
+    fosnr_notice(
+        Notice::SoftInterventionAbusiveQuality,
+        AppealablePolicy::ABUSE,
+        1,
+        proactive,
+        appeal_submitted,
+        by,
+    )
 }
 
 pub(crate) fn appealed(
@@ -207,16 +257,14 @@ pub(crate) fn appealed(
     appeal_submitted: bool,
     by: &'static str,
 ) -> Verdict {
-    Verdict::Fosnr(Decided {
-        value: Notice::Appealable(FosnrReason {
-            policy,
-            level,
-            proactive,
-            appeal_submitted,
-        }),
-        id: id_of(by),
+    fosnr_notice(
+        Notice::Appealable,
+        policy,
+        level,
+        proactive,
+        appeal_submitted,
         by,
-    })
+    )
 }
 
 pub(crate) fn local_laws_withheld(by: &'static str) -> Verdict {
@@ -341,12 +389,51 @@ pub(crate) fn builder_call(verdict: &Verdict) -> String {
         },
         Verdict::Fosnr(Decided { value, by, .. }) => {
             let (call, rebuilt) = match value {
+                Notice::SoftIntervention(reason)
+                    if reason.policy == AppealablePolicy::ABUSE && reason.level == 1 =>
+                {
+                    (
+                        format!(
+                            "fosnr({}, {}, {by:?})",
+                            reason.proactive, reason.appeal_submitted
+                        ),
+                        fosnr(reason.proactive, reason.appeal_submitted, by),
+                    )
+                }
                 Notice::SoftIntervention(reason) => (
                     format!(
-                        "fosnr({}, {}, {by:?})",
+                        "fosnr_notice(Notice::SoftIntervention, {:?}, {}, {}, {}, {by:?})",
+                        reason.policy, reason.level, reason.proactive, reason.appeal_submitted
+                    ),
+                    fosnr_notice(
+                        Notice::SoftIntervention,
+                        reason.policy,
+                        reason.level,
+                        reason.proactive,
+                        reason.appeal_submitted,
+                        by,
+                    ),
+                ),
+                Notice::SoftInterventionAbusiveQuality(reason) => (
+                    format!(
+                        "fosnr_abusive_quality({}, {}, {by:?})",
                         reason.proactive, reason.appeal_submitted
                     ),
-                    fosnr(reason.proactive, reason.appeal_submitted, by),
+                    fosnr_abusive_quality(reason.proactive, reason.appeal_submitted, by),
+                ),
+                Notice::Interstitial(reason) => (
+                    format!(
+                        "fosnr_notice(Notice::Interstitial, {:?}, {}, {}, {}, {by:?})",
+                        reason.policy, reason.level, reason.proactive, reason.appeal_submitted
+                    ),
+                    fosnr_notice(
+                        Notice::Interstitial,
+                        reason.policy,
+                        reason.level,
+                        reason.proactive,
+                        reason.appeal_submitted,
+                        by,
+                    ),
                 ),
                 Notice::Appealable(reason) => (
                     format!(
@@ -423,6 +510,22 @@ fn pasteable_interstitial(interstitial: &LabelInterstitial) -> Option<String> {
             )
         )),
         LabelInterstitial::EmergencyDynamic(_) => None,
+        LabelInterstitial::Fosnr(reason) => Some(format!(
+            "LabelInterstitial::Fosnr(FosnrReason {{ policy: {:?}, level: {}, proactive: {}, appeal_submitted: {} }})",
+            reason.policy, reason.level, reason.proactive, reason.appeal_submitted
+        )),
+        LabelInterstitial::AuthorMediaWarning(reason) => Some(format!(
+            "LabelInterstitial::AuthorMediaWarning(AuthorMediaWarningReason::{reason:?})"
+        )),
+        LabelInterstitial::ViewerBlocksAuthor => {
+            Some("LabelInterstitial::ViewerBlocksAuthor".to_owned())
+        }
+        LabelInterstitial::ViewerMutesAuthor => {
+            Some("LabelInterstitial::ViewerMutesAuthor".to_owned())
+        }
+        LabelInterstitial::MatchesMutedKeyword(keyword) => Some(format!(
+            "LabelInterstitial::MatchesMutedKeyword({keyword:?}.to_owned())"
+        )),
     }
 }
 

@@ -188,6 +188,7 @@ _kafka_history_url_embedding = None
 _kafka_history_url_embedding_mget_seconds = None
 _kafka_candidate_mm_embedding = None
 _kafka_candidate_mm_embedding_mget_seconds = None
+_kafka_batch_gather_verify_mismatches = None
 
 _training_metrics_initialized = False
 _training_histograms: dict[str, Any] = {}
@@ -321,6 +322,7 @@ def _init_otel_metrics(
     global _kafka_partition_delivered_offset
     global _kafka_history_url_embedding, _kafka_history_url_embedding_mget_seconds
     global _kafka_candidate_mm_embedding, _kafka_candidate_mm_embedding_mget_seconds
+    global _kafka_batch_gather_verify_mismatches
     global _training_metrics_initialized, _training_histograms, _training_metric_values
     global _training_cluster_name, _TRAINER_KEY_MAP, _KNOWN_OTEL_KEYS
     global metrics_server_started
@@ -581,6 +583,12 @@ def _init_otel_metrics(
     _kafka_batch_processing_time = _meter.create_histogram(
         name="recsys_kafka_batch_processing_seconds",
         description="Time spent processing Kafka batches",
+        unit="1",
+    )
+
+    _kafka_batch_gather_verify_mismatches = _meter.create_counter(
+        name="recsys_kafka_batch_gather_verify_mismatches_total",
+        description="Parity mismatches detected by verify_batch_gather_batches against legacy",
         unit="1",
     )
 
@@ -1404,6 +1412,9 @@ class PhoenixKafkaDataset(PhoenixDataset):
             ads_late_window_heads=self.ads_late_window_heads,
             page_records=self.page_records,
             read_feed_position=self.read_feed_position,
+            entry_token=self.entry_token,
+            entry_token_initial_only=self.entry_token_initial_only,
+            entry_token_dropout=self.entry_token_dropout,
             id_list_specs=self.id_list_specs or None,
             long_term_author_profile_size=self.long_term_author_profile_size,
             history_url_embedding_dim=self.history_url_embedding_dim,
@@ -1428,6 +1439,8 @@ class PhoenixKafkaDataset(PhoenixDataset):
             teacher_ad_table=self._teacher_ad_tables if self.teacher_ad_emb_dim else None,
             teacher_ad_table_lag_ms=self.teacher_ad_table_lag_ms,
             ranker_group_reader=self.ranker_group_reader,
+            batch_gather_mode=self.batch_gather_mode,
+            verify_batch_gather_batches=self.verify_batch_gather_batches,
         )
 
         cardinality = inspect_prepared_batch(
@@ -1460,6 +1473,12 @@ class PhoenixKafkaDataset(PhoenixDataset):
             }
             if _kafka_batch_processing_time:
                 _kafka_batch_processing_time.record(total_elapsed, shard_attrs)
+            if _kafka_batch_gather_verify_mismatches and self.verify_batch_gather_batches > 0:
+                from xrex.data.recsys.recsys_batch import take_batch_gather_verify_mismatches
+
+                verify_mismatches = take_batch_gather_verify_mismatches()
+                if verify_mismatches > 0:
+                    _kafka_batch_gather_verify_mismatches.add(verify_mismatches, shard_attrs)
             if _kafka_messages_processed:
                 _kafka_messages_processed.add(len(batch), shard_attrs)
             if _kafka_embedding_zero_filled and embedding_col_name is not None:

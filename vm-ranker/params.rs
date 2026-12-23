@@ -1,4 +1,4 @@
-// mirrored from config feature-switch defaults; last sync 2026-12-17T16:00:32Z
+// mirrored from config feature-switch defaults; last sync 2026-12-22T16:00:30Z
 use xai_feature_switches::param;
 
 param!(
@@ -92,6 +92,42 @@ param!(
     f64,
     "rust_home_mixer_future_time_5m_weight",
     0.000225
+);
+param!(
+    DormantInNetworkFavoriteWeight,
+    f64,
+    "rust_home_mixer_dormant_in_network_favorite_weight",
+    0.0
+);
+param!(
+    DormantInNetworkDwellWeight,
+    f64,
+    "rust_home_mixer_dormant_in_network_dwell_weight",
+    0.0
+);
+param!(
+    DormantInNetworkLargeDwellWeight,
+    f64,
+    "rust_home_mixer_dormant_in_network_large_dwell_weight",
+    0.0
+);
+param!(
+    DormantInNetworkLargeFavoriteWeight,
+    f64,
+    "rust_home_mixer_dormant_in_network_large_favorite_weight",
+    0.0
+);
+param!(
+    DormantInNetworkRetweetWeight,
+    f64,
+    "rust_home_mixer_dormant_in_network_retweet_weight",
+    0.0
+);
+param!(
+    DormantInNetworkFavoriteOrRetweetWeight,
+    f64,
+    "rust_home_mixer_dormant_in_network_favorite_or_retweet_weight",
+    0.0
 );
 param!(
     FollowAuthorWeight,

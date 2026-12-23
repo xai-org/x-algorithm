@@ -60,8 +60,9 @@ use xai_candidate_pipeline::component_library::clients::user_demographics_client
     MockUserDemographicsClient, ProdUserDemographicsClient, UserDemographicsClient,
 };
 use xai_candidate_pipeline::component_library::clients::{
-    JetfuelClient, MockJetfuelClient, MockReplyMixerClient, MockStratoClient, ProdReplyMixerClient,
-    ProdStratoClient, ReplyMixerClient, StratoClient,
+    JetfuelClient, MockJetfuelClient, MockReplyMixerClient, MockSocialGraphClient,
+    MockStratoClient, ProdReplyMixerClient, ProdStratoClient, ReplyMixerClient, SocialGraphClient,
+    SocialGraphClientOps, StratoClient,
 };
 use xai_candidate_pipeline::filter::Filter;
 use xai_candidate_pipeline::hydrator::Hydrator;
@@ -106,6 +107,7 @@ impl ForYouCandidatePipeline {
             past_request_timestamps_client,
             tes_client,
             reply_mixer_client,
+            socialgraph_client,
             strato_client,
             (phoenix_request_cache_redis_atla_client, phoenix_request_cache_redis_pdxa_client),
             video_carousel_seen_redis_client,
@@ -170,6 +172,18 @@ impl ForYouCandidatePipeline {
             },
             async {
                 Arc::new(
+                    SocialGraphClient::new(
+                        datacenter,
+                        &S2S_CHAIN_PATH,
+                        &S2S_CRT_PATH,
+                        &S2S_KEY_PATH,
+                    )
+                    .await
+                    .expect("Failed to create flock SocialGraphClient"),
+                ) as Arc<dyn SocialGraphClientOps>
+            },
+            async {
+                Arc::new(
                     ProdStratoClient::new(shard_coordinate, datacenter)
                         .await
                         .expect("Failed to create Strato client"),
@@ -214,6 +228,7 @@ impl ForYouCandidatePipeline {
             past_request_timestamps_client,
             tes_client,
             reply_mixer_client,
+            socialgraph_client,
             served_slate_cache,
             user_demographics_client,
             video_carousel_seen_redis_client,
@@ -240,6 +255,7 @@ impl ForYouCandidatePipeline {
         past_request_timestamps_client: Arc<dyn PastRequestTimestampsClient>,
         tes_client: Arc<dyn TESClient + Send + Sync>,
         reply_mixer_client: Arc<dyn ReplyMixerClient>,
+        socialgraph_client: Arc<dyn SocialGraphClientOps>,
         served_slate_cache: ServedSlateCacheSideEffect,
         user_demographics_client: Arc<dyn UserDemographicsClient>,
         video_carousel_seen_redis_client: Arc<dyn RedisClient + Send + Sync>,
@@ -276,6 +292,7 @@ impl ForYouCandidatePipeline {
             Box::new(PushToHomeSource {
                 tes_client,
                 reply_mixer_client,
+                socialgraph_client,
             }),
             Box::new(JetfuelFrameSource {
                 strato_client: Arc::clone(&strato_client),
@@ -354,6 +371,7 @@ impl ForYouCandidatePipeline {
             Arc::new(MockPastRequestTimestampsClient);
         let tes_client: Arc<dyn TESClient + Send + Sync> = Arc::new(MockTESClient::default());
         let reply_mixer_client: Arc<dyn ReplyMixerClient> = Arc::new(MockReplyMixerClient);
+        let socialgraph_client: Arc<dyn SocialGraphClientOps> = Arc::new(MockSocialGraphClient);
         let strato_client: Arc<dyn StratoClient + Send + Sync> =
             Arc::new(MockStratoClient::default());
         let jetfuel_client: Arc<dyn JetfuelClient> = Arc::new(MockJetfuelClient::default());
@@ -382,6 +400,7 @@ impl ForYouCandidatePipeline {
             past_request_timestamps_client,
             tes_client,
             reply_mixer_client,
+            socialgraph_client,
             served_slate_cache,
             user_demographics_client,
             Arc::new(MockRedisClient::default()),

@@ -1,15 +1,16 @@
 use super::{Role, Row, Subject};
 use crate::models::{
-    NsfwViewerDropReason, PostCandidate, RequestFacts, SafetyLabelType, Viewer, ViewerAge,
-    ViewerFeatures, ViewerProfile,
+    NsfwViewerDropReason, PostCandidate, RequestFacts, SafetyLabelType, TombstoneReason, Viewer,
+    ViewerAge, ViewerFeatures, ViewerProfile,
 };
 use crate::rules::fixtures::{
     allow, blurred, candidate, dropped, labeled, legacy_interstitial, no_stated_age_viewer,
-    nsfw_viewer_dropped, sensitive_opt_in_viewer, tweet_candidate, viewer_in_country,
+    nsfw_viewer_dropped, sensitive_opt_in_viewer, tombstoned, tweet_candidate, viewer_in_country,
     viewer_with_age, viewer_with_profile, AUTHOR_ID,
 };
 use crate::rules::SafetyLevel::{
-    ImmersiveExpandedRecommendations, TimelineHome, TimelineHomeRecommendations,
+    ConversationFocalTweet, ExploreNsfwRecommendations, ImmersiveExpandedRecommendations,
+    TimelineHome, TimelineHomeRecommendations, TweetDetail,
 };
 use xai_visibility_filtering::models::FilteredReason;
 use xai_x_thrift::action::InterstitialReason;
@@ -133,6 +134,38 @@ pub(super) fn rows() -> Vec<Row> {
                     Role::As("unknown_age_in_gb", viewer_in_country("gb")),
                     allow(),
                 ),
+                (
+                    TweetDetail,
+                    Role::LoggedOut,
+                    tombstoned(
+                        TombstoneReason::NsfwLoggedOut,
+                        "sensitive_viewer_logged_out/tombstone/nsfw_logged_out",
+                    ),
+                ),
+                (
+                    ConversationFocalTweet,
+                    Role::LoggedOut,
+                    tombstoned(
+                        TombstoneReason::NsfwLoggedOut,
+                        "sensitive_viewer_logged_out/tombstone/nsfw_logged_out",
+                    ),
+                ),
+                (
+                    ConversationFocalTweet,
+                    Role::As("underage", viewer_with_age(ViewerAge::Known(17))),
+                    tombstoned(
+                        TombstoneReason::NsfwViewerIsUnderage,
+                        "nsfw_viewer_underage/tombstone",
+                    ),
+                ),
+                (
+                    ConversationFocalTweet,
+                    Role::As("no_stated_age_in_gb", no_stated_age_viewer("gb")),
+                    tombstoned(
+                        TombstoneReason::NsfwViewerHasNoStatedAge,
+                        "nsfw_viewer_no_stated_age/tombstone",
+                    ),
+                ),
             ],
         },
         Row {
@@ -162,6 +195,20 @@ pub(super) fn rows() -> Vec<Row> {
                 ),
             ],
             at: vec![
+                (ExploreNsfwRecommendations, Role::Author, allow()),
+                (
+                    ExploreNsfwRecommendations,
+                    Role::NonFollower,
+                    dropped(
+                        FilteredReason::ContainNsfwMedia,
+                        "nsfw_sensitive_viewer_tweet/drop/nsfw_media",
+                    ),
+                ),
+                (
+                    ExploreNsfwRecommendations,
+                    Role::As("sensitive_opt_in", sensitive_opt_in_viewer()),
+                    allow(),
+                ),
                 (ImmersiveExpandedRecommendations, Role::Author, allow()),
                 (
                     ImmersiveExpandedRecommendations,
@@ -188,11 +235,21 @@ pub(super) fn rows() -> Vec<Row> {
                     "sensitive_viewer_underage/drop",
                 ),
             )],
-            at: vec![(
-                TimelineHomeRecommendations,
-                Role::As("adult", viewer_with_age(ViewerAge::Known(30))),
-                allow(),
-            )],
+            at: vec![
+                (
+                    TimelineHomeRecommendations,
+                    Role::As("adult", viewer_with_age(ViewerAge::Known(30))),
+                    allow(),
+                ),
+                (
+                    TweetDetail,
+                    Role::LoggedOut,
+                    tombstoned(
+                        TombstoneReason::NsfwLoggedOut,
+                        "sensitive_viewer_logged_out/tombstone/nsfw_logged_out",
+                    ),
+                ),
+            ],
         },
         Row {
             name: "gore_and_violence_media",
@@ -215,7 +272,24 @@ pub(super) fn rows() -> Vec<Row> {
                     ),
                 ),
             ],
-            at: vec![],
+            at: vec![
+                (
+                    ConversationFocalTweet,
+                    Role::As("underage", viewer_with_age(ViewerAge::Known(17))),
+                    tombstoned(
+                        TombstoneReason::GraphicViewerIsUnderage,
+                        "graphic_viewer_underage/tombstone/graphic_underage",
+                    ),
+                ),
+                (
+                    ConversationFocalTweet,
+                    Role::As("no_stated_age_in_gb", no_stated_age_viewer("gb")),
+                    tombstoned(
+                        TombstoneReason::GraphicViewerHasNoStatedAge,
+                        "graphic_viewer_no_stated_age/tombstone/graphic_no_stated_age",
+                    ),
+                ),
+            ],
         },
         Row {
             name: "nsfw_user_flag_media_retweet",

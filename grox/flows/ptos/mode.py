@@ -1,4 +1,7 @@
 from enum import Enum
+
+from grox.core.data_loaders.data_types import Post
+from grox.core.lm.post import PostRenderer
 from grox.flows.ptos import constants
 
 
@@ -30,3 +33,15 @@ class SafetyPtosMode(str, Enum):
     @property
     def graceful_classify_errors(self) -> bool:
         return self is not SafetyPtosMode.BACKFILL
+
+    def triggers_high_fav_adult_recheck(
+        self, task_type: str | None, post: Post
+    ) -> bool:
+        return (
+            self.is_deluxe
+            and (
+                post.get_fav_count() >= constants.HIGH_FAV_THRESHOLD
+                or task_type == constants.SAFETY_PTOS_GENERAL_OVERLAY_VIDEO
+            )
+            and PostRenderer.has_media(post)
+        )

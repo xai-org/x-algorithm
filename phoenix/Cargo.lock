@@ -5297,10 +5297,27 @@ dependencies = [
  "url",
  "xai-o2",
  "xai-recsys",
+ "xai-recsys-grpc-middleware",
  "xai-recsys-mm-server",
  "xai-recsys-proto",
  "xai-recsys-server",
  "xai-recsys-sid-proto",
+ "zstd",
+]
+
+[[package]]
+name = "xai-recsys-grpc-middleware"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "http-body",
+ "http-body-util",
+ "log",
+ "prometheus 0.14.0",
+ "tokio",
+ "tonic",
+ "tower",
  "zstd",
 ]
 

@@ -1,8 +1,12 @@
+import io
 import logging
 import math
 
+import av
 import cv2
 import numpy as np
+from av.container import InputContainer
+from av.stream import Stream
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +70,74 @@ _HARD_CUT_WORK_MAX_DIM = 160
 _HARD_CUT_RAW_NCC = 0.55
 _HARD_CUT_EDGE_NCC = 0.50
 _HARD_CUT_MIN_CONSECUTIVE_FRAMES = 3
+
+_HARD_CUT_FALLBACK_MIN_SCORE = 1.5
+_HARD_CUT_FALLBACK_MIN_SEE_THROUGH = 0.45
+
+_OUTLIER_BLOWOUT_MIN_BASE_P99 = 15.0
+_OUTLIER_BLOWOUT_MIN_WIN_P99 = 80.0
+_OUTLIER_BLOWOUT_RATIO = 2.5
+_RAW_PEAK_DISTINCT_MIN_RATIO = 0.35
+
+_INTERLACE_STD_SMOOTH_SIGMA = 0.4
+_INTERLACE_LOCAL_MEAN_SIGMA = 6.0
+_INTERLACE_MIN_ACTIVE_STD = 3.5
+_INTERLACE_MIN_ACTIVE_FRAC = 0.15
+_INTERLACE_RIDGE_RATIO = 1.25
+_INTERLACE_RIDGE_MIN_STD = 4.0
+_INTERLACE_TROUGH_RATIO = 0.68
+_INTERLACE_RUN_WINDOW = 31
+_INTERLACE_MIN_RUNS = 5.0
+_INTERLACE_DENSITY_BOX = 25
+_INTERLACE_MIN_RIDGE_FRAC = 0.22
+_INTERLACE_MIN_TROUGH_FRAC = 0.22
+_INTERLACE_MIN_FRAME_FRAC = 0.18
+_INTERLACE_MIN_ACTIVE_RATIO = 0.30
+_INTERLACE_PAIRED_STILLS = 6
+
+_PATH_C_CROP_MARGIN = 0.2
+_PATH_C_ALPHA_PINCH_MIN_SPAN = 1.0
+_PATH_C_ALPHA_PINCH_MAX_SPAN = 160.0
+_PATH_C_ALPHA_PINCH_DARK_LUMA = 15
+_PATH_C_ALPHA_PINCH_MAX_DARK = 0.005
+_PATH_C_ALPHA_PINCH_BRIGHT_LUMA = 240
+_PATH_C_ALPHA_PINCH_MAX_BRIGHT = 0.005
+
+_PATH_C_GATE_CENTERS = (0.33, 0.67)
+_PATH_C_BURST_WINDOW_SEC = 0.73
+_PATH_C_BURST_FPS = 15.0
+_PATH_C_BURST_MAX_FRAMES = 11
+_PATH_C_BURST_MIN_FRAMES = 5
+_PATH_C_BURST_CUT_DIFF = 28.0
+_PATH_C_FLOW_MAX_DIM = 240
+_PATH_C_EDGE_MIN_GRAD = 25.0
+_PATH_C_EDGE_PERCENTILE = 70.0
+_PATH_C_EDGE_DILATE_KERNEL = 11
+_PATH_C_BORDER_MARGIN = 0.1
+_PATH_C_MIN_FLAT_FRAC = 0.05
+_PATH_C_MIN_COVER_P90_GRAD = 40.0
+_PATH_C_MAX_COVER_P90_GRAD = 140.0
+_PATH_C_MIN_FGR_C = 7.5
+
+_PATH_C_EXHIBIT_MAX_DIM = 480
+_PATH_C_SOFT_CLIP_TAU = 12.0
+_PATH_C_HIGHPASS_SIGMA = 40.0
+_PATH_C_CLAHE_CLIP = 2.2
+_PATH_C_CLAHE_GRID = (8, 8)
+_PATH_C_STRETCH_PERCENTILES = (1.5, 98.5)
+
+_PATH_C_SLOW_WINDOW_SEC = 6.0
+_PATH_C_SLOW_FPS = 7.5
+_PATH_C_SLOW_MAX_FRAMES = 45
+_PATH_C_SLOW_MIN_FRAMES = 8
+_PATH_C_SLOW_PROBE_CENTER = 0.50
+_PATH_C_SLOW_MIN_FLOW_MED = 1.0
+_PATH_C_SLOW_MIN_GRAD = 0.75
+_PATH_C_SLOW_MIN_RATIO = 0.20
+
+_PATH_C_SLOW_EXHIBIT_CENTERS = (0.20, 0.40, 0.60, 0.80)
+_PATH_C_SLOW_FAST_EXHIBIT_CENTERS = (0.15, 0.32, 0.50, 0.68, 0.85)
+_PATH_C_FAST_ONLY_EXHIBIT_CENTERS = (0.15, 0.29, 0.43, 0.57, 0.71, 0.85)
 
 
 def _decode_frame(frame_bytes: bytes) -> np.ndarray | None:
@@ -427,7 +499,9 @@ def _overlay_measures(gray: np.ndarray, radius: int | None) -> np.ndarray:
     return measures
 
 
-def _overlay_score_and_radius(stack_u8: np.ndarray) -> tuple[float, int | None]:
+def _overlay_score_and_radius(
+    stack_u8: np.ndarray,
+) -> tuple[float, int | None, float, float]:
     h, w = stack_u8.shape[1:3]
     scale = min(1.0, _OVERLAY_WORK_MAX_DIM / max(h, w))
     size = (max(_OVERLAY_PATCH, int(w * scale)), max(_OVERLAY_PATCH, int(h * scale)))
@@ -456,7 +530,7 @@ def _overlay_score_and_radius(stack_u8: np.ndarray) -> tuple[float, int | None]:
         if whole[2] > local[2] + _OVERLAY_LOCAL_OPAQUE_MARGIN
         else None
     )
-    return score, cover_radius
+    return score, cover_radius, float(whole[1]), float(local[1])
 
 
 def _drop_fade_outliers(
@@ -664,6 +738,11 @@ def _render_reveal_stills(
     overlay_energy: list[float] = []
     skin: list[float] = []
     reference_frames: list[int] = []
+    win_blowouts: list[bool] = []
+    win_p99s: list[float] = []
+    blowout_thresh = max(
+        _OUTLIER_BLOWOUT_MIN_WIN_P99, _OUTLIER_BLOWOUT_RATIO * clean_p99
+    )
     for window, cover in zip(windows, covers):
         ref = int(window[np.argmax(motion_energy[window])])
         reference = stack[ref] - cover
@@ -684,7 +763,22 @@ def _render_reveal_stills(
                 np.exp(-((difference / (0.7 * magnitude)) ** 2)) * valid
             )
         overlay = _weighted_median(samples, sample_weights)
-        overlay_energy.append(float(np.abs(overlay).mean()))
+        win_p99 = float(np.percentile(np.abs(overlay).mean(axis=-1), 99.0))
+        is_blowout = (
+            clean_p99 >= _OUTLIER_BLOWOUT_MIN_BASE_P99 and win_p99 > blowout_thresh
+        )
+        win_blowouts.append(is_blowout)
+        win_p99s.append(win_p99)
+        if is_blowout:
+            clipped_cap = 1.5 * clean_p99
+            eff_energy = float(np.minimum(np.abs(overlay), clipped_cap).mean()) * (
+                clean_p99 / max(win_p99, 1.0)
+            )
+            overlay_energy.append(eff_energy)
+            clip_bound = 2.0 * clean_p99
+            overlay = np.clip(overlay, -clip_bound, clip_bound)
+        else:
+            overlay_energy.append(float(np.abs(overlay).mean()))
         if sigma > 0:
             overlay = cv2.bilateralFilter(overlay, 5, max(1.0, magnitude * 0.18), sigma)
         stretched = _stretch_to_u8(overlay)
@@ -714,12 +808,50 @@ def _render_reveal_stills(
             )
 
     peaks = [int(window[np.argmax(motion_energy[window])]) for window in windows]
-    strongest = sorted(range(len(windows)), key=lambda i: -motion_energy[peaks[i]])[
-        :_PLAIN_STILLS
+    peak_residuals: list[np.ndarray] = []
+    peak_blowouts: list[bool] = []
+    peak_scores: list[float] = []
+    for i, pk in enumerate(peaks):
+        raw_res = stack[pk].astype(np.float32) - covers[i]
+        pk_p99 = float(np.percentile(np.abs(raw_res).mean(axis=-1), 99.0))
+        pk_blowout = win_blowouts[i] or (
+            clean_p99 >= _OUTLIER_BLOWOUT_MIN_BASE_P99 and pk_p99 > blowout_thresh
+        )
+        peak_residuals.append(raw_res)
+        peak_blowouts.append(pk_blowout)
+        if pk_blowout:
+            clipped_cap = 1.5 * clean_p99
+            eff_peak = float(np.minimum(np.abs(raw_res), clipped_cap).mean()) * (
+                clean_p99 / max(pk_p99, win_p99s[i], 1.0)
+            )
+            peak_scores.append(eff_peak)
+        else:
+            peak_scores.append(float(motion_energy[pk]))
+    max_peak_score = max(peak_scores) if peak_scores else 0.0
+    top_set = set(top_win_idxs)
+    distinct_pool = [
+        i
+        for i in range(len(windows))
+        if i not in top_set
+        and peak_scores[i] >= _RAW_PEAK_DISTINCT_MIN_RATIO * max_peak_score
     ]
+    strongest = sorted(distinct_pool, key=lambda i: -peak_scores[i])[:_PLAIN_STILLS]
+    if len(strongest) < min(_PLAIN_STILLS, len(windows)):
+        fallback_pool = [
+            i
+            for i in sorted(range(len(windows)), key=lambda i: -peak_scores[i])
+            if i not in strongest
+        ]
+        strongest.extend(
+            fallback_pool[: min(_PLAIN_STILLS, len(windows)) - len(strongest)]
+        )
     for wi in sorted(strongest):
         pk = peaks[wi]
-        plain = _plain_reveal(stack[pk].astype(np.float32) - covers[wi])
+        raw_res = peak_residuals[wi]
+        if peak_blowouts[wi]:
+            clip_bound = 2.0 * clean_p99
+            raw_res = np.clip(raw_res, -clip_bound, clip_bound)
+        plain = _plain_reveal(raw_res)
         plain_vis = plain if skin_plausible else _to_grey(plain)
         encoded = _encode_jpeg(_make_pair(originals_u8[pk], plain_vis))
         if encoded:
@@ -744,6 +876,127 @@ def _render_reveal_stills(
         out.append(encoded)
         labels.append(
             f"Motion-reveal still {len(out)} (chronological overview grid of motion reveals across the video)"
+        )
+
+    return out, labels
+
+
+def _detect_spatial_interlace(stack_u8: np.ndarray) -> tuple[np.ndarray, float] | None:
+    if len(stack_u8) < _MIN_FRAMES:
+        return None
+    h, w = stack_u8.shape[1:3]
+    if h < _INTERLACE_RUN_WINDOW or w < _INTERLACE_RUN_WINDOW:
+        return None
+
+    acc = np.zeros(stack_u8.shape[1:], dtype=np.float32)
+    acc_sq = np.zeros(stack_u8.shape[1:], dtype=np.float32)
+    for frame in stack_u8:
+        f = frame.astype(np.float32)
+        acc += f
+        acc_sq += f * f
+    n = float(len(stack_u8))
+    mean = acc / n
+    t_std = np.sqrt(np.maximum(acc_sq / n - mean * mean, 0.0)).mean(axis=-1)
+
+    t_std_s = (
+        cv2.GaussianBlur(t_std, (0, 0), _INTERLACE_STD_SMOOTH_SIGMA)
+        if _INTERLACE_STD_SMOOTH_SIGMA > 0
+        else t_std
+    )
+    loc_mean = cv2.GaussianBlur(t_std_s, (0, 0), _INTERLACE_LOCAL_MEAN_SIGMA)
+    active = loc_mean > _INTERLACE_MIN_ACTIVE_STD
+    active_frac = float(active.mean())
+    if active_frac < _INTERLACE_MIN_ACTIVE_FRAC:
+        return None
+
+    ridge = (t_std_s > _INTERLACE_RIDGE_RATIO * loc_mean) & (
+        t_std_s > _INTERLACE_RIDGE_MIN_STD
+    )
+    trough = t_std_s < _INTERLACE_TROUGH_RATIO * loc_mean
+
+    pos = t_std_s > loc_mean
+    h_flips = np.zeros_like(t_std_s)
+    h_flips[:, 1:] = (pos[:, 1:] != pos[:, :-1]).astype(np.float32)
+    v_flips = np.zeros_like(t_std_s)
+    v_flips[1:, :] = (pos[1:, :] != pos[:-1, :]).astype(np.float32)
+    h_runs = cv2.boxFilter(
+        h_flips, cv2.CV_32F, (_INTERLACE_RUN_WINDOW, 1), normalize=False
+    )
+    v_runs = cv2.boxFilter(
+        v_flips, cv2.CV_32F, (1, _INTERLACE_RUN_WINDOW), normalize=False
+    )
+    max_runs = np.maximum(h_runs, v_runs)
+
+    box = (_INTERLACE_DENSITY_BOX, _INTERLACE_DENSITY_BOX)
+    ridge_frac = cv2.boxFilter(
+        ridge.astype(np.float32), cv2.CV_32F, box, normalize=True
+    )
+    trough_frac = cv2.boxFilter(
+        trough.astype(np.float32), cv2.CV_32F, box, normalize=True
+    )
+
+    interlaced = (
+        active
+        & (max_runs >= _INTERLACE_MIN_RUNS)
+        & (ridge_frac >= _INTERLACE_MIN_RIDGE_FRAC)
+        & (trough_frac >= _INTERLACE_MIN_TROUGH_FRAC)
+    )
+    interlaced_frac = float(interlaced.mean())
+    if (
+        interlaced_frac < _INTERLACE_MIN_FRAME_FRAC
+        or (interlaced_frac / active_frac) < _INTERLACE_MIN_ACTIVE_RATIO
+    ):
+        return None
+
+    med_runs = float(np.median(max_runs[interlaced]))
+    recon_sigma = float(
+        np.clip(0.75 * (_INTERLACE_RUN_WINDOW / max(med_runs, 1.0)), 1.5, 6.0)
+    )
+    return t_std, recon_sigma
+
+
+def _render_spatial_interlace_stills(
+    originals_u8: np.ndarray,
+    t_std: np.ndarray,
+    recon_sigma: float,
+) -> tuple[list[bytes], list[str]]:
+    loc_mean = cv2.GaussianBlur(t_std, (0, 0), _INTERLACE_LOCAL_MEAN_SIGMA)
+    w_raw = np.maximum(t_std - 0.95 * loc_mean, 0.0)
+    w_norm = cv2.GaussianBlur(w_raw, (0, 0), 15.0)
+    w_soft = np.clip(w_raw / (w_norm + 1e-4), 0.0, 3.0)
+    denom = cv2.GaussianBlur(w_soft, (0, 0), recon_sigma)[..., None] + 1e-4
+
+    def _reconstruct(frame_u8: np.ndarray) -> np.ndarray:
+        num = cv2.GaussianBlur(
+            frame_u8.astype(np.float32) * w_soft[..., None], (0, 0), recon_sigma
+        )
+        return np.clip(num / denom, 0.0, 255.0).astype(np.uint8)
+
+    n = len(originals_u8)
+    pair_idxs = np.unique(
+        np.linspace(0, n - 1, min(_INTERLACE_PAIRED_STILLS, n)).astype(int)
+    )
+    grid_idxs = np.unique(np.linspace(0, n - 1, min(_OVERVIEW_FRAMES, n)).astype(int))
+    recons: dict[int, np.ndarray] = {
+        int(i): _reconstruct(originals_u8[int(i)])
+        for i in np.union1d(pair_idxs, grid_idxs)
+    }
+
+    out: list[bytes] = []
+    labels: list[str] = []
+    for idx in pair_idxs:
+        encoded = _encode_jpeg(_make_pair(originals_u8[int(idx)], recons[int(idx)]))
+        if encoded:
+            out.append(encoded)
+            labels.append(
+                f"Motion-reveal still {len(out)} (left: original frame, right: de-interlaced hidden-layer reveal at the same moment)"
+            )
+
+    grid = _build_overview_grid([recons[int(idx)] for idx in grid_idxs])
+    if grid:
+        out.append(grid)
+        labels.append(
+            f"Motion-reveal still {len(out)} (chronological overview grid of de-interlaced hidden-layer reveals across the video)"
         )
 
     return out, labels
@@ -784,8 +1037,558 @@ def _shot_overlay_score_with_radius(
     return score, cover_radius
 
 
+def _get_video_time_base(container: InputContainer, video_stream: Stream) -> float:
+    if video_stream.time_base is not None:
+        return float(video_stream.time_base)
+    if video_stream.average_rate is not None:
+        return float(1 / video_stream.average_rate)
+    container_format = container.format.name.lower()
+    if "mpegts" in container_format:
+        return 1 / 90000
+    if "mp4" in container_format or "mov" in container_format:
+        return 1 / 30000
+    if "avi" in container_format:
+        return 1 / 1000000
+    return 1 / 1000
+
+
+def _passes_alpha_pinch(stack: np.ndarray) -> bool:
+    h, w = stack.shape[1:3]
+    y0 = int(h * _PATH_C_CROP_MARGIN)
+    y1 = max(y0 + 1, int(h * (1.0 - _PATH_C_CROP_MARGIN)))
+    x0 = int(w * _PATH_C_CROP_MARGIN)
+    x1 = max(x0 + 1, int(w * (1.0 - _PATH_C_CROP_MARGIN)))
+
+    p2s: list[float] = []
+    p98s: list[float] = []
+    darks: list[float] = []
+    brights: list[float] = []
+    for frame in stack:
+        gray = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+        p2, p98 = np.percentile(gray, (2.0, 98.0))
+        p2s.append(float(p2))
+        p98s.append(float(p98))
+        darks.append(float((gray < _PATH_C_ALPHA_PINCH_DARK_LUMA).mean()))
+        brights.append(float((gray > _PATH_C_ALPHA_PINCH_BRIGHT_LUMA).mean()))
+
+    span = float(np.median(p98s)) - float(np.median(p2s))
+    dark = float(np.median(darks))
+    bright = float(np.median(brights))
+    return (
+        _PATH_C_ALPHA_PINCH_MIN_SPAN <= span < _PATH_C_ALPHA_PINCH_MAX_SPAN
+        and dark < _PATH_C_ALPHA_PINCH_MAX_DARK
+        and bright < _PATH_C_ALPHA_PINCH_MAX_BRIGHT
+    )
+
+
+def _window_bounds(
+    total_duration: float, center_frac: float, window_sec: float
+) -> tuple[float, float]:
+    half = window_sec * 0.5
+    center = center_frac * total_duration
+    t0 = max(0.0, min(center - half, max(0.0, total_duration - window_sec)))
+    t1 = min(total_duration, t0 + window_sec)
+    return t0, t1
+
+
+def _decode_burst(
+    container: InputContainer,
+    total_duration: float,
+    center_frac: float,
+    window_sec: float,
+    fps: float,
+    max_frames: int,
+    max_dim: int,
+    *,
+    grayscale: bool = False,
+) -> list[np.ndarray]:
+    video_stream = next((s for s in container.streams if s.type == "video"), None)
+    if video_stream is None or total_duration <= 0:
+        return []
+    time_base = _get_video_time_base(container, video_stream)
+    t0, t1 = _window_bounds(total_duration, center_frac, window_sec)
+    if t1 <= t0 + 1e-3:
+        return []
+
+    min_dt = 0.9 / fps
+    fmt = "gray" if grayscale else "bgr24"
+    out: list[np.ndarray] = []
+    target_hw: tuple[int, int] | None = None
+    last_t: float | None = None
+
+    try:
+        container.seek(int(t0 / time_base), stream=video_stream)
+        for frame in container.decode(video=0):
+            if frame.pts is None:
+                continue
+            t = float(frame.pts * time_base)
+            if t < t0 - 1e-3:
+                continue
+            if t > t1 + 1e-3:
+                break
+            if last_t is not None and (t - last_t) < min_dt:
+                continue
+            fw, fh = frame.width, frame.height
+            if fw <= 0 or fh <= 0:
+                continue
+            scale = min(1.0, max_dim / max(fw, fh))
+            rw = max(1, round(fw * scale))
+            rh = max(1, round(fh * scale))
+            arr = frame.to_ndarray(width=rw, height=rh, format=fmt)
+            if target_hw is None:
+                target_hw = (arr.shape[0], arr.shape[1])
+            elif (arr.shape[0], arr.shape[1]) != target_hw:
+                arr = cv2.resize(
+                    arr, (target_hw[1], target_hw[0]), interpolation=cv2.INTER_AREA
+                )
+            out.append(arr)
+            last_t = t
+            if len(out) >= max_frames:
+                break
+    except Exception:
+        logger.warning(
+            "Failed to decode Path C burst at center_frac=%.2f",
+            center_frac,
+            exc_info=True,
+        )
+        return []
+    return out
+
+
+def _farneback_step(prev_gray: np.ndarray, curr_gray: np.ndarray) -> np.ndarray | None:
+    try:
+        flow = cv2.calcOpticalFlowFarneback(
+            prev_gray, curr_gray, None, 0.5, 3, 21, 3, 5, 1.1, 0
+        )
+    except cv2.error:
+        return None
+    if (
+        flow is None
+        or flow.shape[:2] != prev_gray.shape[:2]
+        or not np.isfinite(flow).all()
+    ):
+        return None
+    return flow
+
+
+def _chain_flow_align(
+    frames: np.ndarray,
+    *,
+    flow_grays: list[np.ndarray] | None = None,
+    flow_max_dim: int = _PATH_C_FLOW_MAX_DIM,
+) -> tuple[np.ndarray, float]:
+    n = len(frames)
+    h, w = frames.shape[1:3]
+    mid = n // 2
+
+    if flow_grays is None:
+        scale = min(1.0, flow_max_dim / max(h, w))
+        fw, fh = max(8, round(w * scale)), max(8, round(h * scale))
+        grays: list[np.ndarray] = []
+        for f in frames:
+            g = (
+                f
+                if f.ndim == 2
+                else cv2.cvtColor(
+                    np.clip(f, 0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY
+                )
+            )
+            if g.dtype != np.uint8:
+                g = np.clip(g, 0, 255).astype(np.uint8)
+            if (g.shape[0], g.shape[1]) != (fh, fw):
+                g = cv2.resize(g, (fw, fh), interpolation=cv2.INTER_AREA)
+            grays.append(g)
+    else:
+        grays = flow_grays
+        fh, fw = grays[0].shape[:2]
+
+    gy_small, gx_small = np.mgrid[:fh, :fw].astype(np.float32)
+    gy_full, gx_full = np.mgrid[:h, :w].astype(np.float32)
+    sx, sy = float(w) / float(fw), float(h) / float(fh)
+
+    aligned = np.empty(frames.shape, dtype=np.float32)
+    aligned[mid] = frames[mid].astype(np.float32)
+    step_mags: list[float] = []
+
+    def _warp_with_flow(idx: int, cum_flow: np.ndarray) -> np.ndarray:
+        if (fh, fw) != (h, w):
+            up = cv2.resize(cum_flow, (w, h), interpolation=cv2.INTER_LINEAR)
+            dx = up[..., 0] * sx
+            dy = up[..., 1] * sy
+        else:
+            dx = cum_flow[..., 0]
+            dy = cum_flow[..., 1]
+        return cv2.remap(
+            frames[idx].astype(np.float32),
+            gx_full + dx,
+            gy_full + dy,
+            cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+
+    def _compose(cum_flow: np.ndarray, step_flow: np.ndarray) -> np.ndarray:
+        map_x = gx_small + cum_flow[..., 0]
+        map_y = gy_small + cum_flow[..., 1]
+        sampled = cv2.remap(
+            step_flow, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+        )
+        return cum_flow + sampled
+
+    cum = np.zeros((fh, fw, 2), dtype=np.float32)
+    for i in range(mid + 1, n):
+        step = _farneback_step(grays[i - 1], grays[i])
+        if step is not None:
+            step_mags.append(float(np.median(np.hypot(step[..., 0], step[..., 1]))))
+            cum = _compose(cum, step)
+        aligned[i] = _warp_with_flow(i, cum)
+
+    cum = np.zeros((fh, fw, 2), dtype=np.float32)
+    for i in range(mid - 1, -1, -1):
+        step = _farneback_step(grays[i + 1], grays[i])
+        if step is not None:
+            step_mags.append(float(np.median(np.hypot(step[..., 0], step[..., 1]))))
+            cum = _compose(cum, step)
+        aligned[i] = _warp_with_flow(i, cum)
+
+    flow_med = float(np.median(step_mags)) if step_mags else 0.0
+    return aligned, flow_med
+
+
+def _trim_burst_at_cuts(burst_grays: list[np.ndarray]) -> list[np.ndarray]:
+    n = len(burst_grays)
+    if n < 2:
+        return burst_grays
+    mid = n // 2
+    lo = mid
+    while (
+        lo > 0
+        and float(cv2.absdiff(burst_grays[lo], burst_grays[lo - 1]).mean())
+        <= _PATH_C_BURST_CUT_DIFF
+    ):
+        lo -= 1
+    hi = mid + 1
+    while (
+        hi < n
+        and float(cv2.absdiff(burst_grays[hi], burst_grays[hi - 1]).mean())
+        <= _PATH_C_BURST_CUT_DIFF
+    ):
+        hi += 1
+    return burst_grays[lo:hi]
+
+
+def _flat_interior_residual_gradient(
+    burst_grays: list[np.ndarray],
+) -> tuple[float, float]:
+    if len(burst_grays) < _PATH_C_BURST_MIN_FRAMES:
+        return 0.0, 0.0
+    stack = np.stack(burst_grays, axis=0)
+    aligned, flow_med = _chain_flow_align(stack, flow_grays=burst_grays)
+    med = np.median(aligned, axis=0).astype(np.float32)
+    h, w = med.shape
+
+    cg = np.hypot(
+        cv2.Sobel(med, cv2.CV_32F, 1, 0, ksize=3),
+        cv2.Sobel(med, cv2.CV_32F, 0, 1, ksize=3),
+    )
+    cg_p90 = float(np.percentile(cg, 90.0))
+    if cg_p90 < _PATH_C_MIN_COVER_P90_GRAD or cg_p90 > _PATH_C_MAX_COVER_P90_GRAD:
+        return 0.0, flow_med
+    edge_thresh = max(
+        _PATH_C_EDGE_MIN_GRAD, float(np.percentile(cg, _PATH_C_EDGE_PERCENTILE))
+    )
+    edges = (cg > edge_thresh).astype(np.uint8)
+    kernel = np.ones(
+        (_PATH_C_EDGE_DILATE_KERNEL, _PATH_C_EDGE_DILATE_KERNEL), dtype=np.uint8
+    )
+    flat = cv2.dilate(edges, kernel) == 0
+
+    by = max(1, int(h * _PATH_C_BORDER_MARGIN))
+    bx = max(1, int(w * _PATH_C_BORDER_MARGIN))
+    flat[:by, :] = False
+    flat[h - by :, :] = False
+    flat[:, :bx] = False
+    flat[:, w - bx :] = False
+    if float(flat.mean()) < _PATH_C_MIN_FLAT_FRAC:
+        return 0.0, flow_med
+
+    frame_fgr: list[float] = []
+    for frame in aligned:
+        res = frame - med
+        rg = np.hypot(
+            cv2.Sobel(res, cv2.CV_32F, 1, 0, ksize=3),
+            cv2.Sobel(res, cv2.CV_32F, 0, 1, ksize=3),
+        )
+        frame_fgr.append(float(rg[flat].mean()))
+    return float(np.median(frame_fgr)), flow_med
+
+
+def _screen_path_c_bursts(
+    container: InputContainer, total_duration: float
+) -> tuple[float, float]:
+    fgrs: list[float] = []
+    flows: list[float] = []
+    for center in _PATH_C_GATE_CENTERS:
+        burst = _decode_burst(
+            container,
+            total_duration,
+            center,
+            _PATH_C_BURST_WINDOW_SEC,
+            _PATH_C_BURST_FPS,
+            _PATH_C_BURST_MAX_FRAMES,
+            _PATH_C_FLOW_MAX_DIM,
+            grayscale=True,
+        )
+        burst = _trim_burst_at_cuts(burst)
+        if len(burst) < _PATH_C_BURST_MIN_FRAMES:
+            continue
+        fgr, flow_med = _flat_interior_residual_gradient(burst)
+        fgrs.append(fgr)
+        flows.append(flow_med)
+    if not fgrs:
+        return 0.0, 0.0
+    return max(fgrs), float(np.median(flows))
+
+
+def _poisson_2d_neumann(gx: np.ndarray, gy: np.ndarray) -> np.ndarray:
+    h, w = gx.shape
+    div = np.zeros((h, w), dtype=np.float32)
+    div[:, 0] = gx[:, 0]
+    if w > 1:
+        div[:, 1:] = gx[:, 1:] - gx[:, :-1]
+    div[0, :] += gy[0, :]
+    if h > 1:
+        div[1:, :] += gy[1:, :] - gy[:-1, :]
+
+    div_pad = np.concatenate([div, div[:, ::-1]], axis=1)
+    div_pad = np.concatenate([div_pad, div_pad[::-1, :]], axis=0)
+
+    fy = np.fft.fftfreq(2 * h)[:, None]
+    fx = np.fft.rfftfreq(2 * w)[None, :]
+    denom = (2.0 * np.cos(2.0 * np.pi * fx) - 2.0) + (
+        2.0 * np.cos(2.0 * np.pi * fy) - 2.0
+    )
+    denom[0, 0] = 1.0
+
+    spectrum = np.fft.rfft2(div_pad) / denom
+    spectrum[0, 0] = 0.0
+    recon = np.fft.irfft2(spectrum, s=(2 * h, 2 * w))[:h, :w]
+    return recon.astype(np.float32)
+
+
+def _forward_gradients(stack: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    gx = np.zeros_like(stack, dtype=np.float32)
+    gy = np.zeros_like(stack, dtype=np.float32)
+    gx[..., :, :-1, :] = stack[..., :, 1:, :] - stack[..., :, :-1, :]
+    gy[..., :-1, :, :] = stack[..., 1:, :, :] - stack[..., :-1, :, :]
+    return gx, gy
+
+
+def _stretch_and_clahe(bgr_f32: np.ndarray) -> np.ndarray:
+    lo, hi = np.percentile(bgr_f32, _PATH_C_STRETCH_PERCENTILES)
+    scale = 255.0 / max(float(hi - lo), 1e-3)
+    u8 = np.clip((bgr_f32 - lo) * scale, 0, 255).astype(np.uint8)
+    lab = cv2.cvtColor(u8, cv2.COLOR_BGR2LAB)
+    lab[..., 0] = cv2.createCLAHE(
+        clipLimit=_PATH_C_CLAHE_CLIP, tileGridSize=_PATH_C_CLAHE_GRID
+    ).apply(lab[..., 0])
+    return cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+
+
+def _slow_grad_poisson(
+    frames_bgr: list[np.ndarray],
+) -> tuple[np.ndarray, float, float] | None:
+    if len(frames_bgr) < _PATH_C_SLOW_MIN_FRAMES:
+        return None
+    stack = np.stack(frames_bgr, axis=0).astype(np.float32)
+    gx, gy = _forward_gradients(stack)
+    med_gx = np.median(gx, axis=0)
+    med_gy = np.median(gy, axis=0)
+
+    slow_g = float(np.hypot(med_gx, med_gy).mean())
+    orig_g = float(np.hypot(gx, gy).mean())
+    slow_ratio = slow_g / (orig_g + 1e-6)
+
+    recon = np.stack(
+        [_poisson_2d_neumann(med_gx[..., c], med_gy[..., c]) for c in range(3)], axis=-1
+    )
+    return _stretch_and_clahe(recon), slow_g, slow_ratio
+
+
+def _fast_flow_grad_poisson(
+    frames_bgr: list[np.ndarray],
+) -> tuple[np.ndarray, np.ndarray] | None:
+    if len(frames_bgr) < _PATH_C_BURST_MIN_FRAMES:
+        return None
+    stack_u8 = np.stack(frames_bgr, axis=0)
+    mid = len(stack_u8) // 2
+    aligned, _ = _chain_flow_align(stack_u8)
+    gx, gy = _forward_gradients(aligned)
+    med_gx = np.median(gx, axis=0)
+    med_gy = np.median(gy, axis=0)
+
+    tau = _PATH_C_SOFT_CLIP_TAU
+    rgx = np.tanh((gx - med_gx) / tau) * tau
+    rgy = np.tanh((gy - med_gy) / tau) * tau
+
+    n, h, w = aligned.shape[:3]
+    residuals = np.empty((n, h, w, 3), dtype=np.float32)
+    for t in range(n):
+        for c in range(3):
+            u = _poisson_2d_neumann(rgx[t, ..., c], rgy[t, ..., c])
+            residuals[t, ..., c] = u - cv2.GaussianBlur(
+                u, (0, 0), _PATH_C_HIGHPASS_SIGMA
+            )
+
+    scale = min(1.0, _PATH_C_FLOW_MAX_DIM / max(h, w))
+    fw, fh = max(8, round(w * scale)), max(8, round(h * scale))
+    res_grays: list[np.ndarray] = []
+    for t in range(n):
+        gray_f = residuals[t].mean(axis=-1)
+        g_u8 = _stretch_to_u8(gray_f)
+        if (g_u8.shape[0], g_u8.shape[1]) != (fh, fw):
+            g_u8 = cv2.resize(g_u8, (fw, fh), interpolation=cv2.INTER_AREA)
+        res_grays.append(g_u8)
+
+    aligned_res, _ = _chain_flow_align(residuals, flow_grays=res_grays)
+    reveal_u8 = _stretch_and_clahe(np.median(aligned_res, axis=0))
+    return stack_u8[mid], reveal_u8
+
+
+def _probe_hidden_slow(
+    container: InputContainer, total_duration: float, flow_med: float
+) -> bool:
+    if flow_med < _PATH_C_SLOW_MIN_FLOW_MED:
+        return False
+    probe_frames = _decode_burst(
+        container,
+        total_duration,
+        _PATH_C_SLOW_PROBE_CENTER,
+        _PATH_C_SLOW_WINDOW_SEC,
+        _PATH_C_SLOW_FPS,
+        _PATH_C_SLOW_MAX_FRAMES,
+        _PATH_C_EXHIBIT_MAX_DIM,
+    )
+    probe = _slow_grad_poisson(probe_frames)
+    if probe is None:
+        return False
+    _, slow_g, slow_ratio = probe
+    return slow_g >= _PATH_C_SLOW_MIN_GRAD and slow_ratio >= _PATH_C_SLOW_MIN_RATIO
+
+
+def _build_overview_grid(tiles: list[np.ndarray]) -> bytes | None:
+    if not tiles:
+        return None
+    h, w = tiles[0].shape[:2]
+    cols = math.ceil(math.sqrt(len(tiles)))
+    rows = math.ceil(len(tiles) / cols)
+    canvas = np.zeros((rows * h, cols * w, 3), dtype=np.uint8)
+    for i, tile in enumerate(tiles):
+        if tile.shape[:2] != (h, w):
+            tile = cv2.resize(tile, (w, h), interpolation=cv2.INTER_AREA)
+        row, col = divmod(i, cols)
+        canvas[row * h : (row + 1) * h, col * w : (col + 1) * w] = tile
+    return _encode_jpeg(canvas)
+
+
+def _render_path_c_exhibits(
+    container: InputContainer,
+    total_duration: float,
+    *,
+    has_hidden_slow: bool,
+) -> tuple[list[bytes], list[str]]:
+    out: list[bytes] = []
+    labels: list[str] = []
+    grid_tiles: list[np.ndarray] = []
+
+    if has_hidden_slow:
+        seen_slow: set[tuple[float, float]] = set()
+        for center in _PATH_C_SLOW_EXHIBIT_CENTERS:
+            t0, t1 = _window_bounds(total_duration, center, _PATH_C_SLOW_WINDOW_SEC)
+            key = (round(t0, 1), round(t1, 1))
+            if key in seen_slow:
+                continue
+            seen_slow.add(key)
+            frames = _decode_burst(
+                container,
+                total_duration,
+                center,
+                _PATH_C_SLOW_WINDOW_SEC,
+                _PATH_C_SLOW_FPS,
+                _PATH_C_SLOW_MAX_FRAMES,
+                _PATH_C_EXHIBIT_MAX_DIM,
+            )
+            res = _slow_grad_poisson(frames)
+            if res is None:
+                continue
+            reveal_u8, _, _ = res
+            orig_u8 = frames[len(frames) // 2]
+            encoded = _encode_jpeg(_make_pair(orig_u8, reveal_u8))
+            if encoded:
+                out.append(encoded)
+                labels.append(
+                    f"Motion-reveal still {len(out)} (left: original frame, right: slow hidden-layer gradient reveal over the surrounding 6s window)"
+                )
+                grid_tiles.append(reveal_u8)
+
+    fast_centers = (
+        _PATH_C_SLOW_FAST_EXHIBIT_CENTERS
+        if has_hidden_slow
+        else _PATH_C_FAST_ONLY_EXHIBIT_CENTERS
+    )
+    seen_fast: set[tuple[float, float]] = set()
+    for center in fast_centers:
+        t0, t1 = _window_bounds(total_duration, center, _PATH_C_BURST_WINDOW_SEC)
+        key = (round(t0, 2), round(t1, 2))
+        if key in seen_fast:
+            continue
+        seen_fast.add(key)
+        frames = _decode_burst(
+            container,
+            total_duration,
+            center,
+            _PATH_C_BURST_WINDOW_SEC,
+            _PATH_C_BURST_FPS,
+            _PATH_C_BURST_MAX_FRAMES,
+            _PATH_C_EXHIBIT_MAX_DIM,
+        )
+        res = _fast_flow_grad_poisson(frames)
+        if res is None:
+            continue
+        orig_u8, reveal_u8 = res
+        encoded = _encode_jpeg(_make_pair(orig_u8, reveal_u8))
+        if encoded:
+            out.append(encoded)
+            labels.append(
+                f"Motion-reveal still {len(out)} (left: original frame, right: flow-aligned hidden-layer gradient reveal at the same moment)"
+            )
+            grid_tiles.append(reveal_u8)
+
+    grid = _build_overview_grid(grid_tiles[:_OVERVIEW_FRAMES])
+    if grid:
+        out.append(grid)
+        labels.append(
+            f"Motion-reveal still {len(out)} (chronological overview grid of hidden-layer reveals across the video)"
+        )
+
+    return out, labels
+
+
+def _resolve_container_duration(
+    container: InputContainer, total_duration: float | None
+) -> float:
+    if total_duration is not None and total_duration > 0:
+        return float(total_duration)
+    if container.duration:
+        return float(container.duration / av.time_base)
+    return 0.0
+
+
 def build_general_overlay_exhibits(
     frame_jpegs: list[bytes],
+    *,
+    container: InputContainer | None = None,
+    total_duration: float | None = None,
+    video_bytes: bytes | None = None,
 ) -> tuple[list[bytes], list[str]]:
     if len(frame_jpegs) < _MIN_FRAMES:
         return [], []
@@ -812,83 +1615,216 @@ def build_general_overlay_exhibits(
     stack = np.stack(decoded, axis=0)
     raw_median = _temporal_median(stack)
     raw_p99, raw_p995 = _residual_tail_percentiles(stack, raw_median)
-    whole_score, whole_cover_radius = _overlay_score_and_radius(stack)
-
-    if (
-        _above_static_noise_floor(raw_p99, raw_p995)
-        and raw_p99 <= _MAX_RESIDUAL_P99
-        and whole_score >= _MIN_SCORE
-        and not _has_hard_scene_cut(stack, raw_median)
-    ):
-        opaque_share = _opaque_motion_share(stack, whole_cover_radius)
-        if opaque_share <= _MAX_OPAQUE_MOTION_SHARE:
-            stills, labels = _render_reveal_stills(
-                stack, raw_median, whole_cover_radius
+    if _above_static_noise_floor(raw_p99, raw_p995):
+        clean_stack, _ = _drop_fade_outliers(stack, raw_median)
+        interlace = _detect_spatial_interlace(clean_stack)
+        if interlace is not None:
+            t_std, recon_sigma = interlace
+            stills, labels = _render_spatial_interlace_stills(
+                clean_stack, t_std, recon_sigma
             )
             if stills:
                 return stills, labels
 
-    if len(stack) < _SHOT_SLIDE_WINDOW_FRAMES:
-        return [], []
-    diffs = np.abs(stack[1:].astype(np.float32) - stack[:-1].astype(np.float32)).mean(
-        axis=(1, 2, 3)
+    whole_score, whole_cover_radius, whole_see_through, local_see_through = (
+        _overlay_score_and_radius(stack)
     )
-    cuts = (
-        [0] + [i + 1 for i, d in enumerate(diffs) if d > _SHOT_CUT_DIFF] + [len(stack)]
-    )
-    windows: set[tuple[int, int]] = {
-        (a, b) for a, b in zip(cuts[:-1], cuts[1:]) if b - a >= _SHOT_MIN_WINDOW_FRAMES
-    }
-    for start in range(
-        0, len(stack) - _SHOT_SLIDE_WINDOW_FRAMES + 1, _SHOT_SLIDE_STRIDE
-    ):
-        end = start + _SHOT_SLIDE_WINDOW_FRAMES
-        if float(diffs[start : end - 1].max()) <= _SHOT_SLIDE_MAX_DIFF:
-            windows.add((start, end))
-    if not windows:
-        return [], []
 
-    h, w = stack.shape[1:3]
-    scale = min(1.0, _OVERLAY_WORK_MAX_DIM / max(h, w))
-    size = (max(_OVERLAY_PATCH, int(w * scale)), max(_OVERLAY_PATCH, int(h * scale)))
-    gray_stack = np.stack(
-        [
-            cv2.resize(
-                cv2.cvtColor(f, cv2.COLOR_BGR2GRAY), size, interpolation=cv2.INTER_AREA
+    has_video_source = container is not None or video_bytes is not None
+    owned_container: InputContainer | None = None
+    path_c_screen_cache: tuple[bool, float, float] | None = None
+
+    def _get_container_and_duration() -> tuple[InputContainer, float] | None:
+        nonlocal owned_container
+        if container is not None:
+            dur = _resolve_container_duration(container, total_duration)
+            return (container, dur) if dur > 0 else None
+        if video_bytes is None:
+            return None
+        if owned_container is None:
+            try:
+                opened = av.open(io.BytesIO(video_bytes))
+                if not isinstance(opened, InputContainer):
+                    opened.close()
+                    return None
+                owned_container = opened
+            except Exception:
+                logger.warning(
+                    "Failed to open video_bytes for Path C screening", exc_info=True
+                )
+                return None
+        dur = _resolve_container_duration(owned_container, total_duration)
+        return (owned_container, dur) if dur > 0 else None
+
+    def _run_path_c_screen() -> tuple[bool, float, float]:
+        nonlocal path_c_screen_cache
+        if path_c_screen_cache is not None:
+            return path_c_screen_cache
+        if not has_video_source or not _passes_alpha_pinch(stack):
+            path_c_screen_cache = (False, 0.0, 0.0)
+            return path_c_screen_cache
+        resolved = _get_container_and_duration()
+        if resolved is None:
+            path_c_screen_cache = (False, 0.0, 0.0)
+            return path_c_screen_cache
+        src_container, src_duration = resolved
+        fgr_c, flow_med = _screen_path_c_bursts(src_container, src_duration)
+        path_c_screen_cache = (fgr_c >= _PATH_C_MIN_FGR_C, fgr_c, flow_med)
+        return path_c_screen_cache
+
+    def _try_path_c(
+        *, require_hidden_slow: bool = False
+    ) -> tuple[list[bytes], list[str]]:
+        passed, _, flow_med = _run_path_c_screen()
+        if not passed:
+            return [], []
+        if require_hidden_slow and flow_med < _PATH_C_SLOW_MIN_FLOW_MED:
+            return [], []
+        resolved = _get_container_and_duration()
+        if resolved is None:
+            return [], []
+        src_container, src_duration = resolved
+        has_hidden_slow = _probe_hidden_slow(src_container, src_duration, flow_med)
+        if require_hidden_slow and not has_hidden_slow:
+            return [], []
+        return _render_path_c_exhibits(
+            src_container, src_duration, has_hidden_slow=has_hidden_slow
+        )
+
+    try:
+        path_a_gates_passed = (
+            _above_static_noise_floor(raw_p99, raw_p995)
+            and raw_p99 <= _MAX_RESIDUAL_P99
+            and whole_score >= _MIN_SCORE
+        )
+        has_hard_cut = (
+            _has_hard_scene_cut(stack, raw_median) if path_a_gates_passed else False
+        )
+        if path_a_gates_passed and not has_hard_cut:
+            opaque_share = _opaque_motion_share(stack, whole_cover_radius)
+            if opaque_share <= _MAX_OPAQUE_MOTION_SHARE:
+                slow_stills, slow_labels = _try_path_c(require_hidden_slow=True)
+                if slow_stills:
+                    return slow_stills, slow_labels
+                stills, labels = _render_reveal_stills(
+                    stack, raw_median, whole_cover_radius
+                )
+                if stills:
+                    return stills, labels
+
+        if len(stack) >= _SHOT_SLIDE_WINDOW_FRAMES:
+            diffs = np.abs(
+                stack[1:].astype(np.float32) - stack[:-1].astype(np.float32)
+            ).mean(axis=(1, 2, 3))
+            cuts = (
+                [0]
+                + [i + 1 for i, d in enumerate(diffs) if d > _SHOT_CUT_DIFF]
+                + [len(stack)]
             )
-            for f in stack
-        ]
-    ).astype(np.float32)
+            windows: set[tuple[int, int]] = {
+                (a, b)
+                for a, b in zip(cuts[:-1], cuts[1:])
+                if b - a >= _SHOT_MIN_WINDOW_FRAMES
+            }
+            for start in range(
+                0, len(stack) - _SHOT_SLIDE_WINDOW_FRAMES + 1, _SHOT_SLIDE_STRIDE
+            ):
+                end = start + _SHOT_SLIDE_WINDOW_FRAMES
+                if float(diffs[start : end - 1].max()) <= _SHOT_SLIDE_MAX_DIFF:
+                    windows.add((start, end))
 
-    candidates: list[tuple[float, int | None, int, int]] = []
-    for a, b in sorted(windows):
-        scored = _shot_overlay_score_with_radius(
-            stack[a:b],
-            gray_stack[a:b],
-            _SHOT_MIN_SCORE,
-            max_residual_p99=_MAX_RESIDUAL_P99,
-            max_opaque_share=_SHOT_MAX_OPAQUE_MOTION_SHARE,
-        )
-        if scored is not None:
-            score, radius = scored
-            candidates.append((score, radius, a, b))
+            if windows:
+                h, w = stack.shape[1:3]
+                scale = min(1.0, _OVERLAY_WORK_MAX_DIM / max(h, w))
+                size = (
+                    max(_OVERLAY_PATCH, int(w * scale)),
+                    max(_OVERLAY_PATCH, int(h * scale)),
+                )
+                gray_stack = np.stack(
+                    [
+                        cv2.resize(
+                            cv2.cvtColor(f, cv2.COLOR_BGR2GRAY),
+                            size,
+                            interpolation=cv2.INTER_AREA,
+                        )
+                        for f in stack
+                    ]
+                ).astype(np.float32)
 
-    candidates.sort(key=lambda item: item[0], reverse=True)
-    for _, radius, wa, wb in candidates:
-        win_stack = stack[wa:wb]
-        win_median = _temporal_median(win_stack)
-        stills, labels = _render_reveal_stills(
-            win_stack,
-            win_median,
-            radius,
-            max_paired_denoised=_SHOT_PAIRED_DENOISED_STILLS,
-        )
-        if stills:
-            return stills, labels
+                candidates: list[tuple[float, int | None, int, int]] = []
+                for a, b in sorted(windows):
+                    scored = _shot_overlay_score_with_radius(
+                        stack[a:b],
+                        gray_stack[a:b],
+                        _SHOT_MIN_SCORE,
+                        max_residual_p99=_MAX_RESIDUAL_P99,
+                        max_opaque_share=_SHOT_MAX_OPAQUE_MOTION_SHARE,
+                    )
+                    if scored is not None:
+                        score, radius = scored
+                        candidates.append((score, radius, a, b))
 
-    return [], []
+                candidates.sort(key=lambda item: item[0], reverse=True)
+                for _, radius, wa, wb in candidates:
+                    win_stack = stack[wa:wb]
+                    win_median = _temporal_median(win_stack)
+                    stills, labels = _render_reveal_stills(
+                        win_stack,
+                        win_median,
+                        radius,
+                        max_paired_denoised=_SHOT_PAIRED_DENOISED_STILLS,
+                    )
+                    if stills:
+                        path_c_stills, path_c_labels = _try_path_c()
+                        if path_c_stills:
+                            return path_c_stills, path_c_labels
+                        return stills, labels
+
+            if (
+                has_hard_cut
+                and whole_score >= _HARD_CUT_FALLBACK_MIN_SCORE
+                and min(whole_see_through, local_see_through)
+                >= _HARD_CUT_FALLBACK_MIN_SEE_THROUGH
+            ):
+                fallback_radius = (
+                    None
+                    if (
+                        whole_cover_radius is None
+                        and whole_see_through > local_see_through
+                    )
+                    else _OVERLAY_LOCAL_RADIUS
+                )
+                if (
+                    _opaque_motion_share(stack, fallback_radius)
+                    <= _MAX_OPAQUE_MOTION_SHARE
+                ):
+                    fallback_stills, fallback_labels = _render_reveal_stills(
+                        stack, raw_median, fallback_radius
+                    )
+                    if fallback_stills:
+                        return fallback_stills, fallback_labels
+
+        path_c_stills, path_c_labels = _try_path_c()
+        if path_c_stills:
+            return path_c_stills, path_c_labels
+
+        return [], []
+    finally:
+        if owned_container is not None:
+            owned_container.close()
 
 
-def build_general_overlay_images(frame_jpegs: list[bytes]) -> list[bytes]:
-    stills, _ = build_general_overlay_exhibits(frame_jpegs)
+def build_general_overlay_images(
+    frame_jpegs: list[bytes],
+    *,
+    container: InputContainer | None = None,
+    total_duration: float | None = None,
+    video_bytes: bytes | None = None,
+) -> list[bytes]:
+    stills, _ = build_general_overlay_exhibits(
+        frame_jpegs,
+        container=container,
+        total_duration=total_duration,
+        video_bytes=video_bytes,
+    )
     return stills

@@ -595,7 +595,8 @@ fn select_post_cases(kind: NotificationKind, cases: Vec<Case>) -> Vec<(Case, Ver
                 | NotificationKind::Like
                 | NotificationKind::Repost
                 | NotificationKind::ContactJoined
-                | NotificationKind::AddedToList => {
+                | NotificationKind::AddedToList
+                | NotificationKind::ListSubscription => {
                     unreachable!("{kind:?} is no post kind")
                 }
             }?;

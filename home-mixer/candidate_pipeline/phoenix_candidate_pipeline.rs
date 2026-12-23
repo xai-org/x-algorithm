@@ -86,6 +86,7 @@ use crate::filters::fair_share_ranking_filter::FairShareRankingFilter;
 use crate::filters::fav_holdout_filter::FavHoldoutFilter;
 use crate::filters::ineligible_subscription_filter::IneligibleSubscriptionFilter;
 use crate::filters::inventory_holdout_filter::InventoryHoldoutFilter;
+use crate::filters::licensed_gambling_content_filter::LicensedGamblingContentFilter;
 use crate::filters::new_user_min_engagement_filter::NewUserMinEngagementFilter;
 use crate::filters::new_user_soft_nsfw_filter::NewUserSoftNsfwFilter;
 use crate::filters::non_nsfw_consumer_soft_nsfw_filter::NonNsfwConsumerSoftNsfwFilter;
@@ -152,6 +153,7 @@ use crate::side_effects::response_diversity_stats_side_effect::ResponseDiversity
 use crate::side_effects::retrieval_candidates_kafka_side_effect::RetrievalCandidatesKafkaSideEffect;
 use crate::side_effects::scored_stats_side_effect::ScoredStatsSideEffect;
 use crate::side_effects::serendipity_stats_side_effect::SerendipityStatsSideEffect;
+use crate::side_effects::served_post_head_outputs_cache_side_effect::ServedPostHeadOutputsCacheSideEffect;
 use crate::side_effects::teacher_score_side_effect::TeacherScoreSideEffect;
 use crate::sources::cached_posts_source::CachedPostsSource;
 use crate::sources::phoenix_moe_source::PhoenixMOESource;
@@ -495,6 +497,7 @@ impl PhoenixCandidatePipeline {
             Box::new(PreviouslyServedPostsFilter),
             Box::new(ViewerMutedKeywordFilter::new()),
             Box::new(AuthorSocialgraphFilter),
+            Box::new(LicensedGamblingContentFilter),
             Box::new(VideoFilter),
             Box::new(TopicIdsFilter),
             Box::new(NewUserMinEngagementFilter),
@@ -604,7 +607,12 @@ impl PhoenixCandidatePipeline {
                     phoenix_request_cache_redis_atla_client,
                     phoenix_request_cache_redis_pdxa_client,
                 )),
-                Box::new(TeacherScoreSideEffect::new(teacher_cache_redis_client)),
+                Box::new(TeacherScoreSideEffect::new(
+                    teacher_cache_redis_client.clone(),
+                )),
+                Box::new(ServedPostHeadOutputsCacheSideEffect::new(
+                    teacher_cache_redis_client,
+                )),
                 Box::new(RecordDeviceAccountSideEffect::new(
                     device_accounts_redis_client,
                 )),

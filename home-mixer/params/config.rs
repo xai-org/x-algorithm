@@ -1,4 +1,5 @@
 pub const FS_PATH: &str = "/usr/local/config/features/home-mixer/main/rust_home_mixer.yml";
+pub const REGULATORY_FS_DIR: &str = "/usr/local/config/features/regulatory/main";
 pub const FS_EXPERIMENT_EXCLUDED_USER_IDS_PARAM: &str =
     "rust_home_mixer_experiment_excluded_user_ids";
 

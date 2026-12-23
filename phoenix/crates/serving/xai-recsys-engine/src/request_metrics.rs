@@ -13,13 +13,9 @@ use prometheus::{
 use tonic::{Request, Response, Status};
 
 use crate::admission::AdmissionController;
-
-pub fn latency_buckets_ms() -> Vec<f64> {
-    vec![
-        1.0, 2.0, 4.0, 7.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 115.0,
-        130.0, 150.0, 175.0, 200.0, 225.0, 250.0, 350.0, 500.0, 1000.0, 2500.0, 10000.0,
-    ]
-}
+pub use xai_recsys_grpc_middleware::{
+    extract_grpc_timeout, grpc_status_label, latency_buckets_ms, remaining_deadline_budget_us,
+};
 
 lazy_static! {
     pub static ref NUM_REQUESTS: IntCounterVec = register_int_counter_vec!(
@@ -258,28 +254,6 @@ pub fn record_not_ready_arrival(client: &str) {
     }
 }
 
-pub fn grpc_status_label(code: tonic::Code) -> &'static str {
-    match code {
-        tonic::Code::Ok => "ok",
-        tonic::Code::Cancelled => "cancelled",
-        tonic::Code::Unknown => "unknown",
-        tonic::Code::InvalidArgument => "invalid_argument",
-        tonic::Code::DeadlineExceeded => "deadline_exceeded",
-        tonic::Code::NotFound => "not_found",
-        tonic::Code::AlreadyExists => "already_exists",
-        tonic::Code::PermissionDenied => "permission_denied",
-        tonic::Code::ResourceExhausted => "resource_exhausted",
-        tonic::Code::FailedPrecondition => "failed_precondition",
-        tonic::Code::Aborted => "aborted",
-        tonic::Code::OutOfRange => "out_of_range",
-        tonic::Code::Unimplemented => "unimplemented",
-        tonic::Code::Internal => "internal",
-        tonic::Code::Unavailable => "unavailable",
-        tonic::Code::DataLoss => "data_loss",
-        tonic::Code::Unauthenticated => "unauthenticated",
-    }
-}
-
 pub fn status_code<T>(result: &tonic::Result<Response<T>>) -> tonic::Code {
     match result {
         Ok(_) => tonic::Code::Ok,
@@ -392,17 +366,6 @@ pub fn record_client_server_network_delay<T>(request: &Request<T>, client: &str)
         .observe(now_ms.saturating_sub(sent_ms) as f64);
 }
 
-pub fn remaining_deadline_budget_us(
-    grpc_timeout: Option<Duration>,
-    fallback_budget_us: Option<u64>,
-    elapsed_us: u64,
-) -> Option<u64> {
-    grpc_timeout
-        .map(|t| t.as_micros() as u64)
-        .or(fallback_budget_us)
-        .map(|budget| budget.saturating_sub(elapsed_us))
-}
-
 pub fn mpsc_backlog<T>(tx: &tokio::sync::mpsc::Sender<T>) -> i64 {
     tx.max_capacity().saturating_sub(tx.capacity()) as i64
 }
@@ -485,22 +448,6 @@ impl RequestLabels {
             start: Instant::now(),
         }
     }
-}
-
-pub fn extract_grpc_timeout<T>(request: &Request<T>) -> Option<Duration> {
-    let raw = request.metadata().get("grpc-timeout")?.to_str().ok()?;
-    let (value, unit) = raw.split_at(raw.len().checked_sub(1)?);
-    let n: u64 = value.parse().ok()?;
-    let d = match unit {
-        "H" => Duration::from_secs(n.checked_mul(3600)?),
-        "M" => Duration::from_secs(n.checked_mul(60)?),
-        "S" => Duration::from_secs(n),
-        "m" => Duration::from_millis(n),
-        "u" => Duration::from_micros(n),
-        "n" => Duration::from_nanos(n),
-        _ => return None,
-    };
-    Some(d)
 }
 
 pub fn record_grpc_timeout_presence(grpc_timeout: Option<Duration>) {

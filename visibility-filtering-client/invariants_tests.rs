@@ -561,7 +561,7 @@ const _: () = {
             == ThriftSafetyResultReason::GORE_AND_VIOLENCE_HIGH_PRECISION.0
     );
 
-    assert!(NotificationKind::VARIANTS.len() == 10);
+    assert!(NotificationKind::VARIANTS.len() == 11);
     assert!(NotificationKind::Follow.level().0 == ThriftSafetyLevel::NOTIFICATIONS_FOLLOW.0);
     assert!(PostKind::Mention.kind().level().0 == ThriftSafetyLevel::NOTIFICATIONS_WRITER_V2.0);
     assert!(PostKind::Reply.kind().level().0 == ThriftSafetyLevel::NOTIFICATIONS_WRITER_V2.0);
@@ -1138,7 +1138,7 @@ fn law_plan_evaluate_chunks_covers_all_indices_and_colocates_quotes() {
 fn law_notification_kinds_partition_wire_bijection_and_outcome_decode() {
     let nz = |v| NonZeroU64::new(v).unwrap();
 
-    let user_cases: [(Notification, NotificationKind, Option<u64>); 6] = [
+    let user_cases: [(Notification, NotificationKind, Option<u64>); 7] = [
         (
             Notification::Follow { actor_id: 1 },
             NotificationKind::Follow,
@@ -1173,6 +1173,11 @@ fn law_notification_kinds_partition_wire_bijection_and_outcome_decode() {
         (
             Notification::AddedToList { actor_id: 6 },
             NotificationKind::AddedToList,
+            None,
+        ),
+        (
+            Notification::ListSubscription { actor_id: 7 },
+            NotificationKind::ListSubscription,
             None,
         ),
     ];

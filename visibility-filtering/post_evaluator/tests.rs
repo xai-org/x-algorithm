@@ -784,7 +784,10 @@ async fn a_node_failed_for_one_request_author_of_a_repeated_tweet_fails_every_oc
 #[tokio::test]
 async fn run_preserves_order_duplicates_unresolved_tweets_and_labels() {
     let labels = sls_pb::SafetyLabelMap {
-        labels: std::collections::HashMap::from([(999_999, sls_pb::SafetyLabel::default())]),
+        labels: std::collections::HashMap::from([(
+            crate::models::SafetyLabelType::REGULATED_GOODS_GAMBLING.0,
+            sls_pb::SafetyLabel::default(),
+        )]),
     };
     let sources = InMemorySources::default()
         .tweet(2, 20)
@@ -825,20 +828,17 @@ async fn run_preserves_order_duplicates_unresolved_tweets_and_labels() {
         .outcomes
         .iter()
         .all(|outcome| response.hydration.safety_labels(outcome.tweet_id).is_some()));
-    assert!(!response
+    assert!(response
         .hydration
         .safety_labels(TweetId(2))
         .unwrap()
-        .labels
-        .is_empty());
-    assert!(Arc::ptr_eq(
+        .has_label(crate::models::SafetyLabelType::REGULATED_GOODS_GAMBLING));
+    assert_eq!(
         response
             .hydration
-            .safety_labels(response.outcomes[0].tweet_id)
-            .unwrap(),
+            .safety_labels(response.outcomes[0].tweet_id),
         response
             .hydration
-            .safety_labels(response.outcomes[2].tweet_id)
-            .unwrap()
-    ));
+            .safety_labels(response.outcomes[2].tweet_id),
+    );
 }

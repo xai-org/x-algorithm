@@ -1,7 +1,10 @@
 use super::{Role, Row, Subject};
 use crate::hydration::Hydrator::{BlockedByAuthor, Blocks, MuteRetweets, Mutes};
-use crate::models::LimitedEngagementReason;
-use crate::rules::fixtures::{allow, candidate, controlled_root, dropped, limited, limited_for};
+use crate::models::{LabelInterstitial, LimitedEngagementReason};
+use crate::rules::fixtures::{
+    allow, candidate, controlled_root, dropped, limited, limited_for, with_label_interstitial,
+};
+use crate::rules::SafetyLevel::ConversationFocalTweet;
 use xai_core_entities::entities::ConversationControlArm;
 use xai_visibility_filtering::models::FilteredReason;
 
@@ -17,7 +20,18 @@ pub(super) fn rows() -> Vec<Row> {
                     "viewer_blocks_author/drop",
                 ),
             )],
-            at: vec![],
+            at: vec![
+                (ConversationFocalTweet, Role::NonFollower, allow()),
+                (
+                    ConversationFocalTweet,
+                    Role::InnerQuoted(Box::new(Role::NonFollower)),
+                    with_label_interstitial(
+                        allow(),
+                        LabelInterstitial::ViewerBlocksAuthor,
+                        "viewer_blocks_author/interstitial",
+                    ),
+                ),
+            ],
         },
         Row {
             name: "viewer_mutes_author",
@@ -29,7 +43,23 @@ pub(super) fn rows() -> Vec<Row> {
                     "viewer_mutes_author/drop",
                 ),
             )],
-            at: vec![],
+            at: vec![
+                (ConversationFocalTweet, Role::NonFollower, allow()),
+                (
+                    ConversationFocalTweet,
+                    Role::InnerQuoted(Box::new(Role::NonFollower)),
+                    with_label_interstitial(
+                        allow(),
+                        LabelInterstitial::ViewerMutesAuthor,
+                        "viewer_mutes_author/interstitial",
+                    ),
+                ),
+                (
+                    ConversationFocalTweet,
+                    Role::InnerQuoted(Box::new(Role::Follower)),
+                    allow(),
+                ),
+            ],
         },
         Row {
             name: "viewer_blocks_and_mutes_author",

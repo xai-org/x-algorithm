@@ -12,7 +12,7 @@ from strato_http.queries.data_types import (
 )
 
 
-MENTION_HANDLE = re.compile(r"(?<!\w)@(\w{1,15})", re.ASCII)
+MENTION_HANDLE = re.compile(r"(?<!\w)@(\w{1,20})", re.ASCII)
 
 
 class AffiliatedBusiness(BaseModel):

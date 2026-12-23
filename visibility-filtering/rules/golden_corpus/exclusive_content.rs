@@ -2,7 +2,7 @@ use super::{Role, Row, Subject};
 use crate::hydration::Hydrator;
 use crate::models::{PostCandidate, SafetyLabelType};
 use crate::rules::fixtures::{allow, candidate, dropped, CandidateBuilder};
-use crate::rules::SafetyLevel::DesTweetDetail;
+use crate::rules::SafetyLevel::{ConversationFocalTweet, DesTweetDetail};
 use xai_visibility_filtering::models::FilteredReason;
 
 pub(super) fn rows() -> Vec<Row> {
@@ -104,6 +104,29 @@ pub(super) fn rows() -> Vec<Row> {
             expect: vec![(
                 Role::NonFollower,
                 dropped(FilteredReason::ExclusiveTweet, "exclusive_tweet/drop"),
+            )],
+            at: vec![(
+                ConversationFocalTweet,
+                Role::NonFollower,
+                dropped(
+                    FilteredReason::UnspecifiedReason,
+                    "author_blocks_viewer_exclusive_content/drop/unspecified",
+                ),
+            )],
+        },
+        Row {
+            name: "exclusive_root_author_blocks_viewer",
+            subject: Subject::Post(exclusive_candidate(
+                candidate()
+                    .with_edge(Hydrator::SuperFollowsExclusive)
+                    .root_author_blocks_viewer(),
+            )),
+            expect: vec![(
+                Role::NonFollower,
+                dropped(
+                    FilteredReason::UnspecifiedReason,
+                    "root_author_blocks_viewer_exclusive_content/drop/unspecified",
+                ),
             )],
             at: vec![],
         },
