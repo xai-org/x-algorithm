@@ -11,6 +11,9 @@ use tonic::metadata::MetadataMap;
 use tonic::{Request, Response, Status};
 use xai_dark_traffic::RejectDarkTrafficLayer;
 use xai_grpc_compression::GrpcZstdLayer;
+use xai_visibility_common::client_rpc::{
+    HTTP2_INITIAL_CONNECTION_WINDOW_SIZE, HTTP2_INITIAL_STREAM_WINDOW_SIZE,
+};
 use xai_visibility_filtering_proto as vf_pb;
 use xai_x_rpc::grpc_client::TlsMode;
 use xai_x_service_builder::{XService, XServiceBuilder};
@@ -41,6 +44,9 @@ pub async fn serve<S: XService<Config = Option<MetadataMap>>>(
         .datacenter(args.datacenter)
         .otel_endpoint(args.otel_endpoint)
         .with_tls(TlsMode::server_mtls_from_env()?)
+        .with_initial_stream_window_size(HTTP2_INITIAL_STREAM_WINDOW_SIZE)
+        .with_initial_connection_window_size(HTTP2_INITIAL_CONNECTION_WINDOW_SIZE)
+        .with_http2_adaptive_window(false)
         .with_reflection(vf_pb::FILE_DESCRIPTOR_SET)
         .with_layer(dark_traffic_setup::resolve_layer())
         .with_layer(RejectDarkTrafficLayer::from_env())

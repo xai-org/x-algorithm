@@ -24,6 +24,8 @@ GEMMA_PTOS_REALTIME = "oai-gemma4-26b-ptos-realtime"
 
 HIGH_FAV_THRESHOLD = 128
 
+DELUXE_CATEGORY_REASONING_MIN_FAV = 128
+
 SAFETY_PTOS_SPECIAL_VIDEO = "safety_ptos_special_video"
 TOPIC_SPECIAL_VIDEO = "safety-ptos-special-video"
 SAFETY_PTOS_GENERAL_OVERLAY_VIDEO = "safety_ptos_general_overlay_video"

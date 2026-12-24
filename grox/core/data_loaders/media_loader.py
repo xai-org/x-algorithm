@@ -542,13 +542,13 @@ class MediaLoader:
 
     @classmethod
     async def _download_video(
-        cls, url: str, fallback_on_cdn_5xx: bool = False
+        cls, url: str, fallback_on_cdn_error: bool = False
     ) -> tuple[bytes | None, str]:
         ton_url = cls._ton_vid_url(url)
         try:
             video_bytes = await cls._download(url)
         except httpx.HTTPStatusError as e:
-            if not fallback_on_cdn_5xx or e.response.status_code < 500 or not ton_url:
+            if not fallback_on_cdn_error or e.response.status_code < 500 or not ton_url:
                 raise
             logger.warning(
                 f"video returned HTTP {e.response.status_code}, falling back to internal blobstore: {ton_url}"
@@ -559,6 +559,21 @@ class MediaLoader:
                     **cls._metrics_attributes(),
                     "status": str(e.response.status_code),
                 },
+            )
+            video_bytes = None
+        except httpx.TransportError as e:
+            if (
+                not fallback_on_cdn_error
+                or isinstance(e, httpx.PoolTimeout)
+                or not ton_url
+            ):
+                raise
+            err_type = type(e).__name__
+            logger.warning(
+                f"video CDN request failed with {err_type}, falling back to internal blobstore: {ton_url}"
+            )
+            Metrics.counter("media_loader.hydrate_video_ton_fallback.count").add(
+                1, attributes={**cls._metrics_attributes(), "status": err_type}
             )
             video_bytes = None
         if not video_bytes and ton_url:
@@ -631,7 +646,7 @@ class MediaLoader:
         )
         try:
             video_bytes, url = await cls._download_video(
-                candidate_urls[0], fallback_on_cdn_5xx=high_bitrate
+                candidate_urls[0], fallback_on_cdn_error=high_bitrate
             )
             if not video_bytes:
                 Metrics.counter("media_loader.hydrate_video_failed.count").add(

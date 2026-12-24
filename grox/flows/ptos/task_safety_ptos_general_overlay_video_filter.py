@@ -3,10 +3,10 @@ from typing import override
 
 from monitor.metrics import Metrics
 
-from grox.config.config import grox_config
 from grox.core.data_loaders.data_types import Post
 from grox.core.schedules.types import TaskContext
 from grox.core.tasks.task_filters import TaskFilterWithPost
+from grox.flows.ptos.constants import HIGH_FAV_THRESHOLD
 from grox.flows.ptos.task_safety_ptos_special_video_filter import (
     is_general_overlay_rollout_post,
     special_video_candidates,
@@ -26,10 +26,7 @@ class TaskSafetyPtosGeneralOverlayVideoFilter(TaskFilterWithPost):
         videos = special_video_candidates(post)
         if not videos:
             return cls._skip(post, "no_video")
-        if (
-            post.get_fav_count()
-            < grox_config.media_hydration.deluxe_fav_count_threshold
-        ):
+        if post.get_fav_count() < HIGH_FAV_THRESHOLD:
             return cls._skip(post, "not_high_fav")
         if not is_general_overlay_rollout_post(post.id):
             return cls._skip(post, "sampled_out")

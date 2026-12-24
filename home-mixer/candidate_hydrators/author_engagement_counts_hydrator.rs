@@ -26,7 +26,7 @@ impl AuthorEngagementCountsHydrator {
             client,
             cache: build_moka_cache(MokaCacheConfig {
                 size: 1_000_000,
-                ttl: Duration::from_secs(60),
+                ttl: Duration::from_secs(180),
             }),
         }
     }

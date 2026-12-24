@@ -1,4 +1,4 @@
-// mirrored from config feature-switch defaults; last sync 2026-12-22T16:00:30Z
+// mirrored from config feature-switch defaults; last sync 2026-12-23T16:00:33Z
 use xai_feature_switches::param;
 
 param!(
@@ -126,7 +126,9 @@ param!(
         "Experiment16Fou:DENSE_WITH_LONG_DWELL_HOME_EXCURSION".to_string(),
         "Experiment5Fou:DENSE_WITH_LONG_DWELL_HOME_EXCURSION_ALL_COVERED_FT_HISTORY".to_string(),
         "Experiment23Fou:DENSE_WITH_LONG_DWELL_HOME_EXCURSION_ALL_COVERED_FT_HISTORY".to_string(),
-        "Experiment28Fou:DENSE_WITH_LONG_DWELL_HOME_EXCURSION_ALL_COVERED_FT_HISTORY".to_string()
+        "Experiment28Fou:DENSE_WITH_LONG_DWELL_HOME_EXCURSION_ALL_COVERED_FT_HISTORY".to_string(),
+        "Experiment24Fou:DENSE_WITH_LONG_DWELL_HOME_EXCURSION_ALL_COVERED_FT_HISTORY".to_string(),
+        "Experiment7Fou:DENSE_WITH_LONG_DWELL_HOME_EXCURSION_ALL_COVERED_FT_HISTORY".to_string()
     ]
 );
 param!(
@@ -871,6 +873,12 @@ param!(
     RescoreCachedPostsAlways,
     bool,
     "rust_home_mixer_rescore_cached_posts_always",
+    false
+);
+param!(
+    RescoreCachedPostsAfterDontLike,
+    bool,
+    "rust_home_mixer_rescore_cached_posts_after_dont_like",
     false
 );
 param!(

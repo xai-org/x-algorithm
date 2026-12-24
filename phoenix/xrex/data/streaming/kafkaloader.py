@@ -1146,6 +1146,33 @@ def inspect_prepared_batch(
     )
 
 
+_UNSET = object()
+
+
+class _locked_cached_property(cached_property):
+    def __init__(self, func):
+        super().__init__(func)
+        self._lock = threading.Lock()
+
+    def __get__(self, instance, owner=None):
+        if instance is None:
+            return self
+        name = self.attrname
+        if name is None:
+            raise TypeError(
+                "Cannot use _locked_cached_property instance without calling __set_name__ on it."
+            )
+        val = instance.__dict__.get(name, _UNSET)
+        if val is not _UNSET:
+            return val
+        with self._lock:
+            val = instance.__dict__.get(name, _UNSET)
+            if val is _UNSET:
+                val = self.func(instance)
+                instance.__dict__[name] = val
+            return val
+
+
 @configclass
 class PhoenixKafkaDataset(PhoenixDataset):
     name: str = ""
@@ -1500,7 +1527,7 @@ class PhoenixKafkaDataset(PhoenixDataset):
 
         return example
 
-    @cached_property
+    @_locked_cached_property
     def _history_url_lookup(self) -> HistoryUrlEmbeddingLookup | None:
         if self.history_url_page_slots > 1 and not self.history_url_ranked_pages:
             raise ValueError(
@@ -1533,7 +1560,7 @@ class PhoenixKafkaDataset(PhoenixDataset):
             required=self.history_url_embedding_required,
         )
 
-    @cached_property
+    @_locked_cached_property
     def _candidate_mm_lookup(self) -> HistoryUrlEmbeddingLookup | None:
         if not self.candidate_mm_embedding_model_version:
             return None
@@ -1562,7 +1589,7 @@ class PhoenixKafkaDataset(PhoenixDataset):
             name="Candidate MM embeddings",
         )
 
-    @cached_property
+    @_locked_cached_property
     def _teacher_ad_tables(self) -> teacher_ad.TeacherAdTable | teacher_ad.TeacherAdChain | None:
         table = self._load_teacher_ad_table()
         if (

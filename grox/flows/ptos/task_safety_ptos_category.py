@@ -6,6 +6,10 @@ from grox.core.schedules.types import TaskContext
 from grox.flows.ptos.state import SafetyPostAnnotations, SafetyPtosState
 from grox.core.data_loaders.data_types import Post
 from grox.flows.ptos.classifier import SafetyPtosCategoryClassifier
+from grox.flows.ptos.constants import (
+    DELUXE_CATEGORY_REASONING_MIN_FAV,
+    SAFETY_PTOS_DELUXE,
+)
 from grox.config.config import ModelName
 from grox.flows.ptos.mode import SafetyPtosMode
 from grox.flows.ptos.prior_nsfw import post_is_already_flagged_nsfw
@@ -19,31 +23,50 @@ class TaskSafetyPtosCategoryDetection(TaskWithPost):
             ModelName.GROK_4_MINI_CRITICAL_SAFETY,
             mode=SafetyPtosMode.STANDARD,
             use_gemma=True,
+            use_reasoning=False,
         ),
         SafetyPtosMode.DELUXE: SafetyPtosCategoryClassifier(
             ModelName.GROK_4_1_FAST_HEDGEHOG_CRITICAL,
             mode=SafetyPtosMode.DELUXE,
             use_gemma=False,
+            use_reasoning=True,
         ),
         SafetyPtosMode.RECOVERY: SafetyPtosCategoryClassifier(
             ModelName.GROK_4_1_FAST_HEDGEHOG,
             mode=SafetyPtosMode.RECOVERY,
             use_gemma=True,
+            use_reasoning=False,
         ),
         SafetyPtosMode.BACKFILL: SafetyPtosCategoryClassifier(
-            ModelName.GROK_X_ALGO_EXTRA, mode=SafetyPtosMode.BACKFILL, use_gemma=False
+            ModelName.GROK_X_ALGO_EXTRA,
+            mode=SafetyPtosMode.BACKFILL,
+            use_gemma=False,
+            use_reasoning=False,
         ),
         SafetyPtosMode.LIVE_CLUSTER_ANCHORS: SafetyPtosCategoryClassifier(
             ModelName.GROK_4_MINI_CRITICAL_SAFETY,
             mode=SafetyPtosMode.LIVE_CLUSTER_ANCHORS,
             use_gemma=True,
+            use_reasoning=False,
         ),
     }
+    deluxe_low_fav_classifier = SafetyPtosCategoryClassifier(
+        ModelName.GROK_4_1_FAST_HEDGEHOG_CRITICAL,
+        mode=SafetyPtosMode.DELUXE,
+        use_gemma=False,
+        use_reasoning=False,
+    )
 
     @classmethod
     async def _exec_with_post(cls, ctx: TaskContext, post: Post) -> None:
         mode = SafetyPtosMode.from_task_type(ctx.payload.task_type)
-        active_classifier = cls.classifiers[mode]
+        low_fav = (
+            ctx.payload.task_type == SAFETY_PTOS_DELUXE
+            and post.get_fav_count() < DELUXE_CATEGORY_REASONING_MIN_FAV
+        )
+        active_classifier = (
+            cls.deluxe_low_fav_classifier if low_fav else cls.classifiers[mode]
+        )
         metric_prefix = (
             "task.safety_ptos_deluxe_category"
             if mode.is_deluxe

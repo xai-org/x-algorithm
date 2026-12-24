@@ -23,7 +23,6 @@ def new_context() -> ScheduleContext:
         resp_queue=manager.Queue(),
         shutdown_event=manager.Event(),
         queue_connection_shutdown_event=manager.Event(),
-        task_failure_event=manager.Event(),
     )
 
 

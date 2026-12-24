@@ -2,11 +2,13 @@ from typing import override
 
 from monitor.metrics import Metrics
 
-from grox.config.config import grox_config
 from grox.core.data_loaders.data_types import Post, Video
 from grox.core.schedules.types import TaskContext
 from grox.core.tasks.task_filters import TaskFilterWithPost
-from grox.flows.ptos.constants import GENERAL_OVERLAY_VIDEO_ROLLOUT_PCT
+from grox.flows.ptos.constants import (
+    GENERAL_OVERLAY_VIDEO_ROLLOUT_PCT,
+    HIGH_FAV_THRESHOLD,
+)
 
 _METRIC_PREFIX = "task.safety_ptos_special_video_filter"
 
@@ -59,10 +61,7 @@ class TaskSafetyPtosSpecialVideoFilter(TaskFilterWithPost):
             return "no_user"
         if not videos:
             return "no_video"
-        if (
-            post.get_fav_count()
-            < grox_config.media_hydration.deluxe_fav_count_threshold
-        ):
+        if post.get_fav_count() < HIGH_FAV_THRESHOLD:
             return "not_high_fav"
         if is_general_overlay_rollout_post(post.id):
             return "migrated_to_general_overlay"

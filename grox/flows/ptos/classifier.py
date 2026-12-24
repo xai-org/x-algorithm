@@ -112,10 +112,12 @@ class SafetyPtosCategoryClassifier:
         model_name: str,
         mode: SafetyPtosMode,
         use_gemma: bool = False,
+        use_reasoning: bool = False,
     ):
         self.mode = mode
         self.deluxe = mode.is_deluxe
         self.use_gemma = use_gemma
+        self.use_reasoning = use_reasoning
         vlm_config = grox_config.get_model(model_name)
         self.llm = VisionSampler(GrokModelConfig(**vlm_config.model_dump()))
 
@@ -127,7 +129,7 @@ class SafetyPtosCategoryClassifier:
         convo = Conversation(conversation_id=uuid.uuid4().hex)
         content = safety_ptos_prompt()
 
-        if self.deluxe:
+        if self.use_reasoning:
             content = _strip_thinking_restrictions(content)
         convo.messages.append(Message(role=Role.SYSTEM, content=[content]))
 
@@ -141,7 +143,7 @@ class SafetyPtosCategoryClassifier:
         )
         convo.messages.append(user_msg)
 
-        if self.deluxe:
+        if self.use_reasoning:
             convo.messages.append(Message(role=Role.ASSISTANT, content=[]))
         else:
             convo.messages.append(

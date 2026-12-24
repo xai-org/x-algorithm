@@ -29,7 +29,6 @@ class Dispatcher:
         self._queue_connection_shutdown_event: Event = self.context[
             "queue_connection_shutdown_event"
         ]
-        self._task_failure_event: Event = self.context["task_failure_event"]
         self._process = None
 
     def _is_shutdown(self) -> bool:
@@ -153,8 +152,6 @@ class Dispatcher:
                         1, attributes={"origin": origin or "unknown"}
                     )
                     self._task_generator.on_terminal_failure(result)
-                    if grox_config.stop_on_task_failure:
-                        self._task_failure_event.set()
                     if origin is None:
                         logger.warning(
                             f"No origin found for task {task.payload_id}, skipping ack"

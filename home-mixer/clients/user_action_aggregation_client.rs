@@ -263,6 +263,7 @@ impl UserActionAggregationClient for ProdUserActionAggregationClient {
                 response_format: response_format as i32,
                 request_id,
                 seed_post_id: None,
+                client_video_watches: Vec::new(),
             }],
             client_id: "xai-home-mixer".to_string(),
             model_type: model_type as i32,

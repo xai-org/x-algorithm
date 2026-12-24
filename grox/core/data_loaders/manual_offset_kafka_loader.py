@@ -112,8 +112,6 @@ class ManualOffsetKafkaLoader(KafkaLoader):
     @override
     async def ack(self, mid: str, success: bool = True):
         self._handed_out.discard(mid)
-        if not success and grox_config.stop_on_task_failure:
-            self._shutdown_event.set()
         if success or not self._shutdown_event.is_set():
             self._unfinished.pop(mid, None)
             self._unfinished_since.pop(mid, None)

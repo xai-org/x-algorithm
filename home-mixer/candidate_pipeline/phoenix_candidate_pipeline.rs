@@ -109,6 +109,7 @@ use crate::params;
 use crate::query_hydrators::blocked_user_ids_query_hydrator::BlockedUserIdsQueryHydrator;
 use crate::query_hydrators::cached_posts_query_hydrator::CachedPostsQueryHydrator;
 use crate::query_hydrators::cross_account_seen_query_hydrator::CrossAccountSeenQueryHydrator;
+use crate::query_hydrators::dont_like_rescore_query_hydrator::DontLikeRescoreQueryHydrator;
 use crate::query_hydrators::explicit_engagement_signals_query_hydrator::ExplicitEngagementSignalsQueryHydrator;
 use crate::query_hydrators::followed_grok_topics_query_hydrator::FollowedGrokTopicsQueryHydrator;
 use crate::query_hydrators::followed_starter_packs_query_hydrator::FollowedStarterPacksQueryHydrator;
@@ -245,6 +246,7 @@ use xai_x_rpc::wily_lookup_service::ShardCoordinate;
 
 pub struct PhoenixCandidatePipeline {
     query_hydrators: Vec<Box<dyn QueryHydrator<ScoredPostsQuery>>>,
+    dependent_query_hydrators: Vec<Box<dyn QueryHydrator<ScoredPostsQuery>>>,
     sources: Vec<Box<dyn Source<ScoredPostsQuery, PostCandidate>>>,
     hydrators: SharedHydrators<ScoredPostsQuery, PostCandidate>,
     filters: Vec<Box<dyn Filter<ScoredPostsQuery, PostCandidate>>>,
@@ -620,6 +622,7 @@ impl PhoenixCandidatePipeline {
 
         PhoenixCandidatePipeline {
             query_hydrators,
+            dependent_query_hydrators: vec![Box::new(DontLikeRescoreQueryHydrator)],
             hydrators: Arc::new(hydrators),
             filters,
             sources,
@@ -1219,6 +1222,10 @@ impl PhoenixCandidatePipeline {
 impl CandidatePipeline<ScoredPostsQuery, PostCandidate> for PhoenixCandidatePipeline {
     fn query_hydrators(&self) -> &[Box<dyn QueryHydrator<ScoredPostsQuery>>] {
         &self.query_hydrators
+    }
+
+    fn dependent_query_hydrators(&self) -> &[Box<dyn QueryHydrator<ScoredPostsQuery>>] {
+        &self.dependent_query_hydrators
     }
 
     fn sources(&self) -> &[Box<dyn Source<ScoredPostsQuery, PostCandidate>>] {

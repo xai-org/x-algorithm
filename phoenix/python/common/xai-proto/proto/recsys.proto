@@ -143,6 +143,8 @@ message GenderAgeCountryTaxonomies {
   uint32 layout_version = 1;
   repeated fixed64 taxonomy_ids = 2;
   repeated float values = 3;
+  repeated fixed64 advertiser_ids = 4;
+  repeated float advertiser_values = 5;
 }
 
 message GenderAgeCountryPost {
@@ -2296,6 +2298,9 @@ enum UaasProductSurface {
 }
 
 message FetchAggregatedUserActionRequest {
+  reserved 9, 10;
+  reserved "include_semantic_ids", "use_sequence_cache";
+
   int64 user_id = 1;
   uint32 window_time_ms = 2;
   UserActionAggregationType aggregation_type = 3;
@@ -2304,6 +2309,12 @@ message FetchAggregatedUserActionRequest {
   ResponseFormat response_format = 6;
   optional int64 request_id = 7;
   optional uint64 seed_post_id = 8;
+  repeated ClientVideoWatch client_video_watches = 11;
+}
+
+message ClientVideoWatch {
+  fixed64 tweet_id = 1;
+  fixed32 watch_time_ms = 2;
 }
 
 message FetchAggregatedUserActionRequests {

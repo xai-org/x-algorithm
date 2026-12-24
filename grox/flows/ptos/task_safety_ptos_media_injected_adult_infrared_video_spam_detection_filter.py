@@ -3,10 +3,10 @@ from typing import override
 
 from monitor.metrics import Metrics
 
-from grox.config.config import grox_config
 from grox.core.data_loaders.data_types import Post, Video
 from grox.core.schedules.types import TaskContext
 from grox.core.tasks.task_filters import TaskFilterWithPost
+from grox.flows.ptos.constants import HIGH_FAV_THRESHOLD
 from grox.flows.ptos.prior_nsfw import post_is_already_flagged_nsfw
 
 logger = logging.getLogger(__name__)
@@ -43,10 +43,7 @@ class TaskSafetyPtosMediaInjectedAdultInfraredVideoSpamDetectionFilter(
         videos = post_videos(post)
         if not videos:
             return cls._skip(post, "no_video")
-        if (
-            post.get_fav_count()
-            < grox_config.media_hydration.deluxe_fav_count_threshold
-        ):
+        if post.get_fav_count() < HIGH_FAV_THRESHOLD:
             return cls._skip(post, "not_high_fav")
         if await post_is_already_flagged_nsfw(ctx, post):
             return cls._skip(post, "already_nsfw")

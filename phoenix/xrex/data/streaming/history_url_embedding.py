@@ -6,6 +6,7 @@ import collections
 import dataclasses
 import logging
 import os
+import random
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -25,7 +26,107 @@ _ERROR_BACKOFF_S = 10.0
 _LOG_INTERVAL_S = 300.0
 _XDS_DISCOVERY_TIMEOUT_S = 60.0
 _XDS_DISCOVERY_POLL_INTERVAL_S = 0.5
+_XDS_STARTUP_JITTER_S = 2.0
 _XDS_BOOTSTRAP_ENVS = ("GRPC_XDS_BOOTSTRAP", "GRPC_XDS_BOOTSTRAP_CONFIG")
+
+_SHARED_CLIENTS_LOCK = threading.Lock()
+_SHARED_CLIENTS: dict[tuple[object, str, str, float], MGetClient] = {}
+
+
+def _wait_for_xds_endpoints(
+    client: object,
+    *,
+    cache: str,
+    dc: str,
+    source: str,
+    name: str,
+    discovery_timeout: float,
+    discovery_poll_interval: float,
+    required: bool,
+) -> int:
+    start = time.monotonic()
+    deadline = start + max(discovery_timeout, 0.0)
+    endpoints = client.endpoint_count()
+    while endpoints == 0 and time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            break
+        time.sleep(min(discovery_poll_interval, remaining))
+        endpoints = client.endpoint_count()
+    if endpoints == 0:
+        waited_s = time.monotonic() - start
+        if required:
+            raise RuntimeError(
+                f"xDS discovery found no endpoints for Dragonfly {cache!r} in {dc!r} with the "
+                f"{source} bootstrap after {waited_s:.1f}s; check its discovery server"
+            )
+        rank_logger.warning(
+            "%s cache %s (%s, bootstrap %s): no endpoints after %.1fs, starting without "
+            "them; lookups read zeros until discovery delivers endpoints",
+            name,
+            cache,
+            dc,
+            source,
+            waited_s,
+        )
+    else:
+        rank_logger.info(
+            "%s cache %s (%s, bootstrap %s): %d endpoints",
+            name,
+            cache,
+            dc,
+            source,
+            endpoints,
+        )
+    return endpoints
+
+
+def _get_or_create_xds_client(
+    cache: str,
+    dc: str,
+    timeout_s: float,
+    *,
+    discovery_timeout: float,
+    discovery_poll_interval: float,
+    startup_jitter: float,
+    required: bool,
+    name: str,
+) -> MGetClient:
+    source = next((env for env in _XDS_BOOTSTRAP_ENVS if os.environ.get(env)), "no")
+    client_cls = rust_ext.load("xai_recsys_kafka_reader").XdsRedisMget
+    key = (client_cls, cache, dc, timeout_s)
+    with _SHARED_CLIENTS_LOCK:
+        cached = _SHARED_CLIENTS.get(key)
+        if cached is not None:
+            if required and cached.endpoint_count() == 0:
+                _wait_for_xds_endpoints(
+                    cached,
+                    cache=cache,
+                    dc=dc,
+                    source=source,
+                    name=name,
+                    discovery_timeout=discovery_timeout,
+                    discovery_poll_interval=discovery_poll_interval,
+                    required=True,
+                )
+            return cached
+        if startup_jitter > 0.0 and discovery_timeout > 0.0:
+            delay_s = random.uniform(0.0, startup_jitter)
+            if delay_s > 0.0:
+                time.sleep(delay_s)
+        client = client_cls(cache, dc, timeout_s)
+        _wait_for_xds_endpoints(
+            client,
+            cache=cache,
+            dc=dc,
+            source=source,
+            name=name,
+            discovery_timeout=discovery_timeout,
+            discovery_poll_interval=discovery_poll_interval,
+            required=required,
+        )
+        _SHARED_CLIENTS[key] = client
+        return client
 
 
 DEFAULT_MODEL_VERSION = "v8_2"
@@ -122,6 +223,7 @@ class HistoryUrlEmbeddingLookup:
         name: str = "History URL embeddings",
         discovery_timeout_s: float | None = None,
         discovery_poll_interval_s: float | None = None,
+        startup_jitter_s: float | None = None,
         required: bool = True,
     ) -> HistoryUrlEmbeddingLookup:
         discovery_timeout = (
@@ -132,42 +234,17 @@ class HistoryUrlEmbeddingLookup:
             if discovery_poll_interval_s is None
             else discovery_poll_interval_s
         )
-        source = next((name for name in _XDS_BOOTSTRAP_ENVS if os.environ.get(name)), "no")
-        start = time.monotonic()
-        client = rust_ext.load("xai_recsys_kafka_reader").XdsRedisMget(cache, dc, timeout_s)
-        deadline = start + max(discovery_timeout, 0.0)
-        endpoints = client.endpoint_count()
-        while endpoints == 0 and time.monotonic() < deadline:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
-                break
-            time.sleep(min(discovery_poll_interval, remaining))
-            endpoints = client.endpoint_count()
-        if endpoints == 0:
-            waited_s = time.monotonic() - start
-            if required:
-                raise RuntimeError(
-                    f"xDS discovery found no endpoints for Dragonfly {cache!r} in {dc!r} with the "
-                    f"{source} bootstrap after {waited_s:.1f}s; check its discovery server"
-                )
-            rank_logger.warning(
-                "%s cache %s (%s, bootstrap %s): no endpoints after %.1fs, starting without "
-                "them; lookups read zeros until discovery delivers endpoints",
-                name,
-                cache,
-                dc,
-                source,
-                waited_s,
-            )
-        else:
-            rank_logger.info(
-                "%s cache %s (%s, bootstrap %s): %d endpoints",
-                name,
-                cache,
-                dc,
-                source,
-                endpoints,
-            )
+        startup_jitter = _XDS_STARTUP_JITTER_S if startup_jitter_s is None else startup_jitter_s
+        client = _get_or_create_xds_client(
+            cache,
+            dc,
+            timeout_s,
+            discovery_timeout=discovery_timeout,
+            discovery_poll_interval=discovery_poll_interval,
+            startup_jitter=startup_jitter,
+            required=required,
+            name=name,
+        )
         return cls(
             client,
             cache_entries,

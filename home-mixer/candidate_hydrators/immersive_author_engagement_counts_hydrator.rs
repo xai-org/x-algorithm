@@ -15,7 +15,7 @@ use xai_recsys_proto::EngagementCounts;
 
 const CANDIDATES_METRIC: &str = "ImmersiveAuthorEngagementCountsHydrator.candidates";
 const CACHE_SIZE: u64 = 500_000;
-const CACHE_TTL: Duration = Duration::from_secs(60);
+const CACHE_TTL: Duration = Duration::from_secs(180);
 
 pub fn is_immersive_video_candidate(candidate: &PostCandidate) -> bool {
     candidate.min_video_duration_ms.is_some_and(|ms| ms > 0)

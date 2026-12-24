@@ -255,7 +255,6 @@ class GroxConfig(BaseSettings):
     logging: LoggingConfig = LoggingConfig()
     periodic_gc: PeriodicGcConfig = PeriodicGcConfig()
     shutdown_drain_timeout: float = 300
-    stop_on_task_failure: bool = False
     models: dict[str, ModelConfig] = Field(default_factory=dict)
     embedding_models: dict[str, EmbeddingModelConfig] = Field(default_factory=dict)
     eapi_models: dict[str, EapiModelConfig] = Field(default_factory=dict)

@@ -13,7 +13,7 @@ use xai_organic_engagement_counts::shipped;
 use xai_recsys_proto::EngagementCounts;
 use xai_redis_client::{MgetRaw, XdsRedisClient, XdsRedisConfig};
 
-const MGET_NODE_TIMEOUT: Duration = Duration::from_millis(150);
+const MGET_NODE_TIMEOUT: Duration = Duration::from_millis(80);
 const DECODE_THREADS: usize = 8;
 
 pub fn immersive_video_author_counts_group() -> FeatureGroup {

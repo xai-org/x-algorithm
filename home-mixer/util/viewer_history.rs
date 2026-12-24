@@ -1,12 +1,13 @@
 use arrow::array::{Array, BooleanArray, FixedSizeListArray, Int32Array, Int64Array};
 use arrow::ipc::reader::StreamReader;
 use std::collections::{HashMap, HashSet};
-use xai_recsys_proto::ActionName;
+use xai_recsys_proto::{ActionName, ProductSurface};
 use xai_vm_ranker_proto::experiment::{HistoryTopics, L2TopicCount};
 
 const COL_AUTHOR_ID: &str = "authorId";
 const COL_ACTION_NAME_MULTI_HOT: &str = "actionNameMultiHot";
 const COL_IMPRESSED_TIME_MS: &str = "impressedTimeMs";
+const COL_PRODUCT_SURFACE: &str = "productSurface";
 const COL_SEMANTIC_ID: &str = "semanticId";
 const COL_POST_LANGUAGE_CODE: &str = "postLanguageCode";
 
@@ -136,6 +137,42 @@ pub fn engaged_history_topics(
         oldest_row_ms,
         language_counts,
     })
+}
+
+pub fn latest_dont_liked_impression_ms(columnar_sequence: &bytes::Bytes) -> Option<i64> {
+    let reader =
+        StreamReader::try_new(std::io::Cursor::new(columnar_sequence.as_ref()), None).ok()?;
+    let dont_like = ActionName::ClientTweetNotInterestedIn as usize;
+    let mut latest_ms: Option<i64> = None;
+    for batch in reader {
+        let batch = batch.ok()?;
+        let multi_hot = batch
+            .column_by_name(COL_ACTION_NAME_MULTI_HOT)?
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()?;
+        let hot_values = multi_hot.values().as_any().downcast_ref::<BooleanArray>()?;
+        let vocab = multi_hot.value_length() as usize;
+        if dont_like >= vocab {
+            continue;
+        }
+        let impressed_ms = batch
+            .column_by_name(COL_IMPRESSED_TIME_MS)?
+            .as_any()
+            .downcast_ref::<Int64Array>()?;
+        let surfaces = batch
+            .column_by_name(COL_PRODUCT_SURFACE)?
+            .as_any()
+            .downcast_ref::<Int32Array>()?;
+        let newest_in_batch = (0..batch.num_rows())
+            .filter(|&row| {
+                hot_values.value(row * vocab + dont_like)
+                    && surfaces.value(row) == ProductSurface::HomeTimelineRanking as i32
+            })
+            .map(|row| impressed_ms.value(row))
+            .max();
+        latest_ms = latest_ms.max(newest_in_batch);
+    }
+    latest_ms
 }
 
 fn is_engaged(hot_values: &BooleanArray, base: usize, vocab: usize) -> bool {

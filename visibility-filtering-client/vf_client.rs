@@ -265,9 +265,7 @@ fn vf_xds_listener(override_value: Option<&str>) -> String {
 fn make_vf_client(
     channel: VisibilityChannel,
 ) -> VisibilityFilteringServiceClient<VisibilityChannel> {
-    VisibilityFilteringServiceClient::new(channel)
-        .send_compressed(CompressionEncoding::Zstd)
-        .accept_compressed(CompressionEncoding::Zstd)
+    VisibilityFilteringServiceClient::new(channel).accept_compressed(CompressionEncoding::Zstd)
 }
 
 fn decode_exact<In, Out>(
@@ -804,7 +802,6 @@ mod rust_vf_tests {
             Server::builder()
                 .add_service(
                     VisibilityFilteringServiceServer::new(stub)
-                        .accept_compressed(CompressionEncoding::Zstd)
                         .send_compressed(CompressionEncoding::Zstd),
                 )
                 .serve_with_incoming(TcpListenerStream::new(listener))
@@ -936,6 +933,42 @@ mod rust_vf_tests {
         assert!(sr
             .series()
             .contains(&"observe_vm vf_client_evaluate_tweets_latency_ms".to_string()));
+    }
+
+    #[tokio::test]
+    async fn sends_uncompressed_request_and_accepts_zstd_response() {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (channel, handle) = serve_stub(EvaluateStub {
+            requests: Arc::clone(&requests),
+            ..Default::default()
+        })
+        .await;
+
+        let results = XaiVfClient::from_channel(channel)
+            .evaluate_tweets(
+                vf_pb::EvaluateTweetsRequest {
+                    safety_level: 8,
+                    tweets: vec![standalone_tweet(1), standalone_tweet(2)],
+                    ..Default::default()
+                },
+                &tonic::metadata::MetadataMap::new(),
+            )
+            .await
+            .unwrap();
+        handle.abort();
+        let _ = handle.await;
+
+        let captured = requests.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].get("grpc-encoding"), None);
+        let accept = captured[0]
+            .get("grpc-accept-encoding")
+            .and_then(|v| v.to_str().ok());
+        assert!(
+            accept.is_some_and(|v| v.split(',').any(|enc| enc.trim() == "zstd")),
+            "expected zstd in grpc-accept-encoding, got {accept:?}"
+        );
+        assert_eq!(results, vec![expected_for(1), expected_for(2)]);
     }
 
     #[tokio::test]
