@@ -54,6 +54,7 @@ pub struct ValueModelWeights {
     pub enable_author_diversity: bool,
     pub author_diversity_decay: f64,
     pub author_diversity_floor: f64,
+    pub author_diversity_exempt_best_post: bool,
     pub oon_rescore_in_network_replies_retweets: bool,
     pub multiplier_pre_offset: bool,
     pub multiplicative: bool,

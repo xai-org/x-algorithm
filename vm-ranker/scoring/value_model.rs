@@ -122,6 +122,7 @@ pub fn weights_from_params(params: &Params, viewer_id: u64) -> ValueModelWeights
         enable_author_diversity: params.get(EnableAuthorDiversity),
         author_diversity_decay: params.get(AuthorDiversityDecay),
         author_diversity_floor: params.get(AuthorDiversityFloor),
+        author_diversity_exempt_best_post: params.get(AuthorDiversityExemptBestPost),
         oon_rescore_in_network_replies_retweets: params
             .get(EnableOonRescoreForInNetworkRepliesRetweets),
         multiplier_pre_offset: params.get(MultiplierPreOffset),

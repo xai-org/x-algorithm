@@ -55,6 +55,7 @@ pub(crate) fn weights_for(query: &ScoredPostsQuery) -> ValueModelWeights {
         enable_author_diversity: false,
         author_diversity_decay: 1.0,
         author_diversity_floor: 1.0,
+        author_diversity_exempt_best_post: false,
         oon_rescore_in_network_replies_retweets: false,
         multiplier_pre_offset: false,
         ..Default::default()

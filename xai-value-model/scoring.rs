@@ -488,6 +488,42 @@ pub fn post_fusion_multipliers(
         .collect()
 }
 
+// Author diversity exempts each author's top post by `adjusted`, before the OON factor.
+// If another of their posts scores higher once that factor is in, the two trade
+// diversity multipliers. No other post changes, and ties keep the existing order.
+fn exempt_best_posts(
+    weights: &ValueModelWeights,
+    ctx: &QueryScoringContext,
+    candidates: &[CandidateScoringInputs],
+    adjusted: &[f64],
+    multipliers: &mut [PostFusionMultiplier],
+) {
+    let standalone: Vec<f64> = candidates
+        .iter()
+        .zip(adjusted)
+        .zip(multipliers.iter())
+        .map(|((c, &s), m)| class_factor_score(weights, ctx, c, s).unwrap_or(s * m.oon))
+        .collect();
+
+    let mut posts: FxHashMap<u64, (usize, usize)> = FxHashMap::default();
+    for (i, c) in candidates.iter().enumerate() {
+        let (exempt, best) = posts.entry(c.author_id).or_insert((i, i));
+        if multipliers[i].author_diversity > multipliers[*exempt].author_diversity {
+            *exempt = i;
+        }
+        if standalone[i] > standalone[*best] {
+            *best = i;
+        }
+    }
+    for (exempt, best) in posts.into_values() {
+        if standalone[best] > standalone[exempt] {
+            let multiplier = multipliers[exempt].author_diversity;
+            multipliers[exempt].author_diversity = multipliers[best].author_diversity;
+            multipliers[best].author_diversity = multiplier;
+        }
+    }
+}
+
 pub fn compute_value_scores(
     weights: &ValueModelWeights,
     ctx: &QueryScoringContext,
@@ -556,7 +592,10 @@ where
         .map(|(&w, c)| add_exploration_bonus(w, c.author_exploration_bonus, weights))
         .collect();
     let adjusted = adjust_base_scores(&base);
-    let multipliers = post_fusion_multipliers(weights, ctx, candidates, &adjusted);
+    let mut multipliers = post_fusion_multipliers(weights, ctx, candidates, &adjusted);
+    if weights.author_diversity_exempt_best_post {
+        exempt_best_posts(weights, ctx, candidates, &adjusted, &mut multipliers);
+    }
     let scores = adjusted
         .iter()
         .zip(&multipliers)
@@ -1175,6 +1214,50 @@ mod tests {
         assert_eq!(ClassFactors::new(0.6, -1.0), None);
         assert_eq!(ClassFactors::new(f64::NAN, 0.9), None);
         assert_eq!(ClassFactors::new(0.6, f64::INFINITY), None);
+    }
+
+    #[test]
+    fn exempt_best_post_keeps_a_better_reply_from_lowering_the_authors_best_score() {
+        let ctx = QueryScoringContext {
+            effective_oon_weight: 0.75,
+            ..Default::default()
+        };
+        let scores = |exempt_best_post, posts: &[(u64, bool, f64)]| {
+            let weights = ValueModelWeights {
+                enable_author_diversity: true,
+                author_diversity_decay: 0.5,
+                author_diversity_floor: 0.25,
+                author_diversity_exempt_best_post: exempt_best_post,
+                oon_rescore_in_network_replies_retweets: true,
+                ..Default::default()
+            };
+            let candidates: Vec<_> = posts
+                .iter()
+                .map(|&(author_id, is_reply, score)| CandidateScoringInputs {
+                    author_id,
+                    is_reply,
+                    in_network: Some(true),
+                    weighted_score: Some(score),
+                    ..Default::default()
+                })
+                .collect();
+            compute_value_scores(&weights, &ctx, &candidates).scores
+        };
+
+        let before = [(1, true, 7.875), (1, false, 8.0), (2, false, 7.0)];
+        let after = [(1, true, 8.0), (1, false, 8.0), (2, false, 7.0)];
+        assert_eq!(scores(false, &before), [3.69140625, 8.0, 7.0]);
+        assert_eq!(scores(false, &after), [6.0, 5.0, 7.0]);
+        assert_eq!(scores(true, &before), [3.69140625, 8.0, 7.0]);
+        assert_eq!(scores(true, &after), [3.75, 8.0, 7.0]);
+
+        let reply_is_best = [(1, true, 12.0), (1, false, 8.0)];
+        assert_eq!(scores(true, &reply_is_best), [9.0, 5.0]);
+        assert_eq!(scores(false, &reply_is_best), [9.0, 5.0]);
+
+        let only_two_move = [(1, true, 10.0), (1, true, 9.0), (1, false, 8.0)];
+        assert_eq!(scores(false, &only_two_move), [7.5, 4.21875, 3.5]);
+        assert_eq!(scores(true, &only_two_move), [3.28125, 4.21875, 8.0]);
     }
 
     #[test]

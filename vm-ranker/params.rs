@@ -275,6 +275,12 @@ param!(
     0.25
 );
 param!(
+    AuthorDiversityExemptBestPost,
+    bool,
+    "rust_home_mixer_author_diversity_exempt_best_post",
+    false
+);
+param!(
     EnableOonRescoreForInNetworkRepliesRetweets,
     bool,
     "rust_home_mixer_enable_oon_rescore_for_in_network_replies_retweets",
