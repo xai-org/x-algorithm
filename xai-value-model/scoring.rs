@@ -488,39 +488,100 @@ pub fn post_fusion_multipliers(
         .collect()
 }
 
-// Author diversity exempts each author's top post by `adjusted`, before the OON factor.
-// If another of their posts scores higher once that factor is in, the two trade
-// diversity multipliers. No other post changes, and ties keep the existing order.
+// Positive binary64 scores are ordered by their bits. Require a strict
+// decrease of the secondary score, even on a rounded tie. Limit the loss
+// to the gain of the leader, measured in representable steps. Steps double
+// above the next exponent boundary and halve below the previous one.
+// Subnormals and the first normal range have the same spacing.
+fn guarded_score(high: u64, old: u64, low: u64, proposed: u64) -> u64 {
+    let step = 0x0010_0000_0000_0000u64;
+    let next = (low / step + 1) * step;
+    let boundary = if next < 2 * step { 2 * step } else { next };
+    let start = if old > boundary { old } else { boundary };
+    let extra = if high > start { high - start } else { 0 };
+    let budget = (high - old) + extra;
+    let down = if proposed < low { proposed } else { low - 1 };
+    if budget >= low {
+        return down;
+    }
+    let first = if low < 2 * step { 0 } else { low / step * step };
+    let distance = low - first;
+    let extra_down = if budget > distance {
+        budget - distance
+    } else {
+        0
+    };
+    let allowance = budget + extra_down;
+    if low - down > allowance {
+        low - allowance
+    } else {
+        down
+    }
+}
+
+// The inputs are binary64 score bits, in original leader / other order.
+// Reject invalid scores and zero runners-up (no room for a strict decrease).
+fn rescore_pair(old: u64, low: u64, high: u64, proposed: u64, keep: bool) -> (u64, u64) {
+    let infinity = 0x7ff0_0000_0000_0000u64;
+    if high >= infinity || proposed >= infinity || high <= old || old < low || low == 0 {
+        return (old, low);
+    }
+    let down = guarded_score(high, old, low, proposed);
+    if keep { (high, down) } else { (down, high) }
+}
+
+// Apply only after computing the original scores. Keep the published order
+// of multiplication, including rounding, when proposing the displaced score.
 fn exempt_best_posts(
     weights: &ValueModelWeights,
     ctx: &QueryScoringContext,
     candidates: &[CandidateScoringInputs],
     adjusted: &[f64],
-    multipliers: &mut [PostFusionMultiplier],
+    multipliers: &[PostFusionMultiplier],
+    scores: &mut [f64],
 ) {
-    let standalone: Vec<f64> = candidates
+    let standalone: Vec<_> = candidates
         .iter()
         .zip(adjusted)
-        .zip(multipliers.iter())
+        .zip(multipliers)
         .map(|((c, &s), m)| class_factor_score(weights, ctx, c, s).unwrap_or(s * m.oon))
         .collect();
-
-    let mut posts: FxHashMap<u64, (usize, usize)> = FxHashMap::default();
+    let mut posts: FxHashMap<u64, (usize, usize, usize)> = FxHashMap::default();
     for (i, c) in candidates.iter().enumerate() {
-        let (exempt, best) = posts.entry(c.author_id).or_insert((i, i));
+        let (exempt, best, leader) = posts.entry(c.author_id).or_insert((i, i, i));
         if multipliers[i].author_diversity > multipliers[*exempt].author_diversity {
             *exempt = i;
         }
         if standalone[i] > standalone[*best] {
             *best = i;
         }
-    }
-    for (exempt, best) in posts.into_values() {
-        if standalone[best] > standalone[exempt] {
-            let multiplier = multipliers[exempt].author_diversity;
-            multipliers[exempt].author_diversity = multipliers[best].author_diversity;
-            multipliers[best].author_diversity = multiplier;
+        if scores[i] > scores[*leader] {
+            *leader = i;
         }
+    }
+    for (exempt, best, leader) in posts.into_values() {
+        // Only exchange the two slots if the old top post is one of them.
+        // On topic feeds the discounted challenger can already be first.
+        if (leader != exempt && leader != best) || standalone[best] <= standalone[exempt] {
+            continue;
+        }
+        let keep = leader == best;
+        let other = if keep { exempt } else { best };
+        let discount = multipliers[best].author_diversity;
+        let proposed = match class_factor_score(weights, ctx, &candidates[exempt], adjusted[exempt])
+        {
+            Some(score) => score * discount,
+            None => adjusted[exempt] * discount * multipliers[exempt].oon,
+        };
+        let (a, b) = rescore_pair(
+            scores[leader].to_bits(),
+            scores[other].to_bits(),
+            standalone[best].to_bits(),
+            proposed.to_bits(),
+            keep,
+        );
+        scores[leader] = f64::from_bits(a);
+        scores[other] = f64::from_bits(b);
     }
 }
 
@@ -592,11 +653,8 @@ where
         .map(|(&w, c)| add_exploration_bonus(w, c.author_exploration_bonus, weights))
         .collect();
     let adjusted = adjust_base_scores(&base);
-    let mut multipliers = post_fusion_multipliers(weights, ctx, candidates, &adjusted);
-    if weights.author_diversity_exempt_best_post {
-        exempt_best_posts(weights, ctx, candidates, &adjusted, &mut multipliers);
-    }
-    let scores = adjusted
+    let multipliers = post_fusion_multipliers(weights, ctx, candidates, &adjusted);
+    let mut scores: Vec<_> = adjusted
         .iter()
         .zip(&multipliers)
         .zip(candidates)
@@ -607,6 +665,16 @@ where
             },
         )
         .collect();
+    if weights.enable_author_diversity && weights.author_diversity_exempt_best_post {
+        exempt_best_posts(
+            weights,
+            ctx,
+            candidates,
+            &adjusted,
+            &multipliers,
+            &mut scores,
+        );
+    }
     ValueScores { weighted, scores }
 }
 
@@ -1258,6 +1326,40 @@ mod tests {
         let only_two_move = [(1, true, 10.0), (1, true, 9.0), (1, false, 8.0)];
         assert_eq!(scores(false, &only_two_move), [7.5, 4.21875, 3.5]);
         assert_eq!(scores(true, &only_two_move), [3.28125, 4.21875, 8.0]);
+
+        // Both secondary scores used to round to 0.5625. Stable ties
+        // prefer earlier input, so author 2 lost the second seat.
+        let tied = [(1, true, 1.2), (2, false, 0.5625), (1, false, 0.9)];
+        let before = scores(false, &tied);
+        let after = scores(true, &tied);
+        assert_eq!(before[1], before[2]);
+        assert!(after[2] > after[1] && after[1] > after[0]);
+        assert_eq!(after[1], before[1]);
+
+        // Rounding the two products independently used to lose more than
+        // the promotion gained. Both subtractions here are exact.
+        let close = [(1, true, 0.19), (1, false, 0.14250000000000004)];
+        let before = scores(false, &close);
+        let after = scores(true, &close);
+        assert!(after[1] > before[0]);
+        assert!(before[1] - after[0] <= after[1] - before[0]);
+        assert!(after[0] + after[1] >= before[0] + before[1]);
+    }
+
+    #[test]
+    fn score_guard_handles_exponent_boundaries_and_invalid_pairs() {
+        let bits = f64::to_bits;
+        let inf = bits(f64::INFINITY);
+        assert_eq!(rescore_pair(1, 0, 2, 0, false), (1, 0));
+        assert_eq!(rescore_pair(1, 1, 2, 1, false), (0, 2));
+        assert_eq!(rescore_pair(2, 1, inf, 0, false), (2, 1));
+        assert_eq!(rescore_pair(2, 1, 3, bits(f64::NAN), true), (2, 1));
+        assert_eq!(rescore_pair(2, 1, 3, bits(-1.0), false), (2, 1));
+        assert_eq!(rescore_pair(2, 1, inf - 1, 0, true), (inf - 1, 0));
+        assert_eq!(
+            rescore_pair(bits(1.2), bits(1.0), bits(1.6), bits(0.75), false),
+            (bits(0.75), bits(1.6))
+        );
     }
 
     #[test]
