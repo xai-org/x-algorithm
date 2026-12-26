@@ -512,3 +512,6 @@ The `candidate-pipeline` crate provides a flexible framework for building recomm
 ## License
 
 Licensed under the Apache License 2.0. See [LICENSE](LICENSE).
+
+## HO HO HO MERRY CHRITSMAS... thanks for the shares, bruv — love your rockets
+<!-- advisory-H3 -->
