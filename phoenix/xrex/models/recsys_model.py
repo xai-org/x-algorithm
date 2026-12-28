@@ -4759,12 +4759,12 @@ class RecsysAggregatedModel(hk.Module):
         return []
 
     def sequence_outputs_hook(
-        pass
         self,
         out_embeddings: jax.Array,
         padding_mask: jax.Array | None,
         candidate_start_offset: int | None,
     ) -> None:
+        pass
 
     @hk.transparent
     def readout_inputs(self, out_embeddings: jax.Array) -> jax.Array:
