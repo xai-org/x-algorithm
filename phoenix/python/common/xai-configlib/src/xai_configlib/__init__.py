@@ -393,11 +393,8 @@ def replace_recursive(
                 new_dcls = dataclasses.replace(new_dcls, **{name: new_dict})
 
         if path[-len(key_path) :] == key_path:
-            if value == "None" and is_optional(ty_hints[name]):
-                new_dcls = dataclasses.replace(dcls, **{name: None})
-            else:
-                ty = ty_hints[name]
-                new_dcls = dataclasses.replace(new_dcls, **{name: cast_type(ty, value)})
+            ty = ty_hints[name]
+            new_dcls = dataclasses.replace(new_dcls, **{name: cast_type(ty, value)})
             used.append(path)
     return new_dcls
 
