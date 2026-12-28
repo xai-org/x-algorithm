@@ -394,13 +394,13 @@ Three adjustments follow:
 | `SelfTweetFilter`                 | The viewer's own posts                                                                            |
 | `OONRetweetReplyFilter`           | Reposts and replies from accounts the viewer does not follow, and replies whose parent is missing |
 | `OONNsfwSimclustersFilter`        | SimClusters posts whose author is flagged for adult content, when the viewer does not follow them |
+| `AuthorSocialgraphFilter`         | Posts from accounts the viewer blocks or mutes                                                    |
 | `RetweetDeduplicationFilter`      | Repeated reposts of the same post                                                                 |
 | `IneligibleSubscriptionFilter`    | Subscriber-only posts the viewer cannot access                                                    |
 | `PreviouslySeenPostsFilter`       | Posts the viewer has already been shown                                                           |
 | `PreviouslySeenPostsBackupFilter` | The same, from a second record of impressions                                                     |
 | `PreviouslyServedPostsFilter`     | Posts already served earlier in the session                                                       |
 | `ViewerMutedKeywordFilter`        | Posts matching the viewer's muted keywords                                                        |
-| `AuthorSocialgraphFilter`         | Posts from accounts the viewer blocks or mutes                                                    |
 | `LicensedGamblingContentFilter`   | Posts involving licensed gambling accounts the viewer does not follow, for viewers who have opted out of gambling content in enabled countries ([countries and account list](home-mixer/params/param.rs)) |
 | `VideoFilter`                     | Video posts, when the request excludes video                                                      |
 | `TopicIdsFilter`                  | Posts outside the requested topics, and posts in excluded topics                                  |

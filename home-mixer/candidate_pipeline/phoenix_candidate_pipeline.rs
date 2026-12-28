@@ -492,13 +492,15 @@ impl PhoenixCandidatePipeline {
             Box::new(SelfTweetFilter),
             Box::new(OONRetweetReplyFilter),
             Box::new(OONNsfwSimclustersFilter),
+            // Before the repost dedup, which keeps one candidate per post: if a muted account's
+            // repost is the one it keeps, the post and everyone else's repost of it are lost.
+            Box::new(AuthorSocialgraphFilter),
             Box::new(RetweetDeduplicationFilter),
             Box::new(IneligibleSubscriptionFilter),
             Box::new(PreviouslySeenPostsFilter),
             Box::new(PreviouslySeenPostsBackupFilter),
             Box::new(PreviouslyServedPostsFilter),
             Box::new(ViewerMutedKeywordFilter::new()),
-            Box::new(AuthorSocialgraphFilter),
             Box::new(LicensedGamblingContentFilter),
             Box::new(VideoFilter),
             Box::new(TopicIdsFilter),
@@ -1318,6 +1320,20 @@ mod tests {
             .last()
             .map(|filter| filter.name());
         assert_eq!(last, Some("VideoCarouselFilter"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn muted_accounts_are_removed_before_reposts_are_deduplicated() {
+        xai_init_utils::init().rustls();
+        let pipeline = PhoenixCandidatePipeline::mock().await;
+        let position = |name: &str| {
+            pipeline
+                .filters()
+                .iter()
+                .position(|filter| filter.name() == name)
+                .unwrap()
+        };
+        assert!(position("AuthorSocialgraphFilter") < position("RetweetDeduplicationFilter"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
