@@ -1353,12 +1353,11 @@ def metric_prauc(
     sum_pred, sum_pred_y = cleared[1:].T
     precisions = sum_pred_y / jnp.maximum(sum_pred, 1e-6)
     recalls = sum_pred_y / jnp.maximum(num_pos, 1e-6)
-    sorted_indices = jnp.argsort(recalls)
-    sorted_precisions = precisions[sorted_indices]
-    sorted_recalls = recalls[sorted_indices]
-    recall_diff = jnp.diff(sorted_recalls, prepend=0.0)
+    # From the highest threshold down, so recall is already ascending, and each gain
+    # in recall counts at the precision where it was reached.
+    recall_diff = jnp.diff(recalls[::-1], prepend=0.0)
     num_neg = valid_mask.sum() - num_pos
-    return ((num_pos > 0) & (num_neg > 0)) * jnp.sum(sorted_precisions * recall_diff)
+    return ((num_pos > 0) & (num_neg > 0)) * jnp.sum(precisions[::-1] * recall_diff)
 
 
 def metric_ratio_pos(p: jnp.ndarray, y: jnp.ndarray, valid_mask: jnp.ndarray) -> jnp.ndarray:
