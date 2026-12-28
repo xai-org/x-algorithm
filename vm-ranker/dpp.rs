@@ -113,8 +113,7 @@ pub fn rescore(
             .collect();
         let context: Vec<&DppInput> = seed.into_iter().chain(history).collect();
         let picks = window_greedy(&pool, &quality, &context, window, config.top_k);
-        let greedy = picks.iter().map(|&i| top_indices[i]).collect();
-        return serve(inputs, &sorted, greedy, config);
+        return serve(inputs, &sorted, picks, config, &mut CosineCache::new(pool));
     }
 
     let total = m + usize::from(seed.is_some());
@@ -137,26 +136,9 @@ pub fn rescore(
         })
         .collect();
 
-    let norms: Vec<f64> = (0..total).map(|ki| item_at(ki).norm).collect();
-
-    let mut kernel = vec![0.0f64; total * total];
-    for i in 0..total {
-        kernel[i * total + i] = qf[i] * qf[i];
-        for j in (i + 1)..total {
-            let denom = norms[i] * norms[j];
-            let cos = if denom > EPSILON {
-                dot_product(&item_at(i).embedding, &item_at(j).embedding) / denom
-            } else {
-                0.0
-            };
-            let val = qf[i] * qf[j] * cos;
-            kernel[i * total + j] = val;
-            kernel[j * total + i] = val;
-        }
-    }
-
+    let mut cosines = CosineCache::new((0..total).map(item_at).collect());
     let pinned = seed.map(|_| m);
-    let dpp_result = greedy_dpp(&kernel, total, config.top_k, pinned);
+    let dpp_result = greedy_dpp(&qf, &mut cosines, config.top_k, pinned);
     let selected: Vec<(usize, f64)> = dpp_result
         .selected
         .iter()
@@ -180,25 +162,57 @@ pub fn rescore(
             .observe(log_det);
     }
 
-    let greedy: Vec<usize> = selected.iter().map(|&(ki, _)| top_indices[ki]).collect();
-    serve(inputs, &sorted, greedy, config)
+    let picks: Vec<usize> = selected.iter().map(|&(ki, _)| ki).collect();
+    serve(inputs, &sorted, picks, config, &mut cosines)
+}
+
+/// Cosine similarities between pool items, each computed the first time it is
+/// needed. The greedy selection only compares the pool with the items it picks,
+/// and the similarity metrics mostly ask for pairs it has already compared.
+struct CosineCache<'a> {
+    items: Vec<&'a DppInput>,
+    values: Vec<f64>,
+}
+
+impl<'a> CosineCache<'a> {
+    fn new(items: Vec<&'a DppInput>) -> Self {
+        let values = vec![f64::NAN; items.len() * items.len()];
+        Self { items, values }
+    }
+
+    fn get(&mut self, i: usize, j: usize) -> f64 {
+        let slot = i.min(j) * self.items.len() + i.max(j);
+        if self.values[slot].is_nan() {
+            let (a, b) = (self.items[i], self.items[j]);
+            let denom = a.norm * b.norm;
+            self.values[slot] = if denom > EPSILON {
+                dot_product(&a.embedding, &b.embedding) / denom
+            } else {
+                0.0
+            };
+        }
+        self.values[slot]
+    }
 }
 
 fn serve(
     inputs: &[DppInput],
     sorted: &[usize],
-    greedy: Vec<usize>,
+    picks: Vec<usize>,
     config: &DppConfig,
+    cosines: &mut CosineCache,
 ) -> Vec<DppResult> {
     let n = inputs.len();
 
-    let mut dpp_selected = greedy.clone();
-    dpp_selected.sort_unstable_by(|&a, &b| {
-        inputs[b]
+    let mut picks_by_score = picks.clone();
+    picks_by_score.sort_unstable_by(|&a, &b| {
+        inputs[sorted[b]]
             .score
-            .partial_cmp(&inputs[a].score)
+            .partial_cmp(&inputs[sorted[a]].score)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
+    let greedy: Vec<usize> = picks.iter().map(|&p| sorted[p]).collect();
+    let dpp_selected: Vec<usize> = picks_by_score.iter().map(|&p| sorted[p]).collect();
 
     let order = if config.greedy_order || config.window.is_some() {
         &greedy
@@ -230,15 +244,14 @@ fn serve(
     }
 
     if k >= 2 {
-        let baseline_top_k = &sorted[..k];
+        let baseline_top_k: Vec<usize> = (0..k).collect();
         DPP_AVG_SIMILARITY
             .with_label_values(&["before"])
-            .observe(avg_pairwise_cosine(inputs, baseline_top_k));
+            .observe(avg_pairwise_cosine(cosines, &baseline_top_k));
 
-        let dpp_top_k: Vec<usize> = dpp_selected.clone();
         DPP_AVG_SIMILARITY
             .with_label_values(&["after"])
-            .observe(avg_pairwise_cosine(inputs, &dpp_top_k));
+            .observe(avg_pairwise_cosine(cosines, &picks_by_score));
     }
 
     DPP_RESCALING
@@ -266,7 +279,15 @@ struct GreedyDppResult {
     rank_exhausted: bool,
 }
 
-fn greedy_dpp(kernel: &[f64], n: usize, k: usize, pinned_first: Option<usize>) -> GreedyDppResult {
+/// Greedy MAP inference with incremental Cholesky updates. The kernel is
+/// `qf[i] * qf[j] * cosine(i, j)`; only the rows of selected items are computed.
+fn greedy_dpp(
+    qf: &[f64],
+    cosines: &mut CosineCache,
+    k: usize,
+    pinned_first: Option<usize>,
+) -> GreedyDppResult {
+    let n = qf.len();
     if n == 0 || k == 0 {
         return GreedyDppResult {
             selected: Vec::new(),
@@ -274,7 +295,10 @@ fn greedy_dpp(kernel: &[f64], n: usize, k: usize, pinned_first: Option<usize>) -
             rank_exhausted: true,
         };
     }
-    let pinned = pinned_first.filter(|&p| kernel[p * n + p] > EPSILON);
+
+    // Volume each item would add given what is already selected.
+    let mut volume: Vec<f64> = qf.iter().map(|q| q * q).collect();
+    let pinned = pinned_first.filter(|&p| volume[p] > EPSILON);
     let max_items = match pinned {
         Some(_) => (k + 1).min(n),
         None => k.min(n),
@@ -283,73 +307,49 @@ fn greedy_dpp(kernel: &[f64], n: usize, k: usize, pinned_first: Option<usize>) -
     let mut available = vec![true; n];
 
     let (first, first_val) = match pinned {
-        Some(p) => (p, kernel[p * n + p]),
-        None => {
-            let mut first = 0;
-            let mut first_val = f64::NEG_INFINITY;
-            for i in 0..n {
-                let d = kernel[i * n + i];
-                if d > first_val {
-                    first_val = d;
-                    first = i;
-                }
-            }
-            (first, first_val)
-        }
+        Some(p) => (p, volume[p]),
+        None => largest(&volume, &available),
     };
     let mut log_det = first_val.ln();
     selected.push((first, log_det));
     available[first] = false;
 
     let mut cholesky = vec![0.0f64; max_items * n];
-    let sqrt_first = first_val.sqrt();
-    if sqrt_first > EPSILON {
-        for j in 0..n {
-            cholesky[j] = kernel[first * n + j] / sqrt_first;
-        }
-    }
-
+    let mut last = first;
     let mut terminal_cv = first_val;
     let mut rank_exhausted = false;
 
     for s in 1..max_items {
-        let mut best_idx = 0usize;
-        let mut best_vol = f64::NEG_INFINITY;
-
-        for i in 0..n {
-            if !available[i] {
-                continue;
+        let (above, rest) = cholesky.split_at_mut((s - 1) * n);
+        let row = &mut rest[..n];
+        let pivot = terminal_cv.sqrt();
+        if pivot > EPSILON {
+            for i in (0..n).filter(|&i| available[i]) {
+                row[i] = qf[last] * qf[i] * cosines.get(last, i);
             }
-            let mut cv = kernel[i * n + i];
-            for j in 0..s {
-                let f = cholesky[j * n + i];
-                cv -= f * f;
+            for prev in above.chunks_exact(n) {
+                let scale = prev[last];
+                for (value, p) in row.iter_mut().zip(prev) {
+                    *value -= scale * p;
+                }
             }
-            if cv > best_vol {
-                best_vol = cv;
-                best_idx = i;
+            for (v, value) in volume.iter_mut().zip(row.iter_mut()) {
+                *value /= pivot;
+                *v -= *value * *value;
             }
         }
 
+        let (best_idx, best_vol) = largest(&volume, &available);
+        terminal_cv = best_vol;
         if best_vol <= EPSILON {
-            terminal_cv = best_vol;
             rank_exhausted = true;
             break;
         }
 
-        terminal_cv = best_vol;
         log_det += best_vol.ln();
         selected.push((best_idx, log_det));
         available[best_idx] = false;
-
-        let sqrt_bv = best_vol.sqrt();
-        for i in 0..n {
-            let mut sum = kernel[best_idx * n + i];
-            for j in 0..s {
-                sum -= cholesky[j * n + best_idx] * cholesky[j * n + i];
-            }
-            cholesky[s * n + i] = sum / sqrt_bv;
-        }
+        last = best_idx;
     }
 
     GreedyDppResult {
@@ -357,6 +357,16 @@ fn greedy_dpp(kernel: &[f64], n: usize, k: usize, pinned_first: Option<usize>) -
         terminal_cv,
         rank_exhausted,
     }
+}
+
+fn largest(values: &[f64], available: &[bool]) -> (usize, f64) {
+    let mut best = (0, f64::NEG_INFINITY);
+    for (i, &value) in values.iter().enumerate() {
+        if available[i] && value > best.1 {
+            best = (i, value);
+        }
+    }
+    best
 }
 
 fn window_greedy(
@@ -421,31 +431,19 @@ fn cosine(a: &DppInput, b: &DppInput) -> f64 {
     dot_product(&a.embedding, &b.embedding) / denom
 }
 
-fn avg_pairwise_cosine(inputs: &[DppInput], indices: &[usize]) -> f64 {
-    if indices.len() < 2 {
+fn avg_pairwise_cosine(cosines: &mut CosineCache, items: &[usize]) -> f64 {
+    if items.len() < 2 {
         return 0.0;
     }
     let mut sim_sum = 0.0f64;
     let mut count = 0u64;
-    for i in 0..indices.len() {
-        for j in (i + 1)..indices.len() {
-            let a = &inputs[indices[i]];
-            let b = &inputs[indices[j]];
-            let denom = a.norm * b.norm;
-            let cos = if denom > EPSILON {
-                dot_product(&a.embedding, &b.embedding) / denom
-            } else {
-                0.0
-            };
-            sim_sum += cos;
+    for (n, &i) in items.iter().enumerate() {
+        for &j in &items[n + 1..] {
+            sim_sum += cosines.get(i, j);
             count += 1;
         }
     }
-    if count > 0 {
-        sim_sum / count as f64
-    } else {
-        0.0
-    }
+    sim_sum / count as f64
 }
 
 #[cfg(test)]
