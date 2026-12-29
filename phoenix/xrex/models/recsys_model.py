@@ -1288,10 +1288,19 @@ def metric_xauc(
     gt = gt.reshape(-1).astype(jnp.float32)
     mask = valid_mask.reshape(-1).astype(jnp.bool_)
 
-    stride = max(pred.shape[0] // max_samples, 1)
-    pred = pred[::stride][:max_samples]
-    gt = gt[::stride][:max_samples]
-    mask = mask[::stride][:max_samples]
+    if pred.size > max_samples:
+        # A stride through padded rows can miss every valid item. Space the samples
+        # over valid ranks instead, keeping the pairwise arrays statically bounded.
+        cumulative = jnp.cumsum(mask, dtype=jnp.int32)
+        count = cumulative[-1]
+        slots = jnp.arange(max_samples)
+        step = jnp.maximum(count / max_samples, 1.0)
+        ranks = (slots * step).astype(jnp.int32)
+        indices = jnp.searchsorted(cumulative, ranks, side="right")
+        mask = slots < count
+        indices = jnp.where(mask, indices, 0)
+        pred = pred[indices]
+        gt = gt[indices]
 
     dy = gt[:, None] - gt[None, :]
     dp = pred[:, None] - pred[None, :]
