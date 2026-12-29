@@ -205,7 +205,7 @@ fn assign(
             drops.push(unpaired_drop(rule, &mut checker, &organic, &used));
             continue;
         };
-        let Some(second) = pick(
+        let (first, second) = match pick(
             &mut checker,
             rule,
             below,
@@ -213,9 +213,16 @@ fn assign(
             &used,
             &[above, first],
             prefer_low,
-        ) else {
-            drops.push(unpaired_drop(rule, &mut checker, &organic, &used));
-            continue;
+        ) {
+            Some(second) => (first, second),
+            // The low-risk preference may have picked the only alternative to above.
+            None if first != above && !used[above] && checker.compatible(rule, organic[above]) => {
+                (above, first)
+            }
+            None => {
+                drops.push(unpaired_drop(rule, &mut checker, &organic, &used));
+                continue;
+            }
         };
 
         organic.swap(above, first);
