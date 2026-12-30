@@ -135,7 +135,7 @@ pub struct PostStore {
         original_posts_by_user: Arc<DashMap<i64, VecDeque<TinyPost>>>,
         secondary_posts_by_user: Arc<DashMap<i64, VecDeque<TinyPost>>>,
         video_posts_by_user: Arc<DashMap<i64, VecDeque<TinyPost>>>,
-    deleted_posts: Arc<DashMap<i64, bool>>,
+    deleted_posts: Arc<DashMap<i64, i64>>,
             initialized: Arc<AtomicBool>,
         retention_seconds: u64,
         request_timeout: Duration,
@@ -158,7 +158,10 @@ impl PostStore {
     pub fn mark_as_deleted(&self, posts: Vec<TweetDeleteEvent>) {
         for post in posts.into_iter() {
             self.posts.remove(&post.post_id);
-            self.deleted_posts.insert(post.post_id, true);
+            self.deleted_posts
+                .entry(post.post_id)
+                .and_modify(|ts| *ts = (*ts).max(post.deleted_at))
+                .or_insert(post.deleted_at);
 
             let mut user_posts_entry = self
                 .original_posts_by_user
@@ -215,12 +218,10 @@ impl PostStore {
                 continue;
             }
 
-            let old = self
-                .posts
-                .insert(post_id, Arc::new(CompactPost::from(post)));
-            if old.is_some() {
+            let dashmap::mapref::entry::Entry::Vacant(entry) = self.posts.entry(post_id) else {
                 continue;
-            }
+            };
+            entry.insert(Arc::new(CompactPost::from(post)));
 
             let tiny_post = TinyPost::new(post_id, created_at);
 
@@ -566,7 +567,7 @@ impl PostStore {
 
             let trim_map = |posts_by_user: &DashMap<i64, VecDeque<TinyPost>>,
                             posts_map: &DashMap<i64, Arc<CompactPost>>,
-                            deleted_posts: &DashMap<i64, bool>|
+                            deleted_posts: &DashMap<i64, i64>|
              -> usize {
                 let mut trimmed = 0;
                 let mut users_to_remove = Vec::new();
@@ -581,7 +582,7 @@ impl PostStore {
                         {
                             let trimmed_post = user_posts.pop_front().unwrap();
                             posts_to_remove.push(trimmed_post.post_id);
-                            deleted_posts_to_remove.push(trimmed_post.post_id);
+                            deleted_posts_to_remove.push(trimmed_post);
                             trimmed += 1;
                         } else {
                             break;
@@ -646,8 +647,8 @@ impl PostStore {
                     posts_map.remove(&post_id);
                 }
 
-                for post_id in deleted_posts_to_remove {
-                    deleted_posts.remove(&post_id);
+                for post in deleted_posts_to_remove {
+                    deleted_posts.remove_if(&post.post_id, |_, &ts| ts == post.created_at);
                 }
 
                 trimmed
