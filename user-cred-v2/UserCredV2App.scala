@@ -167,7 +167,9 @@ object UserCredV2App extends Logging {
       .sum
 
     val normalizedEngagement = getNormalizedUserMassPipe(
-      rawEngagementWeights.toTypedPipe.map { case (id, weight) => UserMass(id, weight) }
+      rawEngagementWeights
+        .join(validUserInfoPipe.map(u => (u.id, ())).group)
+        .map { case (id, (weight, _)) => UserMass(id, weight) }
     )
 
     val normalizedUniform = getNormalizedUserMassPipe(
