@@ -24,8 +24,8 @@ case class SimpleStats() {
       val result = Tuple.of(count, sum, max, min)
       count = 0
       sum = 0
-      max = 0
-      min = 0
+      max = Long.MinValue
+      min = Long.MaxValue
       result
     }
 }
