@@ -76,6 +76,7 @@ ibverbs = { workspace = true }
 rcgen = { workspace = true }
 serial_test = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = { workspace = true }
 
 [lints]

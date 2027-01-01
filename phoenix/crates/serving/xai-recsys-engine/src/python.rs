@@ -597,6 +597,41 @@ impl<T: numpy::Element> DonatedArray3<T> {
     }
 }
 
+/// Dataset type id for HOME_COLD (matches `RetrievalDataset.HOME_COLD` in
+/// phoenix/xrex/data/retrieval_dataset.py).
+const HOME_COLD_DS_TYPE: u32 = 13;
+
+/// Merge per-dataset retrieval candidates into the final reply list.
+///
+/// When `cold_start_quota` is non-zero, HOME_COLD candidates are collected
+/// separately, truncated to the quota, and appended after the main list
+/// (truncated to `user_top_k`). When the quota is zero, the previous behavior is
+/// kept: every dataset is appended in order and the combined list is truncated
+/// to `user_top_k`.
+fn merge_dataset_candidates(
+    dataset_types: &[u32],
+    per_dataset: Vec<Vec<pb::ScoredCandidate>>,
+    user_top_k: usize,
+    cold_start_quota: u32,
+) -> Vec<pb::ScoredCandidate> {
+    let cold_quota = cold_start_quota as usize;
+    let mut main: Vec<pb::ScoredCandidate> = Vec::new();
+    let mut cold: Vec<pb::ScoredCandidate> = Vec::new();
+    for (ds_type, mut candidates) in dataset_types.iter().zip(per_dataset) {
+        if cold_quota > 0 && *ds_type == HOME_COLD_DS_TYPE {
+            cold.append(&mut candidates);
+        } else {
+            main.append(&mut candidates);
+        }
+    }
+    main.truncate(user_top_k);
+    if cold_quota > 0 {
+        cold.truncate(cold_quota);
+        main.append(&mut cold);
+    }
+    main
+}
+
 #[pyclass(module = "xai_recsys_engine")]
 struct RetrieveRequestBatch {
     items: Vec<RetrieveRequestItem>,
@@ -832,7 +867,8 @@ impl RetrieveRequestBatch {
                     }
 
                     let user_top_k = item.top_k as usize;
-                    let mut candidates: Vec<pb::ScoredCandidate> = Vec::new();
+                    let mut per_dataset: Vec<Vec<pb::ScoredCandidate>> =
+                        Vec::with_capacity(dataset_types.len());
 
                     for (ds_idx, &ds_type) in dataset_types.iter().enumerate() {
                         let indices = &donated_indices[ds_idx];
@@ -840,6 +876,7 @@ impl RetrieveRequestBatch {
                         let indices_view = unsafe { indices.as_array_view() };
                         let scores_view = unsafe { scores.as_array_view() };
 
+                        let mut candidates: Vec<pb::ScoredCandidate> = Vec::new();
                         let k = large_k.min(indices_view.ncols());
                         for j in 0..k {
                             let idx = indices_view[[user_idx, j]] as usize;
@@ -860,9 +897,15 @@ impl RetrieveRequestBatch {
                                 dataset_type: ds_type,
                             });
                         }
+                        per_dataset.push(candidates);
                     }
 
-                    candidates.truncate(user_top_k);
+                    let candidates = merge_dataset_candidates(
+                        &dataset_types,
+                        per_dataset,
+                        user_top_k,
+                        item.num_cold_start_to_retrieve,
+                    );
 
                     let top_k_candidates = pb::ScoredCandidates {
                         user_id: item.user_id,
@@ -2883,6 +2926,7 @@ impl RecsysRetrievalPredictorImpl {
             sequence,
             columnar_sequence_bytes,
             request.top_k,
+            request.num_cold_start_to_retrieve,
             topic_entity_ids,
             topic_filter_mode,
             eligible_posts_bloom_filter.to_vec(),
@@ -3008,6 +3052,7 @@ async fn handle_retrieval_request(
     sequence: Option<UserActionSequence>,
     columnar_sequence_bytes: Option<Bytes>,
     top_k: u32,
+    num_cold_start_to_retrieve: u32,
     topic_entity_ids: Vec<u64>,
     topic_filter_mode: i32,
     eligible_posts_bloom_filter: Vec<u8>,
@@ -3075,6 +3120,7 @@ async fn handle_retrieval_request(
         user_id,
         sequence,
         top_k,
+        num_cold_start_to_retrieve,
         topic_entity_ids,
         topic_filter_mode,
         sender: Some(tx),
@@ -3801,4 +3847,76 @@ pub fn xai_recsys_engine(_py: Python<'_>, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(adler32_shard_partial_checked, m)?)?;
     m.add_function(wrap_pyfunction!(adler32_combine_partials, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scored(tweet_id: u64, dataset_type: u32, score: f32) -> pb::ScoredCandidate {
+        pb::ScoredCandidate {
+            candidate: Some(pb::TweetInfo {
+                tweet_id,
+                author_id: 1,
+                ..Default::default()
+            }),
+            score,
+            source_idx: 0,
+            dataset_type,
+        }
+    }
+
+    fn ids(cands: &[pb::ScoredCandidate]) -> Vec<u64> {
+        cands
+            .iter()
+            .map(|c| c.candidate.as_ref().unwrap().tweet_id)
+            .collect()
+    }
+
+    fn home_and_cold(
+        home: std::ops::RangeInclusive<u64>,
+        cold: std::ops::RangeInclusive<u64>,
+    ) -> (Vec<u32>, Vec<Vec<pb::ScoredCandidate>>) {
+        let dataset_types = vec![1u32, HOME_COLD_DS_TYPE];
+        let per_dataset = vec![
+            home.map(|i| scored(i, 1, 1.0)).collect::<Vec<_>>(),
+            cold.map(|i| scored(i, HOME_COLD_DS_TYPE, 0.9))
+                .collect::<Vec<_>>(),
+        ];
+        (dataset_types, per_dataset)
+    }
+
+    #[test]
+    fn test_merge_candidates_cold_start_quota_appended_after_top_k() {
+        let (dataset_types, per_dataset) = home_and_cold(1..=5, 101..=103);
+        let merged = merge_dataset_candidates(&dataset_types, per_dataset, 3, 2);
+        assert_eq!(ids(&merged), vec![1, 2, 3, 101, 102]);
+        assert_eq!(merged[3].dataset_type, HOME_COLD_DS_TYPE);
+        assert_eq!(merged[3].score, 0.9);
+    }
+
+    #[test]
+    fn test_merge_candidates_zero_quota_keeps_existing_truncation() {
+        let (dataset_types, per_dataset) = home_and_cold(1..=5, 101..=103);
+        let merged = merge_dataset_candidates(&dataset_types, per_dataset, 3, 0);
+        assert_eq!(ids(&merged), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn test_merge_candidates_cold_quota_larger_than_available() {
+        let (dataset_types, per_dataset) = home_and_cold(1..=2, 101..=102);
+        let merged = merge_dataset_candidates(&dataset_types, per_dataset, 2, 10);
+        assert_eq!(ids(&merged), vec![1, 2, 101, 102]);
+    }
+
+    #[test]
+    fn test_merge_candidates_without_cold_dataset() {
+        let dataset_types = vec![1u32, 2u32];
+        let per_dataset = vec![
+            (1..=3).map(|i| scored(i, 1, 1.0)).collect::<Vec<_>>(),
+            (11..=13).map(|i| scored(i, 2, 0.9)).collect::<Vec<_>>(),
+        ];
+        let merged = merge_dataset_candidates(&dataset_types, per_dataset, 4, 2);
+        assert_eq!(ids(&merged), vec![1, 2, 3, 11]);
+    }
 }
