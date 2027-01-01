@@ -511,6 +511,7 @@ pub struct RetrieveRequestItem {
     pub user_id: u64,
     pub sequence: Option<pb::UserActionSequence>,
     pub top_k: u32,
+    pub num_cold_start_to_retrieve: u32,
     pub topic_entity_ids: Vec<u64>,
     pub topic_filter_mode: i32,
     pub sender: Option<oneshot::Sender<Result<pb::ScoredCandidates, Status>>>,
