@@ -230,8 +230,12 @@ fn adler32_shard_partial_checked_impl(
         return Ok(([0u32, 0u32], true));
     }
 
+    const ADLER_MOD: u64 = 0xfff1;
+
     let num_rows = slice.len() / shard_width;
-    let col_offset = shard_index * shard_width;
+    let width_mod = (shard_width % ADLER_MOD as usize) as u64;
+    let total_cols_mod = (total_cols % ADLER_MOD as usize) as u64;
+    let col_offset_mod = ((shard_index % ADLER_MOD as usize) as u64 * width_mod) % ADLER_MOD;
 
     let chunk_size = num_rows.div_ceil(num_chunks.max(1));
     let (byte_sum, pos_weighted_sum, any_nonfinite): (u32, u32, bool) = slice
@@ -239,20 +243,31 @@ fn adler32_shard_partial_checked_impl(
         .enumerate()
         .map(|(chunk_idx, chunk_data)| {
             let start_row = chunk_idx * chunk_size;
+            let mut row_base_mod = ((start_row % ADLER_MOD as usize) as u64 * total_cols_mod
+                + col_offset_mod)
+                % ADLER_MOD;
             let mut chunk_byte_sum = 0u64;
-            let mut chunk_pos_sum = 0u64;
+            let mut chunk_pos_sum = 0u128;
             let mut chunk_nonfinite = false;
 
-            for (local_row, row_data) in chunk_data.chunks_exact(shard_width).enumerate() {
-                let row = start_row + local_row;
-                let row_base = (row * total_cols + col_offset) as u64;
+            for row_data in chunk_data.chunks_exact(shard_width) {
+                let ck = adler32(&row_data);
+                let a = (ck & 0xffff) as u64;
+                let b = (ck >> 16) as u64;
+                let row_sum = if a == 0 { ADLER_MOD - 1 } else { a - 1 };
+                // adler32(row) yields a = (1 + row_sum) mod M and
+                // b = (W * a - sum_{k < W} k * row[k]) mod M, so
+                // local_pos = (W * a - b) mod M recovers the per-row positional sum
+                // directly from SIMD Adler-32 without a scalar per-byte loop.
+                let local_pos = width_mod * a + ADLER_MOD - b;
+                chunk_byte_sum += row_sum;
+                chunk_pos_sum += (row_base_mod * row_sum + local_pos) as u128;
 
-                for (local_col, &byte) in row_data.iter().enumerate() {
-                    let b = byte as u64;
-                    chunk_byte_sum += b;
-                    let pos = row_base + local_col as u64;
-                    chunk_pos_sum = (chunk_pos_sum + pos * b) % 0xfff1;
+                row_base_mod += total_cols_mod;
+                if row_base_mod >= ADLER_MOD {
+                    row_base_mod -= ADLER_MOD;
                 }
+
                 if !chunk_nonfinite
                     && let Some(dt) = dtype
                     && slice_has_nonfinite(row_data, dt)
@@ -262,8 +277,8 @@ fn adler32_shard_partial_checked_impl(
             }
 
             (
-                (chunk_byte_sum % 0xfff1) as u32,
-                chunk_pos_sum as u32,
+                (chunk_byte_sum % ADLER_MOD) as u32,
+                (chunk_pos_sum % ADLER_MOD as u128) as u32,
                 chunk_nonfinite,
             )
         })
@@ -519,5 +534,199 @@ mod tests {
                 .unwrap()
                 .1
         );
+    }
+
+    fn scalar_shard_partial_oracle(
+        slice: &[u8],
+        shard_width: usize,
+        shard_index: usize,
+        total_cols: usize,
+    ) -> [u32; 2] {
+        if shard_width == 0 || slice.is_empty() {
+            return [0, 0];
+        }
+        let mut byte_sum = 0u64;
+        let mut pos_sum = 0u64;
+        let col_offset = (shard_index as u128) * (shard_width as u128);
+        for (row, row_data) in slice.chunks_exact(shard_width).enumerate() {
+            let row_base = (row as u128) * (total_cols as u128) + col_offset;
+            for (local_col, &byte) in row_data.iter().enumerate() {
+                let b = byte as u64;
+                byte_sum = (byte_sum + b) % 0xfff1;
+                let pos = ((row_base + local_col as u128) % 0xfff1) as u64;
+                pos_sum = (pos_sum + pos * b) % 0xfff1;
+            }
+        }
+        [byte_sum as u32, pos_sum as u32]
+    }
+
+    #[test]
+    fn adler32_shard_partial_matches_scalar_oracle_across_edge_cases() {
+        // W == 0 and empty slices
+        assert_eq!(
+            adler32_shard_partial_checked_impl(&[], 0, 0, 0, 4, None).unwrap(),
+            ([0, 0], true)
+        );
+        assert_eq!(
+            adler32_shard_partial_checked_impl(&[1, 2, 3], 0, 0, 0, 4, None).unwrap(),
+            ([0, 0], true)
+        );
+        assert_eq!(
+            adler32_shard_partial_checked_impl(&[], 8, 1, 16, 4, None).unwrap(),
+            ([0, 0], true)
+        );
+
+        // Force a == 0 (byte sum == 65520 => a = (1 + 65520) % 65521 == 0)
+        // and b == 0 edge cases inside single-row and multi-row shards.
+        let mut a_zero_row = vec![255u8; 256];
+        a_zero_row.push(240); // 256 * 255 + 240 = 65520 => a == 0
+        assert_eq!(adler32(&a_zero_row.as_slice()) & 0xffff, 0);
+        let mut multi_a_zero = Vec::new();
+        for _ in 0..5 {
+            multi_a_zero.extend_from_slice(&a_zero_row);
+        }
+        for &(shard_index, total_cols) in &[(0, 257), (3, 70_001), (65_520, 131_042)] {
+            let got = adler32_shard_partial_checked_impl(
+                &multi_a_zero,
+                a_zero_row.len(),
+                shard_index,
+                total_cols,
+                3,
+                None,
+            )
+            .unwrap()
+            .0;
+            let expected = scalar_shard_partial_oracle(
+                &multi_a_zero,
+                a_zero_row.len(),
+                shard_index,
+                total_cols,
+            );
+            assert_eq!(
+                got, expected,
+                "a==0 mismatch for idx={shard_index} cols={total_cols}"
+            );
+        }
+
+        // Force b == 0 (a == 1): 65521 zero bytes have a = 1, b = 65521 % 65521 = 0.
+        let b_zero_row = vec![0u8; 65_521];
+        assert_eq!(adler32(&b_zero_row.as_slice()) >> 16, 0);
+        assert_eq!(
+            adler32_shard_partial_checked_impl(&b_zero_row, 65_521, 2, 131_042, 4, None)
+                .unwrap()
+                .0,
+            scalar_shard_partial_oracle(&b_zero_row, 65_521, 2, 131_042)
+        );
+
+        // Force both a == 0 and b == 0 simultaneously with non-zero bytes (adler32 == 0).
+        let mut ab_zero_row = vec![255u8; 259];
+        ab_zero_row[0] = 119;
+        ab_zero_row[129] = 1;
+        ab_zero_row[258] = 120;
+        assert_eq!(adler32(&ab_zero_row.as_slice()), 0);
+        assert_eq!(
+            adler32_shard_partial_checked_impl(&ab_zero_row, 259, 5, 1036, 2, None)
+                .unwrap()
+                .0,
+            scalar_shard_partial_oracle(&ab_zero_row, 259, 5, 1036)
+        );
+
+        // Sweep small widths W = 1..=64 and Adler-32 NMAX (5552) / MOD (65521) boundaries.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_byte = || -> u8 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 56) as u8
+        };
+
+        for width in 1usize..=64 {
+            let rows = 5;
+            let mut data = vec![0u8; rows * width];
+            for b in &mut data {
+                *b = next_byte();
+            }
+            let got = adler32_shard_partial_checked_impl(&data, width, 2, width * 4, 3, None)
+                .unwrap()
+                .0;
+            let expected = scalar_shard_partial_oracle(&data, width, 2, width * 4);
+            assert_eq!(got, expected, "small-width mismatch for width={width}");
+        }
+
+        for &(rows, width, shard_index, total_cols, chunks) in &[
+            (1usize, 1usize, 0usize, 1usize, 1usize),
+            (7, 1, 5, 13, 2),
+            (19, 17, 3, 100, 4),
+            (3, 5_551, 1, 22_204, 2),
+            (3, 5_552, 2, 22_208, 2),
+            (3, 5_553, 3, 22_212, 2),
+            (5, 65_520, 1, 131_040, 2),
+            (3, 65_521, 2, 196_563, 3),
+            (3, 65_522, 1, 131_044, 2),
+            (4, 70_000, 3, 280_000, 4),
+            (128, 256, 7, 65_536, 16),
+            // Large virtual offsets that would overflow usize if multiplied unreduced.
+            (3, 16, 1 << 30, 1 << 32, 2),
+        ] {
+            let mut data = vec![0u8; rows * width];
+            for b in &mut data {
+                *b = next_byte();
+            }
+            let got = adler32_shard_partial_checked_impl(
+                &data,
+                width,
+                shard_index,
+                total_cols,
+                chunks,
+                None,
+            )
+            .unwrap()
+            .0;
+            let expected = scalar_shard_partial_oracle(&data, width, shard_index, total_cols);
+            assert_eq!(
+                got, expected,
+                "mismatch for rows={rows} width={width} idx={shard_index} cols={total_cols}"
+            );
+        }
+
+        // All-0xFF and alternating 0x00/0xFF patterns across multi-shard full Adler-32 check.
+        let rows = 37usize;
+        let num_shards = 4usize;
+        let shard_width = 517usize;
+        let total_cols = num_shards * shard_width;
+        let full: Vec<u8> = (0..rows * total_cols)
+            .map(|i| {
+                if i % 3 == 0 {
+                    0xff
+                } else {
+                    (i.wrapping_mul(31) & 0xff) as u8
+                }
+            })
+            .collect();
+        let mut total_byte_sum = 0u32;
+        let mut total_pos_sum = 0u32;
+        for shard_index in 0..num_shards {
+            let mut shard = Vec::with_capacity(rows * shard_width);
+            for r in 0..rows {
+                let start = r * total_cols + shard_index * shard_width;
+                shard.extend_from_slice(&full[start..start + shard_width]);
+            }
+            let (partial, finite) = adler32_shard_partial_checked_impl(
+                &shard,
+                shard_width,
+                shard_index,
+                total_cols,
+                8,
+                None,
+            )
+            .unwrap();
+            assert!(finite);
+            total_byte_sum = (total_byte_sum + partial[0]) % 0xfff1;
+            total_pos_sum = (total_pos_sum + partial[1]) % 0xfff1;
+        }
+        let a = (1 + total_byte_sum) % 0xfff1;
+        let len = (full.len() % 0xfff1) as u32;
+        let b = (len * a % 0xfff1 + 0xfff1 - total_pos_sum) % 0xfff1;
+        assert_eq!((b << 16) | a, adler32(&full.as_slice()));
     }
 }
