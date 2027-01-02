@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering, fence};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -56,7 +56,7 @@ impl EmbeddingCache {
         for (post_id, embedding) in records {
             Self::insert_inner(&mut inner, post_id, embedding);
         }
-        while inner.tail != inner.head {
+        while !inner.index.is_empty() {
             if let Some(slot) = &inner.slots[inner.tail]
                 && snowflake::snowflake_age(slot.post_id).is_some_and(|age| age > self.ttl)
             {
@@ -148,7 +148,9 @@ impl EmbeddingCache {
 
 const HEADER_SIZE: usize = 64;
 
-const SLOT_HEADER_SIZE: usize = 8;
+const SLOT_HEADER_SIZE: usize = 16;
+
+const MAX_SEQLOCK_RETRIES: usize = 64;
 
 const LMDB_META_KEY_EMB_DIM: u64 = 0;
 
@@ -201,7 +203,7 @@ impl LmdbEmbeddingCache {
         db.put(&mut wtxn, &LMDB_META_KEY_EMB_DIM, &(emb_dim as u64))?;
         wtxn.commit()?;
 
-        let slot_size = SLOT_HEADER_SIZE + emb_dim * std::mem::size_of::<f16>();
+        let slot_size = Self::slot_size_for(emb_dim);
         let total_size = HEADER_SIZE + capacity * slot_size;
 
         let file = OpenOptions::new()
@@ -287,7 +289,7 @@ impl LmdbEmbeddingCache {
 
         let file = OpenOptions::new().read(true).write(true).open(data_path)?;
         let mmap = unsafe { MmapMut::map_mut(&file)? };
-        let slot_size = SLOT_HEADER_SIZE + emb_dim * std::mem::size_of::<f16>();
+        let slot_size = Self::slot_size_for(emb_dim);
         let capacity = (mmap.len() - HEADER_SIZE) / slot_size;
 
         log::info!(
@@ -330,10 +332,7 @@ impl LmdbEmbeddingCache {
             }
 
             if let Ok(Some(existing_idx)) = self.db.get(&wtxn, &post_id) {
-                let idx = existing_idx as usize;
-                self.write_slot_post_id(idx, 0, Ordering::Release);
-                self.write_slot_embedding(idx, &embedding);
-                self.write_slot_post_id(idx, post_id, Ordering::Release);
+                self.write_slot(existing_idx as usize, post_id, &embedding);
                 continue;
             }
 
@@ -341,7 +340,6 @@ impl LmdbEmbeddingCache {
             if count >= self.capacity {
                 slot_idx = tail;
                 let victim = self.read_slot_post_id(tail, Ordering::Relaxed);
-                self.write_slot_post_id(tail, 0, Ordering::Release);
                 if victim != 0 {
                     let _ = self.db.delete(&mut wtxn, &victim);
                 }
@@ -353,8 +351,7 @@ impl LmdbEmbeddingCache {
                 count += 1;
             }
 
-            self.write_slot_embedding(slot_idx, &embedding);
-            self.write_slot_post_id(slot_idx, post_id, Ordering::Release);
+            self.write_slot(slot_idx, post_id, &embedding);
 
             if let Err(e) = self.db.put(&mut wtxn, &post_id, &(slot_idx as u64)) {
                 eprintln!("LmdbEmbeddingCache: put failed: {}", e);
@@ -370,7 +367,7 @@ impl LmdbEmbeddingCache {
             }
             match snowflake::snowflake_age(pid) {
                 Some(age) if age > self.ttl => {
-                    self.write_slot_post_id(tail, 0, Ordering::Release);
+                    self.clear_slot(tail);
                     let _ = self.db.delete(&mut wtxn, &pid);
                     tail = (tail + 1) % self.capacity;
                     count -= 1;
@@ -405,14 +402,7 @@ impl LmdbEmbeddingCache {
             }
         };
         match self.db.get(&rtxn, &post_id) {
-            Ok(Some(slot_idx)) => {
-                let idx = slot_idx as usize;
-                if self.read_slot_post_id(idx, Ordering::Acquire) != post_id {
-                    return false;
-                }
-                self.read_slot_embedding(idx, dst);
-                true
-            }
+            Ok(Some(slot_idx)) => self.try_read_slot(slot_idx as usize, post_id, dst),
             _ => false,
         }
     }
@@ -434,11 +424,8 @@ impl LmdbEmbeddingCache {
             let dst = &mut out[idx * emb_dim..(idx + 1) * emb_dim];
             match self.db.get(&rtxn, &post_id) {
                 Ok(Some(slot_idx)) => {
-                    let si = slot_idx as usize;
-                    if self.read_slot_post_id(si, Ordering::Acquire) != post_id {
+                    if !self.try_read_slot(slot_idx as usize, post_id, dst) {
                         missing += 1;
-                    } else {
-                        self.read_slot_embedding(si, dst);
                     }
                 }
                 _ => missing += 1,
@@ -465,6 +452,10 @@ impl LmdbEmbeddingCache {
         Ok(())
     }
 
+    fn slot_size_for(emb_dim: usize) -> usize {
+        (SLOT_HEADER_SIZE + emb_dim * std::mem::size_of::<f16>()).next_multiple_of(8)
+    }
+
     fn header(&self) -> &Header {
         unsafe { &*(self.mmap.as_ptr() as *const Header) }
     }
@@ -473,36 +464,116 @@ impl LmdbEmbeddingCache {
         HEADER_SIZE + idx * self.slot_size
     }
 
-    fn read_slot_post_id(&self, idx: usize, ordering: Ordering) -> u64 {
+    fn read_slot_seq(&self, idx: usize, ordering: Ordering) -> u64 {
         let off = self.slot_offset(idx);
         let atom = unsafe { &*(self.mmap.as_ptr().add(off) as *const AtomicU64) };
         atom.load(ordering)
     }
 
-    fn write_slot_post_id(&self, idx: usize, post_id: u64, ordering: Ordering) {
+    fn write_slot_seq(&self, idx: usize, seq: u64, ordering: Ordering) {
         let off = self.slot_offset(idx);
+        let atom = unsafe { &*(self.mmap.as_ptr().add(off) as *const AtomicU64) };
+        atom.store(seq, ordering);
+    }
+
+    fn read_slot_post_id(&self, idx: usize, ordering: Ordering) -> u64 {
+        let off = self.slot_offset(idx) + 8;
+        let atom = unsafe { &*(self.mmap.as_ptr().add(off) as *const AtomicU64) };
+        atom.load(ordering)
+    }
+
+    fn write_slot_post_id(&self, idx: usize, post_id: u64, ordering: Ordering) {
+        let off = self.slot_offset(idx) + 8;
         let atom = unsafe { &*(self.mmap.as_ptr().add(off) as *const AtomicU64) };
         atom.store(post_id, ordering);
     }
 
+    fn write_slot(&self, idx: usize, post_id: u64, embedding: &[f16]) {
+        let seq = self.read_slot_seq(idx, Ordering::Relaxed);
+        self.write_slot_seq(idx, seq.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        self.write_slot_post_id(idx, post_id, Ordering::Relaxed);
+        self.write_slot_embedding(idx, embedding);
+        self.write_slot_seq(idx, seq.wrapping_add(2), Ordering::Release);
+    }
+
+    fn clear_slot(&self, idx: usize) {
+        let seq = self.read_slot_seq(idx, Ordering::Relaxed);
+        self.write_slot_seq(idx, seq.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        self.write_slot_post_id(idx, 0, Ordering::Relaxed);
+        self.write_slot_seq(idx, seq.wrapping_add(2), Ordering::Release);
+    }
+
+    fn try_read_slot(&self, idx: usize, post_id: u64, dst: &mut [f16]) -> bool {
+        let mut touched = false;
+        for _ in 0..MAX_SEQLOCK_RETRIES {
+            let seq1 = self.read_slot_seq(idx, Ordering::Acquire);
+            if (seq1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if self.read_slot_post_id(idx, Ordering::Relaxed) != post_id {
+                if touched {
+                    dst[..self.emb_dim].fill(f16::ZERO);
+                }
+                return false;
+            }
+            self.read_slot_embedding(idx, dst);
+            touched = true;
+            fence(Ordering::Acquire);
+            if self.read_slot_seq(idx, Ordering::Relaxed) == seq1 {
+                return true;
+            }
+            std::hint::spin_loop();
+        }
+        if touched {
+            dst[..self.emb_dim].fill(f16::ZERO);
+        }
+        false
+    }
+
     fn write_slot_embedding(&self, idx: usize, embedding: &[f16]) {
-        let off = self.slot_offset(idx) + SLOT_HEADER_SIZE;
-        let bytes = std::mem::size_of_val(embedding);
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                embedding.as_ptr() as *const u8,
-                self.mmap.as_ptr().add(off) as *mut u8,
-                bytes,
-            );
+        let base = unsafe {
+            self.mmap
+                .as_ptr()
+                .add(self.slot_offset(idx) + SLOT_HEADER_SIZE)
+        };
+        let (chunks, rem) = embedding.as_chunks::<4>();
+        let word_ptr = base as *const AtomicU64;
+        for (i, chunk) in chunks.iter().enumerate() {
+            let word = (chunk[0].to_bits() as u64)
+                | ((chunk[1].to_bits() as u64) << 16)
+                | ((chunk[2].to_bits() as u64) << 32)
+                | ((chunk[3].to_bits() as u64) << 48);
+            unsafe { &*word_ptr.add(i) }.store(word, Ordering::Relaxed);
+        }
+        let tail_ptr = unsafe { base.add(chunks.len() * 8) as *const AtomicU16 };
+        for (i, &val) in rem.iter().enumerate() {
+            unsafe { &*tail_ptr.add(i) }.store(val.to_bits(), Ordering::Relaxed);
         }
     }
 
     fn read_slot_embedding(&self, idx: usize, dst: &mut [f16]) {
-        let off = self.slot_offset(idx) + SLOT_HEADER_SIZE;
-        let src = unsafe {
-            std::slice::from_raw_parts(self.mmap.as_ptr().add(off) as *const f16, self.emb_dim)
+        let base = unsafe {
+            self.mmap
+                .as_ptr()
+                .add(self.slot_offset(idx) + SLOT_HEADER_SIZE)
         };
-        dst[..self.emb_dim].copy_from_slice(src);
+        let (chunks, rem) = dst[..self.emb_dim].as_chunks_mut::<4>();
+        let word_ptr = base as *const AtomicU64;
+        for (i, chunk) in chunks.iter_mut().enumerate() {
+            let word = unsafe { &*word_ptr.add(i) }.load(Ordering::Relaxed);
+            chunk[0] = f16::from_bits(word as u16);
+            chunk[1] = f16::from_bits((word >> 16) as u16);
+            chunk[2] = f16::from_bits((word >> 32) as u16);
+            chunk[3] = f16::from_bits((word >> 48) as u16);
+        }
+        let tail_ptr = unsafe { base.add(chunks.len() * 8) as *const AtomicU16 };
+        for (i, out) in rem.iter_mut().enumerate() {
+            let bits = unsafe { &*tail_ptr.add(i) }.load(Ordering::Relaxed);
+            *out = f16::from_bits(bits);
+        }
     }
 }
 
@@ -521,6 +592,16 @@ mod tests {
             .unwrap()
             .as_millis() as u64;
         ((now_ms - TWEPOCH_MS) << 22) | (seq & 0x3FFFFF)
+    }
+
+    fn aged_id(age: Duration, seq: u64) -> u64 {
+        const TWEPOCH_MS: u64 = 1288834974657;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let ts_ms = now_ms - age.as_millis() as u64;
+        ((ts_ms - TWEPOCH_MS) << 22) | (seq & 0x3FFFFF)
     }
 
     fn emb(seed: u64, dim: usize) -> Vec<f16> {
@@ -636,5 +717,221 @@ mod tests {
         let c = LmdbEmbeddingCache::create(&lp, &dp, 1000, 4, TEST_TTL).unwrap();
         c.insert_many(vec![(0, emb(10, 4)), (fresh_id(1), emb(20, 4))]);
         assert_eq!(c.len(), 1);
+    }
+
+    #[test]
+    fn in_process_bulk_insert_evicts_expired_at_full_capacity() {
+        let ttl = Duration::from_secs(60);
+        let cache = EmbeddingCache::new(3, ttl);
+
+        let exp1 = aged_id(Duration::from_secs(120), 1);
+        let exp2 = aged_id(Duration::from_secs(120), 2);
+        let fresh3 = fresh_id(3);
+
+        // Filling to exact capacity leaves head == tail == 0.
+        cache.bulk_insert(
+            [
+                (exp1, Arc::new(emb(1, 4))),
+                (exp2, Arc::new(emb(2, 4))),
+                (fresh3, Arc::new(emb(3, 4))),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(cache.len(), 1);
+        assert!(cache.get(fresh3).is_some());
+
+        // Subsequent inserts must keep valid ring-buffer state and FIFO order.
+        let fresh4 = fresh_id(4);
+        let fresh5 = fresh_id(5);
+        cache.bulk_insert(
+            [(fresh4, Arc::new(emb(4, 4))), (fresh5, Arc::new(emb(5, 4)))].into_iter(),
+        );
+        assert_eq!(cache.len(), 3);
+        assert!(cache.get(fresh3).is_some());
+        assert!(cache.get(fresh4).is_some());
+        assert!(cache.get(fresh5).is_some());
+
+        // All-expired full cache must drain cleanly to len == 0.
+        let cache_all_expired = EmbeddingCache::new(3, ttl);
+        cache_all_expired.bulk_insert(
+            [
+                (aged_id(Duration::from_secs(120), 10), Arc::new(emb(10, 4))),
+                (aged_id(Duration::from_secs(120), 11), Arc::new(emb(11, 4))),
+                (aged_id(Duration::from_secs(120), 12), Arc::new(emb(12, 4))),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(cache_all_expired.len(), 0);
+        assert!(cache_all_expired.is_empty());
+    }
+
+    #[test]
+    fn lmdb_concurrent_eviction_never_returns_torn_or_wrong_embedding() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let dir = tempdir().unwrap();
+        let lp = dir.path().join("idx.lmdb");
+        let dp = dir.path().join("data.dat");
+        const DIM: usize = 2048;
+        const CAP: usize = 2;
+        let cache = Arc::new(LmdbEmbeddingCache::create(&lp, &dp, CAP, DIM, TEST_TTL).unwrap());
+
+        let ids: Vec<u64> = (1..=3).map(fresh_id).collect();
+        let embs: Vec<Vec<f16>> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, _)| vec![f16::from_bits(((i + 1) as u16) << 8 | 0x5Au16); DIM])
+            .collect();
+
+        cache.insert_many(vec![(ids[0], embs[0].clone()), (ids[1], embs[1].clone())]);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let corruptions = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::new(AtomicUsize::new(0));
+
+        let mut readers = Vec::new();
+        for r in 0..4 {
+            let cache = Arc::clone(&cache);
+            let ids = ids.clone();
+            let stop = Arc::clone(&stop);
+            let corruptions = Arc::clone(&corruptions);
+            let hits = Arc::clone(&hits);
+            readers.push(std::thread::spawn(move || {
+                let mut dst = vec![f16::ZERO; DIM];
+                let mut batch_out = vec![f16::ZERO; 2 * DIM];
+                let mut step = r;
+                while !stop.load(Ordering::Relaxed) {
+                    let i = step % ids.len();
+                    let expected = (((i + 1) as u16) << 8) | 0x5Au16;
+                    dst.fill(f16::ZERO);
+                    if cache.copy_to(ids[i], &mut dst) {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        if dst.iter().any(|v| v.to_bits() != expected) {
+                            corruptions.fetch_add(1, Ordering::Relaxed);
+                        }
+                    } else if dst.iter().any(|v| v.to_bits() != 0) {
+                        corruptions.fetch_add(1, Ordering::Relaxed);
+                    }
+
+                    let j = (i + 1) % ids.len();
+                    let expected_j = (((j + 1) as u16) << 8) | 0x5Au16;
+                    batch_out.fill(f16::ZERO);
+                    let missing = cache.copy_batch(&[ids[i], ids[j]], DIM, &mut batch_out);
+                    let s0 = &batch_out[0..DIM];
+                    let s1 = &batch_out[DIM..2 * DIM];
+                    let s0_nonzero = s0.iter().any(|v| v.to_bits() != 0);
+                    let s1_nonzero = s1.iter().any(|v| v.to_bits() != 0);
+                    let populated = usize::from(s0_nonzero) + usize::from(s1_nonzero);
+                    if populated + missing != 2 {
+                        corruptions.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if s0_nonzero && s0.iter().any(|v| v.to_bits() != expected) {
+                        corruptions.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if s1_nonzero && s1.iter().any(|v| v.to_bits() != expected_j) {
+                        corruptions.fetch_add(1, Ordering::Relaxed);
+                    }
+                    step = step.wrapping_add(1);
+                }
+            }));
+        }
+
+        for round in 0..4000usize {
+            let i = round % ids.len();
+            cache.insert_many(vec![(ids[i], embs[i].clone())]);
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for handle in readers {
+            handle.join().unwrap();
+        }
+
+        assert_eq!(
+            corruptions.load(Ordering::Relaxed),
+            0,
+            "observed torn or wrong-post embeddings under concurrent eviction"
+        );
+        assert!(hits.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn lmdb_concurrent_in_place_update_never_returns_torn_embedding() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let dir = tempdir().unwrap();
+        let lp = dir.path().join("idx.lmdb");
+        let dp = dir.path().join("data.dat");
+        const DIM: usize = 512;
+        let cache = Arc::new(LmdbEmbeddingCache::create(&lp, &dp, 4, DIM, TEST_TTL).unwrap());
+
+        let id = fresh_id(7);
+        cache.insert_many(vec![(id, vec![f16::from_bits(1); DIM])]);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let torn = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::new(AtomicUsize::new(0));
+
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let cache = Arc::clone(&cache);
+            let stop = Arc::clone(&stop);
+            let torn = Arc::clone(&torn);
+            let hits = Arc::clone(&hits);
+            readers.push(std::thread::spawn(move || {
+                let mut dst = vec![f16::ZERO; DIM];
+                while !stop.load(Ordering::Relaxed) {
+                    if cache.copy_to(id, &mut dst) {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        let first = dst[0].to_bits();
+                        if first == 0 || dst.iter().any(|v| v.to_bits() != first) {
+                            torn.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }));
+        }
+
+        for ver in 1u16..=4000u16 {
+            cache.insert_many(vec![(id, vec![f16::from_bits(ver); DIM])]);
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for handle in readers {
+            handle.join().unwrap();
+        }
+
+        assert_eq!(
+            torn.load(Ordering::Relaxed),
+            0,
+            "observed torn embedding during concurrent in-place update"
+        );
+        assert!(hits.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn lmdb_odd_embedding_dim_maintains_slot_alignment() {
+        let dir = tempdir().unwrap();
+        let lp = dir.path().join("idx.lmdb");
+        let dp = dir.path().join("data.dat");
+        const DIM: usize = 5;
+        let c = LmdbEmbeddingCache::create(&lp, &dp, 8, DIM, TEST_TTL).unwrap();
+
+        let id1 = fresh_id(1);
+        let id2 = fresh_id(2);
+        let id3 = fresh_id(3);
+        c.insert_many(vec![
+            (id1, emb(10, DIM)),
+            (id2, emb(20, DIM)),
+            (id3, emb(30, DIM)),
+        ]);
+        assert_eq!(c.len(), 3);
+
+        let mut dst = vec![f16::ZERO; DIM];
+        assert!(c.copy_to(id1, &mut dst));
+        assert_eq!(dst, emb(10, DIM));
+        assert!(c.copy_to(id2, &mut dst));
+        assert_eq!(dst, emb(20, DIM));
+        assert!(c.copy_to(id3, &mut dst));
+        assert_eq!(dst, emb(30, DIM));
     }
 }
